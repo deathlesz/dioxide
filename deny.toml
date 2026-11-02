@@ -1,0 +1,34 @@
+# cargo-deny policy, enforced by the `dx-deny` flake check (`cargo deny check
+# bans licenses sources`). Advisories are checked by `dx-audit` against the
+# pinned RustSec database instead, because the Nix build sandbox has no network.
+
+[graph]
+# dx is Linux-only, so dependencies of other platforms are not shipped.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# Duplicate versions cost build time but are not a defect; they are reported,
+# not failed. Wildcard requirements would make the lockfile the only pin.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

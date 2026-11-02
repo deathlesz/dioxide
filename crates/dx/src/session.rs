@@ -1,0 +1,3222 @@
+//! Versioned, append-only JSONL session journals.
+//!
+//! One journal is authoritative for a session. A single process holds an
+//! exclusive lock for its lifetime. Records are buffered appends; the barrier
+//! that puts a step's records on the disk is [`SessionJournal::sync`], called
+//! after a dispatch intent and before the next model request or turn end, and
+//! by the records that are a user-visible state change of their own. Resume
+//! repairs only an incomplete trailing record; malformed earlier records are
+//! reported instead of discarded.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use dx_core::content::ImageInput;
+use dx_core::context::Projection;
+use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttempt, UsageRecord};
+use dx_core::message::{Conversation, Message};
+use dx_core::policy::Mode;
+use dx_core::provider::ReasoningEffort;
+use dx_core::task::TaskRecord;
+use dx_core::tool::{ToolCall, ToolResult};
+use serde::{Deserialize, Serialize};
+
+use crate::state::{StatePaths, ensure_private_dir, ensure_private_file, open_private_append};
+use crate::usage::UsageLedger;
+
+pub(crate) mod journal_read;
+mod load;
+
+pub const JOURNAL_VERSION: u64 = 1;
+
+/// Largest journal loaded into memory for resume or listing.
+pub const MAX_JOURNAL_BYTES: u64 = 128 * 1024 * 1024;
+
+const MAX_ID_LEN: usize = 128;
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A validated session identifier. It never contains path separators.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn parse(value: &str) -> Result<Self, SessionError> {
+        if value.is_empty() || value.len() > MAX_ID_LEN {
+            return Err(SessionError::InvalidId(value.to_owned()));
+        }
+
+        if !value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        }) {
+            return Err(SessionError::InvalidId(value.to_owned()));
+        }
+
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A session id that came from this process rather than from user input.
+    ///
+    /// Still validated: the ledger keys records by this string, and a path
+    /// separator reaching it would write outside the usage directory.
+    pub fn from_generated(value: &str) -> Result<Self, SessionError> {
+        Self::parse(value)
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInput {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHeader {
+    pub id: SessionId,
+    pub project_root: PathBuf,
+    pub created_at: u64,
+    pub model: Option<String>,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSession {
+    pub header: SessionHeader,
+    pub conversation: Conversation,
+    /// The last committed summary projection, if any.
+    pub projection: Option<Projection>,
+    pub model: Option<String>,
+    pub mode: Mode,
+    pub reasoning_effort: ReasoningEffort,
+    /// The provider the selected model belongs to, when the journal recorded it.
+    pub provider: Option<String>,
+    pub queued: Vec<QueuedInput>,
+    pub queue_paused: bool,
+    pub attachments: Vec<ImageInput>,
+    pub usage: Vec<UsageRecord>,
+    /// Task-graph changes in append order, ready for `TaskGraph::restore`.
+    pub tasks: Vec<TaskRecord>,
+    /// Unix seconds of the newest journaled message, or zero when the journal
+    /// predates per-record timestamps.
+    pub last_message_at: u64,
+    pub records: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JournalRecord {
+    Header {
+        session_id: String,
+        project_root: String,
+        created_at: u64,
+        model: Option<String>,
+        mode: Mode,
+    },
+    Message {
+        message: Message,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_id: Option<String>,
+    },
+    Settings {
+        model: Option<String>,
+        mode: Mode,
+        #[serde(default)]
+        reasoning_effort: ReasoningEffort,
+        /// The provider the model belongs to, so a resume re-selects the same
+        /// copy when both catalogs offer the id. Journals written before the
+        /// field existed read as `None`; the saved model then needs a route prefix.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    QueueAdded {
+        id: String,
+        text: String,
+    },
+    /// Written by builds that marked a queue consumption separately from the
+    /// user message that followed it. Nothing writes it now; reading it keeps
+    /// those journals resumable.
+    QueueDelivered {
+        id: String,
+    },
+    QueueCleared,
+    QueueRetracted,
+    QueuePaused {
+        paused: bool,
+    },
+    ModelAttempt(ModelAttempt),
+    Dispatch {
+        call: ToolCall,
+    },
+    ToolResult {
+        result: ToolResult,
+    },
+    Compaction(CompactionRecord),
+    Usage {
+        record: UsageRecord,
+    },
+    Attachment {
+        attachment: ImageInput,
+    },
+    /// A task was added to the session graph.
+    Task(TaskRecord),
+    /// A child agent was started from this session.
+    AgentSpawned {
+        agent: String,
+        role: String,
+        task: Option<String>,
+        isolation: String,
+        worktree: Option<String>,
+        branch: Option<String>,
+    },
+    /// A child agent stopped.
+    AgentFinished {
+        agent: String,
+        status: String,
+        steps: u32,
+        elapsed_ms: u64,
+        worktree: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct JournalLine {
+    #[serde(default = "journal_version")]
+    v: u64,
+    /// Unix seconds when the record was appended. Journals written before the
+    /// field existed read as zero.
+    #[serde(default)]
+    at: u64,
+    #[serde(flatten)]
+    record: JournalRecord,
+}
+
+fn journal_version() -> u64 {
+    JOURNAL_VERSION
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("cannot access session storage: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid session id `{0}`")]
+    InvalidId(String),
+
+    #[error("session `{0}` does not exist")]
+    NotFound(String),
+
+    #[error("session is already open by another writer: {0}")]
+    InUse(String),
+
+    #[error("session journal is corrupt at line {line}: {message}")]
+    Corrupt { line: usize, message: String },
+
+    #[error("session journal is empty or its header is missing")]
+    Empty,
+
+    #[error("session journal version {0} is not supported")]
+    UnsupportedVersion(u64),
+
+    #[error(
+        "session journal {path} is larger than the {limit}-byte load limit; archive or delete \
+         the session to continue"
+    )]
+    TooLarge { path: PathBuf, limit: u64 },
+
+    #[error("session `{id}` belongs to project {stored}, not the current project {current}")]
+    RootMismatch {
+        id: String,
+        stored: String,
+        current: String,
+    },
+
+    #[error("cannot serialize a session record: {0}")]
+    Serialize(String),
+
+    #[error("session journal is sealed: {0}")]
+    Failed(String),
+}
+
+impl From<SessionError> for JournalError {
+    fn from(error: SessionError) -> Self {
+        JournalError::new(error.to_string())
+    }
+}
+
+/// What a journal needs to know before it touches the disk.
+///
+/// Frozen at construction so a lazily created journal can materialize from any
+/// writer without re-reading the caller's state.
+struct JournalParams {
+    id: SessionId,
+    paths: StatePaths,
+    /// Canonical project root recorded in the header.
+    project_root: PathBuf,
+    model: Option<String>,
+    mode: Mode,
+    reasoning_effort: ReasoningEffort,
+    provider: Option<String>,
+    ledger: Option<Arc<UsageLedger>>,
+}
+
+/// The file handle and exclusive lock of a materialized journal.
+struct OpenJournal {
+    file: File,
+    _lock: nix::fcntl::Flock<File>,
+    /// Records written since the last barrier.
+    unsynced: bool,
+}
+
+enum WriterState {
+    Pending,
+    Healthy(OpenJournal),
+    Failed { held: Option<OpenJournal> },
+}
+
+struct JournalWriter {
+    state: Mutex<WriterState>,
+    failure: std::sync::OnceLock<String>,
+    failed: tokio::sync::Notify,
+    /// Barriers paid, for the one test that holds the batching contract.
+    #[cfg(test)]
+    barriers: AtomicU64,
+    #[cfg(test)]
+    fail_next_write: std::sync::atomic::AtomicBool,
+    /// Held by a test that needs to observe what the caller does before its
+    /// record lands on disk.
+    #[cfg(test)]
+    hold_next_write: Mutex<Option<std::sync::Arc<WriteHold>>>,
+}
+
+/// A record write a test can park, and release from either side.
+///
+/// The writer waits at most [`WriteHold::CEILING`] for the release, so a test
+/// that never gets that far — or fails before it does — cannot leave a blocking
+/// pool thread waiting for the life of the process. Releasing is a flag and a
+/// notification, so the test side never blocks on the writer either.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WriteHold {
+    released: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl WriteHold {
+    /// How long a held write may wait for its release before it proceeds.
+    const CEILING: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The writing side: block until released, and never past the ceiling.
+    fn wait(&self) {
+        let released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (_released, timeout) = self
+            .ready
+            .wait_timeout_while(released, Self::CEILING, |released| !*released)
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if timeout.timed_out() {
+            tracing::warn!("a held journal write was released by its ceiling");
+        }
+    }
+
+    /// The test side: let the held write proceed. Never blocks.
+    pub(crate) fn release(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *released = true;
+        self.ready.notify_all();
+    }
+}
+
+impl JournalWriter {
+    fn new(state: WriterState) -> Self {
+        Self {
+            state: Mutex::new(state),
+            failure: std::sync::OnceLock::new(),
+            failed: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            barriers: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            hold_next_write: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, WriterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn write(
+        &self,
+        params: &JournalParams,
+        record: Option<&[u8]>,
+        mut persist: impl FnMut(&mut File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), SessionError> {
+        let mut state = self.lock();
+        let result = match &mut *state {
+            WriterState::Failed { .. } => return Err(self.sealed_error()),
+            WriterState::Healthy(_) => Ok(()),
+            WriterState::Pending => {
+                // Render before claiming the file: a record that cannot be
+                // serialized leaves nothing on disk, so the writer stays
+                // pending instead of sealing over a journal it never wrote.
+                let header = header_lines(params)?;
+
+                create_open_journal(params).and_then(|open| {
+                    *state = WriterState::Healthy(open);
+                    let WriterState::Healthy(open) = &mut *state else {
+                        unreachable!()
+                    };
+                    for line in &header {
+                        persist(&mut open.file, line)?;
+                        open.unsynced = true;
+                    }
+                    Ok(())
+                })
+            }
+        };
+
+        let result = result.and_then(|()| {
+            if let (WriterState::Healthy(open), Some(record)) = (&mut *state, record) {
+                persist(&mut open.file, record)?;
+                open.unsynced = true;
+            }
+            Ok(())
+        });
+
+        if let Err(error) = result {
+            return Err(self.seal(&mut state, params, error));
+        }
+
+        Ok(())
+    }
+
+    /// Put every record written since the last barrier on the disk.
+    ///
+    /// Nothing is appended here: the barrier is the one `sync_data` a step pays
+    /// for all of its records. A journal that wrote nothing new costs nothing.
+    fn sync(&self, params: &JournalParams) -> Result<(), SessionError> {
+        let mut state = self.lock();
+
+        let error = match &mut *state {
+            WriterState::Failed { .. } => return Err(self.sealed_error()),
+            // A journal that never recorded anything has nothing to flush.
+            WriterState::Pending => return Ok(()),
+            WriterState::Healthy(open) if !open.unsynced => return Ok(()),
+            WriterState::Healthy(open) => {
+                #[cfg(test)]
+                self.barriers.fetch_add(1, Ordering::Relaxed);
+
+                match open.file.sync_data() {
+                    Ok(()) => {
+                        open.unsynced = false;
+
+                        return Ok(());
+                    }
+                    Err(error) => error,
+                }
+            }
+        };
+
+        Err(self.seal(&mut state, params, error))
+    }
+
+    /// Seal a writer whose disk is untrustworthy and report why.
+    ///
+    /// The caller holds the state lock. The open file stays held, so a failed
+    /// writer keeps its exclusive lock for the life of the process.
+    fn seal(
+        &self,
+        state: &mut WriterState,
+        params: &JournalParams,
+        error: impl std::fmt::Display,
+    ) -> SessionError {
+        let previous = std::mem::replace(state, WriterState::Failed { held: None });
+        if let WriterState::Healthy(open) = previous {
+            *state = WriterState::Failed { held: Some(open) };
+        }
+        let _ = self.failure.set(format!(
+            "{error}; correct the storage issue and run /resume {}",
+            params.id
+        ));
+        self.failed.notify_waiters();
+
+        self.sealed_error()
+    }
+
+    fn sealed_error(&self) -> SessionError {
+        SessionError::Failed(
+            self.failure
+                .get()
+                .expect("failed writer has a cause")
+                .clone(),
+        )
+    }
+}
+
+/// The single writer for one session journal.
+///
+/// The identifier exists from the moment the journal is requested; the journal
+/// file appears on the first record. A session the user never writes to leaves
+/// nothing behind on disk.
+pub struct SessionJournal {
+    params: Arc<JournalParams>,
+    writer: Arc<JournalWriter>,
+}
+
+impl std::fmt::Debug for SessionJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionJournal")
+            .field("id", &self.params.id)
+            .finish()
+    }
+}
+
+impl SessionJournal {
+    /// Allocate a session and its journal file immediately.
+    pub async fn create(
+        paths: &StatePaths,
+        project_root: &Path,
+        model: Option<String>,
+        mode: Mode,
+        reasoning_effort: ReasoningEffort,
+        ledger: Arc<UsageLedger>,
+    ) -> Result<Self, SessionError> {
+        let journal = Self::pending(
+            paths,
+            project_root,
+            model,
+            mode,
+            reasoning_effort,
+            None,
+            Some(ledger),
+        )?;
+
+        journal.materialize().await?;
+
+        Ok(journal)
+    }
+
+    /// Allocate a session identifier without touching the state directory.
+    ///
+    /// The journal file is created by the first record, so an interactive
+    /// session that never records anything leaves no session behind.
+    pub fn pending(
+        paths: &StatePaths,
+        project_root: &Path,
+        model: Option<String>,
+        mode: Mode,
+        reasoning_effort: ReasoningEffort,
+        provider: Option<String>,
+        ledger: Option<Arc<UsageLedger>>,
+    ) -> Result<Self, SessionError> {
+        let canonical_root = std::fs::canonicalize(project_root)?;
+
+        Ok(Self {
+            params: Arc::new(JournalParams {
+                id: new_session_id(),
+                paths: paths.clone(),
+                project_root: canonical_root,
+                model,
+                mode,
+                reasoning_effort,
+                provider,
+                ledger,
+            }),
+            writer: Arc::new(JournalWriter::new(WriterState::Pending)),
+        })
+    }
+
+    /// Reopen a session for resume, acquiring the exclusive writer lock.
+    pub async fn open(
+        paths: &StatePaths,
+        id: &SessionId,
+        project_root: &Path,
+        ledger: Arc<UsageLedger>,
+    ) -> Result<(Self, LoadedSession), SessionError> {
+        let (paths, id, project_root) = (paths.clone(), id.clone(), project_root.to_owned());
+        tokio::task::spawn_blocking(move || Self::open_blocking(&paths, &id, &project_root, ledger))
+            .await
+            .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+    }
+
+    fn open_blocking(
+        paths: &StatePaths,
+        id: &SessionId,
+        project_root: &Path,
+        ledger: Arc<UsageLedger>,
+    ) -> Result<(Self, LoadedSession), SessionError> {
+        let dir = paths.session_dir(id.as_str());
+        let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                SessionError::NotFound(id.0.clone())
+            } else {
+                SessionError::Io(error)
+            }
+        })?;
+
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(SessionError::InvalidId(id.0.clone()));
+        }
+
+        let lock = lock_writer(paths, id.as_str())?;
+        let path = paths.journal_path(id.as_str());
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    SessionError::Empty
+                } else {
+                    error.into()
+                }
+            })?;
+        let loaded = load::repair_trailing(&mut file, &path, project_root)?;
+        ensure_private_file(&path)?;
+        let journal = Self {
+            params: Arc::new(JournalParams {
+                id: id.clone(),
+                paths: paths.clone(),
+                project_root: loaded.header.project_root.clone(),
+                model: loaded.model.clone(),
+                mode: loaded.mode,
+                reasoning_effort: loaded.reasoning_effort,
+                provider: loaded.provider.clone(),
+                ledger: Some(ledger),
+            }),
+            writer: Arc::new(JournalWriter::new(WriterState::Healthy(OpenJournal {
+                file,
+                _lock: lock,
+                // Resume repaired and synced the tail before returning.
+                unsynced: false,
+            }))),
+        };
+
+        Ok((journal, loaded))
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.params.id
+    }
+
+    pub fn failure(&self) -> Option<&str> {
+        self.writer.failure.get().map(String::as_str)
+    }
+
+    pub async fn wait_for_failure(&self) {
+        let failed = self.writer.failed.notified();
+        if self.failure().is_none() {
+            failed.await;
+        }
+    }
+
+    pub async fn release_failed(&self) -> Result<(), SessionError> {
+        let writer = Arc::clone(&self.writer);
+        tokio::task::spawn_blocking(move || {
+            if let WriterState::Failed { held } = &mut *writer.lock() {
+                drop(held.take());
+            }
+        })
+        .await
+        .map_err(|error| SessionError::Io(std::io::Error::other(error)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_write_for_test(&self) {
+        self.writer.fail_next_write.store(true, Ordering::Relaxed);
+    }
+
+    /// Hold the next record write until the returned handle is released.
+    #[cfg(test)]
+    pub(crate) fn hold_next_write_for_test(&self) -> std::sync::Arc<WriteHold> {
+        let hold = std::sync::Arc::new(WriteHold::default());
+        *self
+            .writer
+            .hold_next_write
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&hold));
+
+        hold
+    }
+
+    /// Claim the journal file and put its header on the disk.
+    ///
+    /// A session created up front is resumable from the moment it exists, so
+    /// its header pays for its own barrier rather than waiting for a record.
+    async fn materialize(&self) -> Result<(), SessionError> {
+        self.persist(None).await?;
+
+        self.sync().await
+    }
+
+    pub async fn append(&self, record: JournalRecord) -> Result<(), SessionError> {
+        let rendered = render_line(now_seconds(), record)?;
+
+        self.persist(Some(rendered)).await
+    }
+
+    /// Append a record that is a user-visible state change of its own and put it
+    /// on the disk before returning.
+    ///
+    /// A model step's records are batched and flushed at the step boundary by
+    /// [`Self::sync`]. A queued follow-up, a retraction, a mode switch, or an
+    /// attachment is answered to the user as done, so its record is the thing
+    /// that must survive, and it pays for its own barrier.
+    pub async fn append_durable(&self, record: JournalRecord) -> Result<(), SessionError> {
+        self.append(record).await?;
+
+        self.sync().await
+    }
+
+    /// Put every record written so far on the disk.
+    ///
+    /// This is the step barrier: it flushes the journal, and the usage ledger
+    /// that projects it, once for every record the step wrote. It is a no-op
+    /// when nothing was written since the last barrier.
+    pub async fn sync(&self) -> Result<(), SessionError> {
+        let writer = Arc::clone(&self.writer);
+        let params = Arc::clone(&self.params);
+
+        tokio::task::spawn_blocking(move || writer.sync(&params))
+            .await
+            .map_err(|error| SessionError::Io(std::io::Error::other(error)))??;
+
+        // The ledger is a projection of the journals, so it rides the same
+        // barrier: a ledger that cannot be flushed is rebuilt from them.
+        if let Some(ledger) = &self.params.ledger
+            && let Err(error) = ledger.sync().await
+        {
+            tracing::warn!(
+                target: "dx::usage",
+                "could not flush the usage ledger; it can be rebuilt from the session: {error}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Barriers this journal paid, for the batching contract's own test.
+    #[cfg(test)]
+    pub(crate) fn barriers_for_test(&self) -> u64 {
+        self.writer.barriers.load(Ordering::Relaxed)
+    }
+
+    async fn persist(&self, rendered: Option<Vec<u8>>) -> Result<(), SessionError> {
+        let writer = Arc::clone(&self.writer);
+        let params = Arc::clone(&self.params);
+
+        #[cfg(test)]
+        let hold = writer
+            .hold_next_write
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                hold.wait();
+            }
+
+            writer.write(&params, rendered.as_deref(), |file, line| {
+                #[cfg(test)]
+                if writer.fail_next_write.swap(false, Ordering::Relaxed) {
+                    return Err(std::io::Error::other("injected journal write failure"));
+                }
+
+                file.write_all(line)
+            })
+        })
+        .await
+        .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+    }
+
+    pub async fn record_settings(
+        &self,
+        model: Option<String>,
+        mode: Mode,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::Settings {
+            model,
+            mode,
+            reasoning_effort,
+            provider: None,
+        })
+        .await
+    }
+
+    /// Record a model change together with the provider that serves it.
+    ///
+    /// The provider is written only when it is known; a journal without it
+    /// falls back to the catalog index on resume.
+    pub async fn record_settings_with_provider(
+        &self,
+        model: Option<String>,
+        mode: Mode,
+        reasoning_effort: ReasoningEffort,
+        provider: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::Settings {
+            model,
+            mode,
+            reasoning_effort,
+            provider,
+        })
+        .await
+    }
+
+    pub async fn record_attachment(&self, attachment: ImageInput) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::Attachment { attachment })
+            .await
+    }
+
+    pub async fn queue_add(&self, id: String, text: String) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::QueueAdded { id, text })
+            .await
+    }
+
+    pub async fn queue_retract(&self) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::QueueRetracted).await
+    }
+
+    pub async fn queue_paused(&self, paused: bool) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::QueuePaused { paused })
+            .await
+    }
+
+    async fn append_usage(&self, record: UsageRecord) -> Result<(), SessionError> {
+        self.append(JournalRecord::Usage {
+            record: record.clone(),
+        })
+        .await?;
+
+        if let Some(ledger) = &self.params.ledger
+            && let Err(error) = ledger.append(&self.params.id, &record).await
+        {
+            tracing::warn!(
+                target: "dx::usage",
+                "could not append the usage ledger; it can be rebuilt from the session: {error}"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentJournal for SessionJournal {
+    async fn record_message(&self, message: &Message) -> Result<(), JournalError> {
+        self.append(JournalRecord::Message {
+            queue_id: None,
+            message: message.clone(),
+        })
+        .await
+        .map_err(JournalError::from)
+    }
+
+    async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
+        self.append(JournalRecord::ModelAttempt(attempt.clone()))
+            .await
+            .map_err(JournalError::from)
+    }
+
+    async fn record_dispatch(&self, call: &ToolCall) -> Result<(), JournalError> {
+        self.append(JournalRecord::Dispatch { call: call.clone() })
+            .await
+            .map_err(JournalError::from)
+    }
+
+    async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError> {
+        self.append(JournalRecord::ToolResult {
+            result: result.clone(),
+        })
+        .await
+        .map_err(JournalError::from)
+    }
+
+    async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError> {
+        self.append_usage(usage.clone())
+            .await
+            .map_err(JournalError::from)
+    }
+
+    async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError> {
+        self.append(JournalRecord::Compaction(projection.clone()))
+            .await
+            .map_err(JournalError::from)
+    }
+
+    async fn sync(&self) -> Result<(), JournalError> {
+        SessionJournal::sync(self).await.map_err(JournalError::from)
+    }
+}
+
+impl SessionJournal {
+    /// Append a user-visible message and return the durable write.
+    #[cfg(test)]
+    pub async fn record_user_message(&self, text: impl Into<String>) -> Result<(), SessionError> {
+        self.append(JournalRecord::Message {
+            queue_id: None,
+            message: Message::user_text(text),
+        })
+        .await
+    }
+}
+
+fn lock_writer(paths: &StatePaths, id: &str) -> Result<nix::fcntl::Flock<File>, SessionError> {
+    crate::private_state::try_lock_exclusive(&paths.session_dir(id).join("lock"))
+        .map_err(|error| SessionError::InUse(format!("{id}: {error}")))
+}
+
+/// Claim the session directory and open its journal under the writer lock.
+fn create_open_journal(params: &JournalParams) -> Result<OpenJournal, SessionError> {
+    let id = params.id.as_str();
+
+    ensure_private_dir(&params.paths.sessions)?;
+
+    // The identifier is handed out before the first write, so the directory may
+    // already exist: an attachment claims it to store session-owned bytes. The
+    // journal itself must not, or this id has already been used.
+    ensure_private_dir(&params.paths.session_dir(id))?;
+    ensure_private_dir(&params.paths.attachment_dir(id))?;
+
+    if params.paths.journal_path(id).exists() {
+        return Err(SessionError::InUse(format!(
+            "{id}: the session already has a journal"
+        )));
+    }
+
+    let lock = lock_writer(&params.paths, id)?;
+    let file = open_private_append(&params.paths.journal_path(id))?;
+
+    Ok(OpenJournal {
+        file,
+        _lock: lock,
+        unsynced: false,
+    })
+}
+
+/// Render one record as a newline-terminated journal line.
+fn render_line(at: u64, record: JournalRecord) -> Result<Vec<u8>, SessionError> {
+    let line = JournalLine {
+        v: JOURNAL_VERSION,
+        at,
+        record,
+    };
+    let mut rendered =
+        serde_json::to_vec(&line).map_err(|error| SessionError::Serialize(error.to_string()))?;
+
+    rendered.push(b'\n');
+
+    Ok(rendered)
+}
+
+/// The header and initial settings of a new session, rendered and newline
+/// terminated so they can be written before the file is published.
+fn header_lines(params: &JournalParams) -> Result<Vec<Vec<u8>>, SessionError> {
+    let created_at = now_seconds();
+    let records = [
+        JournalRecord::Header {
+            session_id: params.id.as_str().to_owned(),
+            project_root: params.project_root.display().to_string(),
+            created_at,
+            model: params.model.clone(),
+            mode: params.mode,
+        },
+        initial_settings(params),
+    ];
+
+    records
+        .into_iter()
+        .map(|record| render_line(created_at, record))
+        .collect()
+}
+
+fn initial_settings(params: &JournalParams) -> JournalRecord {
+    let pin =
+        crate::model_select::ModelPin::saved(params.provider.as_deref(), params.model.as_deref())
+            .ok();
+    JournalRecord::Settings {
+        model: pin
+            .as_ref()
+            .map(|pin| pin.model.clone())
+            .or_else(|| params.model.clone()),
+        mode: params.mode,
+        reasoning_effort: params.reasoning_effort,
+        provider: pin
+            .map(|pin| pin.route.id().to_owned())
+            .or_else(|| params.provider.clone()),
+    }
+}
+
+pub(crate) fn new_session_id() -> SessionId {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let counter = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+
+    SessionId(format!(
+        "{:x}-{:x}-{:x}",
+        nanos,
+        std::process::id(),
+        counter
+    ))
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+/// Read a session without taking the writer lock, for listing and ledger
+/// rebuilding. Unreadable or malformed journals are reported to the caller.
+pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSession, SessionError> {
+    let path = paths.journal_path(id.as_str());
+
+    if !path.exists() {
+        return Err(SessionError::NotFound(id.0.clone()));
+    }
+
+    load::load_from_path(&path, None)
+}
+
+/// Bytes read from the front of a journal before the scan widens its window.
+const SUMMARY_PREFIX_BYTES: u64 = 256 * 1024;
+
+/// Bytes read from the end of a journal to find its newest message timestamp.
+const SUMMARY_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Largest window either scan tries before it gives up.
+const SUMMARY_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Longest session title kept before eliding.
+const TITLE_MAX_CHARS: usize = 72;
+
+/// Shown when a conversation holds no user prompt.
+const NO_PROMPT_TITLE: &str = "(no prompt yet)";
+
+/// A session list row: enough to identify a session without loading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListing {
+    pub id: SessionId,
+    pub created_at: u64,
+    /// Unix seconds of the newest message, falling back to the header time.
+    pub last_message_at: u64,
+    pub project_root: PathBuf,
+    pub title: String,
+}
+
+/// Summaries for every session holding at least one user prompt, newest
+/// message first.
+///
+/// The scan is best-effort and bounded so the TUI can refresh it cheaply: only
+/// the ends of each journal are read, and a journal that is unreadable, corrupt,
+/// or missing its header is skipped instead of failing the whole list. A session
+/// without a prompt is omitted, because there is nothing to resume.
+pub fn summaries(paths: &StatePaths) -> Vec<SessionListing> {
+    let Ok(entries) = std::fs::read_dir(&paths.sessions) else {
+        return Vec::new();
+    };
+
+    let mut listings = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = SessionId::parse(name.to_str()?).ok()?;
+
+            summary_for(paths, &id)
+        })
+        .collect::<Vec<_>>();
+
+    listings.sort_by(|left, right| {
+        right
+            .last_message_at
+            .cmp(&left.last_message_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    listings
+}
+
+/// The first prompt in `conversation`, normalized to one line and elided.
+pub fn title_from_prompt(conversation: &Conversation) -> String {
+    conversation
+        .messages()
+        .iter()
+        .filter(|message| journal_read::is_prompt(message))
+        .find_map(|message| title_from_text(&message.text()))
+        .unwrap_or_else(|| NO_PROMPT_TITLE.to_owned())
+}
+
+/// Whether `conversation` holds a prompt worth resuming.
+pub fn has_prompt(conversation: &Conversation) -> bool {
+    conversation.messages().iter().any(journal_read::is_prompt)
+}
+
+fn summary_for(paths: &StatePaths, id: &SessionId) -> Option<SessionListing> {
+    let path = paths.journal_path(id.as_str());
+    let scan = scan_prefix(&path, id)?;
+    let title = title_from_text(scan.prompt.as_deref()?)?;
+    let stored_root = PathBuf::from(scan.project_root);
+    let project_root = std::fs::canonicalize(&stored_root).unwrap_or(stored_root);
+
+    Some(SessionListing {
+        id: id.clone(),
+        created_at: scan.created_at,
+        last_message_at: scan
+            .last_message_at
+            .max(tail_message_at(&path).unwrap_or_default())
+            .max(scan.created_at),
+        project_root,
+        title,
+    })
+}
+
+/// What the front of a journal says about a session.
+struct PrefixScan {
+    created_at: u64,
+    project_root: String,
+    /// The first user prompt found, verbatim.
+    prompt: Option<String>,
+    /// Unix seconds of the newest message inside the scanned window.
+    last_message_at: u64,
+}
+
+/// Read the header and the first user prompt of a journal.
+///
+/// The first pass reads a bounded prefix for speed. A prefix may hold only
+/// assistant and tool records, so a journal without a prompt there widens the
+/// window instead of concluding that it has none. `None` means the journal
+/// cannot be summarized at all.
+fn scan_prefix(path: &Path, id: &SessionId) -> Option<PrefixScan> {
+    let length = std::fs::metadata(path).ok()?.len().max(1);
+    let mut window = SUMMARY_PREFIX_BYTES;
+
+    loop {
+        if let Some((scan, complete)) = read_prefix(path, window, length, id)
+            && (scan.prompt.is_some() || complete)
+        {
+            return Some(scan);
+        }
+
+        if window >= length || window >= SUMMARY_MAX_BYTES {
+            return None;
+        }
+
+        window = (window.saturating_mul(4)).min(length);
+    }
+}
+
+/// One windowed pass over the front of a journal.
+///
+/// The flag is false when the window stopped mid-record or before the end of
+/// the file, which means the caller has to retry with a wider window.
+fn read_prefix(
+    path: &Path,
+    window: u64,
+    length: u64,
+    id: &SessionId,
+) -> Option<(PrefixScan, bool)> {
+    let file = File::open(path).ok()?;
+    let mut scan = journal_read::RecordScan::new(file, window.min(length));
+    let mut line = Vec::new();
+    let mut header: Option<(u64, String)> = None;
+    let mut prompt = None;
+    let mut last_message_at = 0;
+
+    loop {
+        match scan.read_record(&mut line) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return None,
+        }
+
+        observe_record(
+            serde_json::from_slice::<JournalLine>(&line).ok()?,
+            id,
+            &mut header,
+            &mut prompt,
+            &mut last_message_at,
+        )?;
+
+        if prompt.is_some() {
+            break;
+        }
+    }
+
+    let complete = window >= length && !scan.truncated();
+
+    let (created_at, project_root) = header?;
+
+    Some((
+        PrefixScan {
+            created_at,
+            project_root,
+            prompt,
+            last_message_at,
+        },
+        complete,
+    ))
+}
+
+fn observe_record(
+    record: JournalLine,
+    id: &SessionId,
+    header: &mut Option<(u64, String)>,
+    prompt: &mut Option<String>,
+    last_message_at: &mut u64,
+) -> Option<()> {
+    match record.record {
+        JournalRecord::Header {
+            session_id,
+            project_root,
+            created_at,
+            ..
+        } => {
+            if header.is_some() || session_id != id.as_str() {
+                return None;
+            }
+
+            *header = Some((created_at, project_root));
+        }
+        JournalRecord::Message { message, .. } => {
+            header.as_ref()?;
+
+            *last_message_at = (*last_message_at).max(record.at);
+
+            if prompt.is_none() && journal_read::is_prompt(&message) {
+                *prompt = Some(message.text());
+            }
+        }
+        _ => {}
+    }
+
+    Some(())
+}
+
+/// Unix seconds of the newest `message` record at the end of a journal.
+///
+/// Only the tail is read, and only the `at` and `kind` fields are decoded, so a
+/// multi-megabyte journal is summarized without being parsed. Journals written
+/// before records carried a timestamp fall back to the file's modification
+/// time, which is the closest available estimate.
+fn tail_message_at(path: &Path) -> Option<u64> {
+    let mut window = SUMMARY_TAIL_BYTES;
+
+    loop {
+        if let Some(at) = read_tail(path, window) {
+            return Some(at);
+        }
+
+        if window >= SUMMARY_MAX_BYTES {
+            break;
+        }
+
+        window = window.saturating_mul(4);
+    }
+
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+
+    Some(
+        modified
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default(),
+    )
+}
+
+fn read_tail(path: &Path, window: u64) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(window);
+
+    file.seek(SeekFrom::Start(start)).ok()?;
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+
+    // A window that starts mid-file begins mid-record, so its first line says
+    // nothing about the newest message.
+    journal_read::newest_message_at(&bytes, start > 0)
+}
+
+/// The first non-blank line of `text`, whitespace collapsed, elided to a title.
+pub(crate) fn title_from_text(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title = collapsed.chars().take(TITLE_MAX_CHARS).collect::<String>();
+
+    if collapsed.chars().count() > TITLE_MAX_CHARS {
+        title.pop();
+        title.push('…');
+    }
+
+    Some(title)
+}
+
+// Exercise the actual Responses serializer without a live provider or widening
+// the production provider API for the recovery test.
+#[cfg(test)]
+#[path = "../../dx-chatgpt/src/request.rs"]
+mod responses_request;
+
+/// The batching contract: a step's records cost one barrier, not one each.
+#[cfg(test)]
+mod sync_tests {
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+
+    use super::{JournalLine, JournalRecord, SessionJournal};
+    use crate::state::StatePaths;
+
+    fn fixture() -> (tempfile::TempDir, StatePaths) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
+        };
+
+        (dir, state)
+    }
+
+    fn kinds(path: &std::path::Path) -> Vec<JournalRecord> {
+        let text = std::fs::read_to_string(path).unwrap();
+
+        assert!(
+            text.ends_with('\n'),
+            "a barrier never leaves an unterminated record: {text:?}"
+        );
+
+        text.lines()
+            .map(|line| serde_json::from_str::<JournalLine>(line).unwrap().record)
+            .collect()
+    }
+
+    /// One documented performance contract: a step of records pays one disk
+    /// barrier, and the records it wrote before that barrier are all readable,
+    /// in order, by the time it lands.
+    #[tokio::test]
+    async fn a_step_of_records_costs_one_barrier() {
+        let (_dir, state) = fixture();
+        let project = state.root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let journal = SessionJournal::pending(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        let path = state.journal_path(journal.id().as_str());
+
+        journal
+            .append(JournalRecord::QueuePaused { paused: true })
+            .await
+            .unwrap();
+        journal
+            .append(JournalRecord::QueuePaused { paused: false })
+            .await
+            .unwrap();
+        journal
+            .append(JournalRecord::QueuePaused { paused: true })
+            .await
+            .unwrap();
+
+        assert_eq!(journal.barriers_for_test(), 0, "appends are buffered");
+
+        journal.sync().await.unwrap();
+
+        assert_eq!(journal.barriers_for_test(), 1, "one barrier for the step");
+        assert_eq!(
+            kinds(&path).len(),
+            5,
+            "the header, the settings, and all three records"
+        );
+
+        // A barrier with nothing new behind it costs nothing.
+        journal.sync().await.unwrap();
+
+        assert_eq!(journal.barriers_for_test(), 1);
+
+        // A record that answers to the user carries its own barrier.
+        journal
+            .queue_add("queued-id".to_owned(), "held input".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(journal.barriers_for_test(), 2);
+
+        let written = kinds(&path);
+        let paused: Vec<_> = written
+            .iter()
+            .filter_map(|record| match record {
+                JournalRecord::QueuePaused { paused } => Some(*paused),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(paused, vec![true, false, true], "in append order");
+
+        assert!(matches!(
+            written.last(),
+            Some(JournalRecord::QueueAdded { id, .. }) if id == "queued-id"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dx_core::journal::AgentJournal;
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use dx_core::tool::{ToolCall, ToolResult};
+    use tempfile::TempDir;
+
+    use super::{JournalLine, JournalRecord, SessionError, SessionId, SessionJournal};
+    use crate::state::StatePaths;
+    use crate::usage::UsageLedger;
+
+    #[test]
+    fn a_journal_read_is_bounded() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let over = std::io::Cursor::new(b"0123456789".to_vec());
+        let error = super::load::read_bounded(over, &path, 5).expect_err("over the limit");
+
+        assert!(matches!(error, SessionError::TooLarge { .. }), "{error}");
+        assert!(error.to_string().contains("larger than"), "{error}");
+
+        let at_limit = std::io::Cursor::new(b"12345".to_vec());
+
+        assert_eq!(
+            super::load::read_bounded(at_limit, &path, 5).expect("at the limit"),
+            b"12345"
+        );
+    }
+
+    fn fixture() -> (TempDir, std::path::PathBuf, StatePaths, Arc<UsageLedger>) {
+        let dir = TempDir::new().unwrap();
+        let state = StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
+        };
+        // The state root and the project root must be separate.
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let ledger = Arc::new(UsageLedger::open(&state));
+
+        (dir, project, state, ledger)
+    }
+
+    #[tokio::test]
+    async fn failed_writes_seal_the_file_until_explicit_reopen() {
+        use std::io::Write;
+
+        for fault in ["torn header", "torn append", "failed sync"] {
+            let (_dir, project, state, ledger) = fixture();
+            let journal = Arc::new(
+                SessionJournal::pending(
+                    &state,
+                    &project,
+                    None,
+                    Mode::Coding,
+                    ReasoningEffort::Default,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            if fault != "torn header" {
+                journal.record_user_message("previous").await.unwrap();
+            }
+            let path = state.journal_path(journal.id().as_str());
+            let mut line = serde_json::to_vec(&JournalLine {
+                v: super::JOURNAL_VERSION,
+                at: 0,
+                record: JournalRecord::Message {
+                    queue_id: None,
+                    message: dx_core::Message::user_text("complete"),
+                },
+            })
+            .unwrap();
+            line.push(b'\n');
+
+            let (written, after_write) = tokio::sync::oneshot::channel();
+            let (fail, fail_now) = std::sync::mpsc::channel();
+            let failing = Arc::clone(&journal);
+            let first = tokio::task::spawn_blocking(move || {
+                let mut written = Some(written);
+                failing
+                    .writer
+                    .write(&failing.params, Some(&line), |file, bytes| {
+                        file.write_all(if fault == "failed sync" {
+                            bytes
+                        } else {
+                            &bytes[..5]
+                        })?;
+                        written.take().unwrap().send(()).unwrap();
+                        fail_now.recv().unwrap();
+                        Err(std::io::Error::other(fault))
+                    })
+            });
+            after_write.await.unwrap();
+            let prefix = std::fs::read(&path).unwrap();
+            let waiting = Arc::clone(&journal);
+            let (queued, queued_rx) = tokio::sync::oneshot::channel();
+            let second = tokio::task::spawn_blocking(move || {
+                queued.send(()).unwrap();
+                waiting
+                    .writer
+                    .write(&waiting.params, Some(b"must not append"), |_, _| {
+                        panic!("sealed writer touched disk")
+                    })
+            });
+            queued_rx.await.unwrap();
+            fail.send(()).unwrap();
+            assert!(
+                first
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(fault)
+            );
+            assert!(
+                second
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(fault)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), prefix);
+            assert!(matches!(
+                SessionJournal::open(&state, journal.id(), &project, Arc::clone(&ledger)).await,
+                Err(SessionError::InUse(_))
+            ));
+
+            journal.release_failed().await.unwrap();
+            assert!(journal.record_user_message("stale writer").await.is_err());
+            let reopened = SessionJournal::open(&state, journal.id(), &project, ledger).await;
+            if fault == "torn header" {
+                assert!(matches!(
+                    reopened,
+                    Err(SessionError::Corrupt { line: 1, .. })
+                ));
+                assert_eq!(std::fs::read(&path).unwrap(), prefix);
+            } else {
+                let (fresh, loaded) = reopened.unwrap();
+                let texts: Vec<_> = loaded
+                    .conversation
+                    .messages()
+                    .iter()
+                    .map(dx_core::Message::text)
+                    .collect();
+                assert_eq!(
+                    texts,
+                    if fault == "failed sync" {
+                        vec!["previous", "complete"]
+                    } else {
+                        vec!["previous"]
+                    }
+                );
+                fresh.record_user_message("fresh writer").await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_writes_a_private_header_and_reloads() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("vendor/model".to_owned()),
+            Mode::Plan,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        journal.record_user_message("hello").await.unwrap();
+        drop(journal);
+
+        let (loaded_journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.mode, Mode::Plan);
+        assert_eq!(loaded.model.as_deref(), Some("vendor/model"));
+        assert_eq!(loaded.conversation.messages().len(), 1);
+        assert_eq!(loaded.conversation.messages()[0].text(), "hello");
+        assert_eq!(loaded.records, 3);
+
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(state.journal_path(id.as_str()))
+                .unwrap()
+                .permissions(),
+        );
+
+        assert_eq!(mode & 0o777, 0o600);
+        drop(loaded_journal);
+    }
+
+    #[tokio::test]
+    async fn a_pending_session_writes_nothing_until_its_first_record() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::pending(
+            &state,
+            &project,
+            Some("vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            None,
+            Some(Arc::clone(&ledger)),
+        )
+        .unwrap();
+        let id = journal.id().clone();
+
+        assert!(
+            !state.session_dir(id.as_str()).exists(),
+            "allocating a session must not touch the state directory"
+        );
+        assert!(!state.journal_path(id.as_str()).exists());
+
+        journal.record_user_message("first").await.unwrap();
+
+        assert!(state.journal_path(id.as_str()).exists());
+        assert_eq!(journal.id(), &id, "the id never changes once handed out");
+
+        drop(journal);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.conversation.messages().len(), 1);
+        assert_eq!(loaded.conversation.messages()[0].text(), "first");
+        assert_eq!(loaded.records, 3, "header, settings, and the prompt");
+        assert!(loaded.last_message_at > 0, "records are timestamped");
+        drop(journal);
+    }
+
+    #[tokio::test]
+    async fn every_record_is_stamped_and_the_newest_message_wins() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        journal.record_user_message("hello").await.unwrap();
+
+        let path = state.journal_path(id.as_str());
+        let first = std::fs::read_to_string(&path).unwrap();
+
+        assert_eq!(first.lines().count(), 3, "{first}");
+        assert!(
+            first
+                .lines()
+                .all(|line| serde_json::from_str::<serde_json::Value>(line)
+                    .unwrap()
+                    .get("at")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|at| at > 0)),
+            "{first}"
+        );
+
+        // A later message must be stamped with at least the same second; a
+        // pinned clock is impossible here, so only the ordering holds.
+        journal.record_user_message("again").await.unwrap();
+        drop(journal);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let newest = contents
+            .lines()
+            .filter_map(|line| serde_json::from_str::<JournalLine>(line).ok())
+            .filter(|line| matches!(line.record, JournalRecord::Message { .. }))
+            .map(|line| line.at)
+            .next_back()
+            .expect("a message record");
+        let loaded = super::load_read_only(&state, &id).unwrap();
+
+        assert_eq!(loaded.last_message_at, newest);
+        assert_eq!(loaded.conversation.messages().len(), 2);
+        assert!(newest > 0);
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_round_trips_through_settings() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::High,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        drop(journal);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, Arc::clone(&ledger))
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.reasoning_effort, ReasoningEffort::High);
+
+        journal
+            .record_settings(None, Mode::Plan, ReasoningEffort::Low)
+            .await
+            .unwrap();
+        drop(journal);
+
+        let (_, loaded) = SessionJournal::open(&state, &id, &project, Arc::clone(&ledger))
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.reasoning_effort, ReasoningEffort::Low);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_keeps_its_continuation_state() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let continuation = dx_core::Continuation::new(
+            "google",
+            "gemini-3-pro",
+            serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
+        );
+        let reply = dx_core::Message::assistant(vec![
+            dx_core::Content::text("answer"),
+            dx_core::Content::continuation(continuation.clone()),
+        ]);
+
+        journal.record_user_message("go").await.unwrap();
+        journal.record_message(&reply).await.unwrap();
+        drop(journal);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.conversation.messages().len(), 2);
+        assert_eq!(loaded.conversation.messages()[1], reply);
+        assert_eq!(
+            loaded.conversation.messages()[1].continuation(),
+            Some(&continuation),
+            "the originating route and model must survive the resume"
+        );
+        assert_eq!(loaded.conversation.messages()[1].text(), "answer");
+        drop(journal);
+    }
+
+    #[test]
+    fn a_journal_written_before_continuation_state_still_loads() {
+        // A journal from an older build has no continuation record anywhere; it
+        // must load without a migration pass.
+        let bytes = br#"{"v":1,"at":1,"kind":"header","session_id":"ses_legacy","project_root":"/project","created_at":1,"model":null,"mode":"coding"}
+{"v":1,"at":2,"kind":"message","message":{"role":"user","content":[{"kind":"text","text":"hello"}]}}
+{"v":1,"at":3,"kind":"message","message":{"role":"assistant","content":[{"kind":"text","text":"hi"}]}}
+"#;
+
+        let loaded =
+            super::load::load_from_bytes(&bytes[..], None).expect("a legacy journal loads");
+
+        assert_eq!(loaded.header.id.as_str(), "ses_legacy");
+        assert_eq!(loaded.conversation.messages().len(), 2);
+        assert_eq!(loaded.conversation.messages()[1].text(), "hi");
+        assert!(
+            loaded
+                .conversation
+                .messages()
+                .iter()
+                .all(|message| message.continuation().is_none()),
+            "{:?}",
+            loaded.conversation.messages()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_provider_survives_a_resume() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("deepseek-v4.1-flash".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        journal
+            .record_settings_with_provider(
+                Some("deepseek-v4.1-flash".to_owned()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Some("opencode-go".to_owned()),
+            )
+            .await
+            .unwrap();
+        drop(journal);
+
+        let (_, loaded) = SessionJournal::open(&state, &id, &project, Arc::clone(&ledger))
+            .await
+            .unwrap();
+
+        // A duplicated id must re-select the same provider after a resume.
+        assert_eq!(loaded.provider.as_deref(), Some("opencode-go"));
+    }
+
+    #[tokio::test]
+    async fn a_journal_without_a_provider_reads_none() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        journal.record_user_message("hello").await.unwrap();
+        drop(journal);
+
+        let (_, loaded) = SessionJournal::open(&state, &id, &project, Arc::clone(&ledger))
+            .await
+            .unwrap();
+
+        // Older journals carry no provider and fall back to the catalog index.
+        assert_eq!(loaded.provider, None);
+    }
+
+    #[tokio::test]
+    async fn an_old_settings_record_without_an_effort_reads_as_default() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::High,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        drop(journal);
+
+        use std::io::Write;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+
+        file.write_all(b"{\"v\":1,\"kind\":\"settings\",\"model\":null,\"mode\":\"coding\"}\n")
+            .unwrap();
+        drop(file);
+
+        let (_, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.reasoning_effort, ReasoningEffort::Default);
+    }
+
+    #[tokio::test]
+    async fn a_second_writer_is_refused() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        let error = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .expect_err("second writer");
+
+        assert!(matches!(error, SessionError::InUse(_)), "{error}");
+        drop(journal);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_trailing_record_is_removed_but_earlier_corruption_is_rejected() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        journal.record_user_message("kept").await.unwrap();
+        drop(journal);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(b"{\"kind\":\"message\",\"message\":")
+            .unwrap();
+        drop(file);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger.clone())
+            .await
+            .unwrap();
+        assert_eq!(loaded.conversation.messages().len(), 1);
+        drop(journal);
+
+        let mut contents = std::fs::read_to_string(&path).unwrap();
+        contents.insert_str(contents.find('\n').unwrap() + 1, "not-json\n");
+        std::fs::write(&path, contents).unwrap();
+
+        let error = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .expect_err("corruption");
+
+        assert!(matches!(error, SessionError::Corrupt { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn legacy_duplicates_recover_only_batch_local_evidence() {
+        use dx_core::{Content, Message, ProviderRequest, ToolStatus};
+
+        let (dir, project, paths, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &paths,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let repeated = ToolCall::new("call_legacy", "read", serde_json::json!({"path":"x"}));
+        let reserved = ToolCall::new("call_recovered_1", "read", serde_json::json!({}));
+        let image_path = dir.path().join("image.png");
+        std::fs::write(&image_path, b"fixture").unwrap();
+        let image = dx_core::ImageInput::new("image/png", image_path, 1, 1, 7);
+        let batches = [
+            (vec![repeated.clone()], Some("first output"), true),
+            (vec![repeated.clone()], None, false),
+            (vec![repeated.clone()], Some("later output"), true),
+            (
+                vec![repeated.clone(), repeated.clone()],
+                Some("ambiguous output"),
+                true,
+            ),
+            (vec![reserved], None, false),
+            (vec![repeated.clone(), repeated.clone()], None, false),
+        ];
+        for (calls, output, intent) in batches {
+            journal
+                .record_message(&Message::assistant(
+                    calls.into_iter().map(Content::ToolCall).collect(),
+                ))
+                .await
+                .unwrap();
+            journal
+                .record_settings(None, Mode::Coding, ReasoningEffort::Default)
+                .await
+                .unwrap();
+            if intent {
+                journal.record_dispatch(&repeated).await.unwrap();
+            }
+            if let Some(output) = output {
+                let mut result = ToolResult::new(&repeated, ToolStatus::Ok, output, false);
+                if output != "later output" {
+                    result.images.push(image.clone());
+                }
+                journal.record_tool_result(&result).await.unwrap();
+            }
+        }
+        journal
+            .record_compaction(&dx_core::CompactionRecord {
+                summary: "summary".to_owned(),
+                covered_messages: 10,
+                model: "test/model".to_owned(),
+                chunks: 1,
+            })
+            .await
+            .unwrap();
+        let id = journal.id().clone();
+        let path = paths.journal_path(id.as_str());
+        let bytes = std::fs::read(&path).unwrap();
+        drop(journal);
+
+        let (fresh, loaded) = SessionJournal::open(&paths, &id, &project, ledger)
+            .await
+            .unwrap();
+        let messages = loaded.conversation.messages();
+        assert_eq!(messages.len(), 12);
+        assert_eq!(loaded.projection.unwrap().covered_messages, 10);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(
+            super::load_read_only(&paths, &id).unwrap().conversation,
+            loaded.conversation
+        );
+        drop(fresh);
+
+        let calls: Vec<_> = messages.iter().flat_map(Message::tool_calls).collect();
+        let results: Vec<_> = messages.iter().flat_map(Message::results).collect();
+        assert_eq!(calls.len(), results.len());
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "call_legacy",
+                "call_recovered_2",
+                "call_recovered_3",
+                "call_recovered_4",
+                "call_recovered_5",
+                "call_recovered_1",
+                "call_recovered_6",
+                "call_recovered_7",
+            ]
+        );
+        for (index, (call, result)) in calls.iter().zip(&results).enumerate() {
+            assert_eq!(call.id, result.call_id);
+            assert_eq!(
+                result.status,
+                match index {
+                    0 | 2 => ToolStatus::Ok,
+                    3 | 4 => ToolStatus::Indeterminate,
+                    _ => ToolStatus::NotExecuted,
+                }
+            );
+            assert_eq!(result.images.len(), usize::from(index == 0));
+            match index {
+                0 => assert_eq!(result.content, "first output"),
+                2 => assert_eq!(result.content, "later output"),
+                _ => assert!(!result.content.contains("output"), "{result:?}"),
+            }
+        }
+
+        let request = ProviderRequest {
+            model: "test/model".to_owned(),
+            system: String::new(),
+            messages: messages.to_vec().into(),
+            tools: vec![],
+            max_output_tokens: Some(64),
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+        };
+        let chat = dx_openai::messages::request_body(&request).unwrap();
+        let responses = super::responses_request::body(&request).unwrap();
+        let chat_ids: Vec<_> = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["tool_call_id"].as_str())
+            .collect();
+        let response_ids: Vec<_> = responses["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| item["call_id"].as_str().unwrap())
+            .collect();
+        let ids: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(chat_ids, ids);
+        assert_eq!(response_ids, ids);
+    }
+
+    #[tokio::test]
+    async fn resume_reconstructs_indeterminate_and_not_executed_calls() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let first = ToolCall::new("call-1", "write_file", serde_json::json!({}));
+        let second = ToolCall::new("call-2", "read_file", serde_json::json!({}));
+        let assistant = dx_core::message::Message::assistant(vec![
+            dx_core::content::Content::ToolCall(first.clone()),
+            dx_core::content::Content::ToolCall(second.clone()),
+        ]);
+
+        journal.record_message(&assistant).await.unwrap();
+        journal.record_dispatch(&first).await.unwrap();
+        journal
+            .record_tool_result(&ToolResult::new(
+                &first,
+                dx_core::tool::ToolStatus::Ok,
+                "done",
+                false,
+            ))
+            .await
+            .unwrap();
+        drop(journal);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+        let messages = loaded.conversation.messages();
+
+        assert_eq!(messages.len(), 2);
+        let results = messages[1].results().collect::<Vec<_>>();
+
+        assert_eq!(results[0].status, dx_core::tool::ToolStatus::Ok);
+        assert_eq!(results[1].status, dx_core::tool::ToolStatus::NotExecuted);
+        drop(journal);
+    }
+
+    #[tokio::test]
+    async fn a_different_project_root_is_rejected() {
+        let (dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        drop(journal);
+
+        let error = SessionJournal::open(&state, &id, &other, ledger)
+            .await
+            .expect_err("root mismatch");
+
+        assert!(
+            matches!(error, SessionError::RootMismatch { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn ids_reject_path_separators() {
+        assert!(SessionId::parse("2025-abc_1").is_ok());
+        assert!(SessionId::parse("../escape").is_err());
+        assert!(SessionId::parse("a/b").is_err());
+        assert!(SessionId::parse("").is_err());
+    }
+
+    /// The records resume classifies tool calls from keep their journal shape.
+    ///
+    /// Resume decides `Indeterminate` versus `NotExecuted` from these lines, so
+    /// a serde change that silently renames a tag or field would change what a
+    /// resumed session believes already ran.
+    #[test]
+    fn no_replay_records_keep_their_journal_shape() {
+        use dx_core::{CompactionRecord, Content, Message, ToolStatus};
+        use serde_json::json;
+
+        let call = ToolCall::new("call-1", "write_file", json!({"path": "a"}));
+        let wire_call = json!({"id": "call-1", "name": "write_file", "arguments": {"path": "a"}});
+        let cases = [
+            (
+                JournalRecord::Message {
+                    message: Message::assistant(vec![Content::ToolCall(call.clone())]),
+                    queue_id: None,
+                },
+                json!({
+                    "kind": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"kind": "tool_call", "id": "call-1", "name": "write_file",
+                                     "arguments": {"path": "a"}}],
+                    },
+                }),
+            ),
+            (
+                JournalRecord::Dispatch { call: call.clone() },
+                json!({"kind": "dispatch", "call": wire_call}),
+            ),
+            (
+                JournalRecord::ToolResult {
+                    result: ToolResult::new(&call, ToolStatus::Ok, "done", false),
+                },
+                json!({
+                    "kind": "tool_result",
+                    "result": {"call_id": "call-1", "name": "write_file", "status": "ok",
+                               "content": "done", "truncated": false, "images": []},
+                }),
+            ),
+            (
+                JournalRecord::ToolResult {
+                    result: ToolResult::new(&call, ToolStatus::Indeterminate, "unknown", true),
+                },
+                json!({
+                    "kind": "tool_result",
+                    "result": {"call_id": "call-1", "name": "write_file",
+                               "status": "indeterminate", "content": "unknown",
+                               "truncated": true, "images": []},
+                }),
+            ),
+            (
+                JournalRecord::Compaction(CompactionRecord {
+                    summary: "summary".to_owned(),
+                    covered_messages: 3,
+                    model: "test/model".to_owned(),
+                    chunks: 1,
+                }),
+                json!({"kind": "compaction", "summary": "summary", "covered_messages": 3,
+                   "model": "test/model", "chunks": 1}),
+            ),
+        ];
+
+        for (record, mut expected) in cases {
+            expected["v"] = json!(super::JOURNAL_VERSION);
+            expected["at"] = json!(7);
+
+            let line = JournalLine {
+                v: super::JOURNAL_VERSION,
+                at: 7,
+                record,
+            };
+
+            assert_eq!(serde_json::to_value(&line).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<JournalLine>(expected).unwrap(),
+                line
+            );
+        }
+    }
+
+    /// Resume classifies each call from the evidence on disk, written here as
+    /// literal journal lines so the decoder, not the writer, is under test.
+    #[test]
+    fn resume_classifies_literal_evidence_without_replaying() {
+        use dx_core::ToolStatus;
+
+        let header = r#"{"v":1,"at":1,"kind":"header","session_id":"s1","project_root":"/","created_at":1,"model":null,"mode":"coding"}"#;
+        let assistant = r#"{"v":1,"at":2,"kind":"message","message":{"role":"assistant","content":[{"kind":"tool_call","id":"c","name":"write_file","arguments":{}}]}}"#;
+        let dispatch = r#"{"v":1,"at":3,"kind":"dispatch","call":{"id":"c","name":"write_file","arguments":{}}}"#;
+        // No `images`: journals written before the field existed must still load.
+        let result = r#"{"v":1,"at":4,"kind":"tool_result","result":{"call_id":"c","name":"write_file","status":"ok","content":"done","truncated":false}}"#;
+        let conflicting = r#"{"v":1,"at":3,"kind":"dispatch","call":{"id":"c","name":"write_file","arguments":{"path":"other"}}}"#;
+        let cases = [
+            (
+                "dispatched and answered",
+                vec![dispatch, result],
+                ToolStatus::Ok,
+            ),
+            (
+                "dispatched without a result",
+                vec![dispatch],
+                ToolStatus::Indeterminate,
+            ),
+            (
+                "dispatched with other arguments",
+                vec![conflicting],
+                ToolStatus::Indeterminate,
+            ),
+            ("never dispatched", vec![], ToolStatus::NotExecuted),
+        ];
+
+        for (name, evidence, expected) in cases {
+            let mut lines = vec![header, assistant];
+
+            lines.extend(evidence);
+
+            let bytes = lines.join("\n");
+            let loaded = super::load::load_from_bytes(bytes.as_bytes(), None).unwrap();
+            let results: Vec<_> = loaded
+                .conversation
+                .messages()
+                .iter()
+                .flat_map(dx_core::Message::results)
+                .collect();
+
+            assert_eq!(results.len(), 1, "{name}");
+            assert_eq!(results[0].call_id.as_str(), "c", "{name}");
+            assert_eq!(results[0].status, expected, "{name}");
+            assert_eq!(
+                results[0].content == "done",
+                expected == ToolStatus::Ok,
+                "{name}"
+            );
+        }
+    }
+
+    /// A provider that reuses a tool-call id from a resumed session is refused
+    /// before anything is dispatched or journaled as conversation state.
+    #[tokio::test]
+    async fn a_resumed_session_refuses_a_reused_call_id_before_dispatch() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use dx_core::provider::{
+            FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
+        };
+        use dx_core::tool::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+        use dx_core::{
+            Agent, AgentConfig, AgentError, Content, EventEmitter, Message, Policy, ProviderError,
+            ToolRegistry, ToolStatus,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        struct ReusingProvider {
+            call: Mutex<Option<ToolCall>>,
+        }
+
+        #[async_trait]
+        impl Provider for ReusingProvider {
+            async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+                Ok(Vec::new())
+            }
+
+            fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+                let call = self.call.lock().unwrap().take().expect("one request");
+
+                Box::pin(futures_util::stream::iter([
+                    Ok(ProviderEvent::ToolCallComplete(call)),
+                    Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+                ]))
+            }
+        }
+
+        struct CountingTool(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "write_file".to_owned(),
+                    description: "counts invocations".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            }
+
+            async fn execute(
+                &self,
+                _call: &ToolCall,
+                _context: &ToolContext,
+            ) -> Result<ToolOutput, ToolError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+
+                Ok(ToolOutput::text("ran"))
+            }
+        }
+
+        fn kinds(path: &std::path::Path) -> Vec<String> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+
+                    value["kind"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        }
+
+        let answered = ToolCall::new("call-answered", "write_file", serde_json::json!({}));
+        let unanswered = ToolCall::new("call-unanswered", "write_file", serde_json::json!({}));
+
+        // Both a completed call and an indeterminate one must stay unrepeatable.
+        for reused in [&answered, &unanswered] {
+            let (_dir, project, paths, ledger) = fixture();
+            let journal = SessionJournal::create(
+                &paths,
+                &project,
+                None,
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap();
+            let id = journal.id().clone();
+
+            journal
+                .record_message(&Message::assistant(vec![
+                    Content::ToolCall(answered.clone()),
+                    Content::ToolCall(unanswered.clone()),
+                ]))
+                .await
+                .unwrap();
+            journal.record_dispatch(&answered).await.unwrap();
+            journal
+                .record_tool_result(&ToolResult::new(&answered, ToolStatus::Ok, "done", false))
+                .await
+                .unwrap();
+            journal.record_dispatch(&unanswered).await.unwrap();
+            drop(journal);
+
+            let (journal, mut loaded) =
+                SessionJournal::open(&paths, &id, &project, Arc::clone(&ledger))
+                    .await
+                    .unwrap();
+            let history = loaded.conversation.clone();
+            let path = paths.journal_path(id.as_str());
+            let before = kinds(&path).len();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut registry = ToolRegistry::new();
+
+            registry.register(CountingTool(Arc::clone(&calls)));
+
+            let mut agent = Agent::new(
+                Arc::new(ReusingProvider {
+                    call: Mutex::new(Some(reused.clone())),
+                }),
+                Arc::new(registry),
+                Policy::new(Mode::Coding),
+                AgentConfig::new("test/model", "you are a test agent"),
+                ToolContext::new(project.clone(), project.clone()),
+            );
+
+            agent.set_journal(Arc::new(journal));
+
+            let (emitter, _events) = EventEmitter::channel();
+            let error = agent
+                .run(
+                    &mut loaded.conversation,
+                    &emitter,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect_err("a reused id is refused");
+
+            assert!(matches!(error, AgentError::Provider(_)), "{error}");
+            assert!(error.to_string().contains(reused.id.as_str()), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{}", reused.id);
+            assert_eq!(loaded.conversation, history, "{}", reused.id);
+
+            let appended = kinds(&path).split_off(before);
+
+            assert!(
+                appended
+                    .iter()
+                    .all(|kind| !matches!(kind.as_str(), "message" | "dispatch" | "tool_result")),
+                "{}: {appended:?}",
+                reused.id
+            );
+
+            // Release the writer lock before reopening.
+            drop(agent);
+
+            let (_journal, reloaded) = SessionJournal::open(&paths, &id, &project, ledger)
+                .await
+                .unwrap();
+
+            assert_eq!(reloaded.conversation, history, "{}", reused.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use std::sync::Arc;
+
+    use crate::session::JournalRecord;
+
+    use dx_core::journal::AgentJournal;
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use tempfile::TempDir;
+
+    use super::SessionJournal;
+    use crate::state::StatePaths;
+    use crate::usage::UsageLedger;
+
+    fn fixture() -> (TempDir, std::path::PathBuf, StatePaths, Arc<UsageLedger>) {
+        let dir = TempDir::new().unwrap();
+        let state = StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
+        };
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let ledger = Arc::new(UsageLedger::open(&state));
+
+        (dir, project, state, ledger)
+    }
+
+    #[tokio::test]
+    async fn a_valid_unterminated_record_is_retained() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        journal.record_user_message("kept").await.unwrap();
+        drop(journal);
+
+        let contents = std::fs::read(&path).unwrap();
+        let without_newline = contents.strip_suffix(b"\n").unwrap_or(&contents).to_vec();
+
+        std::fs::write(&path, without_newline).unwrap();
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.conversation.messages().len(), 1);
+        assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
+        drop(journal);
+    }
+
+    #[tokio::test]
+    async fn loading_a_repair_buffer_matches_loading_the_file() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        journal.record_user_message("first").await.unwrap();
+        journal
+            .record_settings(
+                Some("vendor/other".to_owned()),
+                Mode::Plan,
+                ReasoningEffort::High,
+            )
+            .await
+            .unwrap();
+        journal.record_user_message("second").await.unwrap();
+        journal
+            .record_attachment(dx_core::content::ImageInput::new(
+                "image/png",
+                std::path::PathBuf::from("/tmp/image.png"),
+                4,
+                3,
+                100,
+            ))
+            .await
+            .unwrap();
+        journal
+            .queue_add("queue-1".to_owned(), "later".to_owned())
+            .await
+            .unwrap();
+        drop(journal);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let loaded_bytes = super::load::load_from_bytes(&bytes, Some(&project)).unwrap();
+        let loaded_path = super::load::load_from_path(&path, Some(&project)).unwrap();
+
+        assert_eq!(loaded_bytes, loaded_path);
+        assert_eq!(loaded_bytes.records, 7);
+        assert_eq!(loaded_bytes.conversation.messages().len(), 2);
+        assert_eq!(loaded_bytes.model.as_deref(), Some("vendor/other"));
+        assert_eq!(loaded_bytes.mode, Mode::Plan);
+        assert_eq!(loaded_bytes.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(loaded_bytes.queued.len(), 1);
+        assert!(loaded_bytes.queue_paused);
+        assert_eq!(loaded_bytes.attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_submitted_attachment_is_not_restored_as_pending() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let image = dx_core::content::ImageInput::new(
+            "image/png",
+            std::path::PathBuf::from("/tmp/submitted.png"),
+            4,
+            3,
+            100,
+        );
+        let pending = dx_core::content::ImageInput::new(
+            "image/png",
+            std::path::PathBuf::from("/tmp/pending.png"),
+            2,
+            2,
+            80,
+        );
+
+        journal.record_attachment(image.clone()).await.unwrap();
+        journal.record_attachment(pending.clone()).await.unwrap();
+        journal
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: dx_core::message::Message::user_with_images(
+                    Some("look".to_owned()),
+                    vec![image],
+                ),
+            })
+            .await
+            .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        drop(journal);
+
+        let loaded = super::load::load_from_path(&path, Some(&project)).unwrap();
+
+        assert_eq!(loaded.attachments, vec![pending]);
+    }
+
+    #[tokio::test]
+    async fn queued_message_replay_consumes_pending_input_only_on_a_complete_record() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            Some("openrouter:vendor/model".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            ledger,
+        )
+        .await
+        .unwrap();
+        journal
+            .queue_add("queued".into(), "follow up".into())
+            .await
+            .unwrap();
+        let path = state.journal_path(journal.id().as_str());
+        drop(journal);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let line = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "kind": "message", "queue_id": "queued",
+            "message": dx_core::message::Message::user_text("follow up"),
+        }))
+        .unwrap();
+        bytes.extend(&line[..line.len() - 1]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = super::open_private_append(&path).unwrap();
+        let torn = super::load::repair_trailing(&mut file, &path, &project).unwrap();
+        assert!(torn.conversation.messages().is_empty());
+        assert_eq!(torn.queued[0].text, "follow up");
+
+        bytes.extend(&line[line.len() - 1..]);
+        bytes.push(b'\n');
+        let complete = super::load::load_from_bytes(&bytes, Some(&project)).unwrap();
+        assert_eq!(complete.conversation.messages().len(), 1);
+        assert!(complete.queued.is_empty());
+    }
+
+    /// Journals written before consumption became one record marked a queued
+    /// follow-up as delivered with a separate `QueueDelivered` record and then
+    /// recorded the user message without a queue id. Resume must still read
+    /// them: the consumed entry does not come back, and an entry no marker
+    /// consumed stays queued.
+    #[tokio::test]
+    async fn an_old_journal_restores_its_queue_without_replaying_delivered_input() {
+        use super::JournalLine;
+        use dx_core::message::{Message, Role};
+
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let path = state.journal_path(journal.id().as_str());
+        drop(journal);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let old = [
+            JournalRecord::QueueAdded {
+                id: "sent".to_owned(),
+                text: "delivered follow-up".to_owned(),
+            },
+            JournalRecord::QueueDelivered {
+                id: "sent".to_owned(),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("delivered follow-up"),
+            },
+            JournalRecord::QueueAdded {
+                id: "held".to_owned(),
+                text: "still waiting".to_owned(),
+            },
+        ];
+        for record in old {
+            bytes.extend(
+                serde_json::to_vec(&JournalLine {
+                    v: super::JOURNAL_VERSION,
+                    at: 0,
+                    record,
+                })
+                .unwrap(),
+            );
+            bytes.push(b'\n');
+        }
+
+        let loaded = super::load::load_from_bytes(&bytes, Some(&project)).unwrap();
+        let user: Vec<String> = loaded
+            .conversation
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(Message::text)
+            .collect();
+
+        assert_eq!(user, ["delivered follow-up"]);
+        assert_eq!(
+            loaded.queued,
+            [super::QueuedInput {
+                id: "held".to_owned(),
+                text: "still waiting".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_and_queue_state_are_restored() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Plan,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+
+        journal.record_user_message("older").await.unwrap();
+        journal.record_user_message("newer").await.unwrap();
+        journal
+            .record_compaction(&dx_core::CompactionRecord {
+                summary: "older summary".to_owned(),
+                covered_messages: 1,
+                model: "vendor/model".to_owned(),
+                chunks: 1,
+            })
+            .await
+            .unwrap();
+        journal
+            .queue_add("queue-1".to_owned(), "follow up".to_owned())
+            .await
+            .unwrap();
+        drop(journal);
+
+        let (journal, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        assert_eq!(loaded.mode, Mode::Plan);
+        assert_eq!(loaded.projection.unwrap().summary, "older summary");
+        assert_eq!(loaded.queued.len(), 1);
+        assert_eq!(loaded.queued[0].text, "follow up");
+        assert!(loaded.queue_paused);
+        drop(journal);
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use std::time::{Duration, SystemTime};
+
+    use dx_core::message::{Conversation, Message};
+    use dx_core::policy::Mode;
+    use tempfile::TempDir;
+
+    use super::{
+        JournalLine, JournalRecord, NO_PROMPT_TITLE, SessionId, TITLE_MAX_CHARS, has_prompt,
+        summaries, title_from_prompt,
+    };
+    use crate::state::StatePaths;
+
+    fn paths(dir: &TempDir) -> StatePaths {
+        StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
+        }
+    }
+
+    fn project(dir: &TempDir) -> std::path::PathBuf {
+        let project = dir.path().join("project");
+
+        std::fs::create_dir_all(&project).unwrap();
+
+        project
+    }
+
+    fn header(id: &str, project_root: &str, created_at: u64) -> JournalRecord {
+        JournalRecord::Header {
+            session_id: id.to_owned(),
+            project_root: project_root.to_owned(),
+            created_at,
+            model: None,
+            mode: Mode::Coding,
+        }
+    }
+
+    fn user(text: &str) -> JournalRecord {
+        JournalRecord::Message {
+            queue_id: None,
+            message: Message::user_text(text),
+        }
+    }
+
+    fn assistant(text: &str) -> JournalRecord {
+        JournalRecord::Message {
+            queue_id: None,
+            message: Message::assistant(vec![dx_core::content::Content::text(text)]),
+        }
+    }
+
+    /// Write a journal whose records carry the given timestamps.
+    fn write_journal_at(paths: &StatePaths, id: &str, records: Vec<(u64, JournalRecord)>) {
+        let dir = paths.sessions.join(id);
+
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let body = records
+            .into_iter()
+            .map(|(at, record)| serde_json::to_string(&JournalLine { v: 1, at, record }).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        std::fs::write(dir.join("journal.jsonl"), format!("{body}\n")).unwrap();
+    }
+
+    /// Write a journal whose records all share the header's timestamp.
+    fn write_journal(paths: &StatePaths, id: &str, records: Vec<JournalRecord>) {
+        let at = records
+            .iter()
+            .find_map(|record| match record {
+                JournalRecord::Header { created_at, .. } => Some(*created_at),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        write_journal_at(
+            paths,
+            id,
+            records.into_iter().map(|record| (at, record)).collect(),
+        );
+    }
+
+    fn listing<'a>(listings: &'a [super::SessionListing], id: &str) -> &'a super::SessionListing {
+        listings
+            .iter()
+            .find(|listing| listing.id.as_str() == id)
+            .unwrap_or_else(|| panic!("{id} was not listed: {listings:?}"))
+    }
+
+    #[test]
+    fn the_first_prompt_becomes_the_title() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+
+        write_journal(
+            &paths,
+            "session-a",
+            vec![
+                header("session-a", project.to_str().unwrap(), 10),
+                assistant("thinking"),
+                user("add a fuzzy picker\nand keep it small"),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].id, SessionId::parse("session-a").unwrap());
+        assert_eq!(listings[0].created_at, 10);
+        assert_eq!(listings[0].title, "add a fuzzy picker");
+        assert_eq!(
+            listings[0].project_root,
+            std::fs::canonicalize(&project).unwrap()
+        );
+    }
+
+    #[test]
+    fn titles_collapse_whitespace_and_elide_long_prompts() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let long = "word ".repeat(40);
+
+        write_journal(
+            &paths,
+            "session-spaced",
+            vec![
+                header("session-spaced", project.to_str().unwrap(), 1),
+                user("\n\n  fix   the\tspacing \nsecond line"),
+            ],
+        );
+        write_journal(
+            &paths,
+            "session-long",
+            vec![
+                header("session-long", project.to_str().unwrap(), 2),
+                user(&long),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(
+            listing(&listings, "session-spaced").title,
+            "fix the spacing"
+        );
+
+        let title = listing(&listings, "session-long").title.clone();
+
+        assert_eq!(title.chars().count(), TITLE_MAX_CHARS);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn a_journal_without_a_prompt_is_not_listed() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+
+        write_journal(
+            &paths,
+            "session-assistant-only",
+            vec![
+                header("session-assistant-only", project.to_str().unwrap(), 3),
+                assistant("I have nothing to do yet"),
+            ],
+        );
+        write_journal(
+            &paths,
+            "session-header-only",
+            vec![header("session-header-only", project.to_str().unwrap(), 4)],
+        );
+
+        assert!(summaries(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_journal_holding_only_a_skill_message_is_not_listed() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+
+        write_journal(
+            &paths,
+            "session-skill",
+            vec![
+                header("session-skill", project.to_str().unwrap(), 5),
+                user("<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>"),
+            ],
+        );
+
+        assert!(summaries(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_beyond_the_first_window_is_still_found() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let filler = "x".repeat(300 * 1024);
+
+        write_journal(
+            &paths,
+            "session-quiet",
+            vec![
+                header("session-quiet", project.to_str().unwrap(), 6),
+                assistant(&filler),
+                user("far into the journal"),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].title, "far into the journal");
+    }
+
+    #[test]
+    fn corrupt_and_headerless_journals_are_skipped() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+
+        write_journal(
+            &paths,
+            "session-good",
+            vec![
+                header("session-good", project.to_str().unwrap(), 7),
+                user("kept"),
+            ],
+        );
+
+        for id in ["session-garbage", "session-headerless"] {
+            std::fs::create_dir_all(paths.sessions.join(id)).unwrap();
+        }
+
+        std::fs::write(
+            paths.sessions.join("session-garbage/journal.jsonl"),
+            b"{not json}\n",
+        )
+        .unwrap();
+        write_journal(&paths, "session-headerless", vec![user("no header")]);
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].id.as_str(), "session-good");
+    }
+
+    #[test]
+    fn listings_are_newest_message_first_and_ties_break_by_id() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+
+        // `session-old` started first but was resumed last, so it leads.
+        write_journal_at(
+            &paths,
+            "session-old",
+            vec![
+                (10, header("session-old", &root, 10)),
+                (20, user("first")),
+                (90, assistant("later")),
+            ],
+        );
+        write_journal_at(
+            &paths,
+            "session-new",
+            vec![(30, header("session-new", &root, 30)), (30, user("new"))],
+        );
+        write_journal_at(
+            &paths,
+            "session-b",
+            vec![(20, header("session-b", &root, 20)), (20, user("b"))],
+        );
+        write_journal_at(
+            &paths,
+            "session-a",
+            vec![(20, header("session-a", &root, 20)), (20, user("a"))],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(
+            listings
+                .iter()
+                .map(|listing| listing.id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["session-old", "session-new", "session-a", "session-b"]
+        );
+        assert_eq!(listing(&listings, "session-old").created_at, 10);
+        assert_eq!(listing(&listings, "session-old").last_message_at, 90);
+    }
+
+    #[test]
+    fn the_newest_message_is_read_from_beyond_one_tail_window() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+        let filler = "x".repeat(300 * 1024);
+
+        // The last record is larger than the tail window, so only a wider
+        // window can see the timestamp it carries.
+        write_journal_at(
+            &paths,
+            "session-big",
+            vec![
+                (5, header("session-big", &root, 5)),
+                (6, user("start")),
+                (7, assistant(&filler)),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listing(&listings, "session-big").last_message_at, 7);
+    }
+
+    #[test]
+    fn a_journal_without_record_timestamps_falls_back_to_its_modification_time() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+        let directory = paths.sessions.join("session-legacy");
+
+        std::fs::create_dir_all(&directory).unwrap();
+
+        // An `at`-less journal is what a build before the field wrote.
+        let body = [
+            header("session-legacy", &root, 11),
+            user("from before the field"),
+        ]
+        .into_iter()
+        .map(|record| {
+            let mut value = serde_json::to_value(&JournalLine {
+                v: 1,
+                at: 0,
+                record,
+            })
+            .unwrap();
+
+            value.as_object_mut().unwrap().remove("at");
+
+            serde_json::to_string(&value).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+        let journal = directory.join("journal.jsonl");
+
+        std::fs::write(&journal, format!("{body}\n")).unwrap();
+
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(4_242);
+        std::fs::File::options()
+            .write(true)
+            .open(&journal)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listing(&listings, "session-legacy").last_message_at, 4_242);
+    }
+
+    #[test]
+    fn a_loaded_conversation_yields_the_same_title() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::system_text("system"));
+        conversation.push(Message::user_text("  first\nsecond  "));
+
+        assert_eq!(title_from_prompt(&conversation), "first");
+        assert!(has_prompt(&conversation));
+        assert_eq!(title_from_prompt(&Conversation::new()), NO_PROMPT_TITLE);
+        assert!(!has_prompt(&Conversation::new()));
+    }
+
+    #[test]
+    fn a_skill_message_alone_is_not_a_prompt() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::user_text(
+            "<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>",
+        ));
+
+        assert!(!has_prompt(&conversation));
+
+        conversation.push(Message::user_text("now review it"));
+
+        assert!(has_prompt(&conversation));
+        assert_eq!(title_from_prompt(&conversation), "now review it");
+    }
+}

@@ -1,0 +1,33 @@
+[package]
+name = "dx-http"
+description = "HTTP/TLS, server-sent-event framing, and capped-body reading shared by every dx provider route"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dx-core.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[features]
+# The loopback fake server shared by provider test suites. Off by default so a
+# release build never carries test-only HTTP code.
+test-support = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

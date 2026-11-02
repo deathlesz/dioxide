@@ -1,0 +1,337 @@
+//! Prompt history for the composer's ↑/↓ ring.
+
+use std::path::Path;
+
+use crate::session::journal_read::{PromptClass, RecordScan, prompt_class};
+use crate::state::StatePaths;
+
+/// How many prompts the cross-session ring holds.
+pub const HISTORY_PROMPT_CAP: usize = 200;
+
+/// How many journals the startup scan reads.
+pub const HISTORY_JOURNAL_CAP: usize = 50;
+
+/// How much of one journal the scan reads.
+const HISTORY_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Prompts typed in this project's recent sessions, newest first, excluding
+/// `current`.
+///
+/// Read from the raw journal lines rather than through the session model: this
+/// runs once at startup off the render loop, and the ring only needs the prompt
+/// text of each message record.
+pub fn prompt_history(
+    paths: &StatePaths,
+    project_root: &Path,
+    current: Option<&str>,
+) -> Vec<String> {
+    // The scan compares canonical roots, so the caller's root must be in the
+    // same form the headers were written in.
+    let project_root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+
+    let mut prompts = Vec::new();
+
+    for entry in crate::recall::journals(paths)
+        .into_iter()
+        .take(HISTORY_JOURNAL_CAP)
+    {
+        if current == Some(entry.id.as_str()) {
+            continue;
+        }
+
+        let mut journal_prompts = journal_prompts(&entry.path, &project_root);
+
+        // Newest first within a journal, and journals are already newest first.
+        journal_prompts.reverse();
+        prompts.extend(journal_prompts);
+
+        if prompts.len() >= HISTORY_PROMPT_CAP {
+            break;
+        }
+    }
+
+    dedupe(&mut prompts);
+    prompts.truncate(HISTORY_PROMPT_CAP);
+    prompts
+}
+
+/// The prompts in one journal, oldest first, or nothing when it belongs to
+/// another project.
+fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+
+    let mut scan = RecordScan::new(file, HISTORY_JOURNAL_BYTES);
+    let mut line = Vec::new();
+    let mut prompts = Vec::new();
+    let mut in_project = false;
+
+    // A record cut by the byte budget, or by a crash, says nothing usable, so
+    // the scan stops there.
+    while let Ok(true) = scan.read_record(&mut line) {
+        let Ok(record) = serde_json::from_slice::<ScannedLine>(&line) else {
+            continue;
+        };
+
+        match record.kind.as_str() {
+            "header" => {
+                let Some(stored) = record.project_root else {
+                    return Vec::new();
+                };
+
+                let stored = Path::new(&stored);
+                let stored = stored
+                    .canonicalize()
+                    .unwrap_or_else(|_| stored.to_path_buf());
+
+                if stored != project_root {
+                    return Vec::new();
+                }
+
+                in_project = true;
+            }
+            "message" if in_project => {
+                let Some(message) = record.message else {
+                    continue;
+                };
+
+                // The ring offers back only what the user typed, never a
+                // journaled notice or a loaded skill body.
+                if prompt_class(&message) != Some(PromptClass::Typed) {
+                    continue;
+                }
+
+                prompts.push(message.text().trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    prompts
+}
+
+/// Drop exact repeats, keeping the newest occurrence.
+fn dedupe(prompts: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+
+    prompts.retain(|prompt| seen.insert(prompt.clone()));
+}
+
+/// The subset of a journal line this scan needs.
+///
+/// Decoding stops at these fields, so a record written by a newer dx still
+/// contributes its prompt instead of failing the line.
+#[derive(serde::Deserialize)]
+struct ScannedLine {
+    kind: String,
+    #[serde(default)]
+    message: Option<dx_core::Message>,
+    #[serde(default)]
+    project_root: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{HISTORY_PROMPT_CAP, prompt_history};
+    use crate::state::StatePaths;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::TempDir::new().expect("temp dir"),
+            }
+        }
+
+        fn paths(&self) -> StatePaths {
+            StatePaths {
+                root: self.dir.path().join("state"),
+                sessions: self.dir.path().join("state/sessions"),
+                usage: self.dir.path().join("state/usage"),
+            }
+        }
+
+        fn project(&self, name: &str) -> PathBuf {
+            let project = self.dir.path().join(name);
+            std::fs::create_dir_all(&project).expect("project dir");
+
+            project
+        }
+
+        /// Write a journal of `(role, text)` messages and return its id.
+        fn journal(
+            &self,
+            paths: &StatePaths,
+            id: &str,
+            root: &Path,
+            messages: &[(&str, &str)],
+        ) -> String {
+            let mut body = format!(
+                "{}\n",
+                serde_json::json!({
+                    "v": 1,
+                    "at": 1_000,
+                    "kind": "header",
+                    "session_id": id,
+                    "project_root": root.display().to_string(),
+                    "created_at": 1_000,
+                    "model": "vendor/model",
+                    "mode": "coding",
+                })
+            );
+
+            for (offset, (role, text)) in messages.iter().enumerate() {
+                body.push_str(&format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "v": 1,
+                        "at": 1_000 + offset as u64,
+                        "kind": "message",
+                        "message": {
+                            "role": role,
+                            "content": [{ "kind": "text", "text": text }],
+                        },
+                    })
+                ));
+            }
+
+            std::fs::create_dir_all(paths.session_dir(id)).expect("session dir");
+            std::fs::write(paths.journal_path(id), body).expect("journal");
+
+            id.to_owned()
+        }
+    }
+
+    #[test]
+    fn prompt_history_is_newest_first_and_skips_notices_and_skill_wrappers() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("mine");
+
+        fixture.journal(
+            &paths,
+            "session-a",
+            &project,
+            &[
+                ("user", "first prompt"),
+                ("assistant", "reply"),
+                ("user", "<agent_notice agent=\"a1\">done</agent_notice>"),
+                ("user", "<process_notice id=\"p1\">exit 0</process_notice>"),
+                ("user", "<skill name=\"review\">body</skill>"),
+                ("user", "second prompt"),
+            ],
+        );
+
+        assert_eq!(
+            prompt_history(&paths, &project, None),
+            vec!["second prompt".to_owned(), "first prompt".to_owned()]
+        );
+    }
+
+    #[test]
+    fn prompt_history_excludes_other_projects_and_the_current_session() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let mine = fixture.project("mine");
+        let other = fixture.project("other");
+
+        fixture.journal(&paths, "session-a", &mine, &[("user", "mine one")]);
+        fixture.journal(&paths, "session-b", &other, &[("user", "other one")]);
+        fixture.journal(&paths, "session-c", &mine, &[("user", "mine two")]);
+
+        let history = prompt_history(&paths, &mine, None);
+
+        assert!(history.contains(&"mine one".to_owned()), "{history:?}");
+        assert!(history.contains(&"mine two".to_owned()), "{history:?}");
+        assert!(!history.contains(&"other one".to_owned()), "{history:?}");
+
+        let without_current = prompt_history(&paths, &mine, Some("session-a"));
+
+        assert!(
+            !without_current.contains(&"mine one".to_owned()),
+            "{without_current:?}"
+        );
+        assert!(
+            without_current.contains(&"mine two".to_owned()),
+            "{without_current:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_history_stops_at_the_cap() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("mine");
+        let messages = (0..300)
+            .map(|index| ("user".to_owned(), format!("prompt {index}")))
+            .collect::<Vec<_>>();
+        let borrowed = messages
+            .iter()
+            .map(|(role, text)| (role.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+
+        fixture.journal(&paths, "session-a", &project, &borrowed);
+
+        let history = prompt_history(&paths, &project, None);
+
+        assert_eq!(history.len(), HISTORY_PROMPT_CAP);
+        assert_eq!(history[0], "prompt 299");
+    }
+
+    #[test]
+    fn prompt_history_skips_a_malformed_line_without_failing() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("mine");
+
+        fixture.journal(
+            &paths,
+            "session-a",
+            &project,
+            &[("user", "before"), ("user", "after")],
+        );
+
+        // Cut a record in half in the middle of the file, as a crash can.
+        let path = paths.journal_path("session-a");
+        let body = std::fs::read_to_string(&path).expect("journal");
+        let lines = body.lines().collect::<Vec<_>>();
+        let mut damaged = lines[0].to_owned();
+        damaged.push('\n');
+        damaged.push_str("{\"v\":1,\"kind\":\"message\",\"messa\n");
+
+        for line in &lines[1..] {
+            damaged.push_str(line);
+            damaged.push('\n');
+        }
+
+        std::fs::write(&path, damaged).expect("damaged journal");
+
+        assert_eq!(
+            prompt_history(&paths, &project, None),
+            vec!["after".to_owned(), "before".to_owned()]
+        );
+    }
+
+    #[test]
+    fn prompt_history_repeats_a_prompt_once() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("mine");
+
+        fixture.journal(&paths, "session-a", &project, &[("user", "same")]);
+        fixture.journal(&paths, "session-b", &project, &[("user", "same")]);
+
+        assert_eq!(
+            prompt_history(&paths, &project, None),
+            vec!["same".to_owned()]
+        );
+    }
+}

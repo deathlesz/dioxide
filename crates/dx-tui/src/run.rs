@@ -1,0 +1,1039 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{Event, KeyEventKind};
+use tokio::sync::{mpsc, oneshot};
+
+use dx_core::provider::ReasoningEffort;
+
+use crate::bridge::{TuiBridge, TuiCommand};
+use crate::clipboard::{CopyCoordinator, TextClipboard};
+use crate::input::EventReader;
+use crate::notify::{Attention, Notifier, SystemNotifier};
+use crate::question::{PendingQuestion, QuestionProgress};
+use crate::state::{AppState, Header};
+use crate::terminal::TerminalGuard;
+use crate::ui::{TranscriptLayout, render};
+
+mod attention;
+mod commands;
+mod copy;
+mod keys;
+mod modals;
+mod mouse;
+
+use self::attention::{absorb_event, drain_events};
+use self::commands::apply_skill_snapshot;
+use self::copy::finish_copy;
+use self::keys::handle_key;
+use self::mouse::handle_mouse;
+
+/// Minimum gap between content-driven redraws.
+///
+/// The loop waits on channels and one deadline instead of polling the terminal,
+/// so a delta arriving mid-frame is drawn at this boundary rather than deferred
+/// to a later poll. Input and turn completion bypass it.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Cap input handled between draws so a paste or key burst becomes one frame.
+const MAX_INPUT_EVENTS_PER_FRAME: usize = 64;
+
+/// How often an in-flight clipboard copy is checked for completion.
+const COPY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone)]
+pub struct TuiConfig {
+    pub header: Header,
+    /// Totals already recorded by the session this UI opens, so a resumed
+    /// footer starts from the journal instead of zero.
+    pub usage: crate::state::UsageTotals,
+    pub show_reasoning: bool,
+    pub reasoning_effort: ReasoningEffort,
+    pub models: Vec<crate::bridge::ModelRow>,
+    pub mouse: bool,
+    /// Ring the terminal bell and raise a desktop notification.
+    pub notifications: bool,
+    /// Command that replaces the `notify-send` fallback.
+    pub notify_command: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TuiError {
+    #[error("terminal error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The agent driver task ended while the interface was still running.
+    #[error("the agent driver stopped unexpectedly")]
+    DriverStopped,
+    /// The agent driver task panicked; the message is the runtime's report.
+    #[error("the agent driver panicked: {0}")]
+    DriverPanicked(String),
+    /// The driver's frontend bus closed while the interface was still running.
+    #[error("the driver's event bus closed unexpectedly")]
+    EventStreamClosed,
+}
+
+/// How the agent driver task ended, reported to the interface.
+#[derive(Debug)]
+pub enum DriverEnd {
+    /// The task returned on its own, which only happens once the interface is
+    /// gone.
+    Finished,
+    /// The task panicked; the message is the runtime's report.
+    Panicked(String),
+}
+
+/// Run the full-screen interface until the user quits.
+///
+/// The agent runs in a separate task; this loop only drains its events, renders,
+/// and forwards input, so a slow provider or tool never blocks the UI. `driver`
+/// reports that task's end, so a driver that dies first ends the interface with
+/// a visible error instead of a frozen dashboard.
+pub async fn run(
+    config: TuiConfig,
+    bridge: TuiBridge,
+    driver: oneshot::Receiver<DriverEnd>,
+) -> Result<(), TuiError> {
+    run_with_clipboard(
+        config,
+        bridge,
+        std::sync::Arc::new(crate::clipboard::SystemTextClipboard),
+        driver,
+    )
+    .await
+}
+
+/// Run the interface with a specific text clipboard.
+///
+/// Tests drive this path with a recording clipboard; the production entry point
+/// keeps its signature and supplies the system implementation.
+pub async fn run_with_clipboard(
+    config: TuiConfig,
+    bridge: TuiBridge,
+    clipboard: std::sync::Arc<dyn TextClipboard>,
+    driver: oneshot::Receiver<DriverEnd>,
+) -> Result<(), TuiError> {
+    let notifier = std::sync::Arc::new(SystemNotifier::new(
+        config.notifications,
+        config.notify_command.clone(),
+    ));
+
+    run_with_services(config, bridge, clipboard, notifier, driver).await
+}
+
+/// Run the interface with specific clipboard and notifier implementations.
+///
+/// Tests drive this path with recording implementations; the production entry
+/// points keep their signatures and supply the system versions.
+pub async fn run_with_services(
+    config: TuiConfig,
+    bridge: TuiBridge,
+    clipboard: std::sync::Arc<dyn TextClipboard>,
+    notifier: std::sync::Arc<dyn Notifier>,
+    driver: oneshot::Receiver<DriverEnd>,
+) -> Result<(), TuiError> {
+    let mut terminal = TerminalGuard::enter(config.mouse)?;
+    let mut layout = TranscriptLayout::default();
+
+    // Query once, after entering the alternate screen and before terminal
+    // events are read. The fallback is halfblocks, so a terminal that does not
+    // answer cannot hold up startup.
+    layout.detect_picker();
+
+    run_interface(
+        config,
+        bridge,
+        Services {
+            clipboard,
+            notifier,
+        },
+        driver,
+        layout,
+        EventReader::spawn(),
+        &mut terminal,
+    )
+    .await
+}
+
+/// The out-of-process work the interface delegates: copying text and raising
+/// notifications.
+struct Services {
+    clipboard: std::sync::Arc<dyn TextClipboard>,
+    notifier: std::sync::Arc<dyn Notifier>,
+}
+
+/// The drawing surface the run loop owns.
+///
+/// Production draws into the alternate-screen terminal. Tests hand the loop an
+/// in-memory screen so its termination rules can be driven without a tty.
+trait Screen {
+    fn draw(&mut self, state: &mut AppState, layout: &mut TranscriptLayout) -> std::io::Result<()>;
+}
+
+impl Screen for TerminalGuard {
+    fn draw(&mut self, state: &mut AppState, layout: &mut TranscriptLayout) -> std::io::Result<()> {
+        self.terminal()
+            .draw(|frame| render(frame, state, layout))
+            .map(|_| ())
+    }
+}
+
+/// Run the dashboard until the user quits or a source the interface depends on
+/// disappears while it is still running.
+async fn run_interface<S: Screen>(
+    config: TuiConfig,
+    mut bridge: TuiBridge,
+    services: Services,
+    mut driver: oneshot::Receiver<DriverEnd>,
+    mut layout: TranscriptLayout,
+    mut input: EventReader,
+    screen: &mut S,
+) -> Result<(), TuiError> {
+    let mut attention = Attention::new(services.notifier);
+    let mut state = AppState::new(config.header);
+    state.usage = config.usage;
+    state.reasoning.show_reasoning = config.show_reasoning;
+    state.reasoning.effort = config.reasoning_effort;
+    state.catalog.models = config.models;
+    state.apply_catalog(bridge.catalog_rx.borrow_and_update().clone());
+    state.apply_mcp(bridge.mcp_rx.borrow_and_update().clone());
+    state.apply_reasoning(bridge.reasoning_rx.borrow_and_update().clone());
+    state.set_auth(*bridge.auth_rx.borrow_and_update());
+    state.apply_sessions(bridge.sessions_rx.borrow_and_update().clone());
+    state.apply_skills(bridge.skills_rx.borrow_and_update().clone());
+    state.apply_files(bridge.files_rx.borrow_and_update().clone());
+    state.apply_history(bridge.history_rx.borrow_and_update().clone());
+    state.apply_processes(bridge.process_rx.borrow_and_update().clone());
+    state.apply_agents(bridge.agents_rx.borrow_and_update().clone());
+    state.apply_tasks(bridge.tasks_rx.borrow_and_update().clone());
+    state.apply_context(bridge.context_rx.borrow_and_update().clone());
+
+    let mut copies = CopyCoordinator::new(services.clipboard);
+    let mut questions: VecDeque<PendingQuestion> = VecDeque::new();
+    let mut active_question: Option<PendingQuestion> = None;
+    let mut input_open = true;
+    // A closed receiver returns `None` immediately, so an armed branch for it
+    // would spin the select at 100% CPU and freeze the interface. A closed
+    // branch is disarmed here; losing the driver's bus is fatal, losing the
+    // side-answer stream only stops showing side answers.
+    let mut events_open = true;
+    let mut btw_open = true;
+    let mut failure: Option<TuiError> = None;
+    let mut dirty = true;
+    // A keystroke or a finished turn is drawn at once; content arriving from
+    // the provider is coalesced to one frame per `FRAME_INTERVAL`.
+    let mut urgent = true;
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    loop {
+        // The terminal is restored on the way out, so a fatal end finishes the
+        // frame in flight and reports the reason to the caller, which prints it
+        // once the screen is sane again.
+        if failure.is_some() {
+            break;
+        }
+
+        if !bridge.event_rx.is_empty() {
+            urgent |= drain_events(&mut bridge.event_rx, &mut state, &mut attention);
+            dirty = true;
+        }
+
+        while let Ok(question) = bridge.question_rx.try_recv() {
+            questions.push_back(question);
+            urgent = true;
+        }
+
+        // A cancelled turn drops its answer channel. Never keep a stale prompt
+        // in front of a newer request, and never let its answer apply later.
+        questions.retain(|question| !question.is_closed());
+
+        if active_question
+            .as_ref()
+            .is_some_and(PendingQuestion::is_closed)
+        {
+            active_question = None;
+            state.overlays.question = None;
+            dirty = true;
+        }
+
+        if active_question.is_none()
+            && let Some(question) = questions.pop_front()
+        {
+            attention.question();
+            state.overlays.question = Some(QuestionProgress::begin(question.request.clone()));
+            active_question = Some(question);
+            state.set_status("question".to_owned());
+            dirty = true;
+            urgent = true;
+        }
+
+        for _ in 0..MAX_INPUT_EVENTS_PER_FRAME {
+            let Some(event) = input.try_recv() else {
+                break;
+            };
+
+            match handle_input_event(
+                &mut state,
+                event,
+                &bridge.command_tx,
+                &layout,
+                &mut active_question,
+                &mut copies,
+            ) {
+                Handled::Ignored => {}
+                Handled::Redraw => {
+                    dirty = true;
+                    urgent = true;
+                }
+                Handled::Resize => {
+                    // Recompute the viewport before interpreting further keys,
+                    // so a page step uses the new transcript height.
+                    dirty = true;
+                    urgent = true;
+
+                    break;
+                }
+            }
+        }
+
+        if let Some(completion) = copies.poll() {
+            finish_copy(&mut state, completion, crate::clipboard::write_osc52);
+            dirty = true;
+        }
+
+        if layout.apply_image_results() {
+            dirty = true;
+            urgent = true;
+        }
+
+        if let Some(started) = state.turn.started {
+            let phase = crate::spinner::frame_phase(started.elapsed());
+
+            if phase != state.turn.spinner_phase {
+                state.turn.spinner_phase = phase;
+                dirty = true;
+            }
+        }
+
+        // The frame deadline replaces the old 33 ms streaming-only throttle and
+        // the 16 ms blocking poll: content-driven redraws are coalesced here,
+        // and the loop sleeps until the next one instead of spinning.
+        if dirty && (urgent || !state.busy || last_draw.elapsed() >= FRAME_INTERVAL) {
+            screen.draw(&mut state, &mut layout)?;
+            last_draw = Instant::now();
+            dirty = false;
+            urgent = false;
+        }
+
+        if state.should_quit {
+            let _ = bridge.command_tx.send(TuiCommand::Quit);
+
+            break;
+        }
+
+        let mut deadline = if dirty {
+            Some(last_draw + FRAME_INTERVAL)
+        } else if state.busy {
+            next_tick(state.turn.started)
+        } else {
+            None
+        };
+
+        // A copy runs in its own task; poll for its completion while it is in
+        // flight instead of waiting for the next terminal event.
+        if copies.busy() {
+            let poll_at = Instant::now() + COPY_POLL_INTERVAL;
+
+            deadline = Some(deadline.map_or(poll_at, |deadline| deadline.min(poll_at)));
+        }
+
+        // A preview decode runs on a worker thread; poll its channel while one
+        // is in flight, even when the UI is otherwise idle.
+        if layout.has_pending_previews() {
+            let poll_at = Instant::now() + Duration::from_millis(40);
+
+            deadline = Some(deadline.map_or(poll_at, |deadline| deadline.min(poll_at)));
+        }
+
+        tokio::select! {
+            biased;
+            // The driver owns the command and event channels. A driver that
+            // died first is reported with its own reason before the closed
+            // channels it leaves behind.
+            end = &mut driver => {
+                failure = Some(driver_error(end));
+            }
+            event = input.recv(), if input_open => {
+                match event {
+                    Some(event) => {
+                        match handle_input_event(
+                            &mut state,
+                            event,
+                            &bridge.command_tx,
+                            &layout,
+                            &mut active_question,
+                            &mut copies,
+                        ) {
+                            Handled::Ignored => {}
+                            Handled::Redraw | Handled::Resize => {
+                                dirty = true;
+                                urgent = true;
+                            }
+                        }
+                    }
+                    None => input_open = false,
+                }
+            }
+            event = bridge.event_rx.recv(), if events_open => {
+                match event {
+                    Some(event) => {
+                        urgent |= absorb_event(&mut state, &mut attention, event);
+                        dirty = true;
+                    }
+                    None => {
+                        // The driver is the only sender, so the dashboard can
+                        // never update again. Ending the loop without polling
+                        // the closed branch is what keeps it from spinning.
+                        events_open = false;
+                        failure = Some(TuiError::EventStreamClosed);
+                    }
+                }
+            }
+            // A watch branch applies the snapshot itself: awaiting `changed`
+            // marks it as seen, so a later `has_changed` poll would miss it.
+            () = watch_changed(&mut bridge.catalog_rx) => {
+                let snapshot = bridge.catalog_rx.borrow_and_update().clone();
+
+                state.apply_catalog(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.mcp_rx) => {
+                state.apply_mcp(bridge.mcp_rx.borrow_and_update().clone());
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.reasoning_rx) => {
+                let snapshot = bridge.reasoning_rx.borrow_and_update().clone();
+
+                state.apply_reasoning(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.auth_rx) => {
+                state.set_auth(*bridge.auth_rx.borrow_and_update());
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.chatgpt_login_rx) => {
+                let url = bridge.chatgpt_login_rx.borrow_and_update().clone();
+                if let Some(modal) = state.login.modal.as_mut().filter(|modal| modal.api_key_provider.is_none()) {
+                    if url.is_some() { modal.authorization_url = url; }
+                    else { state.login.modal = None; }
+                }
+                dirty = true;
+            }
+            Some(reply) = bridge.process_detail_rx.recv() => {
+                if let crate::bridge::ProcessReply::Stop { id, state: Some(confirmed), .. } = &reply
+                    && let Some(row) = state.processes.views.iter_mut().find(|row| &row.id == id)
+                {
+                    row.state = *confirmed;
+                }
+                state.activity.accept(reply);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.sessions_rx) => {
+                let snapshot = bridge.sessions_rx.borrow_and_update().clone();
+
+                state.apply_sessions(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.skills_rx) => {
+                let snapshot = bridge.skills_rx.borrow_and_update().clone();
+
+                apply_skill_snapshot(&mut state, &bridge.command_tx, snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.files_rx) => {
+                let snapshot = bridge.files_rx.borrow_and_update().clone();
+
+                state.apply_files(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.history_rx) => {
+                let snapshot = bridge.history_rx.borrow_and_update().clone();
+
+                state.apply_history(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.process_rx) => {
+                let snapshot = bridge.process_rx.borrow_and_update().clone();
+
+                state.apply_processes(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.agents_rx) => {
+                let snapshot = bridge.agents_rx.borrow_and_update().clone();
+
+                state.apply_agents(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.tasks_rx) => {
+                let snapshot = bridge.tasks_rx.borrow_and_update().clone();
+
+                state.apply_tasks(snapshot);
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.context_rx) => {
+                let snapshot = bridge.context_rx.borrow_and_update().clone();
+
+                state.apply_context(snapshot);
+                dirty = true;
+            }
+            // A side answer streams in until it settles, so it repaints at once
+            // rather than waiting for the frame deadline.
+            update = bridge.btw_rx.recv(), if btw_open => {
+                match update {
+                    Some(update) => {
+                        state.apply_btw(update);
+                        dirty = true;
+                        urgent = true;
+                    }
+                    // Side answers are an extra; losing them leaves the rest of
+                    // the interface usable, so the branch is only disarmed.
+                    None => btw_open = false,
+                }
+            }
+            () = sleep_until(deadline) => {}
+        }
+    }
+
+    // A fatal end still tells the driver to stop: it can outlive the event
+    // stream (a panicking forwarder leaves it running), and the caller waits
+    // for it before the process exits.
+    if failure.is_some() {
+        let _ = bridge.command_tx.send(TuiCommand::Quit);
+    }
+
+    input.shutdown();
+
+    copies.shutdown().await;
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// The error reported when the driver task ends before the interface does.
+fn driver_error(end: Result<DriverEnd, oneshot::error::RecvError>) -> TuiError {
+    match end {
+        Ok(DriverEnd::Panicked(reason)) => TuiError::DriverPanicked(reason),
+        // A closed signal means whatever reported the driver's result is gone,
+        // which leaves the interface just as unable to update.
+        Ok(DriverEnd::Finished) | Err(_) => TuiError::DriverStopped,
+    }
+}
+
+/// What the loop should do after one terminal event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// Nothing to redraw, such as a key release.
+    Ignored,
+    /// Repaint, and do it now rather than at the frame deadline.
+    Redraw,
+    /// The terminal changed size; recompute the viewport first.
+    Resize,
+}
+
+/// Apply one terminal event, shared by the burst drain and the awaiting branch.
+fn handle_input_event(
+    state: &mut AppState,
+    event: Event,
+    command_tx: &mpsc::UnboundedSender<TuiCommand>,
+    layout: &TranscriptLayout,
+    active_question: &mut Option<PendingQuestion>,
+    copies: &mut CopyCoordinator,
+) -> Handled {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            handle_key(state, key, command_tx, active_question);
+
+            Handled::Redraw
+        }
+        Event::Paste(value) if state.overlays.question.is_some() => {
+            crate::question::paste(state, &value);
+
+            Handled::Redraw
+        }
+        Event::Paste(value)
+            if state.login.modal.is_some() && state.overlays.plan_choice.is_none() =>
+        {
+            if let Some(modal) = state.login.modal.as_mut()
+                && modal.buffer.expose().len().saturating_add(value.len()) <= 8192
+            {
+                let value = dx_core::Secret::new(value);
+                modal.buffer.push_str(value.expose());
+            }
+            Handled::Redraw
+        }
+        Event::Paste(value)
+            if state.overlays.question.is_none()
+                && !state.help
+                && state.catalog.picker.is_none()
+                && !state.activity.open =>
+        {
+            state.paste_input(&value);
+            Handled::Redraw
+        }
+        Event::Mouse(mouse) if state.login.modal.is_none() => {
+            handle_mouse(state, mouse, layout, &mut |text| {
+                copies.enqueue(text);
+            });
+
+            Handled::Redraw
+        }
+        Event::Resize(_, _) => Handled::Resize,
+        _ => Handled::Ignored,
+    }
+}
+
+/// Await one change on a watch channel, parking forever once it closes.
+///
+/// A closed watch would otherwise report `Err` immediately on every poll and
+/// turn the `select!` into a busy loop.
+async fn watch_changed<T>(rx: &mut tokio::sync::watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Sleep until the frame deadline, or forever when there is nothing pending.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// The next moment the busy line changes: a spinner frame or a whole second.
+fn next_tick(started: Option<Instant>) -> Option<Instant> {
+    let started = started?;
+    let elapsed = started.elapsed();
+    let frame = crate::spinner::FRAME_INTERVAL.as_millis().max(1);
+    let frames = elapsed.as_millis() / frame + 1;
+    let frame_at = started + Duration::from_millis((frames * frame) as u64);
+    let second_at = started + Duration::from_secs(elapsed.as_secs() + 1);
+
+    Some(frame_at.min(second_at))
+}
+
+/// The chosen option index from [`ask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The option at this index was chosen.
+    Chosen(usize),
+    /// The user dismissed the prompt.
+    Cancelled,
+    /// The terminal could not be used, so no answer was inferred.
+    Unavailable,
+}
+
+/// Ask one question before the session starts and return the chosen option.
+///
+/// Startup decisions (trusting a project) must be made before settings are
+/// resolved, which is before the main loop exists. Rather than duplicate the
+/// question grammar, this drives the same [`QuestionProgress`] state and the
+/// same renderer for exactly one question, then returns the row the user
+/// picked. `Esc` cancels; it never picks an option on the user's behalf.
+pub async fn ask(
+    endpoints: &crate::bridge::TuiEndpoints,
+    request: dx_core::question::QuestionRequest,
+) -> AskOutcome {
+    let count = request
+        .questions
+        .first()
+        .map(|question| question.options.len())
+        .unwrap_or(0);
+
+    if count == 0 {
+        return AskOutcome::Unavailable;
+    }
+
+    let mut terminal = match TerminalGuard::enter(false) {
+        Ok(terminal) => terminal,
+        Err(_) => return AskOutcome::Unavailable,
+    };
+    let mut state = AppState::new(Header {
+        model: String::new(),
+        mode: dx_core::policy::Mode::Coding,
+        session_id: String::new(),
+        project_root: std::path::PathBuf::new(),
+        launch_dir: std::path::PathBuf::new(),
+        version: String::new(),
+        branch: None,
+    });
+    let mut layout = TranscriptLayout::default();
+    let mut progress = QuestionProgress::begin(request);
+    // The question is answered locally: no `PendingQuestion` channel is
+    // involved, because nothing is waiting on a router for this decision.
+    let mut pending: Option<PendingQuestion> = None;
+    let mut input = EventReader::spawn();
+    let _ = &endpoints;
+
+    state.overlays.question = Some(QuestionProgress::begin(progress.request.clone()));
+    let outcome = loop {
+        if terminal
+            .terminal()
+            .draw(|frame| render(frame, &mut state, &mut layout))
+            .is_err()
+        {
+            break AskOutcome::Unavailable;
+        }
+
+        let Some(event) = input.try_recv() else {
+            tokio::time::sleep(Duration::from_millis(16)).await;
+
+            continue;
+        };
+
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                let answered = crate::question::handle_progress_key(
+                    &mut state,
+                    &mut progress,
+                    key,
+                    &mut pending,
+                );
+
+                if answered {
+                    break match progress.answers.first() {
+                        Some(answer) => match answer.selected.first() {
+                            Some(index) => AskOutcome::Chosen(*index),
+                            None => AskOutcome::Cancelled,
+                        },
+                        None => AskOutcome::Cancelled,
+                    };
+                }
+
+                // Mirror the answered progress into the renderer's copy so the
+                // highlight follows the keys.
+                state.overlays.question = Some(QuestionProgress {
+                    request: progress.request.clone(),
+                    index: progress.index,
+                    answers: progress.answers.clone(),
+                    custom_mode: progress.custom_mode,
+                    custom: progress.custom.clone(),
+                    custom_draft: progress.custom_draft.clone(),
+                    checked: progress.checked.clone(),
+                    highlight: progress.highlight,
+                });
+            }
+            Event::Resize(_, _) => layout = TranscriptLayout::default(),
+            _ => {}
+        }
+    };
+
+    drop(terminal);
+
+    outcome
+}
+
+#[cfg(test)]
+mod test_support {
+    //! Helpers shared by the unit tests under `run::`.
+
+    use std::path::PathBuf;
+
+    use dx_core::policy::Mode;
+    use dx_core::question::{Question, QuestionOption, QuestionRequest};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    use crate::bridge::{SessionSnapshot, SessionSummary, SkillView, SkillsSnapshot, TuiCommand};
+    use crate::state::{AppState, Header};
+
+    use super::keys::handle_key;
+
+    pub(crate) fn state() -> AppState {
+        AppState::new(Header {
+            model: "vendor/model".to_owned(),
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: PathBuf::from("/work/project"),
+            launch_dir: PathBuf::from("/work/project"),
+            version: "0.1.0".to_owned(),
+            branch: None,
+        })
+    }
+
+    pub(crate) fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// A catalog row with no provider, as a single-provider build produces.
+    pub(crate) fn row(id: &str) -> crate::bridge::ModelRow {
+        crate::bridge::ModelRow::new(id, None)
+    }
+
+    pub(crate) fn session(id: &str, title: &str, last_message_at: u64) -> SessionSummary {
+        SessionSummary {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            last_message_at,
+            project: "project".to_owned(),
+            resumable: true,
+        }
+    }
+
+    pub(crate) fn load_sessions(state: &mut AppState, sessions: Vec<SessionSummary>) {
+        state.apply_sessions(SessionSnapshot::Loaded { sessions });
+    }
+
+    pub(crate) fn skill(name: &str, description: &str, commit: Option<&str>) -> SkillView {
+        SkillView {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            source: "user".to_owned(),
+            commit: commit.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn load_skills(state: &mut AppState, skills: Vec<SkillView>) {
+        state.apply_skills(SkillsSnapshot {
+            loaded: true,
+            skills,
+        });
+    }
+
+    pub(crate) fn type_text(
+        state: &mut AppState,
+        commands: &mpsc::UnboundedSender<TuiCommand>,
+        text: &str,
+    ) {
+        for character in text.chars() {
+            press(state, commands, KeyCode::Char(character));
+        }
+    }
+
+    pub(crate) fn press(
+        state: &mut AppState,
+        commands: &mpsc::UnboundedSender<TuiCommand>,
+        code: KeyCode,
+    ) {
+        press_with(state, commands, code, KeyModifiers::NONE);
+    }
+
+    pub(crate) fn press_with(
+        state: &mut AppState,
+        commands: &mpsc::UnboundedSender<TuiCommand>,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) {
+        let mut question = None;
+
+        handle_key(
+            state,
+            KeyEvent::new(code, modifiers),
+            commands,
+            &mut question,
+        );
+    }
+
+    pub(crate) fn question_request() -> QuestionRequest {
+        QuestionRequest {
+            questions: vec![Question {
+                header: "Scope".to_owned(),
+                question: "Which file?".to_owned(),
+                options: vec![
+                    QuestionOption {
+                        label: "a.rs".to_owned(),
+                        description: "first".to_owned(),
+                        preview: None,
+                    },
+                    QuestionOption {
+                        label: "b.rs".to_owned(),
+                        description: "second".to_owned(),
+                        preview: None,
+                    },
+                ],
+                multi_select: false,
+            }],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use ratatui::crossterm::event::Event;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{
+        AppState, DriverEnd, Header, Screen, Services, TranscriptLayout, TuiConfig, TuiError,
+        run_interface,
+    };
+    use crate::clipboard::TextCopyOutcome;
+    use crate::notify::RecordingNotifier;
+    use crate::state::UsageTotals;
+
+    /// A screen that records frames instead of drawing them, so the loop can be
+    /// driven without a terminal.
+    #[derive(Default)]
+    struct RecordingScreen {
+        draws: usize,
+    }
+
+    impl Screen for RecordingScreen {
+        fn draw(
+            &mut self,
+            _state: &mut AppState,
+            _layout: &mut TranscriptLayout,
+        ) -> std::io::Result<()> {
+            self.draws += 1;
+
+            Ok(())
+        }
+    }
+
+    struct NeverCopiesClipboard;
+
+    #[async_trait::async_trait]
+    impl crate::clipboard::TextClipboard for NeverCopiesClipboard {
+        async fn copy(&self, _text: &str) -> Result<TextCopyOutcome, String> {
+            Err("the interface test never copies".to_owned())
+        }
+    }
+
+    fn interface_config() -> TuiConfig {
+        TuiConfig {
+            header: Header {
+                model: "vendor/model".to_owned(),
+                mode: Mode::Coding,
+                session_id: "session-1".to_owned(),
+                project_root: PathBuf::from("/work/project"),
+                launch_dir: PathBuf::from("/work/project"),
+                version: "0.1.0".to_owned(),
+                branch: None,
+            },
+            usage: UsageTotals::default(),
+            show_reasoning: false,
+            reasoning_effort: ReasoningEffort::default(),
+            models: Vec::new(),
+            mouse: false,
+            notifications: false,
+            notify_command: Vec::new(),
+        }
+    }
+
+    /// One run of the interface loop, with everything the test controls.
+    async fn run_interface_to(
+        bridge: crate::bridge::TuiBridge,
+        input: mpsc::UnboundedReceiver<Event>,
+        driver: oneshot::Receiver<DriverEnd>,
+        screen: &mut RecordingScreen,
+    ) -> Result<(), TuiError> {
+        run_interface(
+            interface_config(),
+            bridge,
+            Services {
+                clipboard: std::sync::Arc::new(NeverCopiesClipboard),
+                notifier: std::sync::Arc::new(RecordingNotifier::default()),
+            },
+            driver,
+            TranscriptLayout::default(),
+            crate::input::EventReader::from_channel(input),
+            screen,
+        )
+        .await
+    }
+
+    /// Run the loop and fail the test instead of hanging when it never ends.
+    async fn run_interface_until_it_ends(
+        bridge: crate::bridge::TuiBridge,
+        input: mpsc::UnboundedReceiver<Event>,
+        driver: oneshot::Receiver<DriverEnd>,
+        screen: &mut RecordingScreen,
+    ) -> Result<(), TuiError> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_interface_to(bridge, input, driver, screen),
+        )
+        .await
+        .expect("the interface loop never ended")
+    }
+
+    #[tokio::test]
+    async fn a_closed_event_stream_ends_the_interface_with_an_error() {
+        let (bridge, endpoints) = crate::bridge::bridge();
+
+        // The driver's forwarder is the only sender on this bus: with it gone
+        // the dashboard can never update again.
+        drop(endpoints);
+
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_driver_tx, driver_rx) = oneshot::channel();
+        let mut screen = RecordingScreen::default();
+
+        let outcome = run_interface_until_it_ends(bridge, input_rx, driver_rx, &mut screen).await;
+
+        assert!(
+            matches!(outcome, Err(TuiError::EventStreamClosed)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            screen.draws, 1,
+            "the interface ended before its first frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_driver_ends_the_interface_with_its_reason() {
+        let (bridge, _endpoints) = crate::bridge::bridge();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (driver_tx, driver_rx) = oneshot::channel();
+        let mut screen = RecordingScreen::default();
+
+        driver_tx
+            .send(DriverEnd::Panicked("a child agent panicked".to_owned()))
+            .expect("the interface is listening");
+
+        let outcome = run_interface_until_it_ends(bridge, input_rx, driver_rx, &mut screen).await;
+
+        // Reported before the closed event stream it leaves behind, so the
+        // panic itself is what the user sees.
+        let reason = match outcome {
+            Err(TuiError::DriverPanicked(reason)) => reason,
+            other => panic!("the interface ended with {other:?}"),
+        };
+
+        assert_eq!(reason, "a child agent panicked");
+    }
+
+    #[tokio::test]
+    async fn a_closed_side_answer_stream_keeps_the_interface_running() {
+        let (bridge, endpoints) = crate::bridge::bridge();
+
+        // Only the side-answer sender goes away; the driver is still there.
+        drop(endpoints.btw_tx);
+
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_driver_tx, driver_rx) = oneshot::channel();
+        let mut screen = RecordingScreen::default();
+
+        // Side answers are an extra: losing them must not end the dashboard.
+        let ended = tokio::time::timeout(
+            Duration::from_millis(50),
+            run_interface_to(bridge, input_rx, driver_rx, &mut screen),
+        )
+        .await;
+
+        assert!(
+            ended.is_err(),
+            "a closed side-answer stream ended the interface"
+        );
+    }
+}

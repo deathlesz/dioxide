@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+  # The release workflow runs the same gate before it builds anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Called from the release workflow, this inherits the caller's ref; the prefix
+  # keeps the two runs in separate groups so neither cancels the other.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The workspace's rust-version; the Dockerfile's builder image matches it.
+  RUST_TOOLCHAIN: 1.90.0
+  # Host Bubblewrap tests must run here; the Nix builder cannot create
+  # namespaces, so they skip in the `nix` job.
+  DX_SANDBOX_TESTS: required
+
+jobs:
+  cargo:
+    name: fmt, clippy, tests, benches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, which
+      # Bubblewrap needs for the planning sandbox.
+      - name: Install Bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / true
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only the default branch writes the cache, so PRs cannot evict it.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --profile fast --workspace --locked
+
+      - name: Benches compile
+        run: cargo bench --workspace --no-run --locked
+
+  nix:
+    name: nix flake check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      # The runner image's preinstalled SDKs leave too little disk for the
+      # dependency derivations.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # The Nix store lives in the GitHub Actions cache. The key changes with
+      # any Nix file or lockfile; a miss restores the newest older store, so a
+      # source-only edit rebuilds just the workspace derivations.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', 'flake.lock', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 6G
+          save: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Flake check
+        run: nix flake check --print-build-logs

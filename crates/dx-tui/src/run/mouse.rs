@@ -1,0 +1,450 @@
+//! Transcript mouse handling: scrolling, click-drag selection, and copying.
+
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+use crate::state::AppState;
+use crate::ui::TranscriptLayout;
+
+const MOUSE_SCROLL_STEP: usize = 3;
+
+/// Double-click window for selecting a word.
+const DOUBLE_CLICK_MS: u64 = 400;
+
+pub(super) fn handle_mouse(
+    state: &mut AppState,
+    mouse: MouseEvent,
+    layout: &TranscriptLayout,
+    enqueue: &mut dyn FnMut(String),
+) {
+    if state.catalog.picker.is_some()
+        || state.sessions.picker.is_some()
+        || state.reasoning.picker.is_some()
+        || state.overlays.question.is_some()
+    {
+        return;
+    }
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            state.transcript.selection = None;
+            state.scroll_up(MOUSE_SCROLL_STEP);
+        }
+        MouseEventKind::ScrollDown => {
+            state.transcript.selection = None;
+            state.scroll_down(MOUSE_SCROLL_STEP);
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let position = ratatui::layout::Position::new(mouse.column, mouse.row);
+            if state.detached() && state.transcript.jump_area.contains(position) {
+                state.jump_to_latest();
+                state.transcript.jump_mouse_down = true;
+                return;
+            }
+            state.transcript.jump_mouse_down = false;
+            let Some(point) = point_at(state, mouse.column, mouse.row) else {
+                return;
+            };
+            let now = now_millis();
+            let previous = state.transcript.selection;
+            let repeat = previous.is_some_and(|selection| {
+                selection.clicks >= 1
+                    && now.saturating_sub(selection.click_ms) <= DOUBLE_CLICK_MS
+                    && selection.anchor.line == point.line
+            });
+            let clicks = if repeat { 2 } else { 1 };
+            let mut focus = point;
+
+            let mut anchor = point;
+
+            if clicks == 2
+                && let Some(text) = layout.line_text(point.line)
+            {
+                let (start, end) = word_at(&text, point.line, point.column);
+
+                anchor = start;
+                focus = end;
+            }
+
+            state.transcript.selection = Some(crate::state::Selection {
+                anchor,
+                focus,
+                dragging: clicks != 2,
+                click_ms: now,
+                clicks,
+            });
+        }
+        MouseEventKind::Drag(MouseButton::Left) if !state.transcript.jump_mouse_down => {
+            let Some(mut selection) = state.transcript.selection else {
+                return;
+            };
+            let area = state.transcript.area;
+
+            if area.height == 0 {
+                return;
+            }
+
+            if mouse.row < area.y {
+                state.scroll_up(1);
+            } else if mouse.row >= area.y + area.height {
+                state.scroll_down(1);
+            }
+
+            let column = mouse
+                .column
+                .clamp(area.x, area.x + area.width.saturating_sub(1));
+            let row = mouse
+                .row
+                .clamp(area.y, area.y + area.height.saturating_sub(1));
+            let line = state.transcript.start + (row - area.y) as usize;
+
+            selection.focus = crate::state::Point::new(line, (column - area.x) as usize);
+            selection.dragging = true;
+            state.transcript.selection = Some(selection);
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if std::mem::take(&mut state.transcript.jump_mouse_down) {
+                return;
+            }
+            let Some(mut selection) = state.transcript.selection else {
+                return;
+            };
+
+            selection.dragging = false;
+            state.transcript.selection = Some(selection);
+
+            if selection.is_empty() {
+                return;
+            }
+
+            let (start, end) = selection.ordered();
+            let text = layout.selection_text(start, end);
+
+            if text.trim().is_empty() {
+                return;
+            }
+
+            enqueue(text);
+            state.set_status("copying…".to_owned());
+        }
+        _ => {}
+    }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Transcript point under a screen cell, excluding the vertical padding.
+fn point_at(state: &AppState, column: u16, row: u16) -> Option<crate::state::Point> {
+    let area = state.transcript.area;
+
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+
+    if column < area.x || column >= area.x + area.width {
+        return None;
+    }
+
+    if row < area.y || row >= area.y + area.height {
+        return None;
+    }
+
+    Some(crate::state::Point::new(
+        state.transcript.start + (row - area.y) as usize,
+        (column - area.x) as usize,
+    ))
+}
+
+/// Extend a double-click to the whitespace-delimited word around `column`.
+fn word_at(text: &str, line: usize, column: usize) -> (crate::state::Point, crate::state::Point) {
+    let chars = text.chars().collect::<Vec<_>>();
+    let column = column.min(chars.len());
+    let mut start = column;
+    let mut end = column;
+
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+
+    (
+        crate::state::Point::new(line, start),
+        crate::state::Point::new(line, end),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+    use tokio::sync::mpsc;
+
+    use super::handle_mouse;
+    use crate::run::commands::run_command;
+    use crate::run::test_support::{press, state};
+    use crate::state::{AppState, Entry};
+
+    #[derive(Default)]
+    struct RecordingClipboard {
+        copied: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingClipboard {
+        fn enqueue(&self, text: String) {
+            self.copied.lock().unwrap().push(text);
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn transcript_state(entries: Vec<Entry>) -> (AppState, crate::ui::TranscriptLayout) {
+        let mut state = state();
+
+        state.transcript.entries = entries;
+
+        let mut layout = crate::ui::TranscriptLayout::default();
+
+        layout.sync(&state, 40);
+        state.transcript.area = Rect::new(0, 2, 40, 6);
+        state.transcript.max_scroll = 20;
+
+        (state, layout)
+    }
+
+    #[test]
+    fn jump_to_latest_reattaches_without_copying_the_selection() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        let clipboard = RecordingClipboard::default();
+        state.scroll_up(10);
+        run_command(&mut state, &commands, "/latest");
+        assert!(!state.detached());
+        assert!(sent.try_recv().is_err());
+
+        state.scroll_up(10);
+        state.transcript.jump_area = Rect::new(20, 8, 14, 1);
+        let prior = crate::state::Selection {
+            anchor: crate::state::Point::new(0, 1),
+            focus: crate::state::Point::new(0, 5),
+            dragging: false,
+            click_ms: 0,
+            clicks: 1,
+        };
+        state.transcript.selection = Some(prior);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            handle_mouse(&mut state, mouse(kind, 22, 8), &layout, &mut |text| {
+                clipboard.enqueue(text)
+            });
+        }
+        assert!(!state.detached());
+        assert_eq!(
+            state.transcript.selection.unwrap().ordered(),
+            prior.ordered()
+        );
+        assert!(clipboard.copied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dragging_over_the_transcript_copies_the_selected_text() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let clipboard = RecordingClipboard::default();
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 15, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), 15, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            clipboard
+                .copied
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_slice(),
+            ["first line"]
+        );
+        assert_eq!(state.status, "copying…");
+        assert!(
+            state
+                .transcript
+                .selection
+                .is_some_and(|selection| !selection.dragging)
+        );
+    }
+
+    #[test]
+    fn a_click_without_a_drag_copies_nothing() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let clipboard = RecordingClipboard::default();
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 2),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), 3, 2),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert!(clipboard.copied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_under_the_cursor() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "alpha beta".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let clipboard = RecordingClipboard::default();
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 8, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 8, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        let selection = state.transcript.selection.expect("selection");
+
+        assert_eq!(selection.clicks, 2);
+        assert_eq!((selection.anchor.column, selection.focus.column), (5, 10));
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), 8, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            clipboard
+                .copied
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_slice(),
+            ["alpha"]
+        );
+    }
+
+    #[test]
+    fn dragging_past_the_transcript_edges_scrolls_one_line() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+
+        state.transcript.scroll = 5;
+
+        let clipboard = RecordingClipboard::default();
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        state.transcript.scroll = 5;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 3, 1),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            state.transcript.scroll, 6,
+            "dragging above the viewport scrolls up"
+        );
+
+        state.transcript.scroll = 5;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 3, 90),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            state.transcript.scroll, 4,
+            "dragging below the viewport scrolls down"
+        );
+    }
+
+    #[test]
+    fn esc_clears_a_selection_before_it_cancels() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let clipboard = RecordingClipboard::default();
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 2),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert!(state.transcript.selection.is_some());
+        state.busy = true;
+
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.transcript.selection.is_none());
+        assert!(received.try_recv().is_err(), "a selection is not a cancel");
+    }
+}

@@ -1,0 +1,146 @@
+//! What OpenCode Go adds to the shared chat-completions wire.
+
+use dx_core::error::ProviderError;
+use dx_core::provider::{ProviderRequest, ReasoningEffort};
+use dx_core::usage::Usage;
+use dx_openai::messages::request_body;
+use dx_openai::wire::WireHooks;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+/// The Go body: the shared chat-completions fields plus the usage request and
+/// the flat reasoning effort Go expects.
+pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
+    let mut body = request_body(request)?;
+
+    // Go reports token counts on the last frame, but only when asked this way.
+    body["stream_options"] = json!({ "include_usage": true });
+
+    match request.reasoning {
+        // The flat spelling has no "off": leaving the field out is the only way
+        // to ask those endpoints for no reasoning.
+        ReasoningEffort::Default | ReasoningEffort::Off => {}
+        effort => {
+            let value = request.reasoning_value.as_deref().unwrap_or(effort.label());
+
+            body["reasoning_effort"] = json!(value);
+        }
+    }
+
+    Ok(body)
+}
+
+/// The hooks OpenCode Go needs from the shared transport.
+pub fn hooks() -> WireHooks {
+    WireHooks {
+        usage: Some(opencode_usage),
+        ..WireHooks::default()
+    }
+}
+
+/// The token counts Go reports in its own `opencode` block.
+///
+/// They are read only where the OpenAI fields are absent, so a response that
+/// sends both cannot be double-counted.
+fn opencode_usage(extra: &Map<String, Value>) -> Result<Option<Usage>, ProviderError> {
+    let Some(block) = extra.get("opencode") else {
+        return Ok(None);
+    };
+    let block: OpencodeUsage = serde_json::from_value(block.clone()).map_err(|error| {
+        ProviderError::MalformedStream(format!("invalid opencode usage: {error}"))
+    })?;
+
+    Ok(block.tokens.map(|tokens| Usage {
+        input_tokens: tokens.input,
+        output_tokens: tokens.output,
+        cache_read_tokens: tokens.cache_read,
+        cache_write_tokens: tokens.cache_write_5m.or(tokens.cache_write_1h),
+        reasoning_tokens: tokens.reasoning,
+        ..Usage::default()
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpencodeUsage {
+    #[serde(default)]
+    tokens: Option<OpencodeTokens>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeTokens {
+    #[serde(default)]
+    input: Option<u64>,
+    #[serde(default)]
+    output: Option<u64>,
+    #[serde(default)]
+    reasoning: Option<u64>,
+    #[serde(default)]
+    cache_read: Option<u64>,
+    /// Five-minute prompt-cache writes. dx reports one cache-write count, so
+    /// this is the value the longer-lived tier falls back from.
+    #[serde(default)]
+    cache_write_5m: Option<u64>,
+    /// One-hour prompt-cache writes, used only when no five-minute count exists.
+    #[serde(default)]
+    cache_write_1h: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use dx_core::message::Message;
+    use dx_core::provider::{ProviderRequest, ReasoningEffort};
+    use serde_json::json;
+
+    use super::chat_body;
+
+    fn request() -> ProviderRequest {
+        ProviderRequest {
+            model: "vendor/model".to_owned(),
+            system: String::new(),
+            messages: vec![Message::user_text("go")].into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn the_body_asks_for_usage_through_stream_options() {
+        let body = chat_body(&request()).unwrap();
+
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+        assert!(body.get("usage").is_none());
+    }
+
+    #[test]
+    fn the_reasoning_effort_is_flat_and_has_no_off_spelling() {
+        let mut prompt = request();
+
+        let body = chat_body(&prompt).unwrap();
+
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+
+        prompt.reasoning = ReasoningEffort::Off;
+        assert!(
+            chat_body(&prompt)
+                .unwrap()
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        prompt.reasoning = ReasoningEffort::High;
+        assert_eq!(
+            chat_body(&prompt).unwrap()["reasoning_effort"],
+            json!("high")
+        );
+
+        prompt.reasoning_value = Some("max".to_owned());
+        assert_eq!(
+            chat_body(&prompt).unwrap()["reasoning_effort"],
+            json!("max")
+        );
+    }
+}

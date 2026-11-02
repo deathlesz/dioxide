@@ -1,0 +1,4467 @@
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use dx_core::TurnFinishReason;
+use dx_core::event::{AgentEvent, UsageKind};
+use dx_core::provider::ReasoningProfile;
+use dx_core::subagent::ChildStatus;
+use dx_core::tool::ToolStatus;
+use dx_core::usage::{Decimal, Total};
+
+use crate::bridge::{BtwRequestId, UiControl, UiEvent};
+use crate::edit::Editor;
+use crate::theme::Theme;
+
+mod agents;
+mod btw;
+mod catalog;
+mod completion;
+mod discovery;
+mod gates;
+mod history;
+mod login;
+mod overlays;
+mod processes;
+mod queue;
+mod reasoning;
+mod sessions;
+mod streams;
+mod tools;
+mod transcript;
+mod turn;
+
+use agents::{AgentReport, Agents};
+use btw::Btw;
+pub use catalog::Catalog;
+use completion::Completions;
+use discovery::Discovery;
+use gates::SessionGates;
+use history::PromptHistory;
+pub use login::{Login, LoginModal};
+pub use overlays::{Overlays, PlanAction, PlanChoice};
+use processes::Processes;
+use queue::Queue;
+pub use reasoning::{Reasoning, ReasoningSource};
+use sessions::SessionList;
+use streams::Streams;
+use tools::{ToolOutcome, ToolRuns};
+pub use transcript::{Point, Selection, Transcript};
+use turn::TurnState;
+/// Static information shown in the header.
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub model: String,
+    pub mode: dx_core::policy::Mode,
+    pub session_id: String,
+    pub project_root: PathBuf,
+    pub launch_dir: PathBuf,
+    pub version: String,
+    /// Current Git branch of the launch directory, when one is known.
+    pub branch: Option<String>,
+}
+
+/// How a tool preview should be colored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    None,
+    Diff,
+    Code,
+}
+
+/// Display-only preview derived from a tool call and its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPreview {
+    pub text: String,
+    pub kind: PreviewKind,
+    pub language: Option<String>,
+}
+
+impl Default for ToolPreview {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: PreviewKind::None,
+            language: None,
+        }
+    }
+}
+
+impl ToolPreview {
+    pub fn is_empty(&self) -> bool {
+        self.kind == PreviewKind::None || self.text.is_empty()
+    }
+}
+
+fn question_summary(answered: bool, content: &str) -> String {
+    if !answered {
+        return "Question dismissed or unavailable".to_owned();
+    }
+
+    let answer = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = answer.chars();
+    let shown: String = chars.by_ref().take(160).collect();
+    let suffix = if chars.next().is_some() { "…" } else { "" };
+    format!("Answer: {shown}{suffix}")
+}
+
+fn question_entry(
+    call_id: String,
+    status: ToolStatus,
+    content: &str,
+    run: Option<ToolRun>,
+) -> Entry {
+    Entry::Tool {
+        call_id,
+        name: "ask_user_question".to_owned(),
+        status: status_label(status),
+        title: question_summary(status == ToolStatus::Ok, content),
+        content: String::new(),
+        truncated: false,
+        preview: ToolPreview::default(),
+        duration: run.as_ref().map(|run| run.started.elapsed()),
+        placement: run.map_or_else(CardPlacement::default, |run| run.placement),
+        images: Vec::new(),
+    }
+}
+
+/// Short, human-facing tool name.
+///
+/// An MCP tool is `mcp__server__tool`, which reads badly in a card header, so
+/// it becomes `Server · tool` with the server name title-cased. Everything else
+/// is a static label or the id itself, borrowed rather than allocated.
+pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
+    match id {
+        "apply_patch" => Cow::Borrowed("Patch"),
+        "edit_file" => Cow::Borrowed("Edit"),
+        "write_file" => Cow::Borrowed("Write"),
+        "read_file" => Cow::Borrowed("Read"),
+        "bash" => Cow::Borrowed("Bash"),
+        // The domain noun leads and the detail follows, the same convention
+        // `Read src/lib.rs` uses. These five carry no path or command, so the
+        // label is the whole header and has to say which call it is.
+        "process_output" => Cow::Borrowed("Process output"),
+        "process_status" => Cow::Borrowed("Process status"),
+        "process_list" => Cow::Borrowed("Process list"),
+        "process_wait" => Cow::Borrowed("Process wait"),
+        "process_stop" => Cow::Borrowed("Process stop"),
+        "ask_user_question" => Cow::Borrowed("Ask"),
+        "present_plan" => Cow::Borrowed("Plan"),
+        "skill" => Cow::Borrowed("Skill"),
+        "recall" => Cow::Borrowed("Recall"),
+        other => match dx_core::mcp_name::split_model_name(other) {
+            Some((server, tool)) => Cow::Owned(format!("{} · {}", title_case(server), tool)),
+            None => Cow::Borrowed(other),
+        },
+    }
+}
+
+/// `my-server` becomes `My-Server`: the first character of each `-`/`_` part is
+/// upper-cased and the separators are kept, so a server name stays readable
+/// without a lookup table. It deliberately does not try to reproduce an
+/// acronym's real casing (`github` becomes `Github`), because guessing would be
+/// wrong more often than right.
+fn title_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut start = true;
+
+    for character in name.chars() {
+        if character == '-' || character == '_' {
+            out.push(character);
+            start = true;
+
+            continue;
+        }
+
+        if start {
+            out.extend(character.to_uppercase());
+            start = false;
+        } else {
+            out.push(character);
+        }
+    }
+
+    out
+}
+
+/// Where a tool card belongs in the transcript.
+///
+/// `anchor` is the number of committed entries when the call was dispatched, so
+/// the card renders after entry `anchor - 1` and before entry `anchor`. `seq`
+/// keeps parallel calls in dispatch order when several share an anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CardPlacement {
+    pub anchor: usize,
+    pub seq: u64,
+}
+
+impl CardPlacement {
+    /// A card that stays where it was committed instead of moving to a
+    /// dispatch anchor. Restored history is already in transcript order, and a
+    /// test that builds entries directly has no dispatch to point at.
+    pub const INLINE: Self = Self {
+        anchor: usize::MAX,
+        seq: 0,
+    };
+}
+
+impl Default for CardPlacement {
+    fn default() -> Self {
+        Self::INLINE
+    }
+}
+
+/// One rendered transcript item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    User(String, dx_core::policy::Mode),
+    /// Images submitted with the preceding user prompt, in transcript order.
+    Images(Vec<dx_core::content::ImageInput>),
+    Assistant(String),
+    /// The startup banner. It is seeded once for a fresh session and never
+    /// restored from a journal.
+    Startup {
+        version: String,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        status: String,
+        content: String,
+        truncated: bool,
+        /// Short description taken from the tool arguments, e.g. a path.
+        title: String,
+        /// Argument-derived preview body. Never sent to the model.
+        preview: ToolPreview,
+        /// Measured from the start event; restored history has no duration.
+        duration: Option<Duration>,
+        /// Transcript position of the call that produced this card.
+        placement: CardPlacement,
+        /// Images the tool returned, rendered under the card body.
+        images: Vec<dx_core::content::ImageInput>,
+    },
+    /// Provider reasoning, retained in memory for display only.
+    Reasoning {
+        text: String,
+        duration: Option<Duration>,
+    },
+    /// Display-only telemetry from the live turn, never journaled.
+    TurnSummary {
+        mode: dx_core::policy::Mode,
+        model: String,
+        duration: Duration,
+        rate: Option<f64>,
+    },
+    /// A background-process or child-agent completion, restored from the
+    /// journal. It is drawn as a card so it reads the way the live session
+    /// showed it, instead of exposing the wire envelope to a person.
+    Notice {
+        title: String,
+        body: String,
+        /// `ok`, `error`, or `info`; picks the card's glyph and color.
+        status: String,
+    },
+    Error(String),
+    Info(String),
+    /// A plan presented with `present_plan`. It renders as one panel and is
+    /// never collapsed; `mode` picks the footer hint for the mode it arrived
+    /// in.
+    Plan {
+        body: String,
+        mode: dx_core::policy::Mode,
+        /// The call's position, so the document replaces its tool card.
+        placement: CardPlacement,
+    },
+    /// A user-initiated mode switch, drawn as a divider in the transcript.
+    ModeChange {
+        from: dx_core::policy::Mode,
+        to: dx_core::policy::Mode,
+    },
+    /// A child agent's span: the prompt it was given, and its report once it
+    /// stops. Rendering one card per child keeps the child's own output out of
+    /// the parent transcript, which is the point of delegating.
+    Agent {
+        id: String,
+        role: String,
+        status: ChildStatus,
+        isolation: String,
+        task: Option<String>,
+        worktree: Option<String>,
+        branch: Option<String>,
+        /// The child's prompt, shown collapsed.
+        prompt: String,
+        /// The child's report, present once it stops.
+        report: Option<String>,
+    },
+}
+
+impl Entry {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::User(..) => "you",
+            Self::Images(_) => "images",
+            Self::Assistant(_) => "dx",
+            Self::Startup { .. } => "startup",
+            Self::Tool { .. } => "tool",
+            Self::Reasoning { .. } => "reasoning",
+            Self::TurnSummary { .. } => "turn",
+            Self::Notice { .. } => "notice",
+            Self::Error(_) => "error",
+            Self::Info(_) => "info",
+            Self::Plan { .. } => "plan",
+            Self::ModeChange { .. } => "mode",
+            Self::Agent { .. } => "agent",
+        }
+    }
+
+    pub fn body(&self) -> &str {
+        match self {
+            Self::User(text, _)
+            | Self::Assistant(text)
+            | Self::Error(text)
+            | Self::Info(text)
+            | Self::Reasoning { text, .. } => text,
+            Self::Startup { .. } | Self::TurnSummary { .. } => "",
+            Self::Images(_) => "",
+            Self::Tool { content, .. } => content,
+            Self::Notice { body, .. } => body,
+            Self::Plan { body, .. } => body,
+            Self::ModeChange { .. } => "",
+            Self::Agent { prompt, report, .. } => report.as_deref().unwrap_or(prompt),
+        }
+    }
+
+    /// Where this entry belongs when it is a tool card.
+    pub fn placement(&self) -> Option<CardPlacement> {
+        match self {
+            Self::Tool { placement, .. } | Self::Plan { placement, .. } => Some(*placement),
+            _ => None,
+        }
+    }
+}
+
+/// How many prompts the ↑/↓ ring holds.
+///
+/// Bounded on both sides: the cross-session scan and this session's own prompts
+/// share one cap, so a long session cannot grow the ring without limit.
+pub const HISTORY_PROMPT_CAP: usize = 200;
+
+/// A `/btw` side answer shown above the composer.
+///
+/// Kept out of [`AppState::entries`] on purpose: the whole point of a side
+/// question is that it never enters the conversation, so it is neither
+/// journaled nor restored on resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtwPanel {
+    pub id: BtwRequestId,
+    pub question: String,
+    /// The whole answer so far, replaced on every delta.
+    pub answer: String,
+    pub streaming: bool,
+    /// Why the request failed, when it did.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageTotals {
+    pub input_tokens: Total<u64>,
+    pub output_tokens: Total<u64>,
+    pub cache_read_tokens: Total<u64>,
+    pub cache_write_tokens: Total<u64>,
+    /// Hit rate of the latest request, not of the whole session.
+    pub cache_hit_rate: Option<f64>,
+    /// Context tokens of the latest request; cleared by a compaction.
+    pub context_used: Option<u64>,
+    pub cost_usd: Total<Decimal>,
+}
+
+impl UsageTotals {
+    fn record(
+        &mut self,
+        input: Option<u64>,
+        output: Option<u64>,
+        cache_read: Option<u64>,
+        cache_write: Option<u64>,
+        cost: Option<&str>,
+    ) {
+        self.input_tokens.record(input);
+        self.output_tokens.record(output);
+        self.cache_read_tokens.record(cache_read);
+        self.cache_write_tokens.record(cache_write);
+        // A cost the provider did not report, or one that is not a decimal, is
+        // unknown: it makes the total partial instead of adding zero.
+        self.cost_usd.record(cost.and_then(Decimal::parse));
+
+        // The input count is the provider's prompt count and the cache counts
+        // are subsets of it, so the hit rate is a share of the input and the
+        // context the prompt once plus the output.
+        let prompt = input.unwrap_or(0);
+
+        // The cache counts are a subset of the prompt, so a provider that
+        // reports them outside it would push the share past one; clamp rather
+        // than display an impossible rate.
+        self.cache_hit_rate = if prompt == 0 {
+            None
+        } else {
+            Some((cache_read.unwrap_or(0) as f64 / prompt as f64).min(1.0))
+        };
+        self.context_used = input.map(|input| input.saturating_add(output.unwrap_or(0)));
+    }
+
+    /// A compaction replaced the conversation, so the last request's context
+    /// size no longer describes what the next one will send.
+    fn reset_context(&mut self) {
+        self.context_used = None;
+    }
+
+    /// Replay journaled records into the totals a resumed session shows.
+    ///
+    /// The journal is the only source: a resume that skipped this would draw a
+    /// footer of zeros even though the conversation spent money.
+    pub fn from_records(records: &[dx_core::journal::UsageRecord]) -> Self {
+        let mut totals = Self::default();
+
+        for record in records {
+            totals.record(
+                record.usage.input_tokens,
+                record.usage.output_tokens,
+                record.usage.cache_read_tokens,
+                record.usage.cache_write_tokens,
+                record.usage.cost_usd.as_deref(),
+            );
+        }
+
+        totals
+    }
+}
+
+/// Everything the TUI draws and edits.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub header: Header,
+    pub theme: Theme,
+    /// The entry list, its scroll and selection, and the viewport geometry.
+    pub transcript: Transcript,
+    /// Assistant text and reasoning that is still arriving.
+    pub streams: Streams,
+    pub input: Editor,
+    /// The keyboard and command overlay is open.
+    pub help: bool,
+    pub(crate) palette_filter: String,
+    pub(crate) palette_index: usize,
+    pub(crate) activity: crate::activity::Activity,
+    pub status: String,
+    pub busy: bool,
+    /// The current turn's timers, seed, and display-only telemetry.
+    pub(crate) turn: TurnState,
+    pub should_quit: bool,
+    pub usage: UsageTotals,
+    /// The follow-up queue and the input the driver has not consumed yet.
+    pub queue: Queue,
+    /// The active credential and the `/login` modal.
+    pub login: Login,
+    /// The merged catalog, the model picker, and the selected route's limits.
+    pub catalog: Catalog,
+    /// The selected model's reasoning capability, effort, and picker.
+    pub reasoning: Reasoning,
+    pub(crate) completions: Completions,
+    /// Saved sessions the driver published.
+    pub(crate) sessions: SessionList,
+    /// The question panel and the plan hand-off.
+    pub overlays: Overlays,
+    /// Managed processes and their display-only output.
+    pub(crate) processes: Processes,
+    /// Child agents and the task graph.
+    pub agents: Agents,
+    pub sidebar_visible: bool,
+    /// Gates that order the session-scoped watch snapshots against the
+    /// [`UiControl::SessionChanged`] messages applied here.
+    session_gates: SessionGates,
+    /// What startup discovery published: skills, project files, MCP servers.
+    pub(crate) discovery: Discovery,
+    /// The `/btw` side answer, when one is open. Never a transcript entry.
+    pub(crate) btw: Btw,
+    /// The prompt ring a recall walks.
+    pub(crate) history: PromptHistory,
+    /// The first restored history decides whether the startup banner is shown.
+    pub banner_pending: bool,
+    /// Tool calls that have started and not finished.
+    pub tools: ToolRuns,
+}
+
+impl AppState {
+    pub fn new(header: Header) -> Self {
+        Self {
+            header,
+            theme: Theme::fixed(),
+            transcript: Transcript::default(),
+            streams: Streams::default(),
+            input: Editor::new(),
+            help: false,
+            palette_filter: String::new(),
+            palette_index: 0,
+            activity: Default::default(),
+            status: "ready".to_owned(),
+            busy: false,
+            turn: TurnState::default(),
+            should_quit: false,
+            usage: UsageTotals::default(),
+            queue: Queue::default(),
+            login: Login::default(),
+            catalog: Catalog::default(),
+            reasoning: Reasoning::default(),
+            completions: Completions::default(),
+            sessions: SessionList::default(),
+            overlays: Overlays::default(),
+            processes: Processes::default(),
+            agents: Agents::default(),
+            sidebar_visible: true,
+            session_gates: SessionGates::default(),
+            discovery: Discovery::default(),
+            btw: Btw::default(),
+            history: PromptHistory::default(),
+            banner_pending: true,
+            tools: ToolRuns::default(),
+        }
+    }
+
+    /// Record a status message. It stays internal; the footer shows usage
+    /// only, so state changes never flash there.
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+    }
+
+    /// The status line for whichever discovery step is still pending.
+    ///
+    /// The catalog comes first because it is also the gate that selects the
+    /// model, and it usually settles before MCP does. Recomputing from both
+    /// flags keeps the line honest when one step settles while the other is
+    /// still running: neither snapshot can claim "ready" over the other.
+    fn set_discovery_status(&mut self) {
+        if self.busy {
+            return;
+        }
+
+        if self.catalog.pending {
+            self.set_status("loading model catalog…".to_owned());
+        } else if self.discovery.mcp_pending {
+            self.set_status("starting MCP servers…".to_owned());
+        } else if self.catalog.failed {
+            self.set_status("model catalog unavailable; using fallback limits".to_owned());
+        } else {
+            self.set_status("ready".to_owned());
+        }
+    }
+
+    /// Apply one message from the driver. Both the public agent events and the
+    /// driver's own control messages reduce here, so there is one entry point
+    /// and no second reducer to keep in step.
+    pub fn apply_event(&mut self, event: impl Into<UiEvent>) {
+        match event.into() {
+            UiEvent::Agent(event) => self.apply_agent_event(event),
+            UiEvent::Control(control) => self.apply_control(control),
+        }
+    }
+
+    /// Apply one agent event. Text deltas are coalesced into `streaming` until
+    /// the model reports the completed message.
+    fn apply_agent_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TurnStarted { turn } => {
+                self.overlays.pending_plan = None;
+                self.begin_turn(turn);
+            }
+            AgentEvent::ModelStarted { step, .. } => {
+                self.set_status(format!("waiting for the model (step {step})"));
+            }
+            AgentEvent::ReasoningDelta { text } => {
+                self.push_reasoning_delta(text);
+            }
+            AgentEvent::TextDelta { text } => {
+                self.push_text_delta(text);
+            }
+            AgentEvent::TextCompleted { text } => {
+                self.complete_text(text);
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                tool,
+                arguments,
+            } => {
+                self.start_tool_call(call_id, tool, arguments);
+            }
+            AgentEvent::ToolProgress {
+                call_id,
+                chunk,
+                truncated,
+            } => {
+                self.record_tool_progress(&call_id, &chunk, truncated);
+            }
+            AgentEvent::UserMessage {
+                text,
+                source,
+                images,
+            } => {
+                self.user_message(text, source, images);
+            }
+            AgentEvent::ToolResult {
+                call_id,
+                tool,
+                status,
+                content,
+                truncated,
+                process_id,
+                images,
+            } => {
+                self.tool_result(ToolOutcome {
+                    call_id,
+                    tool,
+                    status,
+                    content,
+                    truncated,
+                    process_id,
+                    images,
+                });
+            }
+            AgentEvent::ProcessStarted {
+                process_id,
+                command,
+            } => {
+                self.process_started(process_id, command);
+            }
+            AgentEvent::ProcessStatus {
+                process_id,
+                state,
+                exit_code,
+            } => {
+                self.process_status(process_id, state, exit_code);
+            }
+            AgentEvent::UsageRecorded {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cost_usd,
+                kind,
+                agent,
+                ..
+            } => {
+                if kind == UsageKind::Turn
+                    && agent == "root"
+                    && let Some(turn) = &mut self.turn.display
+                {
+                    turn.output.record(output_tokens);
+                }
+
+                self.usage.record(
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_usd.as_deref(),
+                );
+            }
+            AgentEvent::TurnFinished { reason, .. } => {
+                self.flush_streaming();
+                self.retain_process_tool_runs();
+                // The driver demoted anything undelivered into the follow-up
+                // queue, which arrives as `QueueUpdated`.
+                self.clear_steering();
+
+                if let Some(summary) = self.finish_turn(reason) {
+                    self.transcript.entries.push(summary);
+                }
+
+                let plan = self.overlays.pending_plan.take();
+                if reason == TurnFinishReason::PlanPresented
+                    && self.header.mode == dx_core::policy::Mode::Plan
+                    && let Some(plan) = plan
+                {
+                    self.overlays.plan_choice = Some(PlanChoice { plan, highlight: 0 });
+                }
+
+                self.set_status(format!("turn finished ({})", reason.as_str()));
+            }
+            AgentEvent::Error { message } => {
+                self.flush_streaming();
+                self.abandon_awaiting_turn();
+                self.transcript.entries.push(Entry::Error(message));
+                self.set_status("error".to_owned());
+            }
+            AgentEvent::InputRequired { kind, detail } => {
+                self.transcript.entries.push(Entry::Info(format!(
+                    "input required ({}): {detail}",
+                    kind.as_str()
+                )));
+                self.set_status("input required".to_owned());
+            }
+            AgentEvent::Warning { message } => {
+                self.transcript
+                    .entries
+                    .push(Entry::Info(format!("warning: {message}")));
+                self.set_status("warning".to_owned());
+            }
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit,
+            } => {
+                self.set_status(format!(
+                    "compacting context ({}/{} tokens)",
+                    crate::ui::format_tokens(Some(estimated_tokens)),
+                    crate::ui::format_tokens(Some(context_limit))
+                ));
+            }
+            AgentEvent::CompactionFinished {
+                covered_messages,
+                summary_chars,
+            } => {
+                self.transcript.entries.push(Entry::Info(format!(
+                    "compacted {covered_messages} messages into a {summary_chars}-character summary"
+                )));
+                self.usage.reset_context();
+            }
+            AgentEvent::PlanPresented { .. } => {
+                // The tool result already rendered the plan. TurnFinished
+                // opens the hand-off once its actions can start a new turn.
+                self.flush_streaming();
+                self.set_status("plan presented".to_owned());
+            }
+            AgentEvent::AgentSpawned {
+                agent,
+                role,
+                task,
+                isolation,
+                worktree,
+            } => {
+                self.agent_spawned(agent, role, task, isolation, worktree);
+            }
+            AgentEvent::AgentFinished {
+                agent,
+                role,
+                status,
+                summary,
+                steps,
+                worktree,
+                branch,
+                elapsed_ms,
+                ..
+            } => {
+                self.agent_finished(AgentReport {
+                    agent,
+                    role,
+                    status,
+                    summary,
+                    steps,
+                    worktree,
+                    branch,
+                    elapsed_ms,
+                });
+            }
+            AgentEvent::AgentEvent { agent, event } => {
+                self.agent_event(agent, *event);
+            }
+            AgentEvent::AgentNoticeDelivered { agent } => {
+                self.set_status(format!("{agent} reported"));
+            }
+            AgentEvent::ProcessNoticeDelivered { process_id } => {
+                self.commit_process_run(&process_id);
+                self.set_status(format!("{process_id} finished"));
+            }
+            AgentEvent::TaskChanged {
+                id,
+                title,
+                state,
+                blocked,
+                owner,
+            } => {
+                self.task_changed(id, title, state, blocked, owner);
+            }
+        }
+    }
+
+    /// Apply one control message: state the driver owns and no agent event
+    /// describes.
+    fn apply_control(&mut self, control: UiControl) {
+        match control {
+            UiControl::SkillLoaded {
+                name,
+                content,
+                truncated,
+            } => {
+                self.skill_loaded(name, content, truncated);
+            }
+            UiControl::ProcessOutput {
+                process_id,
+                chunk,
+                truncated,
+            } => {
+                self.process_output(process_id, chunk, truncated);
+            }
+            UiControl::ModeChanged { mode, previous } => {
+                self.header.mode = mode;
+                self.set_status(format!("mode: {}", mode.label()));
+
+                // Only a user-initiated switch earns a divider; startup and
+                // resume syncs announce the current mode with no previous one.
+                if let Some(from) = previous
+                    && from != mode
+                {
+                    self.transcript
+                        .entries
+                        .push(Entry::ModeChange { from, to: mode });
+                }
+            }
+            UiControl::ProcessSnapshot { entries } => {
+                self.processes.lines = entries;
+            }
+            UiControl::ProcessProgress {
+                process_id,
+                chunk,
+                truncated,
+                reset,
+            } => {
+                self.process_progress(process_id, chunk, truncated, reset);
+            }
+            UiControl::ModelChanged {
+                model,
+                supports_reasoning,
+            } => {
+                self.header.model = model;
+                self.reasoning.supports = supports_reasoning;
+
+                // Without a published level list, fall back to the capability
+                // flag so the picker still hides reasoning for models without it.
+                if self.reasoning.source == ReasoningSource::Default {
+                    self.reasoning.levels =
+                        ReasoningProfile::from_support(supports_reasoning).levels();
+                    self.clamp_reasoning_selection();
+                }
+            }
+            UiControl::ReasoningEffortChanged { effort } => {
+                self.reasoning.effort = effort;
+                self.set_status(format!("reasoning effort: {}", effort.label()));
+            }
+            UiControl::AttachmentAdded {
+                path,
+                media_type,
+                width,
+                height,
+                bytes,
+            } => {
+                self.attach_image(path, media_type, width, height, bytes);
+            }
+            UiControl::QueueUpdated { items, paused } => {
+                self.apply_queue(items, paused);
+            }
+            UiControl::PendingInputRetracted {
+                steering,
+                follow_ups,
+            } => {
+                self.restore_retracted_input(steering, follow_ups);
+            }
+            UiControl::SessionChanged { session_id } => {
+                // A different id means a new or resumed session: every live
+                // block belongs to the previous one and must be dropped, and a
+                // new session gets the startup banner again.
+                if session_id != self.header.session_id {
+                    self.reset_for_session();
+                    self.activity.reset();
+                    self.sidebar_visible = true;
+                    self.banner_pending = true;
+                }
+
+                // A side answer belongs to the conversation it was asked in.
+                self.close_btw();
+                // So does this session's prompt ring.
+                self.clear_live_prompts();
+                self.end_history();
+                self.header.session_id = session_id.clone();
+                self.set_status(format!("session {session_id}"));
+
+                // The driver advanced its session epoch for exactly this event,
+                // so adopt it and apply any session-scoped snapshot that
+                // arrived for the new session ahead of it.
+                self.advance_session_epoch();
+            }
+            UiControl::HistoryRestored { entries } => {
+                self.restore_history(entries);
+            }
+        }
+    }
+
+    /// Drop every live block and per-session display state.
+    fn reset_for_session(&mut self) {
+        // Totals belong to the session that recorded them; a switch starts
+        // from zero and a resume replays its own journal into them.
+        self.usage = UsageTotals::default();
+        self.streams.text.clear();
+        self.streams.reasoning.clear();
+        self.streams.reasoning_started = None;
+        self.turn.display = None;
+        self.streams.reasoning_generation = self.streams.reasoning_generation.wrapping_add(1);
+        self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
+        self.clear_tool_runs();
+        self.processes.buffers.clear();
+        self.processes.exits.clear();
+        self.clear_steering();
+        self.transcript.selection = None;
+        self.jump_to_latest();
+        self.transcript.expanded = false;
+        self.busy = false;
+        self.turn.awaiting = false;
+        self.turn.started = None;
+        self.dismiss_plan_choice();
+        self.queue.attachments.clear();
+        // The side panel and the prompt ring belong to the session that was
+        // current when they were built.
+        self.close_btw();
+        self.history.live.clear();
+        self.end_history();
+        self.set_status("ready".to_owned());
+    }
+
+    /// Typing an answer dismisses the plan hand-off: the user replied with
+    /// changes instead of picking an action.
+    fn note_composer_activity(&mut self) {
+        self.dismiss_plan_choice();
+    }
+
+    /// The composer text.
+    pub fn input(&self) -> &str {
+        self.input.as_str()
+    }
+
+    pub fn input_editor(&self) -> &Editor {
+        &self.input
+    }
+
+    pub fn set_input(&mut self, text: impl Into<String>) {
+        self.input.set_text(text);
+        self.note_composer_activity();
+        self.refresh_completions();
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.refresh_completions();
+    }
+
+    /// Apply one editing command to the composer.
+    ///
+    /// Cursor movement leaves the text alone, so it must not rerun the
+    /// completion scan: an `@` mention over a large tree is the most expensive
+    /// thing the composer can ask for.
+    pub fn edit_input(&mut self, edit: crate::edit::Edit) {
+        if self.input.apply(edit) {
+            // Any typing ends a recall: the recalled text is now the user's own.
+            self.end_history();
+            self.note_composer_activity();
+            self.refresh_completions();
+        }
+    }
+
+    /// Insert pasted text as one edit.
+    ///
+    /// A terminal or clipboard paste can be thousands of characters; inserting
+    /// it once keeps the completion scan and the cursor bookkeeping to one
+    /// pass. The characters land exactly where per-character insertion would
+    /// have put them, including any carriage returns the terminal sent.
+    pub fn paste_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+
+        self.end_history();
+        self.input.insert_str(text);
+        self.note_composer_activity();
+        self.refresh_completions();
+    }
+
+    /// Replace the transcript with a restored session's history.
+    ///
+    /// Every live block belongs to the conversation that was on screen, so the
+    /// streaming buffers, live cards, and pending input are dropped first.
+    fn restore_history(&mut self, entries: Vec<dx_core::event::HistoryEntry>) {
+        if !self.streams.text.is_empty() {
+            self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
+        }
+
+        self.streams.text.clear();
+        self.streams.reasoning.clear();
+        self.streams.reasoning_started = None;
+        self.turn.display = None;
+        self.clear_tool_runs();
+        self.processes.buffers.clear();
+        self.processes.exits.clear();
+        self.clear_steering();
+        self.transcript.selection = None;
+        // Restored history is a different conversation state, so a
+        // panel answering from the old one must not survive it.
+        self.close_btw();
+        self.adopt_restored_prompts(&entries);
+        self.transcript.generation = self.transcript.generation.wrapping_add(1);
+        self.jump_to_latest();
+        let restored = entries.len();
+        let mode = self.header.mode;
+        self.transcript.entries = entries
+            .into_iter()
+            .flat_map(|entry| {
+                let role = entry.role;
+
+                if role == dx_core::event::HistoryRole::User {
+                    let mut restored = Vec::new();
+
+                    if !entry.text.is_empty() {
+                        restored.push(Entry::User(entry.text, mode));
+                    }
+
+                    if !entry.images.is_empty() {
+                        restored.push(Entry::Images(entry.images));
+                    }
+
+                    return restored;
+                }
+
+                vec![match role {
+                    dx_core::event::HistoryRole::Assistant => {
+                        if entry.text.trim().is_empty() {
+                            return Vec::new();
+                        }
+
+                        Entry::Assistant(entry.text)
+                    }
+                    dx_core::event::HistoryRole::Tool => {
+                        let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
+
+                        if name == "ask_user_question" {
+                            return vec![question_entry(
+                                String::new(),
+                                entry.status.unwrap_or(ToolStatus::Error),
+                                &entry.text,
+                                None,
+                            )];
+                        }
+
+                        // A restored plan looks like the live transcript:
+                        // the call arguments still carry the plan text.
+                        if name == "present_plan"
+                            && entry.status == Some(ToolStatus::Ok)
+                            && let Some(body) = entry
+                                .arguments
+                                .as_ref()
+                                .and_then(|arguments| arguments.get("plan"))
+                                .and_then(serde_json::Value::as_str)
+                        {
+                            return vec![Entry::Plan {
+                                body: body.to_owned(),
+                                mode,
+                                placement: CardPlacement::default(),
+                            }];
+                        }
+
+                        let status = entry
+                            .status
+                            .map(status_label)
+                            .unwrap_or_else(|| "ok".to_owned());
+                        let preview = entry
+                            .arguments
+                            .as_ref()
+                            .map(|arguments| {
+                                preview_from_restored(&name, arguments, entry.status, &entry.text)
+                            })
+                            .unwrap_or_default();
+                        let title = entry
+                            .arguments
+                            .as_ref()
+                            .map(|arguments| tool_title(&name, arguments))
+                            .unwrap_or_default();
+
+                        Entry::Tool {
+                            call_id: String::new(),
+                            name,
+                            status,
+                            content: entry.text,
+                            truncated: entry.truncated,
+                            title,
+                            preview,
+                            duration: None,
+                            placement: CardPlacement::default(),
+                            images: entry.images,
+                        }
+                    }
+                    dx_core::event::HistoryRole::User => unreachable!("handled above"),
+                    dx_core::event::HistoryRole::Info => {
+                        notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
+                    }
+                }]
+            })
+            .collect();
+
+        // Catalog discovery can fail before the driver's history event
+        // reaches this channel. Keep that warning attached to the
+        // replacement transcript instead of letting it be clobbered.
+        if let Some(message) = &self.catalog.warning {
+            self.transcript.entries.push(catalog_warning_entry(message));
+        }
+
+        if self.banner_pending {
+            self.banner_pending = false;
+
+            if restored == 0 {
+                self.transcript.entries.push(Entry::Startup {
+                    version: self.header.version.clone(),
+                });
+            }
+        }
+
+        if restored > 0 {
+            self.set_status(format!("restored {restored} transcript entries"));
+        }
+
+        if self.catalog.warning.is_some() && !self.busy {
+            self.set_status("model catalog unavailable; using fallback limits".to_owned());
+        }
+    }
+
+    /// Take the submitted prompt, if any.
+    ///
+    /// No transcript entry is written here: the driver emits
+    /// [`AgentEvent::UserMessage`] once the prompt is journaled, so a failed
+    /// submission never leaves a phantom line.
+    pub fn submit(&mut self) -> Option<String> {
+        let text = self.input.as_str().trim().to_owned();
+        self.note_composer_activity();
+
+        if text.is_empty() {
+            self.clear_input();
+
+            return None;
+        }
+
+        self.clear_input();
+        self.jump_to_latest();
+        self.request_turn("requesting the model…");
+
+        Some(text)
+    }
+
+    pub fn push_char(&mut self, character: char) {
+        self.input.insert(character);
+        self.note_composer_activity();
+        self.refresh_completions();
+    }
+
+    pub fn newline(&mut self) {
+        self.input.insert('\n');
+        self.note_composer_activity();
+        self.refresh_completions();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.input.backspace() {
+            self.note_composer_activity();
+            self.refresh_completions();
+        }
+    }
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..8).unwrap_or(commit)
+}
+
+/// Exact token count for the sidebar rather than the compact footer form.
+pub fn grouped_tokens(tokens: u64) -> String {
+    let digits = tokens.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(char::from(digit));
+    }
+    grouped
+}
+
+pub fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Compact age of a unix-seconds stamp, used by the saved-session list.
+pub fn format_age(at: u64, now: u64) -> String {
+    let elapsed = now.saturating_sub(at);
+
+    match elapsed {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{}m", elapsed / 60),
+        3_600..=86_399 => format!("{}h", elapsed / 3_600),
+        86_400..=604_799 => format!("{}d", elapsed / 86_400),
+        _ => format!("{}w", elapsed / 604_800),
+    }
+}
+
+/// Display-only progress is capped so a chatty command cannot grow the UI.
+pub const TOOL_PROGRESS_CAP: usize = 256 * 1024;
+
+/// A tool call that has started and not finished yet.
+#[derive(Debug, Clone)]
+pub struct ToolRun {
+    pub call_id: String,
+    pub tool: String,
+    pub title: String,
+    pub arguments: serde_json::Value,
+    pub started: Instant,
+    /// Output streamed so far; the final result replaces it.
+    pub progress: String,
+    pub truncated: bool,
+    /// Revision of the streamed text, so the live card can cache its layout.
+    pub generation: u64,
+    pub preview: ToolPreview,
+    /// Set when this Bash call launched a managed background process.
+    pub process_id: Option<String>,
+    /// The tool result, kept on the live card until the background process
+    /// exits. Foreground calls commit their result immediately.
+    pub result: Option<ToolRunResult>,
+    /// Where the card sits in the transcript, fixed when the call started.
+    pub placement: CardPlacement,
+}
+
+/// The authoritative result attached to a live background-process card.
+#[derive(Debug, Clone)]
+pub struct ToolRunResult {
+    pub status: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingProcessOutput {
+    text: String,
+    truncated: bool,
+}
+
+/// The short, human-facing tool label.
+///
+/// A `bash` call shows its whole command, which the card wraps over as many
+/// header lines as it needs. A `recall` call shows its quoted query. Every
+/// other tool keeps a path, name, or first command line elided to 60
+/// characters.
+fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
+    // The header renders an MCP tool as `Server · tool`, from
+    // `friendly_tool_name`, so naming the tool again here would print it twice
+    // (`Exa · web_search_exa web_search_exa`). An MCP call has no path or
+    // command to show in its place, so the title stays empty.
+    if dx_core::mcp_name::split_model_name(tool).is_some() {
+        return String::new();
+    }
+
+    if tool == "bash" {
+        return arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+    }
+
+    if tool == "apply_patch"
+        && let Some(patch) = arguments.get("patch").and_then(serde_json::Value::as_str)
+    {
+        let mut paths = patch.lines().filter_map(|line| {
+            [
+                "+++ b/",
+                "*** Add File: ",
+                "*** Update File: ",
+                "*** Delete File: ",
+            ]
+            .into_iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        });
+        if let Some(path) = paths.next() {
+            let additional = paths.count();
+            return if additional == 0 {
+                path.to_owned()
+            } else {
+                format!("{path} +{additional}")
+            };
+        }
+    }
+
+    if tool == "recall" {
+        let query = arguments
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+
+        if !query.is_empty() {
+            return elide_chars(&format!("\"{query}\""), 60);
+        }
+    }
+
+    let raw = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(|command| command.lines().next().unwrap_or_default())
+        })
+        .or_else(|| arguments.get("name").and_then(serde_json::Value::as_str))
+        // The five process tools have no path or command; their id is the one
+        // thing that tells five wait/status calls apart.
+        .or_else(|| {
+            arguments
+                .get("process_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or_default()
+        .trim();
+
+    elide_chars(raw, 60)
+}
+
+fn tool_preview(tool: &str, arguments: &serde_json::Value) -> ToolPreview {
+    match tool {
+        "apply_patch" => {
+            let patch = arguments
+                .get("patch")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+
+            if patch.trim().is_empty() {
+                ToolPreview::default()
+            } else {
+                ToolPreview {
+                    text: patch.to_owned(),
+                    kind: PreviewKind::Diff,
+                    language: None,
+                }
+            }
+        }
+        "edit_file" => edit_preview(arguments),
+        "write_file" => {
+            let content = arguments
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let path = arguments.get("path").and_then(serde_json::Value::as_str);
+
+            code_preview(content, path)
+        }
+        "spawn_agents" => spawn_agents_preview(arguments),
+        _ => ToolPreview::default(),
+    }
+}
+
+/// The prompts a `spawn_agents` call hands to its children.
+///
+/// A spawn card is otherwise just an id and a role, which tells a person nothing
+/// about what was delegated; the prompt is the thing worth expanding.
+fn spawn_agents_preview(arguments: &serde_json::Value) -> ToolPreview {
+    let agents = arguments
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    if agents.is_empty() {
+        return ToolPreview::default();
+    }
+
+    let mut text = String::new();
+
+    for (index, agent) in agents.iter().enumerate() {
+        let role = agent
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("general");
+        let isolation = agent
+            .get("isolation")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("shared");
+        let prompt = agent
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+
+        if index > 0 {
+            text.push_str("\n\n");
+        }
+
+        text.push_str(&format!("[{role} · {isolation}]\n{prompt}"));
+    }
+
+    ToolPreview {
+        text,
+        kind: PreviewKind::Code,
+        language: None,
+    }
+}
+
+fn preview_from_result(
+    tool: &str,
+    arguments: &serde_json::Value,
+    fallback: &ToolPreview,
+    status: ToolStatus,
+    content: &str,
+) -> ToolPreview {
+    if matches!(
+        status,
+        ToolStatus::Denied | ToolStatus::NotExecuted | ToolStatus::Indeterminate
+    ) {
+        return ToolPreview::default();
+    }
+
+    match tool {
+        "recall" if status == ToolStatus::Ok => recall_preview(content),
+        "read_file" if status == ToolStatus::Ok => {
+            let path = arguments.get("path").and_then(serde_json::Value::as_str);
+
+            code_preview(content, path)
+        }
+        "bash" if looks_like_diff(content) => ToolPreview {
+            text: content.to_owned(),
+            kind: PreviewKind::Diff,
+            language: None,
+        },
+        _ => fallback.clone(),
+    }
+}
+
+/// A recall answer without the wrapper the model sees.
+///
+/// The `<recall scope="...">` element delimits the answer for the model; on
+/// screen the card already names the tool, so the body opens with the scope and
+/// continues with the hits.
+fn recall_preview(content: &str) -> ToolPreview {
+    let (scope, body) = match content.strip_prefix("<recall scope=\"") {
+        Some(rest) => match rest.split_once('"') {
+            Some((scope, rest)) => (
+                scope,
+                rest.split_once('\n')
+                    .map(|(_, body)| body)
+                    .unwrap_or_default(),
+            ),
+            None => ("", content),
+        },
+        None => ("", content),
+    };
+    // Truncation can leave the closing element off; the body is still usable.
+    let body = body.strip_suffix("</recall>").unwrap_or(body).trim_end();
+
+    if body.is_empty() {
+        return ToolPreview::default();
+    }
+
+    let text = if scope.is_empty() {
+        body.to_owned()
+    } else {
+        format!("scope: {scope}\n{body}")
+    };
+
+    ToolPreview {
+        text,
+        kind: PreviewKind::Code,
+        language: None,
+    }
+}
+
+fn preview_from_restored(
+    tool: &str,
+    arguments: &serde_json::Value,
+    status: Option<ToolStatus>,
+    content: &str,
+) -> ToolPreview {
+    let fallback = tool_preview(tool, arguments);
+
+    match status {
+        Some(status) => preview_from_result(tool, arguments, &fallback, status, content),
+        None => fallback,
+    }
+}
+
+fn code_preview(content: &str, path: Option<&str>) -> ToolPreview {
+    if content.is_empty() {
+        return ToolPreview::default();
+    }
+
+    ToolPreview {
+        text: content.to_owned(),
+        kind: PreviewKind::Code,
+        language: path.and_then(language_for_path),
+    }
+}
+
+fn edit_preview(arguments: &serde_json::Value) -> ToolPreview {
+    let path = arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("file");
+    let mut hunks = Vec::new();
+
+    if let Some(edits) = arguments.get("edits").and_then(serde_json::Value::as_array) {
+        for edit in edits {
+            let old = edit
+                .get("old_text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let new = edit
+                .get("new_text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+
+            if old.is_empty() && new.is_empty() {
+                continue;
+            }
+
+            hunks.push((old, new));
+        }
+    } else {
+        // Display-only fallback for a restored transcript recorded before the
+        // `edits` array existed.
+        let old = arguments
+            .get("old_text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let new = arguments
+            .get("new_text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+
+        if !(old.is_empty() && new.is_empty()) {
+            hunks.push((old, new));
+        }
+    }
+
+    if hunks.is_empty() {
+        return ToolPreview::default();
+    }
+
+    let mut text = format!("--- {path}\n+++ {path}\n");
+
+    for (index, (old, new)) in hunks.iter().enumerate() {
+        text.push_str(&format!("@@ edit {} @@\n", index + 1));
+
+        for line in old.lines() {
+            text.push('-');
+            text.push_str(line);
+            text.push('\n');
+        }
+
+        for line in new.lines() {
+            text.push('+');
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+
+    ToolPreview {
+        text,
+        kind: PreviewKind::Diff,
+        language: None,
+    }
+}
+
+fn looks_like_diff(text: &str) -> bool {
+    text.lines().take(40).any(|line| {
+        line.starts_with("diff --git ") || line.starts_with("@@ ") || line.starts_with("@@ -")
+    })
+}
+
+fn language_for_path(path: &str) -> Option<String> {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)?
+        .to_ascii_lowercase();
+    let token = match extension.as_str() {
+        "rs" => "rs",
+        "toml" => "toml",
+        "json" => "json",
+        "md" | "markdown" => "md",
+        "nix" => "nix",
+        "py" => "py",
+        "sh" | "bash" | "zsh" => "sh",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "go" => "go",
+        "js" | "mjs" | "cjs" => "js",
+        "jsx" => "jsx",
+        "ts" => "ts",
+        "tsx" => "tsx",
+        "yaml" | "yml" => "yaml",
+        "html" => "html",
+        "css" => "css",
+        "lua" => "lua",
+        "rb" => "rb",
+        "java" => "java",
+        "kt" => "kt",
+        "swift" => "swift",
+        "sql" => "sql",
+        "xml" => "xml",
+        other => other,
+    };
+
+    Some(token.to_owned())
+}
+
+fn elide_chars(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+
+    let mut short: String = text.chars().take(width.saturating_sub(1)).collect();
+
+    short.push('…');
+    short
+}
+
+fn catalog_warning_entry(message: &str) -> Entry {
+    Entry::Info(format!(
+        "warning: model catalog unavailable ({message}); using fallback limits"
+    ))
+}
+
+/// A restored notice, rebuilt as a card header and body.
+///
+/// Resume replays the conversation, and a notice arrives there as one message
+/// carrying its wire envelope. Showing that text verbatim puts escaped tags and
+/// `&amp;&amp;` in front of a person, so the envelope is decoded once here and the
+/// plain `Info` row stays the fallback for anything this does not recognise.
+fn notice_entry(text: &str) -> Option<Entry> {
+    let row = dx_core::notice::parse_notice(text)?;
+
+    Some(match row {
+        dx_core::notice::NoticeRow::Process(notice) => {
+            let mut title = format!("Process {} · {}", notice.process_id, notice.state);
+
+            if let Some(code) = notice.exit_code {
+                title.push_str(&format!(" (code {code})"));
+            }
+
+            if let Some(signal) = notice.signal {
+                title.push_str(&format!(" (signal {signal})"));
+            }
+
+            title.push_str(&format!(
+                " · {} · {}",
+                crate::spinner::format_elapsed(Duration::from_millis(
+                    notice.elapsed_ms.try_into().unwrap_or(u64::MAX)
+                )),
+                crate::images::human_bytes(notice.total_bytes),
+            ));
+
+            if notice.truncated {
+                title.push_str(" · truncated");
+            }
+
+            let mut body = format!("command: {}", notice.command);
+
+            if !notice.output_tail.is_empty() {
+                body.push('\n');
+                body.push_str(&notice.output_tail);
+            }
+
+            let status =
+                if notice.exit_code.is_some_and(|code| code != 0) || notice.signal.is_some() {
+                    "error"
+                } else {
+                    "ok"
+                };
+
+            Entry::Notice {
+                title,
+                body,
+                status: status.to_owned(),
+            }
+        }
+        dx_core::notice::NoticeRow::Agent(notice) => Entry::Notice {
+            title: format!("Agent {} · {}", notice.agent, notice.status_text()),
+            body: notice.body,
+            status: match notice.status {
+                Some(ChildStatus::Completed) => "ok",
+                Some(ChildStatus::Failed | ChildStatus::Cancelled) => "error",
+                // A child that never stopped, and a word this build does not
+                // know, both stay informational.
+                Some(ChildStatus::Running) | None => "info",
+            }
+            .to_owned(),
+        },
+    })
+}
+
+fn status_label(status: ToolStatus) -> String {
+    match status {
+        ToolStatus::Ok => "ok",
+        ToolStatus::Error => "error",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Indeterminate => "indeterminate",
+        ToolStatus::NotExecuted => "not executed",
+        ToolStatus::InputRequired => "input required",
+    }
+    .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dx_core::TurnFinishReason;
+    use dx_core::event::{AgentEvent, HistoryEntry, HistoryRole, ProcessState};
+    use dx_core::provider::{ReasoningEffort, ReasoningProfile};
+    use dx_core::subagent::ChildStatus;
+    use dx_core::tool::ToolStatus;
+    use dx_core::usage::Decimal;
+
+    use super::{
+        AppState, CardPlacement, Entry, Header, ToolPreview, UsageTotals, friendly_tool_name,
+    };
+    use crate::bridge::{
+        AgentsSnapshot, BtwUpdate, ReasoningSnapshot, TasksSnapshot, UiControl, Versioned,
+    };
+
+    fn banners(state: &AppState) -> usize {
+        state
+            .transcript
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Startup { .. }))
+            .count()
+    }
+
+    fn state() -> AppState {
+        AppState::new(Header {
+            model: "openrouter/test".to_owned(),
+            mode: dx_core::policy::Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: PathBuf::from("/work/project"),
+            launch_dir: PathBuf::from("/work/project/sub"),
+            version: "0.1.0".to_owned(),
+            branch: Some("main".to_owned()),
+        })
+    }
+
+    #[test]
+    fn mcp_tool_names_render_as_a_server_and_tool() {
+        for (id, expected) in [
+            ("mcp__github__create_issue", "Github · create_issue"),
+            ("mcp__linear__list_issues", "Linear · list_issues"),
+            ("mcp__my-server__read_file", "My-Server · read_file"),
+            ("mcp__a_b__tool", "A_B · tool"),
+            // Not in the namespace: unchanged, and borrowed rather than copied.
+            ("bash", "Bash"),
+            ("read_file", "Read"),
+            ("custom_tool", "custom_tool"),
+        ] {
+            assert_eq!(friendly_tool_name(id), expected, "{id}");
+        }
+
+        // A plain builtin is borrowed, so the common path allocates nothing.
+        assert!(matches!(
+            friendly_tool_name("bash"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn each_process_tool_keeps_its_own_label() {
+        // All five used to collapse to `Process`, which made a card header say
+        // nothing about which call it was.
+        for (id, expected) in [
+            ("process_output", "Process output"),
+            ("process_status", "Process status"),
+            ("process_list", "Process list"),
+            ("process_wait", "Process wait"),
+            ("process_stop", "Process stop"),
+            // A server that happens to be called `process` stays distinct from
+            // the builtins, which is the point of the namespace rendering.
+            ("mcp__process__output", "Process · output"),
+        ] {
+            assert_eq!(friendly_tool_name(id), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_process_card_title_names_the_process_it_queried() {
+        // The label says which call it is; the title says which process. Without
+        // both, five wait/status calls are indistinguishable from each other.
+        assert_eq!(
+            super::tool_title(
+                "process_status",
+                &serde_json::json!({ "process_id": "process-2" })
+            ),
+            "process-2"
+        );
+        assert_eq!(
+            super::tool_title("process_list", &serde_json::json!({})),
+            ""
+        );
+        // A path still wins, so an ordinary tool title is unchanged.
+        assert_eq!(
+            super::tool_title(
+                "read_file",
+                &serde_json::json!({ "path": "src/lib.rs", "process_id": "process-2" })
+            ),
+            "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn a_session_scoped_snapshot_from_the_previous_session_is_ignored() {
+        let mut state = state();
+        let before_switch = TasksSnapshot {
+            tasks: vec![task_row("task-1")],
+        };
+
+        state.apply_tasks(Versioned::new(0, before_switch));
+        assert_eq!(state.agents.tasks.len(), 1);
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        // Computed before the switch, delivered after it: this must not replace
+        // the rows of the session now on screen with the one it left.
+        let stale = TasksSnapshot {
+            tasks: vec![task_row("task-2")],
+        };
+
+        state.apply_tasks(Versioned::new(0, stale));
+
+        assert_eq!(state.agents.tasks, vec![task_row("task-1")]);
+    }
+
+    #[test]
+    fn a_snapshot_for_the_next_session_is_applied_when_its_event_arrives() {
+        let mut state = state();
+
+        // A resume republishes the restored model's state before it announces
+        // the switch, so the snapshot can reach the UI first.
+        let resumed_levels = ReasoningSnapshot::Loaded {
+            levels: vec![ReasoningEffort::Default, ReasoningEffort::High],
+        };
+        let resumed_agents = AgentsSnapshot {
+            agents: vec![crate::bridge::AgentView {
+                id: "child-1".to_owned(),
+                role: "worker".to_owned(),
+                status: ChildStatus::Running,
+                elapsed_ms: 0,
+                steps: 0,
+                task: None,
+                worktree: None,
+                branch: None,
+                report: None,
+            }],
+        };
+
+        state.apply_reasoning(Versioned::new(1, resumed_levels));
+        state.apply_agents(Versioned::new(1, resumed_agents));
+
+        // Held, not applied: the session that state describes is not on screen.
+        assert_eq!(state.reasoning.levels, ReasoningProfile::unknown().levels());
+        assert!(state.agents.views.is_empty());
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(state.reasoning.levels.contains(&ReasoningEffort::High));
+        assert_eq!(state.agents.views.len(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_for_the_session_on_screen_is_applied() {
+        let mut state = state();
+        let context = crate::bridge::ContextSnapshot {
+            limit: Some(123_456),
+            route: Some("openrouter"),
+        };
+
+        state.apply_context(Versioned::new(0, context));
+
+        assert_eq!(state.catalog.context_limit, Some(123_456));
+        assert_eq!(state.catalog.model_route, Some("openrouter"));
+    }
+
+    fn task_row(id: &str) -> crate::bridge::TaskView {
+        crate::bridge::TaskView {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            state: dx_core::task::TaskState::Pending,
+            blocked: false,
+            owner: None,
+            deps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn every_new_session_seeds_the_startup_banner_once() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert_eq!(banners(&state), 1);
+        assert!(!state.banner_pending);
+
+        // A second history replacement for the same session is not a new
+        // session and must not seed the banner again.
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert_eq!(banners(&state), 0);
+
+        // `/new` announces a different session id first, so the banner returns.
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert_eq!(banners(&state), 1);
+    }
+
+    #[test]
+    fn a_resumed_session_never_shows_the_banner() {
+        let mut state = state();
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-old".to_owned(),
+        });
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                arguments: None,
+                role: HistoryRole::User,
+                images: Vec::new(),
+                text: "restored prompt".to_owned(),
+                tool: None,
+                status: None,
+                truncated: false,
+            }],
+        });
+
+        assert_eq!(banners(&state), 0);
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert_eq!(banners(&state), 0);
+    }
+
+    #[test]
+    fn a_new_session_clears_the_previous_live_state() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "sleep 10" }),
+        });
+        state.apply_event(AgentEvent::UserMessage {
+            text: "steer".to_owned(),
+            source: dx_core::event::UserMessageSource::Steered,
+            images: Vec::new(),
+        });
+        state.remember_steering("queued steer".to_owned());
+        state.transcript.scroll = 3;
+        state.busy = true;
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(state.tools.runs.is_empty());
+        assert!(state.pending_steering().is_empty());
+        assert!(state.transcript.selection.is_none());
+        assert_eq!(state.transcript.scroll, 0);
+        assert!(!state.busy);
+        assert!(state.banner_pending);
+    }
+
+    #[test]
+    fn reasoning_is_buffered_until_the_next_content_boundary() {
+        let mut state = state();
+        let before = state.reasoning_generation();
+
+        state.apply_event(AgentEvent::ReasoningDelta {
+            text: "because".to_owned(),
+        });
+
+        assert!(state.transcript.entries.is_empty());
+        assert_eq!(state.reasoning(), "because");
+        assert!(state.reasoning_generation() > before, "live block changed");
+
+        state.apply_event(AgentEvent::TextDelta {
+            text: "answer".to_owned(),
+        });
+
+        assert!(
+            matches!(&state.transcript.entries[..], [Entry::Reasoning { text, duration: Some(_) }] if text == "because")
+        );
+        assert!(
+            state.reasoning().is_empty(),
+            "committed reasoning is drained"
+        );
+        assert_eq!(state.streams.text, "answer");
+    }
+
+    #[test]
+    fn reasoning_is_committed_before_a_tool_call_and_on_turn_finish() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ReasoningDelta {
+            text: "first".to_owned(),
+        });
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+
+        assert!(
+            matches!(&state.transcript.entries[..], [Entry::Reasoning { text, duration: Some(_) }] if text == "first")
+        );
+
+        state.apply_event(AgentEvent::ReasoningDelta {
+            text: "second".to_owned(),
+        });
+        state.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Stop,
+        });
+
+        assert!(matches!(&state.transcript.entries[..], [
+        Entry::Reasoning { text: first, duration: Some(_) },
+        Entry::Reasoning { text: second, duration: Some(_) }
+    ] if first == "first" && second == "second"));
+        assert!(state.reasoning().is_empty());
+    }
+
+    #[test]
+    fn restored_history_drops_live_reasoning() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ReasoningDelta {
+            text: "live".to_owned(),
+        });
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert!(state.reasoning().is_empty());
+        assert!(
+            !state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Reasoning { .. }))
+        );
+    }
+
+    #[test]
+    fn a_resumed_process_notice_restores_as_a_notice_card() {
+        let mut state = state();
+        let envelope = dx_core::notice::ProcessNotice {
+            process_id: "process-1".to_owned(),
+            command: "cd /work && cargo test 2>&1 | tail -5".to_owned(),
+            state: "exited".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+            elapsed_ms: 30_500,
+            total_bytes: 431,
+            truncated: false,
+            output_tail: "test result: ok".to_owned(),
+        }
+        .render();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Info,
+                text: envelope,
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+            }],
+        });
+
+        assert_eq!(
+            state.transcript.entries.len(),
+            1,
+            "{:?}",
+            state.transcript.entries
+        );
+        let Entry::Notice {
+            title,
+            body,
+            status,
+        } = &state.transcript.entries[0]
+        else {
+            panic!("a notice card: {:?}", state.transcript.entries[0]);
+        };
+
+        assert_eq!(status, "ok");
+        assert!(title.contains("process-1"), "{title}");
+        assert!(title.contains("exited"), "{title}");
+        assert!(title.contains("code 0"), "{title}");
+        assert!(title.contains("431 B"), "{title}");
+        assert!(body.contains("cd /work && cargo test 2>&1"), "{body}");
+        assert!(body.contains("test result: ok"), "{body}");
+        assert!(!body.contains("&amp;"), "{body}");
+        assert!(!body.contains("&gt;"), "{body}");
+        assert!(!body.contains("<process_notice"), "{body}");
+    }
+
+    #[test]
+    fn a_resumed_agent_notice_colors_each_status_and_keeps_an_unknown_word() {
+        for (reported, expected) in [
+            ("completed", "ok"),
+            ("failed", "error"),
+            ("cancelled", "error"),
+            ("running", "info"),
+            // A notice written by another build: the card still names the word
+            // it was journaled with and stays informational.
+            ("working", "info"),
+        ] {
+            let mut state = state();
+            let envelope = format!(
+                "<agent_notice agent=\"a1\" status=\"{reported}\">\na1 (researcher) {reported} \
+                 after 1 step in 5 ms\n</agent_notice>\nThe agent above stopped on its own. Nothing \
+                 it produced was applied to your working tree."
+            );
+
+            state.apply_event(UiControl::HistoryRestored {
+                entries: vec![HistoryEntry {
+                    role: HistoryRole::Info,
+                    text: envelope,
+                    images: Vec::new(),
+                    tool: None,
+                    arguments: None,
+                    status: None,
+                    truncated: false,
+                }],
+            });
+
+            let Some(Entry::Notice {
+                title,
+                body,
+                status,
+            }) = state.transcript.entries.first()
+            else {
+                panic!(
+                    "a notice card for {reported}: {:?}",
+                    state.transcript.entries
+                );
+            };
+
+            assert_eq!(status, expected, "{reported}");
+            assert_eq!(title, &format!("Agent a1 · {reported}"));
+            assert_eq!(
+                body,
+                &format!("a1 (researcher) {reported} after 1 step in 5 ms")
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_process_notice_restores_with_an_error_status() {
+        let mut state = state();
+        let envelope = dx_core::notice::ProcessNotice {
+            process_id: "process-2".to_owned(),
+            command: "cargo bench".to_owned(),
+            state: "exited".to_owned(),
+            exit_code: Some(101),
+            signal: None,
+            elapsed_ms: 900,
+            total_bytes: 12,
+            truncated: false,
+            output_tail: String::new(),
+        }
+        .render();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Info,
+                text: envelope,
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+            }],
+        });
+
+        let Some(Entry::Notice { status, title, .. }) = state.transcript.entries.first() else {
+            panic!("a notice card: {:?}", state.transcript.entries);
+        };
+
+        assert_eq!(status, "error");
+        assert!(title.contains("(code 101)"), "{title}");
+    }
+
+    #[test]
+    fn an_unrecognised_info_line_restores_as_information() {
+        for text in [
+            "warning: <process_notice> is mentioned inline".to_owned(),
+            "restored 3 entries".to_owned(),
+            "<process_notice id=\"process-1\">no closing tag".to_owned(),
+        ] {
+            let mut state = state();
+
+            state.apply_event(UiControl::HistoryRestored {
+                entries: vec![HistoryEntry {
+                    role: HistoryRole::Info,
+                    text: text.clone(),
+                    images: Vec::new(),
+                    tool: None,
+                    arguments: None,
+                    status: None,
+                    truncated: false,
+                }],
+            });
+
+            assert_eq!(
+                state.transcript.entries,
+                vec![Entry::Info(text.clone())],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whitespace_only_restored_message_occupies_no_entry() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Assistant,
+                text: "\n\n".to_owned(),
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+            }],
+        });
+
+        assert!(
+            state.transcript.entries.is_empty(),
+            "{:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn streaming_text_is_committed_once() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::TextDelta {
+            text: "hel".to_owned(),
+        });
+        state.apply_event(AgentEvent::TextDelta {
+            text: "lo".to_owned(),
+        });
+
+        assert_eq!(state.streams.text, "hello");
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::TextCompleted {
+            text: "hello".to_owned(),
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Assistant("hello".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_flushes_pending_text() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::TextDelta {
+            text: "partial".to_owned(),
+        });
+        state.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Cancelled,
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Assistant("partial".to_owned())]
+        );
+        assert!(!state.busy);
+    }
+
+    #[test]
+    fn page_scrolling_uses_the_viewport_and_clamps_both_ends() {
+        let mut state = state();
+
+        state.transcript.height = 19;
+        state.transcript.max_scroll = 30;
+
+        assert_eq!(state.page_step(), 19);
+
+        state.scroll_up(state.page_step());
+        assert_eq!(state.transcript.scroll, 19);
+
+        state.scroll_up(99);
+        assert_eq!(state.transcript.scroll, 30);
+
+        // Reversing direction must move immediately, without consuming an
+        // invisible excess offset.
+        state.scroll_down(1);
+        assert_eq!(state.transcript.scroll, 29);
+
+        state.transcript.scroll = usize::MAX;
+        state.scroll_down(1);
+        assert_eq!(state.transcript.scroll, 29);
+
+        state.scroll_down(99);
+        assert_eq!(state.transcript.scroll, 0);
+    }
+
+    #[test]
+    fn page_step_is_at_least_one_in_a_tiny_terminal() {
+        let mut state = state();
+
+        assert_eq!(state.page_step(), 1);
+
+        state.transcript.max_scroll = 0;
+        state.scroll_up(10);
+
+        assert_eq!(state.transcript.scroll, 0);
+    }
+
+    #[test]
+    fn catalog_updates_models_status_and_preserves_the_picker() {
+        let mut state = state();
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Pending);
+        assert!(state.catalog_pending());
+        assert!(state.status.contains("loading model catalog"));
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Loaded {
+            models: vec![row("vendor/one"), row("vendor/two")],
+        });
+
+        assert_eq!(
+            state.catalog.models,
+            vec![row("vendor/one"), row("vendor/two")]
+        );
+        assert!(!state.catalog_pending());
+        assert_eq!(state.status, "ready");
+
+        state.catalog.picker = Some(1);
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Loaded {
+            models: vec![row("vendor/three"), row("vendor/one"), row("vendor/two")],
+        });
+
+        assert_eq!(state.selected_model(), Some(row("vendor/two")));
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Failed {
+            message: "offline".to_owned(),
+        });
+
+        assert!(state.status.contains("fallback"));
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Info(text) if text.contains("offline")))
+        );
+    }
+
+    #[test]
+    fn the_status_line_reports_whichever_discovery_step_is_pending() {
+        use crate::bridge::{CatalogSnapshot, McpSnapshot};
+
+        // Applied in the order the interface applies its initial snapshots.
+        // The catalog wins when both are pending, so the line does not depend
+        // on which snapshot was applied last.
+        let cases = [
+            (false, false, "ready"),
+            (false, true, "starting MCP servers…"),
+            (true, false, "loading model catalog…"),
+            (true, true, "loading model catalog…"),
+        ];
+
+        for (catalog_pending, mcp_pending, expected) in cases {
+            let mut state = state();
+
+            if catalog_pending {
+                state.apply_catalog(CatalogSnapshot::Pending);
+            } else {
+                state.apply_catalog(CatalogSnapshot::Loaded { models: Vec::new() });
+            }
+
+            if mcp_pending {
+                state.apply_mcp(McpSnapshot::Pending);
+            } else {
+                state.apply_mcp(McpSnapshot::Ready {
+                    servers: Vec::new(),
+                });
+            }
+
+            assert_eq!(
+                state.status, expected,
+                "catalog pending {catalog_pending}, MCP pending {mcp_pending}"
+            );
+        }
+
+        // Settling one of two pending steps must not claim "ready" over the
+        // other one, whichever settles first.
+        let mut state = state();
+
+        state.apply_catalog(CatalogSnapshot::Pending);
+        state.apply_mcp(McpSnapshot::Pending);
+        state.apply_catalog(CatalogSnapshot::Loaded { models: Vec::new() });
+        assert_eq!(state.status, "starting MCP servers…");
+
+        let mut state = self::state();
+
+        state.apply_catalog(CatalogSnapshot::Pending);
+        state.apply_mcp(McpSnapshot::Pending);
+        state.apply_mcp(McpSnapshot::Ready {
+            servers: vec![mcp_row(
+                "github",
+                "ready",
+                &["create_issue", "list_issues"],
+                "",
+            )],
+        });
+        assert_eq!(state.status, "loading model catalog…");
+
+        // A failed catalog is not erased when the last pending step settles:
+        // the session runs on fallback limits and the line says so.
+        let mut state = self::state();
+
+        state.apply_catalog(CatalogSnapshot::Pending);
+        state.apply_mcp(McpSnapshot::Pending);
+        state.apply_catalog(CatalogSnapshot::Failed {
+            message: "offline".to_owned(),
+        });
+        state.apply_mcp(McpSnapshot::Ready {
+            servers: Vec::new(),
+        });
+
+        assert!(
+            state.status.contains("fallback"),
+            "a failed catalog was re-labelled ready: {}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn a_catalog_warning_survives_history_replacement() {
+        let mut state = state();
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Failed {
+            message: "provider offline".to_owned(),
+        });
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                arguments: None,
+                role: HistoryRole::User,
+                images: Vec::new(),
+                text: "restored prompt".to_owned(),
+                tool: None,
+                status: None,
+                truncated: false,
+            }],
+        });
+
+        let warnings = state
+            .transcript
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Info(text) if text.contains("provider offline")))
+            .count();
+
+        assert_eq!(warnings, 1, "{:?}", state.transcript.entries);
+        assert!(state.status.contains("fallback"));
+    }
+
+    #[test]
+    fn reconnecting_does_not_leave_the_previous_grants_rows_in_the_picker() {
+        use crate::CatalogSnapshot;
+
+        let mut state = state();
+        let old = crate::bridge::ModelRow::new("old-account-model", Some("chatgpt".into()));
+        for replacement in [
+            CatalogSnapshot::Pending,
+            CatalogSnapshot::Failed {
+                message: "not connected".into(),
+            },
+        ] {
+            state.apply_catalog(CatalogSnapshot::Loaded {
+                models: vec![old.clone()],
+            });
+            assert!(state.catalog.models.contains(&old));
+            state.apply_catalog(replacement);
+            assert!(state.catalog.models.is_empty());
+        }
+    }
+
+    #[test]
+    fn set_models_deduplicates_catalog_pairs() {
+        let mut state = state();
+
+        state.set_models(vec![
+            row("vendor/one"),
+            row("vendor/one"),
+            row("openrouter/test"),
+        ]);
+
+        assert_eq!(
+            state.catalog.models,
+            vec![row("vendor/one"), row("openrouter/test")]
+        );
+    }
+
+    /// A catalog row with no provider, as a single-provider build produces.
+    fn row(id: &str) -> crate::bridge::ModelRow {
+        crate::bridge::ModelRow::new(id, None)
+    }
+
+    #[test]
+    fn the_same_id_from_both_providers_stays_two_rows() {
+        let mut state = state();
+
+        state.header.model = "deepseek-v4.1-flash".to_owned();
+
+        state.set_models(vec![
+            crate::bridge::ModelRow::new("deepseek-v4.1-flash", Some("openrouter".to_owned())),
+            crate::bridge::ModelRow::new("deepseek-v4.1-flash", Some("opencode-go".to_owned())),
+        ]);
+
+        assert_eq!(state.catalog.models.len(), 2);
+        assert_eq!(
+            state.catalog.models[0].label(),
+            "deepseek-v4.1-flash [openrouter]"
+        );
+        assert_eq!(
+            state.catalog.models[1].label(),
+            "deepseek-v4.1-flash [opencode-go]"
+        );
+    }
+
+    #[test]
+    fn a_google_row_is_labelled_google_gemini_and_filters_by_its_provider() {
+        let mut state = state();
+
+        state.set_models(vec![
+            crate::bridge::ModelRow::new("gemini-3-flash", Some("google".to_owned())),
+            crate::bridge::ModelRow::new("kimi-k3", Some("opencode-go".to_owned())),
+        ]);
+
+        assert_eq!(
+            state.catalog.models[0].label(),
+            "gemini-3-flash [Google Gemini]"
+        );
+
+        state.catalog.picker = Some(0);
+        // The filter names the provider, which is not a substring of either id,
+        // so only the provider field can match it.
+        type_filter(&mut state, "google");
+
+        let rows = state.picker_rows();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(state.catalog.models[rows[0]].id, "gemini-3-flash");
+        assert_eq!(
+            state.selected_model().map(|model| model.provider),
+            Some(Some("google".to_owned()))
+        );
+
+        type_filter(&mut state, "kimi");
+
+        assert!(
+            state.picker_rows().is_empty(),
+            "the filter is still applied"
+        );
+    }
+
+    #[test]
+    fn the_google_credential_source_is_reported_separately() {
+        for provider in ["google", "Google"] {
+            let auth = crate::bridge::AuthSnapshot {
+                google: crate::bridge::AuthKind::Stored,
+                ..Default::default()
+            };
+
+            assert_eq!(auth.for_provider(provider), crate::bridge::AuthKind::Stored);
+            assert!(auth.any_connected());
+        }
+    }
+
+    /// A snapshot where one field holds `Stored` and every other field holds
+    /// `Environment`, so a lookup that reads the wrong field cannot pass.
+    fn only(field: &str) -> crate::bridge::AuthSnapshot {
+        use crate::bridge::AuthKind;
+
+        let mut auth = crate::bridge::AuthSnapshot {
+            openrouter: AuthKind::Environment,
+            opencode_go: AuthKind::Environment,
+            chatgpt: AuthKind::Environment,
+            google: AuthKind::Environment,
+        };
+
+        match field {
+            "openrouter" => auth.openrouter = AuthKind::Stored,
+            "opencode-go" => auth.opencode_go = AuthKind::Stored,
+            "chatgpt" => auth.chatgpt = AuthKind::Stored,
+            "google" => auth.google = AuthKind::Stored,
+            other => unreachable!("no such field: {other}"),
+        }
+
+        auth
+    }
+
+    #[test]
+    fn a_typed_route_alias_reads_its_own_credential_source() {
+        for (field, typed) in [
+            ("openrouter", "OpenRouter"),
+            ("opencode-go", "opencode-go"),
+            ("opencode-go", "opencode"),
+            ("opencode-go", "opencode_go"),
+            ("opencode-go", " OpenCode_Go "),
+            ("chatgpt", "ChatGPT"),
+            ("google", "google"),
+        ] {
+            assert_eq!(
+                only(field).for_provider(typed),
+                crate::bridge::AuthKind::Stored,
+                "{typed:?}"
+            );
+        }
+
+        // A name no route answers to keeps showing the default route's row.
+        assert_eq!(
+            only("openrouter").for_provider("gemini"),
+            crate::bridge::AuthKind::Stored
+        );
+    }
+
+    #[test]
+    fn the_picker_filter_matches_the_provider_name_too() {
+        let mut state = state();
+
+        state.set_models(vec![
+            crate::bridge::ModelRow::new("kimi-k3", Some("opencode-go".to_owned())),
+            crate::bridge::ModelRow::new("vendor/sol", Some("openrouter".to_owned())),
+        ]);
+        state.catalog.picker = Some(0);
+        type_filter(&mut state, "opencode");
+
+        let rows = state.picker_rows();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(state.catalog.models[rows[0]].id, "kimi-k3");
+        assert_eq!(
+            state.selected_model().map(|model| model.provider),
+            Some(Some("opencode-go".to_owned()))
+        );
+    }
+
+    fn type_filter(state: &mut AppState, text: &str) {
+        for character in text.chars() {
+            state.picker_push_char(character);
+        }
+    }
+
+    #[test]
+    fn streaming_and_history_revisions_track_content_changes() {
+        let mut state = state();
+        let before = state.streaming_generation();
+
+        state.apply_event(AgentEvent::TextDelta {
+            text: "hi".to_owned(),
+        });
+        assert!(state.streaming_generation() > before);
+
+        let entries = state.entries_generation();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+        assert!(state.entries_generation() > entries);
+    }
+
+    #[test]
+    fn background_progress_binds_to_the_bash_card_until_exit() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "make", "background": true }),
+        });
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk: "early\n".to_owned(),
+            truncated: false,
+            reset: false,
+        });
+
+        // Output can arrive before the tool result links the process id.
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started process-1 in the background".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+        });
+
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the live card was duplicated"
+        );
+        assert_eq!(state.tools.runs.len(), 1);
+        assert_eq!(state.tools.runs[0].progress, "early\n");
+
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk: "later\n".to_owned(),
+            truncated: false,
+            reset: false,
+        });
+
+        assert_eq!(state.tools.runs[0].progress, "early\nlater\n");
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::ProcessStatus {
+            process_id: "process-1".to_owned(),
+            state: ProcessState::Exited,
+            exit_code: Some(0),
+        });
+
+        assert!(state.tools.runs.is_empty());
+        assert_eq!(state.transcript.entries.len(), 1);
+
+        let Entry::Tool {
+            status, content, ..
+        } = &state.transcript.entries[0]
+        else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(status, "ok");
+        assert!(content.contains("started process-1"), "{content}");
+        assert!(content.contains("early\nlater\n"), "{content}");
+    }
+
+    #[test]
+    fn a_fast_background_exit_commits_when_the_result_arrives() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "true", "background": true }),
+        });
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk: "quick\n".to_owned(),
+            truncated: false,
+            reset: false,
+        });
+        state.apply_event(AgentEvent::ProcessStatus {
+            process_id: "process-1".to_owned(),
+            state: ProcessState::Exited,
+            exit_code: Some(0),
+        });
+
+        // The exit arrived before the result that links the card.
+        assert!(state.tools.runs.len() == 1);
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started process-1".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+        });
+
+        assert!(state.tools.runs.is_empty());
+        assert_eq!(state.transcript.entries.len(), 1);
+
+        let Entry::Tool { content, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert!(content.contains("quick\n"), "{content}");
+    }
+
+    #[test]
+    fn a_turn_boundary_keeps_a_running_background_card_live() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "make", "background": true }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started process-1".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+        });
+        state.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Stop,
+        });
+
+        assert_eq!(state.tools.runs.len(), 1);
+        assert_eq!(state.tools.runs[0].process_id.as_deref(), Some("process-1"));
+        assert!(state.transcript.entries.is_empty());
+    }
+
+    #[test]
+    fn process_tool_results_are_ordinary_cards() {
+        let mut state = state();
+
+        for (call_id, tool) in [
+            ("call-status", "process_status"),
+            ("call-output", "process_output"),
+            ("call-stop", "process_stop"),
+        ] {
+            state.apply_event(AgentEvent::ToolCallStarted {
+                call_id: call_id.to_owned(),
+                tool: tool.to_owned(),
+                arguments: serde_json::json!({ "process_id": "process-1" }),
+            });
+            state.apply_event(AgentEvent::ToolResult {
+                call_id: call_id.to_owned(),
+                tool: tool.to_owned(),
+                status: ToolStatus::Ok,
+                content: format!("{tool} result"),
+                truncated: false,
+                process_id: Some("process-1".to_owned()),
+                images: Vec::new(),
+            });
+        }
+
+        assert!(
+            state.tools.runs.is_empty(),
+            "a process query is not a background Bash card"
+        );
+        assert_eq!(state.transcript.entries.len(), 3);
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .all(|entry| matches!(entry, Entry::Tool { .. })),
+            "{:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn a_card_records_the_position_where_its_call_started() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::UserMessage {
+            text: "first".to_owned(),
+            source: dx_core::event::UserMessageSource::Submitted,
+            images: Vec::new(),
+        });
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+        // An unrelated entry arrives while the call is still running.
+        state.apply_event(AgentEvent::Warning {
+            message: "slow provider".to_owned(),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "contents".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        assert_eq!(
+            state.transcript.entries.len(),
+            3,
+            "{:?}",
+            state.transcript.entries
+        );
+
+        let Entry::Tool { placement, .. } = &state.transcript.entries[2] else {
+            panic!(
+                "expected the card to commit last: {:?}",
+                state.transcript.entries
+            );
+        };
+
+        assert_eq!(placement.anchor, 1, "the card belongs before the warning");
+        assert_eq!(placement.seq, 0);
+    }
+
+    #[test]
+    fn a_background_card_keeps_the_position_it_was_dispatched_at() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "make", "background": true }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started process-1".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+        });
+        state.apply_event(AgentEvent::TextCompleted {
+            text: "while it runs".to_owned(),
+        });
+        state.apply_event(AgentEvent::ProcessStatus {
+            process_id: "process-1".to_owned(),
+            state: ProcessState::Exited,
+            exit_code: Some(0),
+        });
+
+        assert!(state.tools.runs.is_empty());
+        assert_eq!(
+            state.transcript.entries.len(),
+            2,
+            "{:?}",
+            state.transcript.entries
+        );
+
+        let Entry::Tool { placement, .. } = &state.transcript.entries[1] else {
+            panic!(
+                "expected the card to commit last: {:?}",
+                state.transcript.entries
+            );
+        };
+
+        assert_eq!(placement.anchor, 0, "the card stays before the text");
+    }
+
+    #[test]
+    fn parallel_cards_keep_their_dispatch_order_when_they_finish_out_of_order() {
+        let mut state = state();
+
+        for call_id in ["call-1", "call-2"] {
+            state.apply_event(AgentEvent::ToolCallStarted {
+                call_id: call_id.to_owned(),
+                tool: "read_file".to_owned(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            });
+        }
+
+        for call_id in ["call-2", "call-1"] {
+            state.apply_event(AgentEvent::ToolResult {
+                call_id: call_id.to_owned(),
+                tool: "read_file".to_owned(),
+                status: ToolStatus::Ok,
+                content: format!("{call_id} contents"),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            });
+        }
+
+        let placements = state
+            .transcript
+            .entries
+            .iter()
+            .map(|entry| entry.placement().expect("a card"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(placements[0].anchor, placements[1].anchor);
+        assert_eq!(
+            placements[0].seq, 1,
+            "the card that finished first still has the later dispatch"
+        );
+        assert_eq!(placements[1].seq, 0);
+    }
+
+    #[test]
+    fn a_session_change_drops_unbound_process_output() {
+        let mut state = state();
+
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk: "stale\n".to_owned(),
+            truncated: false,
+            reset: false,
+        });
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "another-session".to_owned(),
+        });
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "make", "background": true }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started process-1".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+        });
+
+        assert_eq!(state.tools.runs[0].progress, "");
+    }
+
+    fn image_input(media_type: &str, path: &str) -> dx_core::content::ImageInput {
+        dx_core::content::ImageInput::new(
+            media_type,
+            std::path::PathBuf::from(path),
+            640,
+            480,
+            1536,
+        )
+    }
+
+    #[test]
+    fn an_attachment_stays_in_the_tray_until_the_driver_confirms_it() {
+        let mut state = state();
+        let image = image_input("image/png", "/state/images/one.png");
+
+        state.apply_event(UiControl::AttachmentAdded {
+            path: image.path.display().to_string(),
+            media_type: image.media_type.clone(),
+            width: image.width,
+            height: image.height,
+            bytes: image.bytes,
+        });
+
+        assert_eq!(state.queue.attachments, vec![image.clone()]);
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::UserMessage {
+            text: "look at this".to_owned(),
+            source: dx_core::event::UserMessageSource::Submitted,
+            images: vec![image],
+        });
+
+        assert!(state.queue.attachments.is_empty());
+        assert_eq!(
+            state.transcript.entries,
+            vec![
+                Entry::User("look at this".to_owned(), dx_core::policy::Mode::Coding),
+                Entry::Images(vec![image_input("image/png", "/state/images/one.png")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_only_restored_message_keeps_its_position_and_is_not_requeued() {
+        let mut state = state();
+        let image = image_input("image/webp", "/state/images/restored.webp");
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![
+                HistoryEntry {
+                    role: dx_core::event::HistoryRole::User,
+                    text: String::new(),
+                    images: vec![image.clone()],
+                    tool: None,
+                    arguments: None,
+                    status: None,
+                    truncated: false,
+                },
+                HistoryEntry {
+                    role: dx_core::event::HistoryRole::Assistant,
+                    text: "described".to_owned(),
+                    images: Vec::new(),
+                    tool: None,
+                    arguments: None,
+                    status: None,
+                    truncated: false,
+                },
+            ],
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![
+                Entry::Images(vec![image]),
+                Entry::Assistant("described".to_owned()),
+            ]
+        );
+        assert!(state.queue.attachments.is_empty());
+    }
+
+    #[test]
+    fn tool_results_become_transcript_entries() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Denied,
+            content: "denied by the user".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Tool {
+                call_id: "call-1".to_owned(),
+                name: "bash".to_owned(),
+                status: "denied".to_owned(),
+                content: "denied by the user".to_owned(),
+                truncated: false,
+                title: String::new(),
+                preview: ToolPreview::default(),
+                duration: None,
+                placement: CardPlacement { anchor: 0, seq: 0 },
+                images: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_late_file_index_refreshes_an_open_mention_popup() {
+        let mut state = state();
+
+        state.set_input("look at @src/ma".to_owned());
+        state.refresh_completions();
+        assert!(state.completions.items.is_empty());
+
+        state.apply_files(crate::bridge::ProjectFilesSnapshot {
+            loaded: true,
+            files: vec!["src/main.rs".to_owned()],
+        });
+
+        assert!(state.files_loaded());
+        assert!(state.completion_is_mention());
+        assert_eq!(state.completions.items.len(), 1);
+        assert_eq!(
+            state.completions.items[0].completed_input(),
+            "look at @src/main.rs"
+        );
+
+        // Cursor motion re-renders the popup without rescanning project files.
+        let scans = state.completion_scans();
+
+        state.edit_input(crate::edit::Edit::LineStart);
+        state.edit_input(crate::edit::Edit::WordLeft);
+        state.edit_input(crate::edit::Edit::Left);
+
+        assert_eq!(state.completion_scans(), scans);
+
+        state.edit_input(crate::edit::Edit::Insert('x'));
+
+        assert_eq!(state.completion_scans(), scans + 1);
+    }
+
+    #[test]
+    fn a_large_paste_inserts_in_one_edit() {
+        let text = "first line\r\nsecond line\nthird line with héllo\n".repeat(20);
+
+        let mut pasted = state();
+        let mut typed = state();
+
+        let scans = pasted.completion_scans();
+        pasted.paste_input(&text);
+
+        for character in text.chars() {
+            typed.edit_input(crate::edit::Edit::Insert(character));
+        }
+
+        assert_eq!(pasted.input(), typed.input());
+
+        let cursor = typed.input_editor().cursor();
+
+        assert_eq!(pasted.input_editor().cursor(), cursor);
+        assert_eq!(
+            pasted.completion_scans(),
+            scans + 1,
+            "a paste refreshes completions once"
+        );
+    }
+
+    #[test]
+    fn a_skill_loaded_event_becomes_a_skill_tool_card() {
+        let mut state = state();
+
+        state.apply_event(UiControl::SkillLoaded {
+            name: "review".to_owned(),
+            content: "SKILL-BODY".to_owned(),
+            truncated: false,
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Tool {
+                call_id: "skill:review".to_owned(),
+                name: "skill".to_owned(),
+                status: "ok".to_owned(),
+                content: "SKILL-BODY".to_owned(),
+                truncated: false,
+                title: "review".to_owned(),
+                preview: ToolPreview::default(),
+                duration: None,
+                placement: CardPlacement { anchor: 0, seq: 0 },
+                images: Vec::new(),
+            }]
+        );
+        assert_eq!(state.status, "skill review loaded");
+    }
+
+    #[test]
+    fn a_restored_skill_history_entry_keeps_its_card_title() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Tool,
+                images: Vec::new(),
+                text: "<skill name=\"review\">body</skill>".to_owned(),
+                tool: Some("skill".to_owned()),
+                arguments: Some(serde_json::json!({ "name": "review" })),
+                status: Some(ToolStatus::Ok),
+                truncated: false,
+            }],
+        });
+
+        let Entry::Tool {
+            name,
+            title,
+            status,
+            content,
+            ..
+        } = &state.transcript.entries[0]
+        else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(name, "skill");
+        assert_eq!(title, "review");
+        assert_eq!(status, "ok");
+        assert_eq!(content, "<skill name=\"review\">body</skill>");
+    }
+
+    #[test]
+    fn a_tool_run_appears_at_dispatch_and_grows_with_progress() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "cargo test" }),
+        });
+
+        assert_eq!(state.tools.runs.len(), 1);
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the card is live, not committed"
+        );
+        assert_eq!(state.tools.runs[0].title, "cargo test");
+
+        let generation = state.tools.runs[0].generation;
+
+        state.apply_event(AgentEvent::ToolProgress {
+            call_id: "call-1".to_owned(),
+            chunk: "compile".to_owned(),
+            truncated: false,
+        });
+
+        assert_eq!(state.tools.runs[0].progress, "compile");
+        assert!(state.tools.runs[0].generation > generation);
+        assert!(state.transcript.entries.is_empty());
+
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "[exit code 0, 1.0s]\ncompile done".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        assert!(state.tools.runs.is_empty(), "the result replaces the card");
+        assert_eq!(state.transcript.entries.len(), 1);
+        assert!(matches!(
+            &state.transcript.entries[0],
+            Entry::Tool { title, .. } if title == "cargo test"
+        ));
+    }
+
+    #[test]
+    fn streamed_progress_is_capped() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "yes" }),
+        });
+
+        let chunk = "x".repeat(64 * 1024);
+
+        for _ in 0..8 {
+            state.apply_event(AgentEvent::ToolProgress {
+                call_id: "call-1".to_owned(),
+                chunk: chunk.clone(),
+                truncated: false,
+            });
+        }
+
+        assert_eq!(state.tools.runs[0].progress.len(), super::TOOL_PROGRESS_CAP);
+        assert!(!state.tools.runs[0].truncated);
+
+        state.apply_event(AgentEvent::ToolProgress {
+            call_id: "call-1".to_owned(),
+            chunk: "more".to_owned(),
+            truncated: true,
+        });
+
+        assert_eq!(state.tools.runs[0].progress.len(), super::TOOL_PROGRESS_CAP);
+        assert!(state.tools.runs[0].truncated);
+    }
+
+    #[test]
+    fn a_steered_message_replaces_its_pending_line_exactly_once() {
+        let mut state = state();
+
+        state.remember_steering("look at the tests".to_owned());
+        state.apply_event(AgentEvent::UserMessage {
+            text: "look at the tests".to_owned(),
+            source: dx_core::event::UserMessageSource::Steered,
+            images: Vec::new(),
+        });
+
+        assert!(state.pending_steering().is_empty());
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::User(
+                "look at the tests".to_owned(),
+                dx_core::policy::Mode::Coding
+            )]
+        );
+
+        state.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Stop,
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::User(
+                "look at the tests".to_owned(),
+                dx_core::policy::Mode::Coding
+            )],
+            "the delivered message is not duplicated"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_drops_undelivered_steering() {
+        let mut state = state();
+
+        state.remember_steering("too late".to_owned());
+        state.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Stop,
+        });
+
+        assert!(state.pending_steering().is_empty());
+    }
+
+    #[test]
+    fn retraction_acknowledges_only_exact_occurrences_and_preserves_the_latest_draft() {
+        let mut state = state();
+        state.remember_steering("same".to_owned());
+        state.remember_steering("same".to_owned());
+        state.remember_steering("already taken".to_owned());
+        state.queue.items = vec!["seen".to_owned()];
+        state.queue.paused = true;
+        state.set_input("new draft".to_owned());
+        state.apply_event(UiControl::QueueUpdated {
+            items: vec![],
+            paused: false,
+        });
+        state.apply_event(UiControl::PendingInputRetracted {
+            steering: vec!["same".to_owned()],
+            follow_ups: vec!["seen".to_owned(), "not yet visible".to_owned()],
+        });
+
+        assert_eq!(
+            state.input(),
+            "same\n\nseen\n\nnot yet visible\n\nnew draft"
+        );
+        assert_eq!(state.pending_steering(), ["same", "already taken"]);
+        assert!(state.queue.items.is_empty());
+        assert!(!state.queue.paused);
+
+        state.apply_event(UiControl::PendingInputRetracted {
+            steering: vec![],
+            follow_ups: vec![],
+        });
+        assert_eq!(
+            state.input(),
+            "same\n\nseen\n\nnot yet visible\n\nnew draft"
+        );
+    }
+
+    #[test]
+    fn tool_results_pair_with_their_start_event_for_a_title_and_duration() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "contents".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool {
+            title,
+            duration,
+            call_id,
+            ..
+        } = &state.transcript.entries[0]
+        else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(call_id, "call-1");
+        assert_eq!(title, "src/lib.rs");
+        assert!(duration.is_some());
+        assert!(state.tools.runs.is_empty());
+    }
+
+    #[test]
+    fn submit_trims_and_ignores_blank_input() {
+        let mut state = state();
+
+        state.set_input("   ".to_owned());
+
+        assert!(state.submit().is_none());
+        assert!(!state.busy);
+
+        state.set_input("  explain this  ".to_owned());
+
+        assert_eq!(state.submit().as_deref(), Some("explain this"));
+        assert!(state.busy);
+        assert!(state.input().is_empty());
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the driver echoes the journaled prompt"
+        );
+    }
+
+    #[test]
+    fn usage_totals_keep_unknown_values_unknown() {
+        let mut totals = UsageTotals::default();
+
+        totals.record(Some(10), None, None, None, Some("0.0005"));
+        totals.record(Some(5), Some(2), Some(3), None, None);
+
+        assert_eq!(totals.input_tokens.value(), Some(15));
+        assert!(!totals.input_tokens.is_partial());
+        // The second request reported no output count, so the output total is
+        // partial rather than silently counting the unknown step as zero.
+        assert_eq!(totals.output_tokens.value(), Some(2));
+        assert!(totals.output_tokens.is_partial());
+        assert_eq!(totals.cache_read_tokens.value(), Some(3));
+        assert_eq!(
+            totals.cost_usd.value().map(Decimal::render),
+            Some("0.0005".to_owned())
+        );
+        assert!(totals.cost_usd.is_partial());
+        // The hit rate and context come from the latest request only. The cached
+        // tokens are part of the input, so they are not counted twice: the
+        // context is that prompt plus its output, exactly as
+        // `Usage::context_tokens` counts it for compaction.
+        assert_eq!(totals.cache_hit_rate, Some(3.0 / 5.0));
+        assert_eq!(totals.context_used, Some(7));
+
+        totals.reset_context();
+        assert!(totals.context_used.is_none());
+    }
+
+    fn usage_record(
+        input: Option<u64>,
+        output: Option<u64>,
+        cost: Option<&str>,
+    ) -> dx_core::journal::UsageRecord {
+        dx_core::journal::UsageRecord {
+            request_id: "request-1".to_owned(),
+            model: "vendor/model".to_owned(),
+            agent: "root".to_owned(),
+            kind: "turn".to_owned(),
+            usage: dx_core::usage::Usage {
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_tokens: input.map(|input| input / 2),
+                cost_usd: cost.map(str::to_owned),
+                ..dx_core::usage::Usage::default()
+            },
+        }
+    }
+
+    #[test]
+    fn journaled_usage_replays_into_resumed_totals() {
+        let records = vec![
+            usage_record(Some(100), Some(10), Some("0.25")),
+            usage_record(Some(40), Some(5), Some("0.5")),
+        ];
+        let totals = UsageTotals::from_records(&records);
+
+        assert_eq!(totals.input_tokens.value(), Some(140));
+        assert_eq!(totals.output_tokens.value(), Some(15));
+        assert_eq!(totals.cache_read_tokens.value(), Some(70));
+        assert_eq!(
+            totals.cost_usd.value().map(Decimal::render),
+            Some("0.75".to_owned())
+        );
+        assert!(!totals.cost_usd.is_partial());
+        // The latest request decides the rate and the context size.
+        assert_eq!(totals.cache_hit_rate, Some(0.5));
+        assert_eq!(totals.context_used, Some(45));
+
+        // A record with no provider counts keeps the totals unknown instead of
+        // inventing a zero.
+        let unknown = UsageTotals::from_records(&[usage_record(None, None, None)]);
+
+        assert_eq!(unknown.input_tokens.value(), None);
+        assert_eq!(unknown.output_tokens.value(), None);
+        assert_eq!(unknown.cost_usd.value(), None);
+        assert!(unknown.input_tokens.is_partial());
+        assert!(unknown.cost_usd.is_partial());
+
+        // A cost that is not a decimal is unknown too: it must not sum as zero.
+        let unreadable = UsageTotals::from_records(&[usage_record(Some(1), Some(1), Some("n/a"))]);
+
+        assert_eq!(unreadable.cost_usd.value(), None);
+        assert!(unreadable.cost_usd.is_partial());
+    }
+
+    #[test]
+    fn a_session_change_clears_the_previous_usage_totals() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::UsageRecorded {
+            request_id: "request-1".to_owned(),
+            model: "vendor/model".to_owned(),
+            agent: "root".to_owned(),
+            kind: dx_core::event::UsageKind::Turn,
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cost_usd: Some("0.25".to_owned()),
+            generation_id: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        });
+
+        assert_eq!(state.usage.input_tokens.value(), Some(100));
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "another-session".to_owned(),
+        });
+
+        assert_eq!(state.usage, UsageTotals::default());
+    }
+
+    #[test]
+    fn input_editing_supports_multiline_and_backspace() {
+        let mut state = state();
+
+        state.push_char('a');
+        state.newline();
+        state.push_char('b');
+
+        assert_eq!(state.input(), "a\nb");
+
+        state.backspace();
+
+        assert_eq!(state.input(), "a\n");
+    }
+
+    #[test]
+    fn a_presented_plan_becomes_exactly_one_plan_entry() {
+        let mut state = state();
+        let plan = "# Ship it";
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            arguments: serde_json::json!({ "plan": plan }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            status: ToolStatus::Ok,
+            content: "the plan was stored for review".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+        state.apply_event(AgentEvent::PlanPresented {
+            plan: plan.to_owned(),
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Plan {
+                body: plan.to_owned(),
+                mode: dx_core::policy::Mode::Coding,
+                placement: CardPlacement { anchor: 0, seq: 0 },
+            }]
+        );
+        assert!(
+            !state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Tool { .. } | Entry::Info(_)))
+        );
+    }
+
+    #[test]
+    fn a_live_plan_only_offers_the_hand_off_after_a_successful_turn_boundary() {
+        for reason in [TurnFinishReason::PlanPresented, TurnFinishReason::Error] {
+            let mut state = state();
+            let plan = "# Ship it";
+
+            state.header.mode = dx_core::policy::Mode::Plan;
+            state.apply_event(AgentEvent::TurnStarted { turn: 1 });
+            state.apply_event(AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "present_plan".to_owned(),
+                arguments: serde_json::json!({ "plan": plan }),
+            });
+            state.apply_event(AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: "present_plan".to_owned(),
+                status: ToolStatus::Ok,
+                content: "the plan was stored for review".to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            });
+            state.apply_event(AgentEvent::PlanPresented {
+                plan: plan.to_owned(),
+            });
+
+            assert!(
+                state.overlays.plan_choice.is_none(),
+                "the turn is still running"
+            );
+            assert!(
+                state
+                    .transcript
+                    .entries
+                    .iter()
+                    .any(|entry| { matches!(entry, Entry::Plan { body, .. } if body == plan) })
+            );
+
+            state.apply_event(AgentEvent::TurnFinished { turn: 1, reason });
+
+            if reason == TurnFinishReason::PlanPresented {
+                assert_eq!(
+                    state.overlays.plan_choice,
+                    Some(super::PlanChoice {
+                        plan: plan.to_owned(),
+                        highlight: 0,
+                    })
+                );
+
+                state.set_input("reply with changes");
+            }
+
+            assert!(state.overlays.plan_choice.is_none(), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_plan_offers_no_hand_off_in_coding_mode_or_on_resume() {
+        let mut coding = state();
+
+        coding.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            arguments: serde_json::json!({ "plan": "# Ship it" }),
+        });
+        coding.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            status: ToolStatus::Ok,
+            content: String::new(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        coding.apply_event(AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::PlanPresented,
+        });
+        assert!(coding.overlays.plan_choice.is_none());
+
+        let mut restored = state();
+
+        restored.header.mode = dx_core::policy::Mode::Plan;
+        restored.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Tool,
+                images: Vec::new(),
+                text: "the plan was stored for review".to_owned(),
+                tool: Some("present_plan".to_owned()),
+                arguments: Some(serde_json::json!({ "plan": "# Restored" })),
+                status: Some(ToolStatus::Ok),
+                truncated: false,
+            }],
+        });
+
+        assert!(restored.overlays.plan_choice.is_none());
+    }
+
+    #[test]
+    fn a_failed_present_plan_keeps_the_ordinary_tool_card() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            arguments: serde_json::json!({ "plan": "not reached" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "present_plan".to_owned(),
+            status: ToolStatus::Error,
+            content: "the plan must not be empty".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        assert_eq!(state.transcript.entries.len(), 1);
+        assert!(matches!(
+            &state.transcript.entries[0],
+            Entry::Tool { name, status, .. } if name == "present_plan" && status == "error"
+        ));
+    }
+
+    #[test]
+    fn only_a_user_switch_draws_a_mode_divider() {
+        let mut state = state();
+
+        state.apply_event(UiControl::ModeChanged {
+            mode: dx_core::policy::Mode::Plan,
+            previous: None,
+        });
+
+        assert!(state.transcript.entries.is_empty());
+        assert_eq!(state.header.mode, dx_core::policy::Mode::Plan);
+
+        state.apply_event(UiControl::ModeChanged {
+            mode: dx_core::policy::Mode::Coding,
+            previous: Some(dx_core::policy::Mode::Plan),
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::ModeChange {
+                from: dx_core::policy::Mode::Plan,
+                to: dx_core::policy::Mode::Coding,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_restored_present_plan_entry_becomes_a_plan_block() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Tool,
+                images: Vec::new(),
+                text: "the plan was stored for review".to_owned(),
+                tool: Some("present_plan".to_owned()),
+                arguments: Some(serde_json::json!({ "plan": "# Restored\n\nBody." })),
+                status: Some(ToolStatus::Ok),
+                truncated: false,
+            }],
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Plan {
+                body: "# Restored\n\nBody.".to_owned(),
+                mode: dx_core::policy::Mode::Coding,
+                placement: CardPlacement::default(),
+            }]
+        );
+    }
+
+    #[test]
+    fn patch_calls_carry_their_unified_diff_as_a_preview() {
+        let mut state = state();
+        let patch = "@@ -1 +1 @@\n-old\n+new";
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "apply_patch".to_owned(),
+            arguments: serde_json::json!({ "patch": patch }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "apply_patch".to_owned(),
+            status: ToolStatus::Ok,
+            content: "applied patch to 1 file(s): src/lib.rs (7 bytes)".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(preview.kind, super::PreviewKind::Diff);
+        assert_eq!(preview.text, patch);
+    }
+
+    #[test]
+    fn a_recall_card_shows_the_query_and_hides_the_model_wrapper() {
+        let mut state = state();
+        let content = "<recall scope=\"all\">\n1 matching message from 22 sessions. Only \
+                      prompts and assistant replies are searched.\n\n- abc · user · 2h ago · \
+                      coding · /work\n  title: Steering\n  «steering» «recall»\n\nResume one \
+                      with `dx --resume <id>`.\n</recall>";
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "recall".to_owned(),
+            arguments: serde_json::json!({ "query": "steering recall", "scope": "all" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "recall".to_owned(),
+            status: ToolStatus::Ok,
+            content: content.to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { title, preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(title, "\"steering recall\"");
+        assert_eq!(preview.kind, super::PreviewKind::Code);
+        assert!(preview.text.starts_with("scope: all\n"), "{}", preview.text);
+        assert!(!preview.text.contains("<recall"), "{}", preview.text);
+        assert!(!preview.text.contains("</recall>"), "{}", preview.text);
+        assert!(
+            preview.text.contains("«steering» «recall»"),
+            "{}",
+            preview.text
+        );
+    }
+
+    #[test]
+    fn read_results_use_the_path_extension_for_highlighting() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "fn main() {}".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(preview.kind, super::PreviewKind::Code);
+        assert_eq!(preview.language.as_deref(), Some("rs"));
+        assert_eq!(preview.text, "fn main() {}");
+    }
+
+    #[test]
+    fn diff_like_bash_output_becomes_a_diff_preview() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "git diff" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(preview.kind, super::PreviewKind::Diff);
+        assert!(preview.text.contains("@@ -1 +1 @@"));
+    }
+
+    #[test]
+    fn denied_calls_do_not_show_an_argument_preview() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            arguments: serde_json::json!({
+                "path": "src/lib.rs",
+                "edits": [{ "old_text": "old", "new_text": "new" }]
+            }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            status: ToolStatus::Denied,
+            content: "denied by the user".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert!(preview.is_empty());
+    }
+
+    #[test]
+    fn edit_calls_become_a_small_old_new_diff() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            arguments: serde_json::json!({
+                "path": "src/lib.rs",
+                "edits": [{ "old_text": "let a = 1;", "new_text": "let a = 2;" }]
+            }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "replaced 1 occurrence in src/lib.rs".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert_eq!(preview.kind, super::PreviewKind::Diff);
+        assert!(preview.text.contains("@@ edit 1 @@"));
+        assert!(preview.text.contains("-let a = 1;"));
+        assert!(preview.text.contains("+let a = 2;"));
+    }
+
+    #[test]
+    fn multiple_edits_render_as_separate_hunks() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            arguments: serde_json::json!({
+                "path": "src/lib.rs",
+                "edits": [
+                    { "old_text": "one", "new_text": "two" },
+                    { "old_text": "three", "new_text": "four" }
+                ]
+            }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "applied 2 edits (2 replacements)".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert!(preview.text.contains("@@ edit 1 @@\n-one\n+two"));
+        assert!(preview.text.contains("@@ edit 2 @@\n-three\n+four"));
+    }
+
+    #[test]
+    fn a_restored_legacy_edit_still_renders_a_preview() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            arguments: serde_json::json!({
+                "path": "src/lib.rs",
+                "old_text": "old",
+                "new_text": "new"
+            }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "edit_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "applied 1 edit (1 replacement)".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
+            panic!("expected a tool entry");
+        };
+
+        assert!(preview.text.contains("@@ edit 1 @@\n-old\n+new"));
+    }
+
+    #[test]
+    fn compaction_status_uses_real_token_counts() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::CompactionStarted {
+            estimated_tokens: 412_000,
+            context_limit: 1_048_576,
+        });
+
+        assert_eq!(state.status, "compacting context (412k/1.0M tokens)");
+    }
+
+    fn mcp_row(
+        name: &str,
+        state: &str,
+        tools: &[&str],
+        detail: &str,
+    ) -> crate::bridge::McpServerRow {
+        crate::bridge::McpServerRow {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    #[test]
+    fn mcp_report_lists_each_server_with_state_and_tools() {
+        let mut state = state();
+        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
+            servers: vec![
+                mcp_row("github", "ready", &["create_issue"], ""),
+                mcp_row("slow", "failed", &[], "start timed out after 12s"),
+                mcp_row(
+                    "local",
+                    "skipped",
+                    &[],
+                    "local servers do not start in plan mode",
+                ),
+            ],
+        });
+
+        let report = state.mcp_report();
+
+        assert!(report.starts_with("3 server(s), 1 tool(s)"), "{report}");
+        assert!(report.contains("github"), "{report}");
+        assert!(report.contains("create_issue"), "{report}");
+        assert!(report.contains("start timed out after 12s"), "{report}");
+        assert!(
+            report.contains("local servers do not start in plan mode"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn mcp_report_says_when_none_are_configured() {
+        let mut state = state();
+        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
+            servers: Vec::new(),
+        });
+
+        assert_eq!(state.mcp_report(), "no MCP servers are configured");
+    }
+
+    #[test]
+    fn a_server_with_many_tools_elides_the_tail() {
+        let mut state = state();
+        let tools = (0..11)
+            .map(|index| format!("tool_{index}"))
+            .collect::<Vec<_>>();
+        let borrowed = tools.iter().map(String::as_str).collect::<Vec<_>>();
+
+        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
+            servers: vec![mcp_row("big", "ready", &borrowed, "")],
+        });
+
+        let report = state.mcp_report();
+
+        assert!(report.contains("tool_7"), "{report}");
+        assert!(report.contains("… and 3 more"), "{report}");
+        assert!(!report.contains("tool_8"), "{report}");
+    }
+
+    #[test]
+    fn a_side_answer_streams_then_settles() {
+        let mut state = state();
+        let id = state.open_btw("is the sandbox still on?");
+
+        state.apply_btw(BtwUpdate::Delta {
+            id,
+            answer: "No — ".to_owned(),
+        });
+        state.apply_btw(BtwUpdate::Delta {
+            id,
+            answer: "No — coding mode is unsandboxed.".to_owned(),
+        });
+
+        let panel = state.btw.panel.as_ref().expect("panel");
+
+        assert!(panel.streaming);
+        assert_eq!(panel.answer, "No — coding mode is unsandboxed.");
+
+        state.apply_btw(BtwUpdate::Finished {
+            id,
+            answer: "No — coding mode is unsandboxed.".to_owned(),
+        });
+
+        let panel = state.btw.panel.as_ref().expect("panel stays open");
+
+        assert!(!panel.streaming);
+        assert!(panel.error.is_none());
+    }
+
+    #[test]
+    fn stale_side_updates_do_not_reach_a_replacement_panel() {
+        for close_first in [false, true] {
+            let mut state = state();
+            let id = state.open_btw("A");
+            let late = [
+                BtwUpdate::Delta {
+                    id,
+                    answer: "A delta".into(),
+                },
+                BtwUpdate::Finished {
+                    id,
+                    answer: "A final".into(),
+                },
+                BtwUpdate::Failed {
+                    id,
+                    message: "A failure".into(),
+                },
+            ];
+
+            if close_first {
+                state.close_btw();
+            }
+            let id = state.open_btw("B");
+            let expected = state.btw.panel.clone();
+
+            for update in late {
+                state.apply_btw(update);
+                assert_eq!(state.btw.panel, expected);
+            }
+
+            state.apply_btw(BtwUpdate::Delta {
+                id,
+                answer: "B delta".into(),
+            });
+            let panel = state.btw.panel.as_ref().unwrap();
+            assert_eq!(panel.answer, "B delta");
+            assert!(panel.streaming);
+            state.apply_btw(BtwUpdate::Finished {
+                id,
+                answer: "B final".into(),
+            });
+            let panel = state.btw.panel.as_ref().unwrap();
+            assert_eq!(panel.answer, "B final");
+            assert!(!panel.streaming);
+        }
+    }
+
+    #[test]
+    fn a_failed_side_answer_keeps_the_question_and_shows_the_error() {
+        let mut state = state();
+        let id = state.open_btw("is the sandbox still on?");
+
+        state.apply_btw(BtwUpdate::Failed {
+            id,
+            message: "this turn has not reached the model yet; try again in a moment".to_owned(),
+        });
+
+        let panel = state.btw.panel.as_ref().expect("panel stays open");
+
+        assert!(!panel.streaming);
+        assert_eq!(panel.question, "is the sandbox still on?");
+        assert_eq!(
+            panel.error.as_deref(),
+            Some("this turn has not reached the model yet; try again in a moment")
+        );
+        assert!(panel.answer.is_empty());
+    }
+
+    #[test]
+    fn a_side_update_with_no_panel_open_is_ignored() {
+        let mut state = state();
+
+        state.apply_btw(BtwUpdate::Delta {
+            id: 1,
+            answer: "late".to_owned(),
+        });
+
+        assert!(state.btw.panel.is_none());
+    }
+
+    #[test]
+    fn the_side_panel_never_enters_the_transcript() {
+        let mut state = state();
+        let id = state.open_btw("what is the sandbox?");
+        state.apply_btw(BtwUpdate::Delta {
+            id,
+            answer: "a boundary".to_owned(),
+        });
+        state.apply_btw(BtwUpdate::Finished {
+            id,
+            answer: "a boundary".to_owned(),
+        });
+
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the side answer reached the transcript: {:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn a_session_change_closes_the_side_panel() {
+        let mut state = state();
+        let id = state.open_btw("what is the sandbox?");
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(state.btw.panel.is_none());
+        assert!(state.open_btw("new session question") > id);
+    }
+
+    #[test]
+    fn cycling_history_restores_the_draft_after_the_newest_prompt() {
+        let mut state = state();
+
+        // Newest first, as the snapshot contract states.
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: vec!["latest".to_owned(), "older".to_owned()],
+        });
+        state.input.set_text("half typed");
+
+        assert_eq!(state.history_ring_len(), 2);
+
+        assert_eq!(state.history_previous(), Some((1, 2)));
+        assert_eq!(state.input(), "latest");
+
+        assert_eq!(state.history_previous(), Some((2, 2)));
+        assert_eq!(state.input(), "older");
+
+        assert_eq!(state.history_next(), Some(Some((1, 2))));
+        assert_eq!(state.input(), "latest");
+
+        assert_eq!(state.history_next(), Some(None));
+        assert_eq!(state.input(), "half typed");
+        assert!(state.history.index.is_none());
+    }
+
+    #[test]
+    fn a_restored_multiline_prompt_keeps_cycling() {
+        let mut state = state();
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: vec!["first line\nsecond line".to_owned(), "older".to_owned()],
+        });
+
+        assert_eq!(state.history_previous(), Some((1, 2)));
+        assert!(state.input().contains('\n'));
+
+        // The composer is multi-line now, and the recall is still active.
+        assert_eq!(state.history_previous(), Some((2, 2)));
+        assert_eq!(state.input(), "older");
+    }
+
+    #[test]
+    fn typing_ends_the_history_walk() {
+        let mut state = state();
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: vec!["latest".to_owned()],
+        });
+        state.history_previous();
+        state.edit_input(crate::edit::Edit::Insert('x'));
+
+        assert!(state.history.index.is_none());
+        assert_eq!(state.input(), "latestx");
+    }
+
+    fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {
+        HistoryEntry {
+            role,
+            text: text.to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn the_live_ring_comes_from_the_restored_transcript() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![
+                history_entry(HistoryRole::User, "first"),
+                history_entry(HistoryRole::Assistant, "reply"),
+                history_entry(HistoryRole::User, "second"),
+            ],
+        });
+
+        assert_eq!(
+            state.history.live,
+            vec!["second".to_owned(), "first".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_submitted_prompt_is_recorded_once() {
+        let mut state = state();
+
+        state.record_prompt("a");
+        state.record_prompt("a");
+
+        assert_eq!(state.history.live, vec!["a".to_owned()]);
+    }
+
+    #[test]
+    fn this_sessions_prompts_come_before_earlier_ones_and_are_not_repeated() {
+        let mut state = state();
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: vec!["live".to_owned(), "older".to_owned()],
+        });
+        state.record_prompt("live");
+
+        assert_eq!(state.history_ring_len(), 2);
+
+        assert_eq!(state.history_previous(), Some((1, 2)));
+        assert_eq!(state.input(), "live");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use crate::bridge::{SessionSnapshot, SessionSummary};
+
+    fn summary(id: &str, title: &str, last_message_at: u64) -> SessionSummary {
+        SessionSummary {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            last_message_at,
+            project: "project".to_owned(),
+            resumable: true,
+        }
+    }
+
+    #[test]
+    fn apply_sessions_tracks_the_first_scan() {
+        let mut state = super::AppState::new(super::Header {
+            model: "vendor/model".to_owned(),
+            mode: dx_core::policy::Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: std::path::PathBuf::from("/work/project"),
+            launch_dir: std::path::PathBuf::from("/work/project"),
+            version: "0.1.0".to_owned(),
+            branch: None,
+        });
+
+        assert!(!state.sessions_loaded());
+
+        state.apply_sessions(SessionSnapshot::Pending);
+        assert!(!state.sessions_loaded());
+
+        state.apply_sessions(SessionSnapshot::Loaded {
+            sessions: vec![summary("session-1", "current", 1)],
+        });
+        assert!(state.sessions_loaded());
+        assert_eq!(state.sessions.items.len(), 1);
+    }
+}

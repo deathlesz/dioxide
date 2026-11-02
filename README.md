@@ -1,0 +1,116 @@
+# dx
+
+Breathe out code. A fast, Linux-first coding agent for the terminal, with a full-screen TUI and a headless CLI.
+
+dx talks to [OpenRouter](https://openrouter.ai), OpenCode Go, Google Gemini, and ChatGPT subscriptions through one merged model catalog. Coding mode edits files and runs commands without asking; plan mode explores in a read-only [Bubblewrap](https://github.com/containers/bubblewrap) sandbox.
+
+## Install
+
+Requires Linux. Plan mode needs `bwrap` (the Nix package bundles it; elsewhere install `bubblewrap`).
+
+```bash
+# prebuilt binary (x86_64 / aarch64, glibc 2.35+) into ~/.local/bin, checksum-verified
+curl -fsSL https://github.com/deathlesz/dioxide/releases/latest/download/install.sh | sh
+
+# Nix
+nix run github:deathlesz/dioxide
+nix profile install github:deathlesz/dioxide
+
+# Cargo (Rust 1.90+)
+cargo install --git https://github.com/deathlesz/dioxide dx
+
+# Docker (project mounted at /work)
+docker run --rm -it -v "$PWD:/work" -e OPENROUTER_API_KEY ghcr.io/deathlesz/dioxide
+```
+
+`DX_VERSION` pins a release and `DX_INSTALL_DIR` changes the destination of the install script. Docker's default seccomp/AppArmor profiles block Bubblewrap, so plan-mode commands are refused in a default container rather than run unsandboxed. NixOS and Home Manager modules: [docs/nix-modules.md](docs/nix-modules.md).
+
+## Sign in
+
+Set a key for at least one route, or sign in with a ChatGPT subscription:
+
+```bash
+export OPENROUTER_API_KEY=...
+export OPENCODE_GO_API_KEY=...
+export GOOGLE_API_KEY=...        # GEMINI_API_KEY also works
+dx login chatgpt                 # browser sign-in (eligible ChatGPT plan)
+dx login openrouter              # or opencode-go / google: masked key entry, saved owner-only
+dx logout <route>                # forget the saved credential
+```
+
+Environment keys always win over saved ones. Saved credentials live in `$XDG_STATE_HOME/dx/auth.json`. Over SSH, `dx login chatgpt` shows a URL to open locally; paste the final callback URL back into dx.
+
+## Use
+
+```bash
+dx                                    # full-screen TUI
+dx models                             # catalog with copyable pins, e.g. openrouter:<id>
+dx run --model openrouter:<id> "fix the failing test"
+dx run --format json "…" > events.jsonl   # versioned JSONL events
+dx run - < prompt.md                  # prompt from stdin
+dx sessions | dx usage | dx skills list | dx trust list
+```
+
+Models are always pinned as `route:model-id` (`openrouter`, `opencode-go`, `chatgpt`, `google`). Set a default with `provider.model` in config or `DX_MODEL`; headless runs require one.
+
+In the TUI:
+
+| Key / command | Action |
+| --- | --- |
+| `Enter` / `Ctrl+Q` | Send / queue a follow-up while the agent works |
+| `Tab`, `/plan`, `/code` | Switch plan and coding mode |
+| `?` or `/help` | Searchable command palette |
+| `/model`, `/reasoning` | Pick model and reasoning effort |
+| `/sessions`, `/resume`, `/new` | Switch conversations |
+| `/attach`, `@path` | Attach an image / mention a file |
+| `/btw <question>` | Side question that never enters the conversation |
+| `/handoff` | Summarize and continue in a fresh session |
+| `/activity`, `/agents`, `/tasks`, `/mcp` | Inspect subagents, processes, tasks, MCP servers |
+| `/login`, `/logout` | Manage credentials |
+| `↑` / `↓` | Recall earlier prompts |
+
+## Safety
+
+- **Coding mode is autonomous.** No approval prompts and no sandbox: tools run with your privileges. Your safeguards are the mode you pick and where you launch dx.
+- **Plan mode cannot write.** File tools are blocked and shell commands run in Bubblewrap with a read-only host, a throwaway `/tmp`, and no network. If the sandbox cannot start, plan mode errors instead of falling back. Reads are not confined: the model can read anything your user can.
+- **Project trust.** A project's `.dx/config.toml` cannot set the provider endpoint or model, skill paths, MCP servers, a notify command, or coding mode until you trust it. The TUI asks; `dx run` ignores those settings with a warning (`--trust-project` trusts for one run). Decisions are bound to the config file's hash; see `dx trust list` and `dx trust revoke`.
+- **Credentials** stay out of config, logs, and journals. MCP settings name environment variables, never values.
+
+The full list of guarantees and non-guarantees is in [docs/design.md](docs/design.md) (D16).
+
+## Configure
+
+Settings are TOML, merged highest-first: CLI flags, environment (`DX_MODEL`, `DX_MODE`, …), `--config <file>`, `<project>/.dx/config.toml`, `~/.config/dx/config.toml`, `/etc/xdg/dx/config.toml`, defaults.
+
+```toml
+[provider]
+model = "openrouter:anthropic/claude-sonnet-4"
+
+[agent]
+mode = "coding"            # or "plan"
+reasoning_effort = "high"
+
+[tools]
+disabled = ["recall"]
+
+[mcp.servers.linear]
+url = "https://mcp.linear.app/mcp"
+bearer_token_env = "LINEAR_TOKEN"   # env var name, never the token
+plan = "read-only"                  # allow in plan mode
+```
+
+The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). A root `AGENTS.md` is loaded as project context.
+
+## Skills, MCP, and subagents
+
+- **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`.
+- **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`.
+- **Subagents** (`spawn_agents`) run in parallel with their own context. Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
+
+## Development
+
+See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

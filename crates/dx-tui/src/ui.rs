@@ -1,0 +1,2231 @@
+//! Rendering. Everything here is a pure function of [`AppState`] so it can be
+//! exercised with ratatui's `TestBackend`.
+
+use std::path::{Path, PathBuf};
+
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+use dx_core::question::Question;
+use dx_core::task::TaskState;
+use dx_core::usage::Decimal;
+
+use crate::question::QuestionProgress;
+use crate::state::{AppState, Entry, PlanChoice};
+use crate::theme::Theme;
+use crate::transcript::{
+    CARD_GUTTER, TRANSCRIPT_RIGHT_INSET, mode_tint, mode_title, render_transcript,
+};
+
+pub use crate::transcript::{TranscriptLayout, WrapCache, wrap_ranges};
+
+pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLayout) {
+    let screen = frame.area();
+    let sidebar_width = if state.sidebar_visible && screen.width >= 110 && screen.height >= 20 {
+        30
+    } else {
+        0
+    };
+    let area = Rect {
+        width: screen.width - sidebar_width,
+        ..screen
+    };
+    let sidebar = Rect {
+        x: area.right(),
+        width: sidebar_width,
+        ..screen
+    };
+
+    if let Some(bg) = state.theme.bg {
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), screen);
+    }
+
+    if sidebar_width > 0 {
+        render_sidebar(frame, sidebar, state);
+    }
+
+    let notice =
+        if state.status.starts_with("unknown command") || state.status.starts_with("usage:") {
+            Some(state.status.clone())
+        } else {
+            queue_notice(state, area.width as usize)
+        };
+    let history_loading = state.banner_pending && state.transcript.entries.is_empty();
+    let busy_spacing = u16::from(state.busy && !state.detached());
+    let jump_height = u16::from(state.detached() || history_loading);
+    let follow_ups = follow_up_lines(state, area.width as usize);
+    let attachments = attachment_tray_lines(state, area.width as usize);
+    let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
+    let completion_height = if menu_open {
+        0
+    } else {
+        completion_popup_height(state)
+    };
+
+    // Leave room for the composer's rail, padding, and at least one text cell.
+    let max_inset = area.width.saturating_sub(4) / 2;
+    let left = (CARD_GUTTER.len() as u16).min(max_inset);
+    let right = TRANSCRIPT_RIGHT_INSET.min(max_inset);
+    let composer_bounds = Rect {
+        x: area.x + left,
+        width: area.width - left - right,
+        ..area
+    };
+    let composer_row = |row: Rect| Rect {
+        y: row.y,
+        height: row.height,
+        ..composer_bounds
+    };
+
+    // Wrap the draft and locate the cursor once per frame.
+    let composer = composer_layout(
+        state.input(),
+        state.input_editor().cursor(),
+        composer_text_width(composer_bounds.width).max(1) as usize,
+    );
+    let input_height = if menu_open { 0 } else { composer.height() + 4 };
+    let footer_height = 1;
+    // Skip the cosmetic margin when it would displace the minimum composer,
+    // transcript, or footer on very short terminals.
+    let bottom_padding = u16::from(area.height >= 8);
+    let notice_height = u16::from(notice.is_some());
+    let follow_up_height = follow_ups.len() as u16;
+    let attachment_height = attachments.len() as u16;
+    let reserved = 1_u16
+        .saturating_add(busy_spacing)
+        .saturating_add(jump_height)
+        .saturating_add(notice_height)
+        .saturating_add(follow_up_height)
+        .saturating_add(attachment_height)
+        .saturating_add(footer_height)
+        .saturating_add(bottom_padding);
+    let panel_max = area
+        .height
+        .saturating_sub(reserved)
+        .saturating_sub(input_height)
+        .saturating_sub(completion_height)
+        .max(1) as usize;
+    let menu = if state.activity.open && !menu_open {
+        Some(activity_panel(state, area.width, panel_max.min(14)))
+    } else if let Some(progress) = &state.overlays.question {
+        Some(question_panel(
+            progress,
+            &state.theme,
+            area.width,
+            panel_max,
+        ))
+    } else if let Some(choice) = &state.overlays.plan_choice {
+        Some(plan_panel(choice, &state.theme, area.width, panel_max))
+    } else {
+        // The side answer is not part of the conversation, so it sits in the
+        // panel slot above the composer rather than in the transcript.
+        state.btw.panel.as_ref().map(|btw| {
+            let rows = layout.sync_btw(btw, area.width as usize, &state.theme);
+
+            btw_panel(btw, rows, &state.theme, area.width, panel_max)
+        })
+    };
+    let panel_height = menu.as_ref().map(MenuPanel::height).unwrap_or(0);
+    let mut rows = [0; 9];
+    let mut remaining = area.height - bottom_padding;
+    let mut allocate = |index, requested: u16| {
+        let count = requested.min(remaining);
+        rows[index] += count;
+        remaining -= count;
+    };
+
+    let active = if menu_open {
+        (5, panel_height)
+    } else {
+        (7, input_height)
+    };
+    allocate(active.0, 1);
+    allocate(8, footer_height);
+    allocate(0, 1);
+    allocate(active.0, active.1.saturating_sub(1));
+    allocate(1, jump_height);
+    allocate(5, if menu_open { 0 } else { panel_height });
+    allocate(6, completion_height);
+    allocate(2, notice_height);
+    allocate(4, attachment_height);
+    allocate(3, follow_up_height);
+    rows[0] += remaining;
+
+    // Keep the spinner as the last transcript row, with a blank page row
+    // beneath it when following the tail. Don't squeeze out a focused panel.
+    let busy_spacing = busy_spacing.min(rows[0].saturating_sub(1));
+    rows[0] -= busy_spacing;
+    let mut y = area.y;
+    let chunks = std::array::from_fn::<_, 9, _>(|index| {
+        let height = rows[index];
+        let section = Rect { y, height, ..area };
+        y += height;
+        if index == 0 {
+            y += busy_spacing;
+        }
+        section
+    });
+
+    render_transcript(frame, chunks[0], state, layout);
+    state.transcript.jump_area = Rect::default();
+    const JUMP: &str = "Jump to latest ↓";
+    let jump_width = Span::raw(JUMP).width() as u16;
+    let divider = chunks[1];
+    let jump_row = composer_row(divider);
+    if state.detached() && jump_row.height > 0 && jump_row.width >= jump_width {
+        state.transcript.jump_area =
+            Rect::new(jump_row.right() - jump_width, jump_row.y, jump_width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                JUMP,
+                Style::default().fg(state.theme.accent).bold(),
+            )),
+            state.transcript.jump_area,
+        );
+    }
+
+    if history_loading && state.transcript.jump_area.is_empty() && !divider.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                Line::styled("Loading history…", Style::default().fg(state.theme.dim))
+                    .alignment(ratatui::layout::Alignment::Right),
+            ),
+            divider,
+        );
+    }
+
+    if let Some(notice) = notice {
+        render_notice(frame, chunks[2], state, &notice);
+    }
+
+    if !follow_ups.is_empty() {
+        render_follow_ups(frame, chunks[3], state, &follow_ups);
+    }
+
+    if !attachments.is_empty() {
+        render_attachment_tray(frame, chunks[4], &attachments);
+    }
+
+    if let Some(menu) = &menu {
+        render_menu_panel(frame, chunks[5], &state.theme, menu);
+    }
+
+    render_completions(frame, chunks[6], state);
+    render_composer(frame, composer_row(chunks[7]), state, &composer);
+    render_footer(frame, composer_row(chunks[8]), state);
+
+    let area = screen;
+    if !menu_open && let Some(selected) = state.catalog.picker {
+        render_picker(frame, area, state, selected);
+    }
+
+    if !menu_open && let Some(selected) = state.sessions.picker {
+        render_session_picker(frame, area, state, selected);
+    }
+
+    if !menu_open && let Some(selected) = state.reasoning.picker {
+        render_reasoning_picker(frame, area, state, selected);
+    }
+
+    if state.help && !menu_open {
+        render_help(frame, area, state);
+    }
+
+    if !menu_open && let Some(login) = &state.login.modal {
+        render_login(frame, area, state, login);
+    }
+}
+
+fn session_title(state: &AppState) -> &str {
+    state
+        .sessions
+        .items
+        .iter()
+        .find(|session| session.id == state.header.session_id)
+        .map(|session| session.title.trim())
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            state
+                .transcript
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::User(text, _) => {
+                        text.lines().map(str::trim).find(|line| !line.is_empty())
+                    }
+                    _ => None,
+                })
+        })
+        .unwrap_or(&state.header.session_id)
+}
+
+fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = &state.theme;
+    let heading = Style::default().fg(theme.fg).bold();
+    let dim = Style::default().fg(theme.dim);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.raised).fg(theme.fg)),
+        area,
+    );
+
+    let inner = area.inner(ratatui::layout::Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    let width = inner.width as usize;
+    let mut lines = vec![
+        Line::styled(elide(session_title(state), width), heading),
+        Line::default(),
+        Line::styled("Context", heading),
+    ];
+    if let Some(used) = state.usage.context_used {
+        lines.push(Line::styled(
+            format!("{} tokens", crate::state::grouped_tokens(used)),
+            dim,
+        ));
+        if let Some(percent) = context_percent(state) {
+            lines.push(Line::styled(format!("{percent:.0}% used"), dim));
+        }
+    }
+    if let Some(cost) = usage_cost(state) {
+        lines.push(Line::styled(format!("{cost} spent"), dim));
+    }
+    lines.extend([
+        Line::default(),
+        Line::styled(format!("Tasks ({})", state.agents.tasks.len()), heading),
+    ]);
+    let budget = (inner.height as usize).saturating_sub(lines.len());
+    let shown = if state.agents.tasks.len() <= budget {
+        state.agents.tasks.len()
+    } else {
+        budget.saturating_sub(1)
+    };
+    let open = state
+        .agents
+        .tasks
+        .iter()
+        .filter(|task| task.state != TaskState::Completed);
+    let completed = state
+        .agents
+        .tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Completed);
+
+    for task in open.chain(completed).take(shown) {
+        let status = if task.blocked {
+            "blocked"
+        } else if task.state == TaskState::InProgress {
+            "in progress"
+        } else {
+            task.state.as_str()
+        };
+        lines.push(Line::from(elide(
+            &format!("{status} · {}", task.title),
+            width,
+        )));
+    }
+    if shown < state.agents.tasks.len() && budget > shown {
+        lines.push(Line::styled(
+            format!("+{} more", state.agents.tasks.len() - shown),
+            Style::default().fg(theme.dim),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn context_percent(state: &AppState) -> Option<f64> {
+    let used = state.usage.context_used?;
+    let limit = state.catalog.context_limit.filter(|limit| *limit > 0)?;
+    Some(used as f64 / limit as f64 * 100.0)
+}
+
+fn usage_cost(state: &AppState) -> Option<String> {
+    let cost = state
+        .usage
+        .cost_usd
+        .value()
+        .filter(|cost| *cost > Decimal::zero())?;
+    // Keep sub-cent charges visible without printing a redundant trailing zero.
+    let digits = if cost < Decimal::CENT { 3 } else { 2 };
+    let marker = partial_marker(state.usage.cost_usd.is_partial());
+
+    Some(format!("${}{marker}", cost.render_fixed(digits)))
+}
+
+/// Mark a total that could not count every reading.
+///
+/// A trailing `+` matches the ledger's own `12k+` labels: the shown part is
+/// exact, and something it should include is unknown.
+fn partial_marker(partial: bool) -> &'static str {
+    if partial { "+" } else { "" }
+}
+
+fn panel_style(theme: &Theme) -> Style {
+    match theme.bg {
+        Some(bg) => Style::default().bg(bg),
+        None => Style::default(),
+    }
+}
+
+fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
+    let drawer = &state.activity;
+    let theme = &state.theme;
+    let width = width.saturating_sub(1) as usize;
+    let mut body = vec![Line::styled(
+        if drawer.processes {
+            "Activity · Subagents | [Processes]"
+        } else {
+            "Activity · [Subagents] | Processes"
+        },
+        Style::default().fg(theme.title).bold(),
+    )];
+    let hint = if let Some(id) = &drawer.confirm {
+        body.push(Line::from(format!("Stop {id}?")));
+        "Enter stop · Esc cancel"
+    } else if drawer.detail.is_some() || drawer.output.is_some() {
+        let text = drawer
+            .output
+            .as_deref()
+            .unwrap_or("Loading process output…");
+        let rows: Vec<_> = text
+            .lines()
+            .flat_map(|line| composer_lines(line, width.max(1)))
+            .collect();
+        let limit = max_rows.saturating_sub(2);
+        let first = drawer.detail_scroll.min(rows.len().saturating_sub(limit));
+        body.extend(rows.into_iter().skip(first).take(limit).map(Line::from));
+        "↑↓ scroll · Esc back"
+    } else {
+        let rows = drawer.rows(state);
+        let selected = drawer.selected(&rows);
+        let message = drawer
+            .pending
+            .as_ref()
+            .map(|id| format!("Stopping {id}…"))
+            .or_else(|| drawer.stop_message.clone());
+        let limit = max_rows.saturating_sub(2 + usize::from(message.is_some()));
+        let first = selected.saturating_sub(limit.saturating_sub(1));
+        if rows.is_empty() {
+            body.push(Line::from("No activity in this tab"));
+        }
+        for (index, row) in rows.iter().enumerate().skip(first).take(limit) {
+            let style = if index == selected {
+                Style::default().bg(theme.element).bold()
+            } else {
+                Style::default()
+            };
+            let line = format!(
+                "{} · {} · {:.1}s · {}",
+                row.id,
+                row.status,
+                row.elapsed_ms as f64 / 1000.0,
+                row.description
+            );
+            body.push(Line::styled(elide(&line, width), style));
+        }
+        if let Some(message) = message {
+            body.push(Line::styled(
+                elide(&message, width),
+                Style::default().fg(theme.warning),
+            ));
+        }
+        if drawer.processes {
+            "↑↓ select · ←→ tabs · Enter details · s stop · Esc close"
+        } else {
+            "↑↓ select · ←→ tabs · Enter details · Esc close"
+        }
+    };
+    MenuPanel {
+        body,
+        hint: hint_line(theme, hint),
+        cursor: None,
+    }
+    .clipped(max_rows, theme)
+}
+
+fn render_help(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = &state.theme;
+    let width = area.width.saturating_sub(6).clamp(20, 78).min(area.width);
+    let height = area.height.min(24);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    let inner = panel_frame(frame, popup, theme, theme.raised).inner(ratatui::layout::Margin {
+        horizontal: 1,
+        vertical: 0,
+    });
+    let width = inner.width as usize;
+    let dim = Style::default().fg(theme.dim);
+    let mut lines = vec![
+        Line::styled("Command palette", Style::default().fg(theme.title).bold()),
+        Line::from(elide(&format!("Search: {}▏", state.palette_filter), width)),
+        Line::styled("↑↓ choose · Enter activate · Esc close", dim),
+    ];
+    let rows: Vec<_> = crate::commands::palette_rows(&state.palette_filter).collect();
+    let capacity = (inner.height as usize).saturating_sub(lines.len());
+    let first = state
+        .palette_index
+        .saturating_sub(capacity.saturating_sub(1) / 2);
+
+    if rows.is_empty() {
+        lines.push(Line::styled("No matching commands", dim));
+    }
+    for (index, spec) in rows.iter().enumerate().skip(first).take(capacity) {
+        let selected = index == state.palette_index;
+        let marker = if selected { '›' } else { ' ' };
+        let shortcut = spec.shortcut();
+        let line = if shortcut.is_empty() {
+            format!(
+                "{marker} {}  {} — {}",
+                spec.name,
+                spec.group(),
+                spec.description
+            )
+        } else {
+            format!(
+                "{marker} {}  [{shortcut}]  {} — {}",
+                spec.name,
+                spec.group(),
+                spec.description
+            )
+        };
+        let style = if selected {
+            Style::default().fg(theme.fg).bg(theme.element).bold()
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        lines.push(Line::styled(elide(&line, width), style));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
+    let theme = &state.theme;
+    let rows = state.picker_rows();
+    let body = rows.len().max(1) as u16;
+    let width = area.width.saturating_sub(8).clamp(24, 60);
+    let height = (body + 7).min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let popup = Rect::new(x, y, width, height);
+    let inner = Rect {
+        x: popup.x + 2,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(4),
+        height: popup.height.saturating_sub(2),
+    };
+    let filter = state.picker_filter();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "model picker",
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            if filter.is_empty() {
+                "filter: all models".to_owned()
+            } else {
+                format!("filter: {filter}")
+            },
+            Style::default().fg(theme.dim),
+        )),
+        Line::from(""),
+    ];
+
+    if rows.is_empty() {
+        let placeholder = if state.catalog.models.is_empty() && state.catalog_pending() {
+            "loading models…"
+        } else if state.catalog.models.is_empty() {
+            "no models discovered"
+        } else {
+            "no matching models"
+        };
+
+        lines.push(Line::from(Span::styled(
+            placeholder,
+            Style::default().fg(theme.dim),
+        )));
+    }
+
+    for (position, index) in rows.iter().enumerate() {
+        let model = &state.catalog.models[*index];
+        let chosen = position == selected;
+        let marker = if chosen { "> " } else { "  " };
+        let style = if chosen {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        // The provider is what tells two identical ids apart, so it is always
+        // shown; dim so it never competes with the id itself.
+        let source = model.provider.as_deref().unwrap_or_default();
+        let suffix = if source.is_empty() {
+            Span::raw("")
+        } else {
+            Span::styled(format!(" [{source}]"), Style::default().fg(theme.dim))
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(model.id.clone(), style),
+            suffix,
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "type to filter · ↑↓ choose · Enter apply at the next turn boundary · Esc close",
+        Style::default().fg(theme.dim),
+    )));
+
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(Block::default().style(panel_style(theme)), popup);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
+    let theme = &state.theme;
+    let rows = state.session_picker_rows();
+    let body = rows.len().max(1) as u16;
+    let width = area.width.saturating_sub(8).clamp(24, 60);
+    let height = (body + 7).min(area.height.saturating_sub(4));
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let popup = Rect::new(x, y, width, height);
+    let inner = Rect {
+        x: popup.x + 2,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(4),
+        height: popup.height.saturating_sub(2),
+    };
+    let filter = state.session_picker_filter();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "resume session",
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            if filter.is_empty() {
+                "filter: all sessions".to_owned()
+            } else {
+                format!("filter: {filter}")
+            },
+            Style::default().fg(theme.dim),
+        )),
+        Line::from(""),
+    ];
+
+    if rows.is_empty() {
+        let placeholder = if !state.sessions_loaded() {
+            "loading sessions…"
+        } else if state.resumable_sessions().next().is_none() {
+            "no saved sessions"
+        } else {
+            "no matching sessions"
+        };
+
+        lines.push(Line::from(Span::styled(
+            placeholder,
+            Style::default().fg(theme.dim),
+        )));
+    }
+
+    // Every row ends with the age of its newest message, right aligned and all
+    // in the same column, so the list can be read down the side.
+    let now = crate::state::now_seconds();
+    let ages = rows
+        .iter()
+        .map(|session| crate::state::format_age(session.last_message_at, now))
+        .collect::<Vec<_>>();
+    let age_width = ages
+        .iter()
+        .map(|age| age.chars().count())
+        .max()
+        .unwrap_or_default();
+
+    for (position, (session, age)) in rows.iter().zip(ages.iter()).enumerate() {
+        let chosen = position == selected;
+        let marker = if chosen { "> " } else { "  " };
+        let id_style = if chosen {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let title_width = (inner.width as usize)
+            .saturating_sub(2)
+            .saturating_sub(session.id.chars().count())
+            .saturating_sub(2)
+            .saturating_sub(age_width + 2);
+
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::default().fg(theme.dim)),
+            Span::styled(session.id.clone(), id_style),
+            Span::raw("  "),
+            Span::styled(
+                elide(&session.title, title_width),
+                Style::default().fg(theme.dim),
+            ),
+            Span::raw("  "),
+            Span::styled(format!("{age:>age_width$}"), Style::default().fg(theme.dim)),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "type to filter · ↑↓ choose · Enter resume · Esc close",
+        Style::default().fg(theme.dim),
+    )));
+
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(Block::default().style(panel_style(theme)), popup);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_reasoning_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
+    let theme = &state.theme;
+    let width = area.width.saturating_sub(8).clamp(20, 58).min(area.width);
+    let height = area.height.saturating_sub(4).clamp(8, 20).min(area.height);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let popup = Rect::new(x, y, width, height);
+    let inner = Rect {
+        x: popup.x + 2,
+        y: popup.y + 1,
+        width: popup.width.saturating_sub(4),
+        height: popup.height.saturating_sub(2),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "reasoning level",
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    // Only the levels this model offers, so the picker never advertises a
+    // choice the provider would reject.
+    for (index, effort) in state.reasoning_options().iter().enumerate() {
+        let chosen = index == selected;
+        let marker = if chosen { "> " } else { "  " };
+        let style = if chosen {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let note = if effort == &state.reasoning.effort {
+            "  · current"
+        } else {
+            ""
+        };
+
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{}{note}", effort.label()),
+            style,
+        )));
+    }
+
+    if state.reasoning_options().len() <= 2 && state.reasoning.supports == Some(false) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "this model does not advertise reasoning",
+            Style::default().fg(theme.warning),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ choose · Enter apply · Esc close",
+        Style::default().fg(theme.dim),
+    )));
+
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(Block::default().style(panel_style(theme)), popup);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// A panel drawn in the composer slot. The question form and the plan hand-off
+/// share it so their shape and hints cannot drift apart.
+struct MenuPanel {
+    body: Vec<Line<'static>>,
+    hint: Line<'static>,
+    /// Row inside `body` and column inside the panel that hold the cursor.
+    cursor: Option<(usize, usize)>,
+}
+
+impl MenuPanel {
+    /// Cut the body down to the rows the layout can give it, keeping the hint
+    /// line and marking the truncation.
+    fn clipped(mut self, max_rows: usize, theme: &Theme) -> Self {
+        let max_rows = max_rows.max(1);
+
+        if self.body.len() + 1 > max_rows {
+            if max_rows == 1 {
+                self.body.clear();
+            } else {
+                self.body.truncate(max_rows - 2);
+                self.body.push(Line::from(Span::styled(
+                    "…".to_owned(),
+                    Style::default().fg(theme.dim),
+                )));
+            }
+
+            if self.cursor.is_some_and(|(row, _)| row >= self.body.len()) {
+                self.cursor = None;
+            }
+        }
+
+        self
+    }
+
+    fn height(&self) -> u16 {
+        (self.body.len() + 1) as u16
+    }
+}
+
+fn panel_frame(frame: &mut Frame, area: Rect, theme: &Theme, background: Color) -> Rect {
+    let mut block = Block::default().style(Style::default().bg(background).fg(theme.fg));
+    if area.width > 1 {
+        block = block
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(theme.accent));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn render_menu_panel(frame: &mut Frame, area: Rect, theme: &Theme, panel: &MenuPanel) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let inner = panel_frame(frame, area, theme, theme.bg.unwrap_or(Color::Reset));
+    let mut lines = panel.body.clone();
+
+    lines.push(panel.hint.clone());
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    if let Some((row, column)) = panel.cursor
+        && row < panel.body.len().min(area.height as usize)
+    {
+        frame.set_cursor_position(Position::new(
+            inner.x + (column as u16).min(inner.width.saturating_sub(1)),
+            area.y + row as u16,
+        ));
+    }
+}
+
+/// One selectable row of a panel.
+struct OptionRow<'a> {
+    number: Option<usize>,
+    inline_description: bool,
+    /// `Some(checked)` renders a multi-select box.
+    checked: Option<bool>,
+    label: &'a str,
+    description: &'a str,
+    selected: bool,
+}
+
+fn push_option(body: &mut Vec<Line<'static>>, theme: &Theme, row: OptionRow<'_>, width: usize) {
+    let width = width.max(1);
+    let marker = if row.selected { "→ " } else { "  " };
+    let marker_style = if row.selected {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.dim)
+    };
+    let dim = Style::default().fg(theme.dim);
+    let label_style = if row.selected {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+    };
+    let mut prefix_width = marker.chars().count();
+    let mut spans = vec![Span::styled(marker.to_owned(), marker_style)];
+
+    if let Some(number) = row.number {
+        let prefix = format!("{number}. ");
+
+        prefix_width += prefix.chars().count();
+        spans.push(Span::styled(prefix, dim));
+    }
+
+    if let Some(checked) = row.checked {
+        let (prefix, style) = if checked {
+            ("[✓] ", Style::default().fg(theme.accent))
+        } else {
+            ("[ ] ", dim)
+        };
+
+        prefix_width += prefix.chars().count();
+        spans.push(Span::styled(prefix.to_owned(), style));
+    }
+
+    let label_width = width.saturating_sub(prefix_width).max(1);
+    let label_lines = wrap_words(row.label, label_width);
+    let mut first = Line::from(spans);
+
+    first.spans.push(Span::styled(
+        label_lines.first().cloned().unwrap_or_default(),
+        label_style,
+    ));
+
+    let single_label = label_lines.len() == 1 && (row.number.is_none() || row.inline_description);
+
+    if single_label && !row.description.is_empty() {
+        let used = prefix_width + label_lines[0].chars().count();
+        let separator = "  – ";
+        let available = width.saturating_sub(used);
+
+        if available > separator.chars().count() + 8 {
+            let mut chunks = wrap_words(row.description, available - separator.chars().count());
+            let head = chunks.remove(0);
+
+            first.spans.push(Span::styled(separator.to_owned(), dim));
+            first.spans.push(Span::styled(head, dim));
+            body.push(first);
+
+            for chunk in chunks {
+                body.push(desc_line(theme, prefix_width, chunk));
+            }
+
+            return;
+        }
+    }
+
+    body.push(first);
+
+    for chunk in label_lines.iter().skip(1) {
+        body.push(Line::from(vec![
+            Span::raw(" ".repeat(prefix_width)),
+            Span::styled(chunk.clone(), label_style),
+        ]));
+    }
+
+    if !row.description.is_empty() {
+        for chunk in wrap_words(row.description, width.saturating_sub(prefix_width).max(1)) {
+            body.push(desc_line(theme, prefix_width, chunk));
+        }
+    }
+}
+
+fn desc_line(theme: &Theme, indent: usize, text: String) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled(text, Style::default().fg(theme.dim)),
+    ])
+}
+
+/// Wrap prose on word boundaries. Words wider than the line are hard-wrapped.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_width = Span::raw(word).width();
+
+        if word_width > width {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+            let mut chunks = composer_lines(word, width);
+
+            if let Some(last) = chunks.pop() {
+                lines.extend(chunks);
+                current_width = Span::raw(last.as_str()).width();
+                current = last;
+            }
+
+            continue;
+        }
+
+        let needed = if current_width == 0 {
+            word_width
+        } else {
+            current_width + 1 + word_width
+        };
+
+        if needed <= width {
+            if current_width > 0 {
+                current.push(' ');
+                current_width += 1;
+            }
+
+            current.push_str(word);
+            current_width += word_width;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_width = word_width;
+        }
+    }
+
+    if current_width > 0 || lines.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+}
+
+fn tab_line(progress: &QuestionProgress, theme: &Theme) -> Line<'static> {
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(theme.dim);
+    let mut spans = Vec::new();
+
+    for (index, question) in progress.request.questions.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+
+        let label = elide(&question.header, 14);
+
+        if index == progress.index {
+            spans.push(Span::styled(format!("[{label}]"), accent));
+        } else {
+            spans.push(Span::styled(label, dim));
+        }
+    }
+
+    spans.push(Span::raw(" "));
+
+    if progress.review() {
+        spans.push(Span::styled("[Review]", accent));
+    } else {
+        spans.push(Span::styled("Review", dim));
+    }
+
+    Line::from(spans)
+}
+
+fn push_prompt(body: &mut Vec<Line<'static>>, theme: &Theme, question: &Question, width: usize) {
+    for line in wrap_words(&question.question, width) {
+        body.push(Line::from(Span::styled(
+            line,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+}
+
+fn options_body(
+    progress: &QuestionProgress,
+    question: &Question,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut body = Vec::new();
+
+    for (index, option) in question.options.iter().enumerate() {
+        push_option(
+            &mut body,
+            theme,
+            OptionRow {
+                number: Some(index + 1),
+                inline_description: false,
+                checked: question
+                    .multi_select
+                    .then(|| progress.checked.contains(&index)),
+                label: &option.label,
+                description: &option.description,
+                selected: progress.highlight == index,
+            },
+            width,
+        );
+    }
+
+    let draft = progress.custom_draft.as_deref().unwrap_or("");
+
+    push_option(
+        &mut body,
+        theme,
+        OptionRow {
+            number: None,
+            inline_description: false,
+            checked: question
+                .multi_select
+                .then(|| progress.custom_draft.is_some()),
+            label: "Type something.",
+            description: draft,
+            selected: progress.on_custom_row(),
+        },
+        width,
+    );
+
+    if question.multi_select {
+        let dim = Style::default().fg(theme.dim);
+        let marker_style = if progress.on_done_row() {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            dim
+        };
+        let enabled = !progress.checked.is_empty() || progress.custom_draft.is_some();
+        let label_style = if progress.on_done_row() {
+            marker_style
+        } else if enabled {
+            Style::default().fg(theme.fg)
+        } else {
+            dim
+        };
+
+        body.push(Line::from(vec![
+            Span::styled(
+                if progress.on_done_row() { "→ " } else { "  " },
+                marker_style,
+            ),
+            Span::styled("Done", label_style),
+        ]));
+    }
+
+    body
+}
+
+fn preview_for<'a>(progress: &QuestionProgress, question: &'a Question) -> Option<&'a str> {
+    if question.multi_select || progress.is_custom() || progress.review() {
+        return None;
+    }
+
+    question
+        .options
+        .get(progress.highlight)
+        .and_then(|option| option.preview.as_deref())
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn split_preview(
+    left: Vec<Line<'static>>,
+    preview: &str,
+    left_width: usize,
+    right_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let rendered = crate::markdown::render(preview, right_width, theme)
+        .into_iter()
+        .map(|line| {
+            let mut out = Line::from(line.spans);
+
+            if let Some(band) = line.band {
+                out = out.style(Style::default().bg(band));
+            }
+
+            out
+        })
+        .collect::<Vec<_>>();
+    let rows = left.len().max(rendered.len());
+    let mut body = Vec::with_capacity(rows);
+
+    for index in 0..rows {
+        let mut spans = Vec::new();
+        let used = match left.get(index) {
+            Some(line) => {
+                let used = line.width();
+
+                spans.extend(line.spans.clone());
+                used
+            }
+            None => 0,
+        };
+
+        if used < left_width {
+            spans.push(Span::raw(" ".repeat(left_width - used)));
+        }
+
+        spans.push(Span::styled("│", Style::default().fg(theme.dim)));
+
+        if let Some(line) = rendered.get(index) {
+            spans.extend(line.spans.clone());
+        }
+
+        body.push(Line::from(spans));
+    }
+
+    body
+}
+
+fn question_panel(
+    progress: &QuestionProgress,
+    theme: &Theme,
+    width: u16,
+    max_rows: usize,
+) -> MenuPanel {
+    let inner_width = width.saturating_sub(1).max(1) as usize;
+    let mut body = Vec::new();
+    let mut cursor = None;
+    let hint;
+
+    if progress.review() {
+        if progress.request.questions.len() > 1 {
+            body.push(tab_line(progress, theme));
+        }
+
+        for (index, question) in progress.request.questions.iter().enumerate() {
+            let Some(answer) = progress.answers.get(index) else {
+                body.push(Line::from(Span::styled(
+                    format!("{}: unanswered", question.header),
+                    Style::default().fg(theme.warning),
+                )));
+
+                continue;
+            };
+
+            body.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", question.header),
+                    Style::default().fg(theme.dim),
+                ),
+                Span::styled(answer.text(question), Style::default().fg(theme.fg)),
+            ]));
+        }
+
+        hint = hint_line(theme, "enter submit · ←→ questions · esc back");
+    } else if let Some(question) = progress.current() {
+        if progress.request.questions.len() > 1 {
+            body.push(tab_line(progress, theme));
+        }
+
+        push_prompt(&mut body, theme, question, inner_width);
+
+        if progress.is_custom() {
+            body.extend(options_body(progress, question, theme, inner_width));
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "Your answer:",
+                Style::default().fg(theme.dim),
+            )));
+
+            let start = body.len();
+
+            for line in composer_lines(progress.custom.as_str(), inner_width) {
+                body.push(Line::from(Span::styled(
+                    line,
+                    Style::default().fg(theme.fg),
+                )));
+            }
+
+            let (row, column) = cursor_offset_at(
+                progress.custom.as_str(),
+                progress.custom.cursor(),
+                inner_width,
+            );
+
+            cursor = Some((start + row, column));
+            hint = hint_line(theme, "Enter submit · Shift+Enter newline · Esc back");
+        } else {
+            match preview_for(progress, question) {
+                Some(preview) if inner_width >= 100 => {
+                    let left_width = inner_width.div_ceil(2).max(40);
+                    let right_width = inner_width.saturating_sub(left_width + 1).max(1);
+                    let left = options_body(progress, question, theme, left_width);
+
+                    body.extend(split_preview(left, preview, left_width, right_width, theme));
+                }
+                _ => body.extend(options_body(progress, question, theme, inner_width)),
+            }
+
+            hint = hint_line(
+                theme,
+                if question.multi_select {
+                    "↑↓ navigate · enter or space toggle · 1-4 toggle · t custom · ←→ questions · esc back"
+                } else {
+                    "↑↓ navigate · enter select · 1-4 select · t custom · ←→ questions · esc back"
+                },
+            );
+        }
+    } else {
+        hint = hint_line(theme, "enter select · esc cancel");
+    }
+
+    let selected = cursor.map(|(row, _)| row).or_else(|| {
+        body.iter().position(|line| {
+            line.spans
+                .first()
+                .is_some_and(|span| span.content.starts_with('→'))
+        })
+    });
+    let budget = max_rows.saturating_sub(1);
+    if let Some(row) = selected
+        && row >= budget
+        && budget > 0
+    {
+        let first = row.saturating_sub(budget.saturating_sub(1));
+        body.drain(..first);
+        cursor = cursor.map(|(row, column)| (row - first, column));
+    }
+    if selected.is_some() && body.len() > budget && budget > 0 {
+        body.truncate(budget);
+    }
+
+    MenuPanel { body, hint, cursor }.clipped(max_rows, theme)
+}
+
+fn plan_panel(choice: &PlanChoice, theme: &Theme, width: u16, max_rows: usize) -> MenuPanel {
+    let inner_width = width.saturating_sub(1).max(1) as usize;
+    let rows = [
+        ("Implement here", "switch to coding mode and start now"),
+        ("Implement in a new session", "keep this session untouched"),
+        ("Stay in plan mode", "reply with changes instead"),
+    ];
+    let mut body = vec![Line::from(Span::styled(
+        "Plan ready",
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    ))];
+
+    for (index, (label, description)) in rows.iter().enumerate() {
+        push_option(
+            &mut body,
+            theme,
+            OptionRow {
+                number: Some(index + 1),
+                inline_description: true,
+                checked: None,
+                label,
+                description,
+                selected: index == choice.highlight,
+            },
+            inner_width,
+        );
+    }
+
+    MenuPanel {
+        body,
+        hint: hint_line(
+            theme,
+            "↑↓ navigate · enter select · 1-3 select · esc stay in plan mode",
+        ),
+        cursor: None,
+    }
+    .clipped(max_rows, theme)
+}
+
+/// The `/btw` side answer, in its own panel above the composer.
+///
+/// `rows` is the cached markdown rendering of the answer; the panel shows its
+/// tail, because a streaming answer is read at the bottom.
+fn btw_panel(
+    panel: &crate::state::BtwPanel,
+    rows: &[crate::markdown::StreamRow],
+    theme: &Theme,
+    width: u16,
+    max_rows: usize,
+) -> MenuPanel {
+    let inner_width = width.saturating_sub(1).max(1) as usize;
+    let question_width = inner_width.saturating_sub("⚑ btw  ".len());
+    let mut body = vec![Line::from(vec![
+        Span::styled(
+            "⚑ btw  ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            elide(&panel.question, question_width),
+            Style::default().fg(theme.dim),
+        ),
+    ])];
+
+    // One row for the header and one for the closing hint or error.
+    let body_max = max_rows.saturating_sub(2).max(1);
+    let cut = rows.len() > body_max;
+    let shown = if cut {
+        // Reserve the row that carries the cut marker.
+        let visible = body_max.saturating_sub(1);
+
+        &rows[rows.len().saturating_sub(visible)..]
+    } else {
+        rows
+    };
+
+    if cut {
+        body.push(Line::from(Span::styled(
+            "…".to_owned(),
+            Style::default().fg(theme.dim),
+        )));
+    }
+
+    for (row, band) in shown {
+        let mut line = row.clone();
+
+        if let Some(band) = band {
+            line = line.style(Style::default().bg(*band));
+        }
+
+        body.push(line);
+    }
+
+    let footer = match (&panel.error, panel.streaming) {
+        (Some(error), _) => Line::from(Span::styled(
+            elide(error, inner_width),
+            Style::default().fg(theme.warning),
+        )),
+        (None, true) => hint_line(theme, "streaming…"),
+        (None, false) => hint_line(theme, "esc closes"),
+    };
+
+    MenuPanel {
+        body,
+        hint: footer,
+        cursor: None,
+    }
+}
+
+fn hint_line(theme: &Theme, text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_owned(),
+        Style::default().fg(theme.dim),
+    ))
+}
+
+/// Up to six command rows plus the key hint.
+const COMPLETION_ROWS: usize = 6;
+
+fn completion_popup_height(state: &AppState) -> u16 {
+    if !state.completion_visible() || state.completions.items.is_empty() {
+        return 0;
+    }
+
+    (state.completions.items.len().min(COMPLETION_ROWS) + 1) as u16
+}
+
+fn render_completions(frame: &mut Frame, area: Rect, state: &AppState) {
+    if area.height == 0 || area.width == 0 || !state.completion_visible() {
+        return;
+    }
+
+    let theme = &state.theme;
+    let width = area.width.saturating_sub(2) as usize;
+    let selected = state.completions.selected.unwrap_or(0);
+    let capacity = (area.height.saturating_sub(1) as usize).clamp(1, COMPLETION_ROWS);
+    let start = selected.saturating_sub(capacity - 1);
+    let end = (start + capacity).min(state.completions.items.len());
+    let mut lines = Vec::new();
+
+    for (position, completion) in state.completions.items[start..end].iter().enumerate() {
+        let label = completion.label();
+        let hint = completion.hint();
+        let chosen = start + position == selected;
+        let name_style = if chosen {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let description_style = Style::default().fg(theme.dim);
+        let prefix = if chosen { "> " } else { "  " };
+        let hint_width = hint.chars().count() + usize::from(!hint.is_empty());
+        let description_width = width
+            .saturating_sub(prefix.len())
+            .saturating_sub(label.chars().count())
+            .saturating_sub(hint_width)
+            .saturating_sub(2);
+
+        let row = Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.dim)),
+            Span::styled(label, name_style),
+            Span::styled(
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {hint}")
+                },
+                description_style,
+            ),
+            Span::raw("  "),
+            Span::styled(
+                elide(completion.description(), description_width),
+                description_style,
+            ),
+        ]);
+        lines.push(if chosen {
+            row.style(Style::default().bg(theme.element))
+        } else {
+            row
+        });
+    }
+
+    lines.push(Line::from(Span::styled(
+        elide(
+            if state.completion_is_mention() {
+                "Tab complete · Enter accept · Esc dismiss"
+            } else {
+                "Tab complete · Enter run · Esc dismiss"
+            },
+            area.width as usize,
+        ),
+        Style::default().fg(theme.dim),
+    )));
+
+    frame.render_widget(Block::default().style(panel_style(theme)), area);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Composer text wrapped to the terminal width, plus the cursor position in
+/// the wrapped result. Built once per frame and shared by the layout pass and
+/// the input widget.
+struct ComposerLayout {
+    lines: Vec<String>,
+    row: usize,
+    column: usize,
+}
+
+impl ComposerLayout {
+    fn height(&self) -> u16 {
+        (self.row + 1).clamp(1, 6) as u16
+    }
+}
+
+fn composer_layout(input: &str, cursor: usize, width: usize) -> ComposerLayout {
+    let width = width.max(1);
+    let (row, column) = cursor_offset_at(input, cursor, width);
+
+    ComposerLayout {
+        lines: composer_lines(input, width),
+        row,
+        column,
+    }
+}
+
+/// Rows the prompt box needs, capped at six.
+#[cfg(test)]
+fn composer_rows(input: &str, cursor: usize, width: usize) -> u16 {
+    let width = width.max(1);
+    let (row, _) = cursor_offset_at(input, cursor, width);
+
+    (row + 1).clamp(1, 6) as u16
+}
+
+/// Hard-wrap one logical composer line at `width` characters.
+///
+/// A running column counter keeps this linear in the input; recounting the
+/// current line for every character made it quadratic in the width.
+pub fn composer_lines(input: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+
+    for logical in input.split('\n') {
+        if logical.is_empty() {
+            lines.push(String::new());
+
+            continue;
+        }
+
+        let mut current = String::with_capacity(width.min(logical.len()));
+        let mut column = 0;
+
+        for character in logical.chars() {
+            let cells = character_width(character).min(width);
+            if column + cells > width {
+                lines.push(std::mem::take(&mut current));
+                current.reserve(width);
+                column = 0;
+            }
+
+            current.push(character);
+            column += cells;
+        }
+
+        lines.push(current);
+    }
+
+    lines
+}
+
+fn render_input(frame: &mut Frame, area: Rect, composer: &ComposerLayout) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let lines = &composer.lines;
+    let (row, column) = (composer.row, composer.column);
+    let height = area.height as usize;
+    // Keep the cursor row inside the visible window as the composer grows.
+    let first = row.saturating_sub(height.saturating_sub(1));
+    let visible = lines[first.min(lines.len())..]
+        .iter()
+        .map(|line| Line::from(line.as_str()))
+        .collect::<Vec<_>>();
+
+    frame.render_widget(Paragraph::new(visible), area);
+
+    let y = area.y + (row.saturating_sub(first)).min(area.height.saturating_sub(1) as usize) as u16;
+    let x = area.x + (column as u16).min(area.width.saturating_sub(1));
+
+    frame.set_cursor_position(Position::new(x, y));
+}
+
+fn composer_text_width(width: u16) -> u16 {
+    if width < 4 {
+        width.saturating_sub(u16::from(width > 1))
+    } else {
+        width - 3
+    }
+}
+
+fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, composer: &ComposerLayout) {
+    if area.is_empty() {
+        return;
+    }
+
+    let theme = &state.theme;
+    let mode = mode_tint(theme, state.header.mode);
+    let edge = area.bottom() - 1;
+    let band = Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.raised).fg(theme.fg)),
+        band,
+    );
+    for y in area.y..edge {
+        if let Some(cell) = frame.buffer_mut().cell_mut((area.x, y)) {
+            cell.set_symbol("┃").set_fg(mode);
+        }
+    }
+
+    if area.height < 5 || area.width < 4 {
+        let rail = u16::from(area.width > 1);
+        let inner = Rect {
+            x: area.x + rail,
+            width: area.width - rail,
+            ..area
+        };
+        render_input(frame, inner, composer);
+        return;
+    }
+
+    let inner = Rect::new(area.x + 2, area.y + 1, area.width - 3, area.height - 4);
+    render_input(frame, inner, composer);
+    let identity = Rect::new(inner.x, edge - 1, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(composer_identity(state, inner.width as usize)),
+        identity,
+    );
+
+    let edge_line = Line::from(vec![
+        Span::styled("╹", Style::default().fg(mode)),
+        Span::styled(
+            "▀".repeat(area.width.saturating_sub(1) as usize),
+            Style::default().fg(theme.raised),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(edge_line),
+        Rect::new(area.x, edge, area.width, 1),
+    );
+}
+
+fn composer_identity(state: &AppState, width: usize) -> Line<'static> {
+    let theme = &state.theme;
+    let dim = Style::default().fg(theme.dim);
+    let mode = mode_title(state.header.mode);
+    let model = state.header.model.trim();
+    let (model, style) = if model.is_empty() {
+        ("no model", dim)
+    } else {
+        (model, Style::default().fg(theme.fg))
+    };
+    let model_room = width.saturating_sub(mode.len() + 3);
+    let mut provider = state
+        .catalog
+        .model_route
+        .map_or_else(String::new, |route| format!(" · {route}"));
+    let mut effort = if state.reasoning.effort == dx_core::provider::ReasoningEffort::Default {
+        String::new()
+    } else {
+        format!(" · {}", state.reasoning.effort.label())
+    };
+    if Span::raw(model).width() + provider.chars().count() + effort.chars().count() > model_room {
+        effort.clear();
+    }
+    if Span::raw(model).width() + provider.chars().count() > model_room {
+        provider.clear();
+    }
+
+    let mut spans = vec![Span::styled(
+        mode,
+        Style::default().fg(mode_tint(theme, state.header.mode)),
+    )];
+    if model_room != 0 {
+        spans.extend([
+            Span::styled(" · ", dim),
+            Span::styled(elide(model, model_room), style),
+            Span::styled(provider, dim),
+            Span::styled(effort, Style::default().fg(theme.warning)),
+        ]);
+    }
+    Line::from(spans)
+}
+
+fn render_notice(frame: &mut Frame, area: Rect, state: &AppState, notice: &str) {
+    if area.height == 0 {
+        return;
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            elide(notice, area.width as usize),
+            Style::default().fg(state.theme.dim),
+        ))),
+        area,
+    );
+}
+
+/// The process notice is its own line above the queued follow-ups.
+fn queue_notice(state: &AppState, width: usize) -> Option<String> {
+    let processes = state.processes.lines.len();
+    let agents = state
+        .agents
+        .views
+        .iter()
+        .filter(|agent| agent.status.is_running())
+        .count();
+    if processes == 0 && agents == 0 {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+
+    if processes > 0 {
+        parts.push(format!(
+            "{processes} process{} running",
+            if processes == 1 { "" } else { "es" }
+        ));
+    }
+
+    if agents > 0 {
+        parts.push(format!(
+            "{agents} agent{} running",
+            if agents == 1 { "" } else { "s" }
+        ));
+    }
+
+    Some(elide(&parts.join(" · "), width.max(1)))
+}
+
+/// One compact line per pending image, wrapped to the terminal width.
+pub(crate) fn attachment_tray_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
+    if state.queue.attachments.is_empty() || width == 0 {
+        return Vec::new();
+    }
+
+    let dim = Style::default().fg(state.theme.dim);
+    let labels = state
+        .queue
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let name = image
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| image.path.display().to_string());
+
+            format!(
+                "{} {} {}x{} {} {name}",
+                index + 1,
+                crate::images::media_label(&image.media_type),
+                image.width,
+                image.height,
+                crate::images::human_bytes(image.bytes),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let text = format!(" attach: {labels}");
+    let width = width.max(1);
+
+    wrap_ranges(&text, width)
+        .into_iter()
+        .map(|(start, end)| Line::from(Span::styled(text[start..end].to_owned(), dim)))
+        .collect()
+}
+
+fn render_attachment_tray(frame: &mut Frame, area: Rect, lines: &[Line<'static>]) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    frame.render_widget(Paragraph::new(lines.to_vec()), area);
+}
+
+/// Keep pending follow-ups compact above the composer.
+pub const FOLLOW_UP_ROWS: usize = 3;
+
+fn follow_up_lines(state: &AppState, width: usize) -> Vec<(String, bool)> {
+    let steering = state.pending_steering();
+    let queued = &state.queue.items;
+
+    if steering.is_empty() && queued.is_empty() {
+        return Vec::new();
+    }
+
+    let width = width.max(1);
+    let mut rows = steering
+        .iter()
+        .map(|text| (format!("Steering: {text}"), true))
+        .chain(
+            queued
+                .iter()
+                .map(|text| (format!("Follow-up: {text}"), false)),
+        )
+        .collect::<Vec<_>>();
+    let hidden = rows.len().saturating_sub(FOLLOW_UP_ROWS);
+
+    rows.truncate(FOLLOW_UP_ROWS);
+
+    let mut lines = rows
+        .into_iter()
+        .map(|(text, steering)| (elide(&text, width), steering))
+        .collect::<Vec<_>>();
+    let mut hint = String::new();
+
+    if state.queue.paused {
+        hint.push_str("held · ");
+    }
+
+    if hidden > 0 {
+        hint.push_str(&format!("+{hidden} more · "));
+    }
+
+    hint.push_str("↳ alt+up to edit pending messages");
+
+    if !hint.is_empty() {
+        lines.push((elide(&hint, width), false));
+    }
+
+    lines
+}
+
+fn render_follow_ups(frame: &mut Frame, area: Rect, state: &AppState, lines: &[(String, bool)]) {
+    let theme = &state.theme;
+    let rendered = lines
+        .iter()
+        .map(|(line, steering)| {
+            let mut style = Style::default().fg(theme.dim);
+
+            if *steering {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+
+            Line::from(Span::styled(line.clone(), style))
+        })
+        .collect::<Vec<_>>();
+
+    frame.render_widget(Paragraph::new(rendered), area);
+}
+
+fn render_login(frame: &mut Frame, area: Rect, state: &AppState, login: &crate::state::LoginModal) {
+    let theme = &state.theme;
+    let width = area.width.saturating_sub(8).clamp(30, 72).min(area.width);
+    let height = 22.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    let inner = popup.inner(ratatui::layout::Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    let title = Style::default()
+        .fg(theme.title)
+        .add_modifier(Modifier::BOLD);
+    if let Some(provider) = login.api_key_provider {
+        let lines = [
+            Line::from(Span::styled(
+                format!("Sign in to {}", provider_name(provider)),
+                title,
+            )),
+            Line::from(format!("API key (hidden): {}▏", login.masked())),
+            Line::from("Enter: save · Esc: cancel"),
+            Line::from(format!(
+                "Credential: {}",
+                state.login.auth.for_provider(provider).label()
+            )),
+            Line::from("An environment key, if set, takes precedence."),
+        ];
+        frame.render_widget(ratatui::widgets::Clear, popup);
+        frame.render_widget(Block::default().style(panel_style(theme)), popup);
+        frame.render_widget(
+            Paragraph::new(lines.to_vec()).wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let url = login
+        .authorization_url
+        .as_ref()
+        .map_or("Preparing a sign-in link…", dx_core::Secret::expose);
+    let lines = vec![
+        Line::from(Span::styled("Continue with ChatGPT", title)),
+        Line::from("Ctrl+O: open browser · Esc: cancel"),
+        Line::from(""),
+        Line::from(url),
+        Line::from(""),
+        Line::from("SSH: open the link locally, then paste the full callback URL below."),
+        Line::from(format!("Callback (hidden): {}▏", login.masked())),
+        Line::from("Enter: submit callback"),
+    ];
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(Block::default().style(panel_style(theme)), popup);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+/// The provider name an API-key prompt shows.
+fn provider_name(provider: &str) -> &str {
+    match provider {
+        "openrouter" => "OpenRouter",
+        "opencode-go" => "OpenCode Go",
+        "google" => "Google Gemini",
+        other => other,
+    }
+}
+
+pub fn display_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    display_path_in(path, home.as_deref())
+}
+
+fn display_path_in(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        if rest.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+
+        return format!("~/{}", rest.display());
+    }
+
+    path.display().to_string()
+}
+
+/// Compact token counts; unknown totals stay visibly unknown.
+///
+/// One decimal is kept below ten units and dropped above it, so `1.7k` and
+/// `43k` both stay short.
+pub fn format_tokens(tokens: Option<u64>) -> String {
+    fn scaled(value: u64, unit: u64, suffix: &str) -> String {
+        let scaled = value as f64 / unit as f64;
+
+        if scaled < 10.0 {
+            format!("{scaled:.1}{suffix}")
+        } else {
+            format!("{scaled:.0}{suffix}")
+        }
+    }
+
+    match tokens {
+        None => "?".to_owned(),
+        Some(tokens) if tokens >= 1_000_000 => scaled(tokens, 1_000_000, "M"),
+        Some(tokens) if tokens >= 1_000 => scaled(tokens, 1_000, "k"),
+        Some(tokens) => tokens.to_string(),
+    }
+}
+
+pub(crate) fn elide(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+
+    if Span::raw(text).width() <= width {
+        return text.to_owned();
+    }
+
+    let mut remaining = width - 1;
+    for (index, ch) in text.char_indices() {
+        let measured = character_width(ch);
+        let Some(next) = remaining.checked_sub(measured) else {
+            return format!("{}…", &text[..index]);
+        };
+        remaining = next;
+    }
+
+    text.to_owned()
+}
+
+pub(crate) fn character_width(character: char) -> usize {
+    let mut bytes = [0; 4];
+    let text: &str = character.encode_utf8(&mut bytes);
+    Span::raw(text).width()
+}
+
+fn context_window(state: &AppState) -> String {
+    match state.catalog.context_limit.filter(|limit| *limit > 0) {
+        Some(limit) => {
+            let percent = context_percent(state)
+                .map_or_else(|| "?".to_owned(), |percent| format!("{percent:.1}%"));
+            format!("{percent}/{}", format_tokens(Some(limit)))
+        }
+        None => String::new(),
+    }
+}
+
+fn format_context_tokens(tokens: u64) -> String {
+    match tokens {
+        1_000_000.. => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+        1_000.. => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => tokens.to_string(),
+    }
+}
+
+fn usage_summary(state: &AppState, width: usize, compact: bool) -> String {
+    let context = context_window(state);
+    if compact {
+        return elide_usage(&context, width);
+    }
+
+    let tokens = [
+        ("↑", &state.usage.input_tokens),
+        ("↓", &state.usage.output_tokens),
+    ]
+    .into_iter()
+    .filter_map(|(glyph, total)| {
+        let count = total.value().filter(|tokens| *tokens > 0)?;
+        let marker = partial_marker(total.is_partial());
+
+        Some(format!("{glyph}{}{marker}", format_tokens(Some(count))))
+    })
+    .collect::<Vec<_>>()
+    .join(" ");
+    let cache = state
+        .usage
+        .cache_hit_rate
+        .filter(|rate| *rate > 0.0)
+        .map_or_else(String::new, |rate| format!("CH{:.1}%", rate * 100.0));
+    let used = match (state.usage.context_used, context_percent(state)) {
+        (Some(used), Some(percent)) => format!("{} ({percent:.1}%)", format_context_tokens(used)),
+        (Some(used), None) => format_tokens(Some(used)),
+        _ => context,
+    };
+    let cost = usage_cost(state).unwrap_or_default();
+    let candidates = [tokens.as_str(), &cache, &used, &cost];
+    let join = |skip_tokens, skip_cache, skip_cost| {
+        candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let skipped =
+                    (i == 0 && skip_tokens) || (i == 1 && skip_cache) || (i == 3 && skip_cost);
+
+                (!part.is_empty() && !skipped).then_some(*part)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let all = join(false, false, false);
+    let with_hint = if all.is_empty() {
+        "? commands".to_owned()
+    } else {
+        format!("{all} · ? commands")
+    };
+    for candidate in [
+        with_hint,
+        all,
+        join(false, false, true),
+        join(false, true, true),
+        join(true, true, true),
+    ] {
+        if Span::raw(&candidate).width() <= width {
+            return candidate;
+        }
+    }
+    elide_usage(&used, width)
+}
+
+fn elide_usage(text: &str, width: usize) -> String {
+    if text.len() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    // Compact token, percent and currency formats are ASCII; retain the
+    // significant right-hand side rather than clipping its window size.
+    let start = text.len().saturating_sub(width - 1);
+    format!("…{}", &text[start..])
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
+    if area.is_empty() {
+        return;
+    }
+
+    let theme = &state.theme;
+    let dim = Style::default().fg(theme.dim);
+    let mut location = display_path(&state.header.launch_dir);
+    if let Some(branch) = &state.header.branch {
+        location.push_str(&format!(" ({branch})"));
+    }
+
+    let width = area.width as usize;
+    let status_width = if state.busy {
+        "esc interrupt".len()
+    } else {
+        Span::raw(&location).width()
+    };
+    let right_budget = width.saturating_sub(status_width.min(width / 2) + 1);
+    let usage = usage_summary(state, right_budget, width < 40);
+    let right_width = Span::raw(&usage).width().min(width) as u16;
+    let left_width = area
+        .width
+        .saturating_sub(right_width.saturating_add(u16::from(right_width != 0)));
+    let left = Rect {
+        width: left_width,
+        ..area
+    };
+    let right = Rect {
+        x: area.right() - right_width,
+        width: right_width,
+        ..area
+    };
+
+    let status = if state.busy {
+        Line::from(vec![
+            Span::styled("esc", Style::default().fg(theme.fg)),
+            Span::styled(" interrupt", dim),
+        ])
+    } else {
+        Line::styled(elide(&location, left_width as usize), dim)
+    };
+    frame.render_widget(Paragraph::new(status), left);
+    frame.render_widget(Paragraph::new(Line::styled(usage, dim)), right);
+}
+
+/// Row and column of the composer cursor inside the prompt box.
+///
+/// Wrapping is hard: the `width`-th character moves the cursor to the next
+/// row, matching [`composer_lines`].
+fn cursor_offset_at(input: &str, cursor: usize, inner_width: usize) -> (usize, usize) {
+    let width = inner_width.max(1);
+    let mut row = 0;
+    let mut column = 0;
+
+    for (index, character) in input.chars().enumerate() {
+        if index == cursor {
+            break;
+        }
+
+        if character == '\n' {
+            row += 1;
+            column = 0;
+        } else {
+            let cells = character_width(character).min(width);
+            if column + cells > width {
+                row += 1;
+                column = 0;
+            }
+            column += cells;
+        }
+    }
+
+    if column == width {
+        (row + 1, 0)
+    } else {
+        (row, column)
+    }
+}
+
+/// Row and column of the cursor when it sits at the end of the text.
+#[cfg(test)]
+fn cursor_offset(input: &str, inner_width: usize) -> (usize, usize) {
+    cursor_offset_at(input, input.chars().count(), inner_width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{composer_layout, composer_lines, composer_rows, cursor_offset, cursor_offset_at};
+
+    #[test]
+    fn composer_wrapping_is_linear_and_agrees_with_the_cursor_row() {
+        let input = "x".repeat(8_000);
+        let wrapped = composer_lines(&input, 20);
+
+        assert_eq!(wrapped.len(), 400);
+        assert!(wrapped.iter().all(|line| line.chars().count() == 20));
+
+        let layout = composer_layout(&input, input.chars().count(), 20);
+
+        // A full last line leaves the cursor on the row after it, where the
+        // next character would go; the composer adds that row automatically.
+        assert_eq!(layout.row, 400);
+        assert_eq!(layout.column, 0);
+        assert_eq!(layout.height(), 6);
+    }
+
+    #[test]
+    fn composer_wrapping_counts_characters_not_bytes_and_breaks_at_the_width() {
+        assert_eq!(composer_lines("ééé\nab", 2), vec!["éé", "é", "ab"]);
+        assert_eq!(composer_lines("abcd", 2), vec!["ab", "cd"]);
+        assert_eq!(composer_lines("ab", 2), vec!["ab"]);
+        assert_eq!(composer_lines("a\n", 10), vec!["a", ""]);
+
+        let layout = composer_layout("héllo", 2, 2);
+
+        assert_eq!((layout.row, layout.column), (1, 0));
+        assert_eq!(layout.lines, vec!["hé", "ll", "o"]);
+    }
+
+    #[test]
+    fn the_composer_grows_with_wrapped_input_and_caps_at_six_rows() {
+        assert_eq!(composer_rows("", 0, 20), 1);
+        assert_eq!(composer_rows("abc", 3, 20), 1);
+        assert_eq!(composer_rows("a\nb", 3, 20), 2);
+        assert_eq!(composer_rows(&"x".repeat(45), 45, 20), 3);
+        assert_eq!(composer_rows(&"x".repeat(500), 500, 20), 6);
+        // Editing in the middle sizes the composer from the cursor row.
+        assert_eq!(composer_rows("a\nb\nc", 1, 20), 1);
+        assert_eq!(composer_rows("a\nb\nc", 0, 20), 1);
+    }
+
+    #[test]
+    fn cursor_offsets_follow_wrapping_and_newlines() {
+        assert_eq!(cursor_offset_at("", 0, 10), (0, 0));
+        assert_eq!(cursor_offset_at("abc", 1, 10), (0, 1));
+        assert_eq!(cursor_offset_at("a\nb", 2, 10), (1, 0));
+        assert_eq!(cursor_offset("", 10), (0, 0));
+        assert_eq!(cursor_offset("abc", 10), (0, 3));
+        assert_eq!(cursor_offset("abcdefghij", 5), (2, 0));
+        assert_eq!(cursor_offset("a\nb", 10), (1, 1));
+        assert_eq!(cursor_offset("測a\n次", 3), (1, 2));
+        assert_eq!(composer_lines("測試a", 3), ["測", "試a"]);
+    }
+}

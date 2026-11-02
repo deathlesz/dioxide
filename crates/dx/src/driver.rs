@@ -1,0 +1,2965 @@
+//! Driver task behind the TUI.
+//!
+//! The TUI only sends user intent; this task owns the conversation, queue,
+//! attachments, model/mode changes, and journal writes. Agent events are
+//! forwarded by a separate task so streaming never blocks the screen.
+//!
+//! This file is the loop: it decides *when* discovery settles, a turn starts, a
+//! session transitions, or the driver stops. What each of those does lives with
+//! the feature it belongs to — see `lifecycle` for session transitions.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dx_core::agent::ConversationSnapshot;
+use dx_core::content::ImageInput;
+use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
+use dx_tui::bridge::{TuiCommand, TuiEndpoints};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::compose::Session;
+use crate::providers::Catalog;
+use crate::session::{QueuedInput, SessionJournal};
+use crate::state::StatePaths;
+use crate::usage::UsageLedger;
+
+mod auth;
+mod btw;
+mod events;
+mod frontend;
+mod handoff;
+mod lifecycle;
+mod mcp;
+mod mode;
+mod model;
+mod processes;
+mod queue;
+mod session;
+mod turn;
+
+use auth::Auth;
+use btw::SideQuestions;
+use events::Events;
+use frontend::Frontend;
+use lifecycle::Lifecycle;
+use mcp::McpRun;
+use model::CatalogRun;
+use processes::Processes;
+use queue::{Attachments, Queue};
+use turn::Boundary;
+
+pub struct DriverInit {
+    /// The one event stream this session writes to. The spawner shares it, so
+    /// child events reach the same forwarder as the root's.
+    pub emitter: EventEmitter,
+    pub event_rx: mpsc::UnboundedReceiver<SequencedEvent>,
+    pub paths: StatePaths,
+    pub ledger: Arc<UsageLedger>,
+    pub project_root: PathBuf,
+    pub queued: Vec<QueuedInput>,
+    pub queue_paused: bool,
+    pub attachments: Vec<ImageInput>,
+    pub session_id: String,
+    pub max_image_encoded_bytes: usize,
+    /// Wake an idle agent when a background process exits.
+    pub notify_on_exit: bool,
+    /// Where each credential came from at startup.
+    pub sources: crate::AuthSources,
+}
+
+/// The state that outlives every turn and every session transition.
+///
+/// Everything a single feature owns lives with that feature: the session-scoped
+/// handles in [`Lifecycle`], credentials in [`Auth`], pending input in
+/// [`Queue`] and [`Attachments`], process panels in [`Processes`], the side
+/// request in [`SideQuestions`], turn-boundary intents in [`Boundary`], and
+/// frontend-only publication in [`Frontend`].
+struct Runtime {
+    paths: StatePaths,
+    ledger: Arc<UsageLedger>,
+    project_root: PathBuf,
+    /// Canonical form of `project_root`, shared by every session comparison.
+    canonical_root: PathBuf,
+    lifecycle: Lifecycle,
+    auth: Auth,
+    queue: Queue,
+    attachments: Attachments,
+    processes: Processes,
+    btw: SideQuestions,
+    boundary: Boundary,
+    frontend: Frontend,
+    /// What the running turn last sent, so a side question can read it.
+    snapshot: ConversationSnapshot,
+    /// Set when the journal cannot accept another write; reported once.
+    reported_journal_failure: bool,
+    /// Set when the user cancelled a turn.
+    ///
+    /// A cancel must leave the session idle until the user speaks again. Without
+    /// this, the cancelled children still report, their notices wake the driver,
+    /// and a fresh turn starts by itself — so a cancel looks like it did nothing
+    /// while quietly spending money.
+    cancelled_by_user: bool,
+    quit: bool,
+}
+
+impl Runtime {
+    fn report_journal_failure(&mut self, session: &Session, events: &Events) -> bool {
+        let Some(cause) = session
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.failure())
+        else {
+            self.reported_journal_failure = false;
+            return false;
+        };
+
+        if !self.reported_journal_failure {
+            self.reported_journal_failure = true;
+            self.queue.pause();
+            self.queue.emit(events);
+            events.send(AgentEvent::Error {
+                message: format!("Session writes are blocked: {cause}"),
+            });
+        }
+
+        true
+    }
+}
+
+/// What a prompt submitted now is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Catalog,
+    Mcp,
+    Both,
+}
+
+impl Pending {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Catalog => "waiting for model metadata before running this prompt",
+            Self::Mcp => "waiting for MCP servers before running this prompt",
+            Self::Both => "waiting for model metadata and MCP servers before running this prompt",
+        }
+    }
+}
+
+enum DiscoveryEvent {
+    Catalog(Result<Result<Catalog, String>, oneshot::error::RecvError>),
+    Mcp(mcp::McpResult),
+    Command(Option<TuiCommand>),
+    JournalFailed,
+}
+
+/// Catalog and MCP discovery, which both run off the main loop.
+struct Discovery {
+    catalog: CatalogRun,
+    mcp: McpRun,
+}
+
+impl Discovery {
+    fn pending(&self) -> Option<Pending> {
+        match (self.catalog.gated, self.mcp.pending) {
+            (true, true) => Some(Pending::Both),
+            (true, false) => Some(Pending::Catalog),
+            (false, true) => Some(Pending::Mcp),
+            (false, false) => None,
+        }
+    }
+
+    /// Wait for whichever discovery result is in flight, or for a command.
+    ///
+    /// A receiver goes back only when its run is still the one that was
+    /// pending: a credential change restarts the catalog and a session switch
+    /// aborts MCP, so a stale result must never be delivered against either.
+    async fn wait(
+        &mut self,
+        command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
+        journal: Option<&SessionJournal>,
+    ) -> DiscoveryEvent {
+        let catalog_generation = self.catalog.generation;
+        let mcp_generation = self.mcp.generation;
+        let mut catalog_rx = self.catalog.result.take();
+        let mut mcp_rx = self.mcp.result.take();
+
+        debug_assert!(catalog_rx.is_some() || mcp_rx.is_some());
+
+        let event = tokio::select! {
+            result = async { catalog_rx.as_mut().expect("a pending catalog has a receiver").await },
+                if catalog_rx.is_some() => DiscoveryEvent::Catalog(result),
+            result = async { mcp_rx.as_mut().expect("a pending MCP startup has a receiver").await },
+                if mcp_rx.is_some() => DiscoveryEvent::Mcp(result),
+            command = command_rx.recv() => DiscoveryEvent::Command(command),
+            () = wait_for_journal_failure(journal), if journal.is_some() => DiscoveryEvent::JournalFailed,
+        };
+
+        if self.catalog.generation == catalog_generation {
+            self.catalog.result = catalog_rx;
+        }
+
+        if self.mcp.generation == mcp_generation {
+            self.mcp.result = mcp_rx;
+        }
+
+        event
+    }
+}
+
+async fn wait_for_journal_failure(journal: Option<&SessionJournal>) {
+    match journal {
+        Some(journal) => journal.wait_for_failure().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverInit) {
+    let TuiEndpoints {
+        mut command_rx,
+        event_tx,
+        session_epoch,
+        catalog_tx,
+        reasoning_tx,
+        auth_tx,
+        chatgpt_login_tx,
+        sessions_tx,
+        skills_tx,
+        files_tx,
+        process_tx,
+        process_detail_tx,
+        agents_tx,
+        tasks_tx,
+        context_tx,
+        mcp_tx,
+        btw_tx,
+        history_tx,
+    } = endpoints;
+    let DriverInit {
+        emitter,
+        event_rx,
+        paths,
+        ledger,
+        project_root,
+        queued,
+        queue_paused,
+        attachments,
+        session_id,
+        max_image_encoded_bytes,
+        notify_on_exit,
+        sources,
+    } = init;
+
+    // The driver's own messages travel on their own channel and are merged into
+    // the frontend bus by the forwarder, which is also what keeps the agent and
+    // task snapshots live: it sees every message, so it is the one place that can
+    // refresh them without the turn loop polling, and it owns the senders after
+    // this task starts.
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (provider_failures, forwarder) = frontend::spawn_forwarder(
+        event_rx,
+        control_rx,
+        event_tx,
+        session.agents.clone(),
+        session.tasks.clone(),
+        agents_tx,
+        tasks_tx,
+    );
+    let events = Events::new(emitter, control_tx);
+
+    let canonical_root =
+        std::fs::canonicalize(&project_root).unwrap_or_else(|_| project_root.clone());
+    let mut runtime = Runtime {
+        paths,
+        ledger,
+        project_root,
+        canonical_root,
+        lifecycle: Lifecycle::new(session_epoch, sessions_tx, context_tx, reasoning_tx),
+        auth: Auth::new(sources, auth_tx, chatgpt_login_tx),
+        queue: Queue::new(queued, queue_paused),
+        attachments: Attachments::new(max_image_encoded_bytes),
+        processes: Processes::new(process_tx, process_detail_tx, notify_on_exit),
+        btw: SideQuestions::new(btw_tx),
+        boundary: Boundary::default(),
+        frontend: Frontend::new(history_tx, files_tx, skills_tx, provider_failures),
+        snapshot: ConversationSnapshot::default(),
+        reported_journal_failure: false,
+        cancelled_by_user: false,
+        quit: false,
+    };
+
+    // The session this run opens with is published through the same block every
+    // transition uses, so the first frame and a resumed session agree.
+    lifecycle::publish(
+        &mut runtime,
+        &session,
+        lifecycle::Publication {
+            id: session_id,
+            transcript: frontend::history_entries(&session.conversation),
+            usage: Vec::new(),
+            attachments,
+            reasoning: false,
+        },
+        &events,
+    );
+
+    // A child that finishes while the parent is idle wakes the driver, which
+    // starts a turn to deliver the notice. The wake is created once and handed
+    // to the spawner so a finished child never has to know about the loop.
+    let wake = Arc::new(tokio::sync::Notify::new());
+    // A notice nobody reads is not a notification, so an idle parent is woken by
+    // default. It spends money with nobody typing, so it can be turned off; then
+    // reports are delivered with the user's next message instead.
+    let wake_enabled = session.agents.is_some()
+        && session
+            .agents
+            .as_ref()
+            .is_some_and(|state| state.wake_on_finish());
+
+    if let Some(agents) = &session.agents {
+        // The registry is the only writer of notices, so the wake is triggered
+        // by the spawner's finish path; share it through the state.
+        frontend::attach_idle_wake(agents, Arc::clone(&wake));
+    }
+
+    processes::emit(&session.processes, &runtime.processes, &events);
+    runtime.frontend.publish_skills(&session);
+
+    // Index project files for `@` completion off the main loop; the first frame
+    // must not wait for a large repository walk.
+    runtime
+        .frontend
+        .refresh_project_files(&runtime.project_root);
+
+    // The cross-session prompt ring is scanned once, at startup: a session
+    // resumed later contributes through its restored transcript instead.
+    let current_session = session
+        .journal
+        .as_ref()
+        .map(|journal| journal.id().to_string());
+    runtime
+        .frontend
+        .publish_prompt_history(&runtime.paths, &runtime.project_root, current_session);
+
+    // Start discovery without making the first frame wait for it. The results
+    // are kept in one-shot channels so the loop can keep handling input
+    // meanwhile.
+    let mut discovery = Discovery {
+        catalog: CatalogRun::new(catalog_tx),
+        mcp: McpRun::new(mcp_tx),
+    };
+
+    if session.has_credentials {
+        if session.catalog_pending() {
+            model::seed_catalog(
+                &mut session,
+                &discovery.catalog,
+                &runtime.lifecycle,
+                &events,
+            )
+            .await;
+            discovery.catalog.restart(&session);
+        }
+    } else {
+        discovery
+            .catalog
+            .publish_unauthenticated(&mut session, &runtime.lifecycle);
+    }
+
+    // The cell survives `/new` and `/resume`: the agent is re-pointed by the
+    // same session object, so every turn publishes into one shared cell.
+    session.agent.set_snapshot(runtime.snapshot.clone());
+
+    // A remote MCP handshake can take seconds, so the startup the build handed
+    // over runs here rather than before the first frame. With nothing to start,
+    // the gate lifts immediately.
+    match session.deferred_mcp.take() {
+        Some(startup) => discovery
+            .mcp
+            .restart(startup, session.agent.tool_context().clone()),
+        None => discovery.mcp.publish_initial(&session.mcp),
+    }
+
+    let mut process_exits = session.processes.subscribe_exits();
+    let progress_task = tokio::spawn(processes::forward_progress(
+        Arc::clone(&session.processes),
+        events.clone(),
+    ));
+
+    while !runtime.quit {
+        // Exits that happened while the driver was busy are noticed here, not
+        // in the idle wait: only the latest state matters to the next turn.
+        while let Ok(exit) = process_exits.try_recv() {
+            processes::queue_exit(&mut runtime.processes, &session.processes, &events, exit);
+        }
+
+        discovery
+            .catalog
+            .apply_ready(&mut session, &runtime.lifecycle, &events);
+        discovery.catalog.gated = discovery.catalog.result.is_some() && !session.catalog_warm();
+        let journal_failed = runtime.report_journal_failure(&session, &events);
+        let journal = session.journal.clone();
+
+        if !journal_failed
+            && runtime.processes.notify_on_exit()
+            && !runtime.cancelled_by_user
+            && runtime.processes.has_notices()
+            && turn::deliver_pending_notices(
+                &mut session,
+                &mut runtime,
+                &mut discovery,
+                &events,
+                &mut command_rx,
+                true,
+            )
+            .await
+        {
+            continue;
+        }
+
+        if !journal_failed
+            && discovery.pending().is_none()
+            && lifecycle::session_has_model(&session)
+            && let Some(item) = runtime.queue.next()
+        {
+            if !turn::run_queued(
+                &mut session,
+                &mut runtime,
+                &mut discovery,
+                &mut command_rx,
+                item.text,
+                Some(item.id),
+                &events,
+            )
+            .await
+            {
+                runtime.queue.pause();
+                runtime.queue.emit(&events);
+                continue;
+            }
+
+            continue;
+        }
+
+        if discovery.pending().is_some() {
+            let watched_journal = if journal_failed {
+                None
+            } else {
+                journal.as_deref()
+            };
+            match discovery.wait(&mut command_rx, watched_journal).await {
+                DiscoveryEvent::JournalFailed => continue,
+                DiscoveryEvent::Command(command) => {
+                    let Some(command) = command else {
+                        break;
+                    };
+
+                    if !handle_command(
+                        &mut session,
+                        &mut runtime,
+                        &mut command_rx,
+                        &mut discovery,
+                        command,
+                        &events,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                DiscoveryEvent::Catalog(result) => {
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(_) => Err("the model catalog task stopped unexpectedly".to_owned()),
+                    };
+
+                    discovery
+                        .catalog
+                        .finish(&mut session, result, &runtime.lifecycle, &events);
+                }
+                DiscoveryEvent::Mcp(result) => {
+                    let (hub, warnings) = discovery.mcp.finish(result);
+                    session.install_mcp(hub, &warnings, Some(events.agent()));
+                }
+            }
+
+            continue;
+        }
+
+        // Idle: wait for user intent, notices, or a warm catalog refresh.
+        let command = tokio::select! {
+            biased;
+            result = async { discovery.catalog.result.as_mut().expect("catalog receiver").await },
+                if discovery.catalog.result.is_some() => {
+                    discovery.catalog.finish(&mut session, result.unwrap_or_else(model::catalog_task_stopped), &runtime.lifecycle, &events);
+                    continue;
+                }
+            command = command_rx.recv() => command,
+            () = wait_for_journal_failure(journal.as_deref()), if !journal_failed => continue,
+            () = wake.notified(),
+                if wake_enabled && !journal_failed && !runtime.cancelled_by_user => None,
+            // Always receive an exit so it is queued even when the wake is
+            // disabled; the delivery decision is made below.
+            exit = process_exits.recv(),
+                if !runtime.cancelled_by_user => {
+                    if let Ok(exit) = exit {
+                        processes::queue_exit(&mut runtime.processes, &session.processes, &events, exit);
+                    }
+
+                    None
+                }
+        };
+
+        let Some(command) = command else {
+            // Either the channel closed or a child finished. A finish without a
+            // command means the parent must be woken with a turn that delivers
+            // the notice; a closed channel means the interface is gone.
+            if command_rx.is_closed() {
+                break;
+            }
+
+            let include_process = runtime.processes.notify_on_exit();
+
+            if turn::deliver_pending_notices(
+                &mut session,
+                &mut runtime,
+                &mut discovery,
+                &events,
+                &mut command_rx,
+                include_process,
+            )
+            .await
+            {
+                continue;
+            }
+
+            if runtime.quit {
+                break;
+            }
+
+            continue;
+        };
+
+        // Any real user intent ends the cancelled state, so notices waiting from
+        // before the cancel are delivered with the next prompt.
+        if !matches!(command, TuiCommand::Cancel) {
+            runtime.cancelled_by_user = false;
+        }
+
+        if !handle_command(
+            &mut session,
+            &mut runtime,
+            &mut command_rx,
+            &mut discovery,
+            command,
+            &events,
+        )
+        .await
+        {
+            break;
+        }
+    }
+
+    runtime.btw.stop().await;
+    discovery.catalog.abort();
+    discovery.mcp.retire(&mut session, &events).await;
+
+    drop(events);
+
+    // The session's spawner holds its own emitter clone for the whole run, so
+    // the forwarder's channel never closes on its own. It is a display task with
+    // nothing left to display once the interface is gone, so it is aborted rather
+    // than awaited: awaiting would hang shutdown whenever agents are enabled.
+    forwarder.abort();
+    progress_task.abort();
+    session.processes.shutdown().await;
+}
+
+/// Apply a command that arrived while the driver was idle.
+///
+/// Returns `false` when the driver should stop. While discovery is pending,
+/// prompts are queued rather than sent with an incomplete tool list or limits.
+async fn handle_command(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
+    discovery: &mut Discovery,
+    command: TuiCommand,
+    events: &Events,
+) -> bool {
+    if runtime.report_journal_failure(session, events) {
+        match &command {
+            TuiCommand::Cancel => {
+                turn::cancel_children(session, events);
+            }
+            TuiCommand::Submit(_)
+            | TuiCommand::Steer(_)
+            | TuiCommand::Btw { .. }
+            | TuiCommand::Handoff
+            | TuiCommand::ActivateSkill { .. }
+            | TuiCommand::Queue(_) => {
+                let cause = session
+                    .journal
+                    .as_ref()
+                    .and_then(|journal| journal.failure())
+                    .unwrap_or_default();
+                events.send(AgentEvent::Warning {
+                    message: format!("Session writes are blocked: {cause}"),
+                });
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    match command {
+        TuiCommand::Quit => {
+            runtime.quit = true;
+            false
+        }
+        // A cancel with nothing running is already satisfied. It stays a no-op
+        // rather than an error, because a user pressing ctrl+c twice is normal.
+        TuiCommand::Cancel => true,
+        TuiCommand::Submit(prompt) | TuiCommand::Steer(prompt) => {
+            turn::submit(session, runtime, discovery, command_rx, prompt, events).await;
+
+            true
+        }
+        TuiCommand::Btw { id, question } => {
+            btw::ask(session, runtime, id, question, events).await;
+
+            true
+        }
+        TuiCommand::BtwCancel(id) => {
+            btw::cancel(runtime, id).await;
+
+            true
+        }
+        TuiCommand::Handoff => {
+            turn::handoff(session, runtime, discovery, command_rx, events).await;
+
+            true
+        }
+        TuiCommand::Queue(text) => {
+            queue::enqueue(runtime, session, text, events).await;
+
+            true
+        }
+        TuiCommand::Dequeue => {
+            queue::retract(session, runtime, events).await;
+
+            true
+        }
+        TuiCommand::SaveApiKey { provider, key } => {
+            auth::save_api_key(
+                session,
+                runtime,
+                &mut discovery.catalog,
+                provider,
+                key,
+                events,
+            )
+            .await;
+
+            true
+        }
+        TuiCommand::ChatGptLogin => {
+            auth::chatgpt_login_command(
+                session,
+                runtime,
+                &mut discovery.catalog,
+                command_rx,
+                events,
+            )
+            .await
+        }
+        TuiCommand::ChatGptOpenBrowser
+        | TuiCommand::ChatGptPaste(_)
+        | TuiCommand::ChatGptCancel => true,
+        TuiCommand::Logout { provider } => {
+            auth::logout_command(session, runtime, &mut discovery.catalog, &provider, events).await;
+
+            true
+        }
+        TuiCommand::SelectModel(row) => {
+            model::select(session, runtime, &row, events).await;
+
+            true
+        }
+        TuiCommand::SetReasoningEffort(effort) => {
+            model::set_effort(session, effort, events).await;
+
+            true
+        }
+        TuiCommand::SetMode(target) => {
+            mode::switch(session, target, &mut discovery.mcp, events).await;
+
+            true
+        }
+        TuiCommand::Attach {
+            path,
+            bytes,
+            media_type,
+        } => {
+            queue::attach(runtime, session, path, bytes, media_type, events).await;
+
+            true
+        }
+        TuiCommand::PasteClipboard => {
+            queue::paste(runtime, session, events).await;
+
+            true
+        }
+        TuiCommand::NewSession { mode, seed } => {
+            session::new_command(session, runtime, discovery, events, mode, seed).await;
+
+            true
+        }
+        TuiCommand::ResumeSession(id) => {
+            session::resume_command(session, runtime, discovery, &id, events).await;
+
+            true
+        }
+        TuiCommand::ListSessions => {
+            runtime
+                .lifecycle
+                .publish_session_list(&runtime.paths, &runtime.canonical_root);
+
+            true
+        }
+        TuiCommand::ProcessList => {
+            processes::emit(&session.processes, &runtime.processes, events);
+
+            true
+        }
+        TuiCommand::InspectProcess { request, id } => {
+            processes::publish_detail(&session.processes, &runtime.processes, request, id);
+
+            true
+        }
+        TuiCommand::ProcessView(id) => {
+            processes::view(&session.processes, id, events);
+
+            true
+        }
+        TuiCommand::ProcessStop(id) => {
+            processes::stop(&session.processes, &runtime.processes, id, events).await;
+
+            true
+        }
+        TuiCommand::ActivateSkill { name, prompt } => {
+            turn::activate_skill_command(
+                session, runtime, discovery, command_rx, name, prompt, events,
+            )
+            .await;
+
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dx_core::agent::{TurnFinish, TurnOutcome};
+    use dx_core::content::Content;
+    use dx_core::event::HistoryRole;
+    use dx_core::message::{Conversation, Message};
+    use dx_core::tool::ToolResult;
+    use dx_core::tool::ToolStatus;
+
+    use super::events::Events;
+    use super::frontend::{history_entries, skill_name};
+    use super::handoff::{HANDOFF_INSTRUCTION, handoff_brief, handoff_seed};
+    use super::processes::{PROCESS_PROGRESS_PENDING_CAP, push_pending};
+    use crate::session::{LoadedSession, QueuedInput, SessionJournal};
+    use dx_tui::bridge::{UiControl, UiEvent};
+
+    /// A publication handle over the given agent stream, with a control channel
+    /// no test reads. A test that asserts on control messages uses
+    /// [`test_events_with_control`] instead.
+    fn test_events(emitter: &dx_core::EventEmitter) -> Events {
+        let (events, _control) = test_events_with_control(emitter);
+
+        events
+    }
+
+    /// A publication handle plus the stamped control messages it publishes, for a
+    /// test that asserts on frontend messages without running the whole loop.
+    fn test_events_with_control(
+        emitter: &dx_core::EventEmitter,
+    ) -> (
+        Events,
+        tokio::sync::mpsc::UnboundedReceiver<super::events::StampedControl>,
+    ) {
+        let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        (Events::new(emitter.clone(), control), control_rx)
+    }
+
+    #[tokio::test]
+    async fn same_id_resume_recovers_after_background_failure_and_failed_reopen() {
+        use crate::{config, root, session::SessionJournal, spawner::TaskWrite};
+        use dx_core::{AgentEvent, EventEmitter, Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let env = config::EnvSource::Map(std::collections::BTreeMap::new());
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &env,
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        journal.record_user_message("disk history").await.unwrap();
+        journal
+            .queue_add("queued-id".to_owned(), "held input".to_owned())
+            .await
+            .unwrap();
+        let id = journal.id().clone();
+        let path = paths.journal_path(id.as_str());
+        let original = std::fs::read(&path).unwrap();
+        let (emitter, event_rx) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+        conversation.push(Message::user_text("live only"));
+        let mut session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: &settings,
+            instructions: &crate::instructions::Instructions::default(),
+            questions: None,
+            model: Some("openrouter:test/model".to_owned()),
+            mode: Mode::Coding,
+            conversation,
+            projection: None,
+            journal: Some(Arc::clone(&journal)),
+            recall: None,
+            agents: Some(crate::compose::AgentEnv {
+                paths: paths.clone(),
+                ledger: Some(Arc::clone(&ledger)),
+                events: emitter.clone(),
+                tasks: vec![],
+            }),
+        })
+        .await
+        .unwrap();
+        session
+            .agent
+            .set_provider(Arc::new(ScriptedSideProvider(std::sync::Mutex::new(None))));
+        let task_writer = session.agents.as_ref().unwrap().task_writer.clone();
+        let old_task = || TaskWrite::Record {
+            journal: Arc::clone(&journal),
+            record: dx_core::task::TaskRecord::Created {
+                id: None,
+                title: "old update".to_owned(),
+                deps: vec![],
+            },
+        };
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger,
+                project_root: project,
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![],
+                session_id: id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+        async fn next(
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+        ) -> dx_tui::bridge::UiEvent {
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        let first = loop {
+            let event = next(&mut bridge.event_rx).await;
+            if let UiEvent::Control(UiControl::HistoryRestored { entries }) = event {
+                break entries;
+            }
+        };
+        assert_eq!(first[0].text, "live only");
+
+        journal.fail_next_write_for_test();
+        assert!(task_writer.send(old_task()).is_ok());
+        loop {
+            let event = next(&mut bridge.event_rx).await;
+            assert!(!matches!(
+                event,
+                UiEvent::Agent(AgentEvent::TurnStarted { .. })
+            ));
+            if let UiEvent::Agent(AgentEvent::Error { message }) = event {
+                assert!(
+                    message.contains("injected journal write failure")
+                        && message.contains(&format!("/resume {id}")),
+                    "{message}"
+                );
+                break;
+            }
+        }
+
+        let moved = path.with_extension("saved");
+        std::fs::rename(&path, &moved).unwrap();
+        bridge
+            .command_tx
+            .send(TuiCommand::ResumeSession(id.to_string()))
+            .unwrap();
+        loop {
+            let event = next(&mut bridge.event_rx).await;
+            assert!(!matches!(
+                event,
+                UiEvent::Control(UiControl::HistoryRestored { .. })
+                    | UiEvent::Agent(AgentEvent::TurnStarted { .. })
+            ));
+            if let UiEvent::Agent(AgentEvent::Error { message }) = event {
+                assert!(message.contains("cannot resume session"), "{message}");
+                break;
+            }
+        }
+        assert!(!path.exists());
+        std::fs::rename(moved, &path).unwrap();
+        assert!(task_writer.send(old_task()).is_ok());
+        bridge
+            .command_tx
+            .send(TuiCommand::ResumeSession(id.to_string()))
+            .unwrap();
+        let mut restored = false;
+        loop {
+            match next(&mut bridge.event_rx).await {
+                UiEvent::Control(UiControl::HistoryRestored { entries }) => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].text, "disk history");
+                    restored = true;
+                }
+                UiEvent::Control(UiControl::QueueUpdated { items, paused }) if restored => {
+                    assert_eq!(items, ["held input"]);
+                    assert!(paused);
+                    break;
+                }
+                UiEvent::Agent(AgentEvent::TurnStarted { .. })
+                | UiEvent::Agent(AgentEvent::ToolCallStarted { .. }) => {
+                    panic!("recovery ran work")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+        while let Ok(event) = bridge.event_rx.try_recv() {
+            assert!(!matches!(
+                event,
+                UiEvent::Agent(AgentEvent::TurnStarted { .. })
+                    | UiEvent::Agent(AgentEvent::ToolCallStarted { .. })
+            ));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn failed_queued_commit_neither_dispatches_nor_acknowledges_retraction() {
+        use crate::session::{QueuedInput, SessionJournal};
+        use dx_core::Mode;
+        use dx_core::content::ImageInput;
+        use dx_core::event::{AgentEvent, EventEmitter};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().to_owned();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project_root,
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                Default::default(),
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let id = journal.id().clone();
+        let item = QueuedInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: "held prompt".into(),
+        };
+        journal
+            .queue_add(item.id.clone(), item.text.clone())
+            .await
+            .unwrap();
+        let image = ImageInput::new("image/png", temp.path().join("pending.png"), 1, 1, 20);
+        journal.record_attachment(image.clone()).await.unwrap();
+        journal.fail_next_write_for_test();
+
+        let mut session = mode_test_session(temp.path()).await;
+        session.journal = Some(Arc::clone(&journal));
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger,
+                project_root,
+                queued: vec![item.clone()],
+                queue_paused: false,
+                attachments: vec![image.clone()],
+                session_id: id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        let mut saw_image = false;
+        let mut saw_hold = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = bridge.event_rx.recv().await {
+                match event {
+                    UiEvent::Control(UiControl::AttachmentAdded { path, .. }) => {
+                        saw_image = path == image.path.display().to_string();
+                    }
+                    UiEvent::Control(UiControl::QueueUpdated {
+                        items,
+                        paused: true,
+                    }) => {
+                        assert_eq!(items, [item.text.as_str()]);
+                        if !saw_hold {
+                            saw_hold = true;
+                            bridge.command_tx.send(TuiCommand::Dequeue).unwrap();
+                        }
+                    }
+                    UiEvent::Agent(AgentEvent::Error { message })
+                        if message.contains("could not retract") =>
+                    {
+                        break;
+                    }
+                    UiEvent::Control(UiControl::PendingInputRetracted { .. })
+                    | UiEvent::Agent(AgentEvent::UserMessage { .. })
+                    | UiEvent::Agent(AgentEvent::TurnStarted { .. }) => {
+                        panic!("failed journal write confirmed input or ran inference")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_image && saw_hold);
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &id).unwrap();
+        assert!(loaded.conversation.messages().is_empty());
+        assert_eq!(loaded.queued, [item]);
+        assert_eq!(loaded.attachments, [image]);
+    }
+
+    /// A session whose journal already holds one queued follow-up, with no
+    /// writer holding the file so a test can reopen it as the resume path does.
+    struct QueuedJournal {
+        temp: tempfile::TempDir,
+        project: std::path::PathBuf,
+        paths: crate::state::StatePaths,
+        ledger: Arc<crate::usage::UsageLedger>,
+        id: crate::session::SessionId,
+        item: QueuedInput,
+    }
+
+    impl QueuedJournal {
+        fn path(&self) -> std::path::PathBuf {
+            self.paths.journal_path(self.id.as_str())
+        }
+
+        /// Reopen the journal the way a resume does, repairing the tail.
+        async fn reopen(&self) -> (SessionJournal, LoadedSession) {
+            SessionJournal::open(
+                &self.paths,
+                &self.id,
+                &self.project,
+                Arc::clone(&self.ledger),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    async fn queued_journal() -> QueuedJournal {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let item = QueuedInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: "the follow-up a crash must not lose".to_owned(),
+        };
+        let journal = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:test/model".into()),
+            dx_core::Mode::Coding,
+            dx_core::ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        journal
+            .queue_add(item.id.clone(), item.text.clone())
+            .await
+            .unwrap();
+        drop(journal);
+
+        QueuedJournal {
+            temp,
+            project,
+            paths,
+            ledger,
+            id,
+            item,
+        }
+    }
+
+    /// Answers one turn with nothing, so a queued prompt is consumed without a
+    /// network and without tool work.
+    struct SilentProvider;
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for SilentProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            unreachable!("the test selects its model up front");
+        }
+
+        fn stream(&self, _request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            let answer: Vec<Result<dx_core::ProviderEvent, dx_core::ProviderError>> = vec![Ok(
+                dx_core::ProviderEvent::Finished(dx_core::FinishReason::Stop),
+            )];
+
+            Box::pin(futures_util::stream::iter(answer))
+        }
+    }
+
+    /// Consuming a queued follow-up removes it from the queue and records the
+    /// user message. As two writes, a crash between them loses the prompt or
+    /// sends it twice after resume, so the transition is one record: resuming
+    /// from any byte the consumption wrote restores exactly one of the two.
+    #[tokio::test]
+    async fn a_crash_anywhere_in_queue_consumption_neither_loses_nor_duplicates_the_prompt() {
+        use dx_core::event::UserMessageSource;
+        use dx_core::message::Role;
+        use dx_core::{AgentEvent, EventEmitter};
+        use dx_tui::bridge::{TuiCommand, UiEvent};
+
+        let queued = queued_journal().await;
+        let before = std::fs::read(queued.path()).unwrap();
+        let (journal, _loaded) = queued.reopen().await;
+        let journal = Arc::new(journal);
+
+        let mut session = mode_test_session(queued.temp.path()).await;
+        session.journal = Some(Arc::clone(&journal));
+        session.agent.set_provider(Arc::new(SilentProvider));
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: queued.paths.clone(),
+                ledger: Arc::clone(&queued.ledger),
+                project_root: queued.project.clone(),
+                queued: vec![queued.item.clone()],
+                queue_paused: false,
+                attachments: vec![],
+                session_id: queued.id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        let timeout = std::time::Duration::from_secs(10);
+        let mut consumed = false;
+        loop {
+            let event = tokio::time::timeout(timeout, bridge.event_rx.recv())
+                .await
+                .expect("the queued turn never finished")
+                .unwrap();
+            match event {
+                UiEvent::Agent(AgentEvent::UserMessage {
+                    source: UserMessageSource::Queued,
+                    text,
+                    ..
+                }) => {
+                    assert_eq!(text, queued.item.text);
+                    consumed = true;
+                }
+                UiEvent::Agent(AgentEvent::TurnFinished { .. }) => break,
+                UiEvent::Agent(AgentEvent::UserMessage { .. }) => {
+                    panic!("the queued follow-up was delivered as a submitted prompt")
+                }
+                UiEvent::Agent(AgentEvent::Error { message }) => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(consumed, "the queued follow-up was never delivered");
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+        drop(journal);
+
+        let after = std::fs::read(queued.path()).unwrap();
+        assert!(
+            after.len() > before.len(),
+            "consuming the queued follow-up wrote nothing"
+        );
+
+        for end in before.len()..=after.len() {
+            std::fs::write(queued.path(), &after[..end]).unwrap();
+            let (reopened, restored) = queued.reopen().await;
+            drop(reopened);
+
+            let sent = restored
+                .conversation
+                .messages()
+                .iter()
+                .filter(|message| message.role == Role::User && message.text() == queued.item.text)
+                .count();
+            let tail = restored
+                .queued
+                .iter()
+                .filter(|entry| entry.id == queued.item.id)
+                .count();
+
+            assert!(
+                sent <= 1,
+                "a crash at byte {end} sends the prompt {sent} times"
+            );
+            assert_eq!(
+                sent + tail,
+                1,
+                "a crash at byte {end} of {} leaves the prompt in both places or in neither",
+                after.len()
+            );
+        }
+
+        std::fs::write(queued.path(), &after).unwrap();
+    }
+
+    /// A journal that refuses the consumption record must be reported, and the
+    /// follow-up must stay in the queue: the driver may not announce a user
+    /// message the journal never accepted.
+    #[tokio::test]
+    async fn a_failed_consumption_write_reports_it_and_keeps_the_queued_prompt() {
+        use dx_core::{AgentEvent, EventEmitter};
+        use dx_tui::bridge::{TuiCommand, UiEvent};
+
+        let queued = queued_journal().await;
+        let (journal, _loaded) = queued.reopen().await;
+        let journal = Arc::new(journal);
+        journal.fail_next_write_for_test();
+
+        let mut session = mode_test_session(queued.temp.path()).await;
+        session.journal = Some(Arc::clone(&journal));
+        session.agent.set_provider(Arc::new(SilentProvider));
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: queued.paths.clone(),
+                ledger: Arc::clone(&queued.ledger),
+                project_root: queued.project.clone(),
+                queued: vec![queued.item.clone()],
+                queue_paused: false,
+                attachments: vec![],
+                session_id: queued.id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        let timeout = std::time::Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout(timeout, bridge.event_rx.recv())
+                .await
+                .expect("the journal failure was never reported")
+                .unwrap();
+            match event {
+                UiEvent::Agent(AgentEvent::Error { message })
+                    if message.contains("stopped accepting input") =>
+                {
+                    break;
+                }
+                UiEvent::Agent(AgentEvent::UserMessage { .. })
+                | UiEvent::Agent(AgentEvent::TurnStarted { .. }) => {
+                    panic!("a prompt the journal refused was delivered and run")
+                }
+                _ => {}
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+        drop(journal);
+
+        let restored = crate::session::load_read_only(&queued.paths, &queued.id).unwrap();
+        assert!(restored.conversation.messages().is_empty());
+        assert_eq!(restored.queued, [queued.item]);
+    }
+
+    async fn mode_test_session(temp: &std::path::Path) -> crate::compose::Session {
+        use crate::{config, root};
+        let paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.join("user.toml"),
+            project: temp.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: temp.to_owned(),
+                source: root::RootSource::LaunchDir,
+            },
+            temp.to_owned(),
+            &paths,
+            &config::CliOverrides::default(),
+            &config::EnvSource::Map(Default::default()),
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: &settings,
+            instructions: &Default::default(),
+            questions: None,
+            model: Some("openrouter:test/model".into()),
+            mode: dx_core::Mode::Coding,
+            conversation: Conversation::new(),
+            projection: None,
+            journal: None,
+            recall: None,
+            agents: Some(crate::compose::AgentEnv {
+                paths: crate::state::StatePaths {
+                    root: temp.to_owned(),
+                    sessions: temp.join("sessions"),
+                    usage: temp.join("usage"),
+                },
+                ledger: None,
+                events: dx_core::EventEmitter::channel().0,
+                tasks: Vec::new(),
+            }),
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_and_queued_mode_switches_refuse_a_live_coding_process() {
+        use dx_core::{AgentEvent, EventEmitter, Mode};
+
+        for queued in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut session = mode_test_session(temp.path()).await;
+            let (emitter, mut rx) = EventEmitter::channel();
+            let events = test_events(&emitter);
+            if queued {
+                session.agent.request_mode(Mode::Plan);
+            }
+            // The process can be registered after the request stopped dispatch.
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("60");
+            session
+                .processes
+                .spawn_background(command, "mode boundary test".into())
+                .await
+                .unwrap();
+
+            let (tx, _) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+            let mut mcp = super::mcp::McpRun::new(tx);
+            super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+            session.processes.shutdown().await;
+
+            assert_eq!(session.mode, Mode::Coding, "queued={queued}");
+            assert_eq!(session.agent.tool_context().mode, Mode::Coding);
+            assert!(!session.agent.has_pending_mode_request());
+            assert!(
+                matches!(rx.try_recv().unwrap().event, AgentEvent::Warning { message } if message.contains("retry"))
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// Regression: entering plan mode in a fresh session felt slow because the
+    /// switch waited for its own journal record. The first record of a session
+    /// materializes the journal — its two directories, its owner-only lock, and
+    /// the barrier behind its header lines — so the interface kept showing the old
+    /// mode until the disk was done.
+    #[tokio::test]
+    async fn a_mode_switch_is_announced_before_its_journal_record_lands() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use dx_core::provider::ReasoningEffort;
+        use dx_core::{EventEmitter, Mode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+        let paths = crate::state::StatePaths {
+            root: temp.path().to_owned(),
+            sessions: temp.path().join("sessions"),
+            usage: temp.path().join("usage"),
+        };
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &paths,
+                temp.path(),
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        session.journal = Some(Arc::clone(&journal));
+
+        // Hold the record this switch writes, so the announcement has to arrive
+        // without it. The hold releases itself after its own ceiling, so a test
+        // that fails early cannot park a blocking thread for good.
+        let hold = journal.hold_next_write_for_test();
+
+        let (emitter, _rx) = EventEmitter::channel();
+        // The mode the header shows is a frontend message, so the announcement
+        // is watched on the control bus.
+        let (events, mut control_rx) = test_events_with_control(&emitter);
+        let (tx, _) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let switching = tokio::spawn(async move {
+            super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+
+            session
+        });
+
+        let announced = tokio::time::timeout(Duration::from_secs(5), control_rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(_, control)| {
+                matches!(
+                    control,
+                    UiControl::ModeChanged {
+                        mode: Mode::Plan,
+                        previous: Some(Mode::Coding),
+                    }
+                )
+            });
+
+        // Releasing never blocks, so a failure cannot hang the test here.
+        hold.release();
+
+        let session = tokio::time::timeout(Duration::from_secs(30), switching)
+            .await
+            .expect("the switch never finished once its record was released")
+            .unwrap();
+
+        assert!(announced, "the mode change waited for the journal write");
+        assert_eq!(session.mode, Mode::Plan);
+        assert_eq!(session.agent.tool_context().mode, Mode::Plan);
+
+        // The record still lands, and it is what a resume restores.
+        let written = std::fs::read_to_string(paths.journal_path(journal.id().as_str())).unwrap();
+
+        assert!(written.contains("\"mode\":\"plan\""), "{written}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_but_unfinished_child_blocks_mode_cutover() {
+        use dx_core::subagent::{AgentId, Isolation, SpawnRequest};
+        use dx_core::{AgentEvent, EventEmitter, Mode};
+
+        for (current, target) in [(Mode::Coding, Mode::Plan), (Mode::Plan, Mode::Coding)] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut session = mode_test_session(temp.path()).await;
+            session.mode = current;
+            session.agent.set_mode(current);
+            session.agent.request_mode(target);
+            let token = session
+                .agents
+                .as_ref()
+                .unwrap()
+                .registry
+                .register(SpawnRequest {
+                    id: AgentId::new("child"),
+                    role: "worker".into(),
+                    prompt: "test".into(),
+                    system_prompt: None,
+                    task: None,
+                    isolation: Isolation::Shared,
+                    tools: None,
+                    profile: dx_core::subagent::ChildProfile {
+                        route: None,
+                        model: "test/model".into(),
+                        context_limit: 4096,
+                        max_output_tokens: None,
+                        supports_images: None,
+                        supports_reasoning: None,
+                        reasoning_effort: Default::default(),
+                        reasoning_profile: Default::default(),
+                    },
+                    mode: current,
+                    session_id: "test".into(),
+                    worktree: None,
+                })
+                .unwrap();
+            token.cancel();
+
+            let (mut mcp, snapshot) = pending_mcp();
+            let (emitter, mut rx) = EventEmitter::channel();
+            let events = test_events(&emitter);
+            super::mode::switch(&mut session, target, &mut mcp, &events).await;
+            assert_eq!(session.mode, current);
+            assert!(!session.agent.has_pending_mode_request());
+            assert!(
+                matches!(rx.try_recv().unwrap().event, AgentEvent::Warning { message } if message.contains("child agents"))
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(*snapshot.borrow(), dx_tui::bridge::McpSnapshot::Pending);
+            assert!(mcp.retire_startup().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_cutover_replaces_the_live_generation_and_revokes_old_handles() {
+        use dx_core::tool::ToolCall;
+        use dx_core::{EventEmitter, Mode};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dx-mcp/tests/support/fake_server.sh");
+        let server = dx_mcp::ServerConfig {
+            name: "fake".into(),
+            transport: dx_mcp::Transport::Stdio {
+                command: vec!["bash".into(), script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_owned(),
+            },
+            pass_env: Vec::new(),
+            plan: dx_mcp::PlanTrust::ReadOnly,
+        };
+        let (tx, snapshot) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let (emitter, _) = EventEmitter::channel();
+        let events = test_events(&emitter);
+        let mut context = session.agent.tool_context().clone();
+        context.sandbox = None;
+        session.agent = dx_core::Agent::new(
+            session.provider.clone(),
+            session.base_tools.clone(),
+            dx_core::policy::Policy::new(Mode::Coding),
+            session.agent.config().clone(),
+            context.clone(),
+        );
+        mcp.restart(
+            crate::compose::McpStartup {
+                configs: vec![server],
+                timeout: Duration::from_secs(5),
+            },
+            context,
+        );
+        settle_mcp(&mut mcp, &mut session).await;
+        let name = "mcp__fake__echo";
+        let old = session
+            .mcp
+            .tools()
+            .into_iter()
+            .find(|tool| tool.spec().name == name)
+            .unwrap();
+        let call = ToolCall::new("id", name, serde_json::json!({"text":"test"}));
+        assert!(
+            old.execute(&call, session.agent.tool_context())
+                .await
+                .is_ok()
+        );
+
+        session.agent.request_mode(Mode::Coding);
+        super::mode::switch(&mut session, Mode::Coding, &mut mcp, &events).await;
+        assert!(!session.agent.has_pending_mode_request());
+        assert!(
+            old.execute(&call, session.agent.tool_context())
+                .await
+                .is_ok()
+        );
+
+        super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+        assert_eq!(*snapshot.borrow(), dx_tui::bridge::McpSnapshot::Pending);
+        assert!(!session.agent.tool_names().contains(&name));
+        let error = old
+            .execute(&call, session.agent.tool_context())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not running"), "{error}");
+        // Switch back before consuming the Plan result. The skipped Plan hub
+        // cannot later replace the new Coding generation.
+        super::mode::switch(&mut session, Mode::Coding, &mut mcp, &events).await;
+        settle_mcp(&mut mcp, &mut session).await;
+        assert!(session.agent.tool_names().contains(&name));
+        mcp.retire(&mut session, &events).await;
+    }
+
+    async fn settle_mcp(mcp: &mut super::mcp::McpRun, session: &mut crate::compose::Session) {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            mcp.result.take().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (hub, warnings) = mcp.finish(result);
+        session.install_mcp(hub, &warnings, None);
+    }
+
+    fn pending_mcp() -> (
+        super::mcp::McpRun,
+        tokio::sync::watch::Receiver<dx_tui::bridge::McpSnapshot>,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Ready {
+            servers: Vec::new(),
+        });
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let configs = ["zeta", "alpha"]
+            .into_iter()
+            .map(|name| dx_mcp::ServerConfig {
+                name: name.to_owned(),
+                transport: dx_mcp::Transport::Stdio {
+                    command: vec!["/nonexistent/dx-test-mcp".to_owned()],
+                    cwd: std::env::temp_dir(),
+                },
+                pass_env: Vec::new(),
+                plan: dx_mcp::PlanTrust::Mutating,
+            })
+            .collect();
+        mcp.restart(
+            crate::compose::McpStartup {
+                configs,
+                timeout: std::time::Duration::from_secs(5),
+            },
+            dx_core::tool::ToolContext::new(std::env::temp_dir(), std::env::temp_dir()),
+        );
+        assert_eq!(*rx.borrow(), dx_tui::bridge::McpSnapshot::Pending);
+
+        (mcp, rx)
+    }
+
+    fn assert_configured_mcp_rows(
+        snapshot: &dx_tui::bridge::McpSnapshot,
+        status: &str,
+        detail: &str,
+    ) {
+        let dx_tui::bridge::McpSnapshot::Ready { servers } = snapshot else {
+            panic!("expected settled MCP status, got {snapshot:?}");
+        };
+        assert_eq!(
+            servers
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+        assert!(
+            servers.iter().all(|row| row.state == status
+                && row.tools.is_empty()
+                && row.detail.contains(detail)),
+            "{servers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_sessions_while_mcp_is_pending_reports_stopped_servers() {
+        let (mut mcp, rx) = pending_mcp();
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+        let (emitter, _) = dx_core::EventEmitter::channel();
+        let events = test_events(&emitter);
+
+        mcp.stop_for_session_switch(&mut session, &events).await;
+        assert_configured_mcp_rows(&rx.borrow(), "stopped", "session switched");
+        for mode in [dx_core::Mode::Plan, dx_core::Mode::Coding] {
+            super::mode::switch(&mut session, mode, &mut mcp, &events).await;
+            assert_eq!(session.mode, mode);
+            assert_configured_mcp_rows(&rx.borrow(), "stopped", "session switched");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mode_switch_is_not_published_when_retirement_cannot_be_confirmed() {
+        use dx_core::{AgentEvent, EventEmitter, Mode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+        let (mut mcp, snapshot) = pending_mcp();
+        let (emitter, mut rx) = EventEmitter::channel();
+        let (events, mut control_rx) = test_events_with_control(&emitter);
+        mcp.task.as_ref().unwrap().abort();
+        session.agent.request_mode(Mode::Plan);
+
+        super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+        // A second request cannot silently proceed after losing the join result.
+        super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+        assert_eq!(session.mode, Mode::Coding);
+        assert!(!session.agent.has_pending_mode_request());
+        assert_configured_mcp_rows(&snapshot.borrow(), "failed", "retirement");
+        let emitted: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.event)
+            .collect();
+        assert!(emitted.iter().any(|event| matches!(event, AgentEvent::Warning { message } if message.contains("restart dx"))));
+        // A switch that could not confirm retirement announced nothing, so the
+        // header must not show a mode the session never entered.
+        let published: Vec<_> = std::iter::from_fn(|| control_rx.try_recv().ok())
+            .map(|(_, control)| control)
+            .collect();
+        assert!(
+            !published
+                .iter()
+                .any(|control| matches!(control, UiControl::ModeChanged { .. })),
+            "{published:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_task_failure_reports_each_configured_server() {
+        let (mut mcp, rx) = pending_mcp();
+        // Abort before the spawned task gets a poll on this current-thread runtime.
+        mcp.task.as_ref().unwrap().abort();
+        let result = mcp.result.take().unwrap().await;
+        let (hub, _) = mcp.finish(result);
+
+        assert!(hub.tool_names().is_empty());
+        assert_configured_mcp_rows(&rx.borrow(), "failed", "startup task stopped unexpectedly");
+    }
+
+    #[tokio::test]
+    async fn empty_mcp_configuration_stays_empty_on_session_switch() {
+        let (tx, rx) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let expected = dx_tui::bridge::McpSnapshot::Ready {
+            servers: Vec::new(),
+        };
+        mcp.publish_initial(&dx_mcp::McpHub::new());
+        assert_eq!(*rx.borrow(), expected);
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+        let (emitter, _) = dx_core::EventEmitter::channel();
+        let events = test_events(&emitter);
+        mcp.stop_for_session_switch(&mut session, &events).await;
+        assert_eq!(*rx.borrow(), expected);
+    }
+
+    #[tokio::test]
+    async fn an_undispatched_turn_fails_the_matching_side_panel() {
+        let (updates, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (emitter, _rx) = dx_core::EventEmitter::channel();
+        let events = test_events(&emitter);
+        let mut sides = super::btw::SideQuestions::new(updates);
+
+        sides
+            .start(
+                7,
+                std::sync::Arc::new(dx_core::UnavailableProvider),
+                None,
+                None,
+                &events,
+            )
+            .await;
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(dx_tui::bridge::BtwUpdate::Failed { id: 7, message }) if message.contains("has not reached the model")
+        ));
+    }
+
+    struct ScriptedSideProvider(std::sync::Mutex<Option<dx_core::provider::ProviderStream>>);
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for ScriptedSideProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            unreachable!("side answers do not discover models");
+        }
+
+        fn stream(&self, request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            assert!(request.tools.is_empty());
+            self.0.lock().unwrap().take().expect("one side dispatch")
+        }
+    }
+
+    struct NotifyOnDrop(std::sync::Arc<tokio::sync::Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    async fn check_side_usage(tokens: &[u64], cancel: bool) {
+        use crate::session::JournalRecord;
+        use dx_core::{AgentEvent, ProviderError, ProviderEvent, ReasoningEffort};
+        use dx_tui::bridge::BtwUpdate;
+        use std::sync::Arc;
+        use std::task::Poll;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().to_owned(),
+            sessions: temp.path().join("sessions"),
+            usage: temp.path().join("usage"),
+        };
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &paths,
+                temp.path(),
+                Some("openrouter:test/model".into()),
+                dx_core::Mode::Coding,
+                ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut script = tokens
+            .iter()
+            .map(|count| {
+                Ok(ProviderEvent::Usage(dx_core::usage::Usage {
+                    input_tokens: Some(*count),
+                    ..Default::default()
+                }))
+            })
+            .collect::<Vec<_>>();
+        if !cancel {
+            script.push(Err(ProviderError::Transport("side stream failed".into())));
+        }
+        let mut script = script.into_iter();
+        let pending = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let stream_pending = Arc::clone(&pending);
+        let guard = NotifyOnDrop(Arc::clone(&dropped));
+        let stream = futures_util::stream::poll_fn(move |_| {
+            let _guard = &guard;
+            match script.next() {
+                Some(item) => Poll::Ready(Some(item)),
+                None => {
+                    stream_pending.notify_one();
+                    Poll::Pending
+                }
+            }
+        });
+        let provider = Arc::new(ScriptedSideProvider(std::sync::Mutex::new(Some(Box::pin(
+            stream,
+        )))));
+        let (emitter, mut event_rx) = dx_core::EventEmitter::channel();
+        let events = test_events(&emitter);
+        let (updates, mut panels) = tokio::sync::mpsc::unbounded_channel();
+        let mut sides = super::btw::SideQuestions::new(updates);
+        let id = 3;
+        let request = dx_core::ProviderRequest {
+            model: "test/model".into(),
+            system: String::new(),
+            messages: vec![Message::user_text("side question")].into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: Some(journal.id().to_string()),
+        };
+        sides
+            .start(
+                id,
+                provider,
+                Some(request),
+                Some(Arc::clone(&journal)),
+                &events,
+            )
+            .await;
+
+        let timeout = std::time::Duration::from_secs(5);
+        if cancel {
+            // This poll happens only after all scripted usage events have been consumed.
+            tokio::time::timeout(timeout, pending.notified())
+                .await
+                .unwrap();
+            tokio::time::timeout(timeout, sides.cancel(id))
+                .await
+                .unwrap();
+        } else {
+            tokio::time::timeout(timeout, sides.active.take().unwrap().task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(timeout, dropped.notified())
+            .await
+            .unwrap();
+
+        let records = std::fs::read_to_string(paths.journal_path(journal.id().as_str())).unwrap();
+        let mut attempts = Vec::new();
+        let mut usage = Vec::new();
+        for line in records.lines() {
+            match serde_json::from_str::<JournalRecord>(line).unwrap() {
+                JournalRecord::Header { .. } | JournalRecord::Settings { .. } => {}
+                JournalRecord::ModelAttempt(attempt) => attempts.push(attempt),
+                JournalRecord::Usage { record } => usage.push(record),
+                other => panic!("unexpected side request record: {other:?}"),
+            }
+        }
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(usage.len(), usize::from(!tokens.is_empty()));
+        let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .filter_map(|event| match event.event {
+                AgentEvent::UsageRecorded {
+                    request_id,
+                    kind,
+                    input_tokens,
+                    ..
+                } => Some((request_id, kind, input_tokens)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if let Some(record) = usage.first() {
+            assert_eq!(record.request_id, attempts[0].request_id);
+            assert_eq!(record.kind, "btw");
+            assert_eq!(record.usage.input_tokens, tokens.last().copied());
+            assert_eq!(
+                emitted,
+                vec![(
+                    record.request_id.clone(),
+                    dx_core::event::UsageKind::Btw,
+                    tokens.last().copied()
+                )]
+            );
+        } else {
+            assert!(emitted.is_empty());
+        }
+        if !cancel {
+            assert!(
+                matches!(panels.try_recv(), Ok(BtwUpdate::Failed { id: 3, message }) if message.contains("side stream failed"))
+            );
+        }
+        assert!(
+            panels.try_recv().is_err(),
+            "unexpected terminal panel update"
+        );
+    }
+
+    #[tokio::test]
+    async fn side_usage_survives_stream_error() {
+        check_side_usage(&[7], false).await;
+    }
+
+    #[tokio::test]
+    async fn side_usage_survives_cancellation_and_uses_the_latest_report() {
+        check_side_usage(&[3, 9], true).await;
+    }
+
+    #[tokio::test]
+    async fn side_cancellation_before_usage_does_not_invent_it() {
+        check_side_usage(&[], true).await;
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message::assistant(vec![Content::text(text)])
+    }
+
+    #[test]
+    fn handoff_brief_uses_the_last_assistant_reply() {
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("first");
+        conversation.push(assistant("older reply"));
+        conversation.push_user_text(HANDOFF_INSTRUCTION);
+        conversation.push(assistant("## Done\nshipped the parser"));
+
+        assert_eq!(
+            handoff_brief(&conversation, 3).as_deref(),
+            Some("## Done\nshipped the parser")
+        );
+    }
+
+    #[test]
+    fn handoff_brief_rejects_tool_commentary_and_empty_final_reply() {
+        let mut conversation = Conversation::new();
+        conversation.push_user_text(HANDOFF_INSTRUCTION);
+        conversation.push(Message::assistant(vec![
+            Content::text("checking the parser"),
+            Content::ToolCall(dx_core::tool::ToolCall::new(
+                "call-1",
+                "read_file",
+                serde_json::json!({}),
+            )),
+        ]));
+        conversation.push(Message::tool_results([ToolResult {
+            call_id: "call-1".to_owned().into(),
+            name: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "ok".to_owned(),
+            truncated: false,
+            images: Vec::new(),
+        }]));
+        assert_eq!(handoff_brief(&conversation, 1), None);
+        conversation.push(assistant(""));
+
+        assert_eq!(handoff_brief(&conversation, 1), None);
+    }
+
+    #[test]
+    fn handoff_brief_is_none_without_a_non_empty_reply() {
+        assert_eq!(handoff_brief(&Conversation::new(), 0), None);
+
+        for empty in ["", "   ", "\n\t"] {
+            let mut conversation = Conversation::new();
+            conversation.push(assistant("older reply"));
+            conversation.push_user_text(HANDOFF_INSTRUCTION);
+            conversation.push(assistant(empty));
+
+            assert_eq!(handoff_brief(&conversation, 2), None, "{empty:?}");
+        }
+    }
+
+    /// A conversation that answered the handoff instruction with `reply`.
+    fn handed_off(reply: &str) -> Conversation {
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("first");
+        conversation.push_user_text(HANDOFF_INSTRUCTION);
+        conversation.push(assistant(reply));
+
+        conversation
+    }
+
+    #[test]
+    fn a_completed_handoff_turn_seeds_the_next_session() {
+        for finish in [TurnFinish::Stop, TurnFinish::Length] {
+            let conversation = handed_off("## Done\nship it");
+            let result = Ok(TurnOutcome { steps: 1, finish });
+
+            assert_eq!(
+                handoff_seed(&result, &conversation, 2).as_deref(),
+                Some("## Done\nship it"),
+                "{finish:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handoff_that_ended_badly_starts_no_session() {
+        let conversation = handed_off("## Done\nship it");
+
+        for error in [
+            dx_core::AgentError::Cancelled,
+            dx_core::AgentError::Provider(dx_core::ProviderError::Other("failed".into())),
+        ] {
+            assert_eq!(handoff_seed(&Err(error), &conversation, 2), None);
+        }
+
+        for finish in [
+            TurnFinish::MaxSteps,
+            TurnFinish::InputRequired,
+            TurnFinish::PlanPresented,
+            TurnFinish::ModeChanged,
+        ] {
+            let result = Ok(TurnOutcome { steps: 1, finish });
+
+            assert_eq!(
+                handoff_seed(&result, &conversation, 2),
+                None,
+                "a {finish:?} handoff started a session"
+            );
+        }
+
+        // A completed turn with nothing to carry over is still no brief.
+        let empty = handed_off("   ");
+
+        assert_eq!(
+            handoff_seed(
+                &Ok(TurnOutcome {
+                    steps: 1,
+                    finish: TurnFinish::Stop,
+                }),
+                &empty,
+                2,
+            ),
+            None,
+            "an empty reply seeded a session"
+        );
+    }
+
+    fn skill_message() -> Message {
+        let document = dx_tools::SkillDocument {
+            name: "review".to_owned(),
+            directory: std::path::PathBuf::from("/skills/review"),
+            body: "SKILL-BODY-SENTINEL".to_owned(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        let (text, _) =
+            dx_tools::skill::format_skill(&document, dx_tools::SkillLoadSource::User, 4096);
+
+        Message::user_text(text)
+    }
+
+    #[test]
+    fn a_journaled_skill_message_renders_as_a_skill_tool_card() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(skill_message());
+        conversation.push(Message::user_text("hello"));
+
+        let entries = history_entries(&conversation);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, HistoryRole::Tool);
+        assert_eq!(entries[0].tool.as_deref(), Some("skill"));
+        assert_eq!(
+            entries[0]
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("review")
+        );
+        assert_eq!(entries[0].status, Some(ToolStatus::Ok));
+        assert!(entries[0].text.contains("SKILL-BODY-SENTINEL"));
+        assert!(!entries[0].truncated);
+        assert_eq!(entries[1].role, HistoryRole::User);
+        assert_eq!(entries[1].text, "hello");
+    }
+
+    #[test]
+    fn journaled_notices_render_as_information_not_user_prompts() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::user_text(
+            "<agent_notice agent=\"a1\" status=\"completed\">\nreport\n</agent_notice>\n",
+        ));
+        conversation.push(Message::user_text(
+            "<process_notice id=\"process-1\" state=\"exited\">\noutput\n</process_notice>",
+        ));
+        conversation.push(Message::user_text("hello"));
+
+        let entries = history_entries(&conversation);
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].role, HistoryRole::Info);
+        assert_eq!(entries[1].role, HistoryRole::Info);
+        assert_eq!(entries[2].role, HistoryRole::User);
+        // The envelope reaches the frontend intact: the TUI decodes it back
+        // into a notice card, and a reworded copy here would defeat that.
+        assert!(entries[0].text.starts_with("<agent_notice agent=\"a1\""));
+        assert!(
+            entries[1]
+                .text
+                .starts_with("<process_notice id=\"process-1\"")
+        );
+        assert!(entries[1].text.contains("</process_notice>"));
+    }
+
+    #[test]
+    fn a_resumed_continuation_renders_only_its_assistant_text() {
+        // Resume rebuilds the transcript from messages, and a signature can ride
+        // an empty text part. Neither may show up as content.
+        let state = || {
+            dx_core::Continuation::new(
+                "google",
+                "gemini-3-pro",
+                serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
+            )
+        };
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::assistant(vec![
+            Content::text("answer"),
+            Content::continuation(state()),
+        ]));
+        conversation.push(Message::assistant(vec![Content::continuation(state())]));
+
+        let entries = history_entries(&conversation);
+
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].role, HistoryRole::Assistant);
+        assert_eq!(entries[0].text, "answer");
+        assert!(!entries[0].text.contains("CONTINUATION-SENTINEL"));
+    }
+
+    #[test]
+    fn pending_process_progress_is_bounded_and_keeps_character_boundaries() {
+        let mut pending = std::collections::BTreeMap::new();
+        let chunk = "\u{e9}".repeat(PROCESS_PROGRESS_PENDING_CAP);
+
+        push_pending(&mut pending, "process-1", &chunk, false);
+
+        let entry = pending.get("process-1").expect("pending entry");
+
+        assert!(entry.text.len() <= PROCESS_PROGRESS_PENDING_CAP);
+        assert!(entry.text.is_char_boundary(entry.text.len()));
+        assert!(entry.truncated);
+    }
+
+    /// The next emitted event, or a test failure when the driver stalls.
+    /// The next message on the merged frontend bus.
+    async fn next_emitted(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+    ) -> dx_tui::bridge::UiEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the driver must keep publishing")
+            .expect("the driver channel stays open")
+    }
+
+    #[tokio::test]
+    async fn resume_republishes_the_restored_models_own_levels() {
+        use std::sync::Arc;
+
+        use dx_core::{AgentEvent, EventEmitter, Mode, ReasoningEffort};
+        use dx_tui::bridge::ReasoningSnapshot;
+
+        use crate::{config, root, session::SessionJournal, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let models = serde_json::json!({"data": [
+            {
+                "id": "vendor/model-a",
+                "name": "Model A",
+                "context_length": 64000,
+                "supported_parameters": ["reasoning"],
+                "reasoning": {"supported_efforts": ["low"]}
+            },
+            {
+                "id": "vendor/model-b",
+                "name": "Model B",
+                "context_length": 128000,
+                "supported_parameters": ["reasoning"],
+                "reasoning": {"supported_efforts": ["medium"]}
+            }
+        ]})
+        .to_string();
+        let server =
+            dx_openai::test_support::FakeServer::start(vec![dx_openai::test_support::Reply::json(
+                models,
+            )])
+            .await;
+        let env = config::EnvSource::Map(std::collections::BTreeMap::from([
+            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
+            ("DX_BASE_URL".to_owned(), server.base_url()),
+        ]));
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &env,
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let original = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let original_id = original.id().to_string();
+        // The journal to resume was saved on the other model, with an effort
+        // that model does not offer.
+        let saved = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-b".into()),
+            Mode::Coding,
+            ReasoningEffort::Max,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        saved.record_user_message("saved on model b").await.unwrap();
+        let saved_id = saved.id().to_string();
+        drop(saved);
+
+        let (emitter, event_rx) = EventEmitter::channel();
+        let session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: &settings,
+            instructions: &crate::instructions::Instructions::default(),
+            questions: None,
+            model: Some("openrouter:vendor/model-a".to_owned()),
+            mode: Mode::Coding,
+            conversation: dx_core::message::Conversation::new(),
+            projection: None,
+            journal: Some(Arc::clone(&original)),
+            recall: None,
+            agents: Some(crate::compose::AgentEnv {
+                paths: paths.clone(),
+                ledger: Some(Arc::clone(&ledger)),
+                events: emitter.clone(),
+                tasks: vec![],
+            }),
+        })
+        .await
+        .unwrap();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger: Arc::clone(&ledger),
+                project_root: project.clone(),
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![],
+                session_id: original_id.clone(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        // The startup catalog settles on model A before the resume.
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let levels = match bridge.reasoning_rx.borrow().clone().into_value() {
+                    ReasoningSnapshot::Loaded { levels } => levels,
+                    ReasoningSnapshot::Pending => Vec::new(),
+                };
+                if levels == [ReasoningEffort::Default, ReasoningEffort::Low] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        started.expect("the startup catalog publishes model A's levels");
+
+        // The startup session is the first epoch the driver publishes for.
+        let startup_epoch = bridge.reasoning_rx.borrow().epoch();
+
+        bridge
+            .command_tx
+            .send(dx_tui::bridge::TuiCommand::ResumeSession(saved_id.clone()))
+            .unwrap();
+
+        // Startup events may still be in the queue, so the restored model only
+        // counts once the switch to the resumed session has been announced.
+        let mut restoring = false;
+        let mut model = None;
+        let mut effort = None;
+        let mut clamped = false;
+        while model.is_none() || effort.is_none() {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Control(UiControl::SessionChanged { session_id })
+                    if session_id == saved_id =>
+                {
+                    restoring = true;
+                }
+                UiEvent::Control(UiControl::ModelChanged {
+                    model: selected, ..
+                }) if restoring => {
+                    model = Some(selected);
+                }
+                UiEvent::Control(UiControl::ReasoningEffortChanged { effort: selected })
+                    if restoring =>
+                {
+                    effort = Some(selected);
+                }
+                UiEvent::Agent(AgentEvent::Warning { message })
+                    if message.contains("does not offer reasoning level") =>
+                {
+                    clamped = true;
+                }
+                UiEvent::Agent(AgentEvent::Error { message }) => {
+                    panic!("resume failed: {message}")
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(model.as_deref(), Some("vendor/model-b"));
+        assert!(
+            clamped,
+            "an effort the resumed model does not offer must be clamped"
+        );
+        assert_eq!(effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            bridge.reasoning_rx.borrow().value(),
+            &ReasoningSnapshot::Loaded {
+                levels: vec![ReasoningEffort::Default, ReasoningEffort::Medium]
+            },
+            "the picker must offer the resumed model's levels, not the previous model's"
+        );
+        assert_eq!(
+            bridge.reasoning_rx.borrow().epoch(),
+            startup_epoch + 1,
+            "the resume must publish its snapshots under a new session epoch"
+        );
+
+        // A resume that cannot open a journal changes nothing.
+        bridge
+            .command_tx
+            .send(dx_tui::bridge::TuiCommand::ResumeSession(
+                "ses_missing".to_owned(),
+            ))
+            .unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(AgentEvent::Error { message }) => {
+                    assert!(message.contains("cannot resume session"), "{message}");
+
+                    break;
+                }
+                UiEvent::Control(
+                    UiControl::ModelChanged { .. } | UiControl::ReasoningEffortChanged { .. },
+                ) => {
+                    panic!("a rejected resume must not publish a new model or effort")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            bridge.reasoning_rx.borrow().value(),
+            &ReasoningSnapshot::Loaded {
+                levels: vec![ReasoningEffort::Default, ReasoningEffort::Medium]
+            }
+        );
+        assert_eq!(
+            bridge.reasoning_rx.borrow().epoch(),
+            startup_epoch + 1,
+            "a rejected resume must not advance the session epoch"
+        );
+
+        bridge
+            .command_tx
+            .send(dx_tui::bridge::TuiCommand::Quit)
+            .unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A session's published block: from its own `SessionChanged` through the
+    /// reasoning effort that closes the transition.
+    async fn published_block(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+        session_id: &str,
+    ) -> Vec<dx_tui::bridge::UiEvent> {
+        use dx_tui::bridge::{UiControl, UiEvent};
+
+        let mut block: Vec<UiEvent> = Vec::new();
+
+        loop {
+            let event = next_emitted(rx).await;
+
+            if block.is_empty() {
+                if matches!(
+                    &event,
+                    UiEvent::Control(UiControl::SessionChanged { session_id: id })
+                        if id == session_id
+                ) {
+                    block.push(event);
+                }
+
+                continue;
+            }
+
+            let closes = matches!(
+                event,
+                UiEvent::Control(UiControl::ReasoningEffortChanged { .. })
+            );
+
+            block.push(event);
+
+            if closes {
+                return block;
+            }
+        }
+    }
+
+    /// The epoch the driver's first reasoning snapshot is stamped with.
+    ///
+    /// The stamp, not the counter, is what the TUI files a snapshot under, so a
+    /// transition is measured by the epoch its own snapshots carry.
+    async fn published_epoch(bridge: &dx_tui::bridge::TuiBridge) -> u64 {
+        use dx_tui::bridge::ReasoningSnapshot;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (epoch, pending) = {
+                    let versioned = bridge.reasoning_rx.borrow();
+
+                    (
+                        versioned.epoch(),
+                        matches!(versioned.value(), ReasoningSnapshot::Pending),
+                    )
+                };
+
+                if !pending {
+                    break epoch;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the driver publishes reasoning levels")
+    }
+
+    /// A driver started on `journal`, with the conversation it already holds.
+    async fn start_driver(
+        settings: &crate::config::Settings,
+        paths: &crate::state::StatePaths,
+        project: &std::path::Path,
+        ledger: &std::sync::Arc<crate::usage::UsageLedger>,
+        journal: std::sync::Arc<crate::session::SessionJournal>,
+        conversation: dx_core::message::Conversation,
+        projection: Option<dx_core::context::Projection>,
+    ) -> (dx_tui::bridge::TuiBridge, tokio::task::JoinHandle<()>) {
+        use dx_core::{EventEmitter, Mode};
+
+        let session_id = journal.id().to_string();
+        let (emitter, event_rx) = EventEmitter::channel();
+        let session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings,
+            instructions: &Default::default(),
+            questions: None,
+            model: Some("openrouter:vendor/model-a".to_owned()),
+            mode: Mode::Coding,
+            conversation,
+            projection,
+            journal: Some(journal),
+            recall: None,
+            agents: None,
+        })
+        .await
+        .unwrap();
+        let (bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger: std::sync::Arc::clone(ledger),
+                project_root: project.to_owned(),
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![],
+                session_id: session_id.clone(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        (bridge, handle)
+    }
+
+    /// A resume must publish exactly what a fresh start of the same session
+    /// publishes: the same events, in the same order, under one new epoch.
+    ///
+    /// The session-scoped snapshots that settle later (the catalog's limits and
+    /// reasoning levels) are pinned by `resume_republishes_the_restored_models_own_levels`;
+    /// this test pins the transition itself.
+    ///
+    /// Startup restoration and `/resume` are different code paths, and drifting
+    /// apart here is what left the tray, the picker, and the context footer
+    /// disagreeing after a switch (M1, C7, E7).
+    #[tokio::test]
+    async fn a_resume_publishes_what_a_fresh_start_of_that_session_publishes() {
+        use std::sync::Arc;
+
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::TuiCommand;
+
+        use crate::{config, root, session::SessionJournal, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let models = serde_json::json!({"data": [
+            {
+                "id": "vendor/model-a",
+                "name": "Model A",
+                "context_length": 64000,
+                "supported_parameters": ["reasoning"],
+                "reasoning": {"supported_efforts": ["low"]}
+            }
+        ]})
+        .to_string();
+        let server =
+            dx_openai::test_support::FakeServer::start(vec![dx_openai::test_support::Reply::json(
+                models,
+            )])
+            .await;
+        let env = config::EnvSource::Map(std::collections::BTreeMap::from([
+            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
+            ("DX_BASE_URL".to_owned(), server.base_url()),
+        ]));
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &env,
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+
+        // The session both runs must publish.
+        let saved = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        saved.record_user_message("saved prompt").await.unwrap();
+        let saved_id = saved.id().to_string();
+        drop(saved);
+
+        // Run one: start directly on the saved session, as `--resume` does.
+        let (journal, loaded) = SessionJournal::open(
+            &paths,
+            &crate::session::SessionId::parse(&saved_id).unwrap(),
+            &project,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let (mut started, started_task) = start_driver(
+            &settings,
+            &paths,
+            &project,
+            &ledger,
+            Arc::new(journal),
+            loaded.conversation.clone(),
+            loaded.projection.clone(),
+        )
+        .await;
+        let started_block = published_block(&mut started.event_rx, &saved_id).await;
+        let started_epoch = published_epoch(&started).await;
+
+        started.command_tx.send(TuiCommand::Quit).unwrap();
+        started_task.await.unwrap();
+
+        // Run two: start on another session, then resume the saved one.
+        let other = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let other_id = other.id().to_string();
+        let (mut resumed, resumed_task) = start_driver(
+            &settings,
+            &paths,
+            &project,
+            &ledger,
+            Arc::new(other),
+            dx_core::message::Conversation::new(),
+            None,
+        )
+        .await;
+        // Wait for the first session to be published, so the epoch below is the
+        // one the resume has to advance past.
+        published_block(&mut resumed.event_rx, &other_id).await;
+        let before = published_epoch(&resumed).await;
+
+        resumed
+            .command_tx
+            .send(TuiCommand::ResumeSession(saved_id.clone()))
+            .unwrap();
+        let resumed_block = published_block(&mut resumed.event_rx, &saved_id).await;
+        let resumed_epoch = published_epoch(&resumed).await;
+
+        resumed.command_tx.send(TuiCommand::Quit).unwrap();
+        resumed_task.await.unwrap();
+
+        assert_eq!(
+            resumed_block, started_block,
+            "a resume and a fresh start must publish the same events in the same order"
+        );
+        assert_eq!(
+            resumed_epoch,
+            before + 1,
+            "the resume must open exactly one epoch"
+        );
+        assert_eq!(
+            started_epoch, 1,
+            "the fresh start must open exactly one epoch"
+        );
+    }
+
+    /// A resume replays the journaled usage of the session it opens, so the
+    /// switch to that session has to be on the bus first: the TUI's session
+    /// reset clears the totals, and replaying them into it backwards emptied the
+    /// footer (M12 review, C1).
+    #[tokio::test]
+    async fn a_resume_announces_the_session_before_replaying_its_usage() {
+        use std::sync::Arc;
+
+        use dx_core::event::AgentEvent;
+        use dx_core::journal::{AgentJournal, UsageRecord};
+        use dx_core::usage::Usage;
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::TuiCommand;
+
+        use crate::{config, root, session::SessionJournal, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &config::EnvSource::Map(std::collections::BTreeMap::new()),
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+
+        // The session to resume, with one journaled provider call.
+        let saved = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        AgentJournal::record_usage(
+            &saved,
+            &UsageRecord {
+                request_id: "request-1".to_owned(),
+                model: "openrouter:vendor/model-a".to_owned(),
+                agent: "root".to_owned(),
+                kind: "turn".to_owned(),
+                usage: Usage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(10),
+                    ..Usage::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let saved_id = saved.id().to_string();
+        drop(saved);
+
+        // Start somewhere else, then resume it, which is the path that replays.
+        let other = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let other_id = other.id().to_string();
+        let (mut bridge, handle) = start_driver(
+            &settings,
+            &paths,
+            &project,
+            &ledger,
+            Arc::new(other),
+            dx_core::message::Conversation::new(),
+            None,
+        )
+        .await;
+        published_block(&mut bridge.event_rx, &other_id).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::ResumeSession(saved_id.clone()))
+            .unwrap();
+
+        let mut switched = false;
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Control(UiControl::SessionChanged { session_id })
+                    if session_id == saved_id =>
+                {
+                    switched = true;
+                }
+                UiEvent::Agent(AgentEvent::UsageRecorded { input_tokens, .. }) => {
+                    assert_eq!(
+                        input_tokens,
+                        Some(100),
+                        "the replayed usage is the journal's"
+                    );
+                    assert!(
+                        switched,
+                        "the usage reached the TUI before the switch that clears the totals"
+                    );
+
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn skill_name_requires_the_exact_wrapper_prefix() {
+        assert_eq!(
+            skill_name("<skill name=\"review\" root=\"/skills/review\">\nbody"),
+            Some("review")
+        );
+        assert_eq!(skill_name("earlier text <skill name=\"review\">"), None);
+        assert_eq!(skill_name("plain prompt"), None);
+    }
+}

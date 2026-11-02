@@ -1,0 +1,958 @@
+//! Key handling for the modal surfaces the composer can put in front of the
+//! user: the command palette, the sign-in modals, the plan hand-off panel, and
+//! the pickers.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc;
+
+use dx_core::provider::ReasoningEffort;
+
+use crate::bridge::TuiCommand;
+use crate::state::AppState;
+
+use super::commands::run_command;
+
+pub(super) fn open_palette(state: &mut AppState) {
+    state.help = true;
+    state.palette_filter.clear();
+    state.palette_index = 0;
+}
+
+pub(super) fn handle_palette_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    match key.code {
+        KeyCode::Esc => state.help = false,
+        KeyCode::Up => state.palette_index = state.palette_index.saturating_sub(1),
+        KeyCode::Down => {
+            let count = crate::commands::palette_rows(&state.palette_filter).count();
+            state.palette_index = (state.palette_index + 1).min(count.saturating_sub(1));
+        }
+        KeyCode::Enter => {
+            let Some(spec) =
+                crate::commands::palette_rows(&state.palette_filter).nth(state.palette_index)
+            else {
+                return;
+            };
+            state.help = false;
+            if spec.requires_prefix() {
+                state.set_input(format!("{} ", spec.name));
+            } else {
+                run_command(state, commands, spec.name);
+            }
+        }
+        KeyCode::Backspace => {
+            state.palette_filter.pop();
+            state.palette_index = 0;
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && state.palette_filter.len() + ch.len_utf8() <= 256 =>
+        {
+            state.palette_filter.push(ch);
+            state.palette_index = 0;
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_login_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    let Some(modal) = state.login.modal.as_mut() else {
+        return;
+    };
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc if modal.api_key_provider.is_some() => state.login.modal = None,
+        KeyCode::Enter
+            if modal.api_key_provider.is_some() && !modal.buffer.expose().trim().is_empty() =>
+        {
+            if let Some(provider) = modal.api_key_provider {
+                let key = std::mem::take(&mut modal.buffer);
+                let _ = commands.send(TuiCommand::SaveApiKey { provider, key });
+                state.login.modal = None;
+            }
+        }
+        KeyCode::Esc => {
+            let _ = commands.send(TuiCommand::ChatGptCancel);
+        }
+        KeyCode::Char('o') if control && modal.authorization_url.is_some() => {
+            let _ = commands.send(TuiCommand::ChatGptOpenBrowser);
+        }
+        KeyCode::Enter
+            if !modal.buffer.expose().is_empty() && modal.authorization_url.is_some() =>
+        {
+            let _ = commands.send(TuiCommand::ChatGptPaste(std::mem::take(&mut modal.buffer)));
+        }
+        KeyCode::Backspace => modal.buffer.pop(),
+        KeyCode::Char(ch)
+            if !control
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && modal.buffer.expose().len() + ch.len_utf8() <= 8192 =>
+        {
+            modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+        }
+        _ => {}
+    }
+}
+
+/// Handle one key while the plan hand-off panel is up.
+///
+/// Returns whether the panel used the key. Anything else dismisses the panel and
+/// keeps its ordinary meaning.
+pub(super) fn handle_plan_choice_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) -> bool {
+    match key.code {
+        KeyCode::Up => {
+            state.move_plan_choice(false);
+
+            true
+        }
+        KeyCode::Down => {
+            state.move_plan_choice(true);
+
+            true
+        }
+        KeyCode::Enter => {
+            // Read the action without consuming the choice: `apply_plan_action`
+            // needs the plan text to seed the next session.
+            let action = state
+                .overlays
+                .plan_choice
+                .as_ref()
+                .map(crate::state::PlanChoice::action);
+
+            if let Some(action) = action {
+                apply_plan_action(state, commands, action);
+            }
+
+            true
+        }
+        KeyCode::Char('1') => {
+            apply_plan_action(state, commands, crate::state::PlanAction::ImplementHere);
+
+            true
+        }
+        KeyCode::Char('2') => {
+            apply_plan_action(
+                state,
+                commands,
+                crate::state::PlanAction::ImplementInNewSession,
+            );
+
+            true
+        }
+        KeyCode::Char('3') | KeyCode::Esc => {
+            state.dismiss_plan_choice();
+            state.set_status("staying in plan mode".to_owned());
+
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_plan_action(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    action: crate::state::PlanAction,
+) {
+    let plan = state
+        .overlays
+        .plan_choice
+        .as_ref()
+        .map(|choice| choice.plan.clone())
+        .unwrap_or_default();
+
+    state.dismiss_plan_choice();
+
+    match action {
+        crate::state::PlanAction::ImplementHere => {
+            let _ = commands.send(TuiCommand::SetMode(dx_core::policy::Mode::Coding));
+            let _ = commands.send(TuiCommand::Submit(
+                "Implement the plan you presented.".to_owned(),
+            ));
+            state.set_status("implementing the plan…".to_owned());
+        }
+        crate::state::PlanAction::ImplementInNewSession => {
+            let _ = commands.send(TuiCommand::NewSession {
+                mode: Some(dx_core::policy::Mode::Coding),
+                seed: Some(format!("Approved plan:\n\n{plan}\n\nImplement it now.")),
+            });
+            state.set_status("starting a new session…".to_owned());
+        }
+        crate::state::PlanAction::Stay => {
+            state.set_status("staying in plan mode".to_owned());
+        }
+    }
+}
+
+pub(super) fn handle_picker_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            state.close_picker();
+            state.set_status("model picker closed".to_owned());
+        }
+        KeyCode::Up => state.move_picker(false),
+        KeyCode::Down => state.move_picker(true),
+        KeyCode::Enter => {
+            if let Some(model) = state.selected_model() {
+                let _ = commands.send(TuiCommand::SelectModel(model));
+                state.close_picker();
+                state.set_status("model change queued for the next turn boundary".to_owned());
+            }
+        }
+        _ => {
+            if let Some(edit) = crate::edit::binding(&key)
+                && edit != crate::edit::Edit::Newline
+            {
+                state.edit_picker_filter(edit);
+            }
+        }
+    }
+}
+
+pub(super) fn handle_session_picker_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            state.close_session_picker();
+            state.set_status("session picker closed".to_owned());
+        }
+        KeyCode::Up => state.move_session_picker(false),
+        KeyCode::Down => state.move_session_picker(true),
+        KeyCode::Enter => {
+            let Some(session) = state.selected_session() else {
+                return;
+            };
+
+            let _ = commands.send(TuiCommand::ResumeSession(session.id));
+            state.close_session_picker();
+            state.set_status("switching session…".to_owned());
+        }
+        _ => {
+            if let Some(edit) = crate::edit::binding(&key)
+                && edit != crate::edit::Edit::Newline
+            {
+                state.edit_session_filter(edit);
+            }
+        }
+    }
+}
+
+pub(super) fn handle_reasoning_picker_key(
+    state: &mut AppState,
+    selected: usize,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    match key.code {
+        KeyCode::Esc => {
+            state.reasoning.picker = None;
+            state.set_status("reasoning picker closed".to_owned());
+        }
+        KeyCode::Up => state.move_reasoning_picker(false),
+        KeyCode::Down => state.move_reasoning_picker(true),
+        KeyCode::Enter => {
+            let Some(effort) = state.reasoning_at(selected) else {
+                return;
+            };
+
+            state.reasoning.picker = None;
+            set_reasoning_effort(state, commands, effort);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn set_reasoning_effort(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    effort: ReasoningEffort,
+) {
+    if !state.reasoning_options().contains(&effort) {
+        state.set_status(format!(
+            "this model does not offer `{}`; choose one of {}",
+            effort.label(),
+            state
+                .reasoning_options()
+                .iter()
+                .map(|level| level.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+
+        return;
+    }
+
+    let _ = commands.send(TuiCommand::SetReasoningEffort(effort));
+    state.reasoning.effort = effort;
+    state.set_status(format!("reasoning effort: {}", effort.label()));
+}
+
+#[cfg(test)]
+mod tests {
+    use dx_core::event::ProcessState;
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::{mpsc, oneshot};
+
+    use crate::bridge::TuiCommand;
+    use crate::question::{PendingQuestion, QuestionProgress};
+    use crate::run::commands::run_command;
+    use crate::run::keys::handle_key;
+    use crate::run::test_support::{
+        key, load_sessions, press, press_with, question_request, row, session, state, type_text,
+    };
+
+    #[test]
+    fn the_plan_hand_off_starts_a_seeded_new_session() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let mut question = None;
+
+        state.header.mode = Mode::Plan;
+        state.overlays.plan_choice = Some(crate::state::PlanChoice {
+            plan: "# Ship it".to_owned(),
+            highlight: 0,
+        });
+
+        handle_key(
+            &mut state,
+            key(KeyCode::Char('2')),
+            &commands,
+            &mut question,
+        );
+
+        match received.try_recv() {
+            Ok(TuiCommand::NewSession {
+                mode: Some(Mode::Coding),
+                seed: Some(seed),
+            }) => {
+                assert!(seed.contains("# Ship it"), "{seed}");
+                assert!(seed.contains("Implement it now."), "{seed}");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(state.overlays.plan_choice.is_none());
+
+        // Enter on the same highlighted row takes the same path.
+        state.overlays.plan_choice = Some(crate::state::PlanChoice {
+            plan: "# Ship it".to_owned(),
+            highlight: 1,
+        });
+
+        handle_key(&mut state, key(KeyCode::Enter), &commands, &mut question);
+
+        match received.try_recv() {
+            Ok(TuiCommand::NewSession {
+                mode: Some(Mode::Coding),
+                seed: Some(seed),
+            }) => {
+                assert!(seed.contains("# Ship it"), "{seed}");
+                assert!(seed.contains("Implement it now."), "{seed}");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(state.overlays.plan_choice.is_none());
+    }
+
+    #[test]
+    fn implementing_here_or_escape_decides_the_plan() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let mut question = None;
+
+        state.overlays.plan_choice = Some(crate::state::PlanChoice {
+            plan: "# Ship it".to_owned(),
+            highlight: 0,
+        });
+
+        handle_key(
+            &mut state,
+            key(KeyCode::Char('1')),
+            &commands,
+            &mut question,
+        );
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::SetMode(Mode::Coding))
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Submit(prompt)) if prompt == "Implement the plan you presented."
+        ));
+
+        state.overlays.plan_choice = Some(crate::state::PlanChoice {
+            plan: "# Ship it".to_owned(),
+            highlight: 0,
+        });
+        handle_key(&mut state, key(KeyCode::Esc), &commands, &mut question);
+
+        assert!(state.overlays.plan_choice.is_none());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_question_can_move_back_to_a_previous_question() {
+        let request = dx_core::question::QuestionRequest {
+            questions: vec![
+                dx_core::question::Question {
+                    header: "Scope".to_owned(),
+                    question: "How wide?".to_owned(),
+                    options: vec![dx_core::question::QuestionOption {
+                        label: "Narrow".to_owned(),
+                        description: String::new(),
+                        preview: None,
+                    }],
+                    multi_select: false,
+                },
+                dx_core::question::Question {
+                    header: "Tests".to_owned(),
+                    question: "Which suite?".to_owned(),
+                    options: vec![dx_core::question::QuestionOption {
+                        label: "Fast".to_owned(),
+                        description: String::new(),
+                        preview: None,
+                    }],
+                    multi_select: false,
+                },
+            ],
+        };
+        let (sender, _receiver) = oneshot::channel();
+        let mut pending = Some(PendingQuestion {
+            request: request.clone(),
+            respond: sender,
+        });
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        state.overlays.question = Some(QuestionProgress::begin(request));
+
+        handle_key(&mut state, key(KeyCode::Char('1')), &commands, &mut pending);
+        assert_eq!(state.overlays.question.as_ref().expect("question").index, 1);
+
+        handle_key(&mut state, key(KeyCode::Left), &commands, &mut pending);
+        assert_eq!(state.overlays.question.as_ref().expect("question").index, 0);
+    }
+
+    #[tokio::test]
+    async fn question_option_keys_and_custom_text_choose_an_answer() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        let request = question_request();
+        let (respond, answer) = oneshot::channel();
+        let mut pending = Some(PendingQuestion {
+            request: request.clone(),
+            respond,
+        });
+
+        state.overlays.question = Some(QuestionProgress::begin(request));
+
+        handle_key(&mut state, key(KeyCode::Down), &commands, &mut pending);
+
+        assert_eq!(
+            state
+                .overlays
+                .question
+                .as_ref()
+                .expect("question")
+                .highlight,
+            1
+        );
+
+        handle_key(&mut state, key(KeyCode::Enter), &commands, &mut pending);
+
+        let answers = answer.await.expect("answer");
+        assert_eq!(answers[0].selected, vec![1]);
+        assert_eq!(answers[0].text(&question_request().questions[0]), "b.rs");
+        assert!(pending.is_none());
+
+        let (commands, _received) = mpsc::unbounded_channel();
+        let request = question_request();
+        let (respond, answer) = oneshot::channel();
+        let mut pending = Some(PendingQuestion {
+            request: request.clone(),
+            respond,
+        });
+
+        state.overlays.question = Some(QuestionProgress::begin(request));
+
+        handle_key(&mut state, key(KeyCode::Char('2')), &commands, &mut pending);
+
+        let answers = answer.await.expect("answer");
+        let question = question_request();
+        assert_eq!(answers[0].selected, vec![1]);
+        assert_eq!(answers[0].text(&question.questions[0]), "b.rs");
+        assert!(pending.is_none());
+
+        let (commands, _received) = mpsc::unbounded_channel();
+        let request = question_request();
+        let (respond, answer) = oneshot::channel();
+        let mut pending = Some(PendingQuestion {
+            request: request.clone(),
+            respond,
+        });
+
+        state.overlays.question = Some(QuestionProgress::begin(request));
+
+        handle_key(&mut state, key(KeyCode::Char('t')), &commands, &mut pending);
+
+        for character in "something else".chars() {
+            handle_key(
+                &mut state,
+                key(KeyCode::Char(character)),
+                &commands,
+                &mut pending,
+            );
+        }
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &commands,
+            &mut pending,
+        );
+        handle_key(&mut state, key(KeyCode::Char('!')), &commands, &mut pending);
+        handle_key(&mut state, key(KeyCode::Enter), &commands, &mut pending);
+
+        let answers = answer.await.expect("answer");
+        let question = question_request();
+        assert!(answers[0].selected.is_empty());
+        assert_eq!(answers[0].custom.as_deref(), Some("something else\n!"));
+        assert_eq!(answers[0].text(&question.questions[0]), "something else\n!");
+        assert!(answers[0].is_custom());
+    }
+
+    #[test]
+    fn dismissing_a_question_restores_the_palette_and_the_original_caret() {
+        let mut state = state();
+        let (commands, mut sent) = mpsc::unbounded_channel();
+        state.set_input("original draft\nsecond line");
+        state.input.set_cursor(4);
+        run_command(&mut state, &commands, "/help");
+        press(&mut state, &commands, KeyCode::Char('m'));
+        state.overlays.question = Some(QuestionProgress::begin(question_request()));
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.overlays.question.is_none());
+        assert!(state.help);
+        assert_eq!(state.palette_filter, "m");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(!state.help);
+        assert_eq!(state.input(), "original draft\nsecond line");
+        assert_eq!(state.input_editor().cursor(), 4);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn activity_keeps_selection_by_id_and_ignores_stale_detail_replies() {
+        use crate::bridge::{ProcessDetail, ProcessReply, ProcessView};
+
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.processes.views = ["process-1", "process-2"]
+            .into_iter()
+            .map(|id| ProcessView {
+                id: id.to_owned(),
+                command: "test".to_owned(),
+                state: ProcessState::Running,
+                exit_code: None,
+                signal: None,
+                elapsed_ms: 300,
+                total_bytes: 0,
+                truncated: false,
+                output_incomplete: false,
+                cleanup_error: None,
+            })
+            .collect();
+        run_command(&mut state, &commands, "/activity");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
+        press(&mut state, &commands, KeyCode::Right);
+        press(&mut state, &commands, KeyCode::Down);
+        state.processes.views.reverse();
+        press(&mut state, &commands, KeyCode::Enter);
+        let Ok(TuiCommand::InspectProcess { request, id }) = received.try_recv() else {
+            panic!("expected a detail request")
+        };
+        assert_eq!(id, "process-2");
+        state.activity.accept(ProcessReply::Detail(ProcessDetail {
+            request,
+            id: "process-1".to_owned(),
+            text: "wrong".to_owned(),
+        }));
+        assert!(state.activity.output.is_none());
+        press(&mut state, &commands, KeyCode::Esc);
+        state.activity.accept(ProcessReply::Detail(ProcessDetail {
+            request,
+            id: id.clone(),
+            text: "late".to_owned(),
+        }));
+        assert!(state.activity.output.is_none());
+
+        press(&mut state, &commands, KeyCode::Char('s'));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(received.try_recv().is_err());
+        press(&mut state, &commands, KeyCode::Char('s'));
+        state.processes.views.reverse();
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(
+            matches!(received.try_recv(), Ok(TuiCommand::ProcessStop(stopped)) if stopped == id)
+        );
+        press(&mut state, &commands, KeyCode::Char('s'));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn activity_opens_without_overwriting_the_draft() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.set_input("keep this draft");
+        run_command(&mut state, &commands, "/activity");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert_eq!(state.input(), "keep this draft");
+    }
+
+    #[test]
+    fn palette_search_runs_a_local_action_without_replacing_the_draft() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.set_input("keep this draft");
+        run_command(&mut state, &commands, "/help");
+        for ch in "sidebar".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(!state.sidebar_visible);
+        assert!(!state.help);
+        assert_eq!(state.input(), "keep this draft");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn api_key_login_keeps_credentials_out_of_the_composer_and_debug_output() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let secret = "test-key-not-for-logs";
+
+        for provider in ["openrouter", "opencode-go", "google"] {
+            run_command(&mut state, &commands, &format!("/login {provider}"));
+            assert!(state.login.modal.is_some());
+            assert!(received.try_recv().is_err());
+            for ch in secret.chars() {
+                press(&mut state, &commands, KeyCode::Char(ch));
+            }
+            assert!(!format!("{:?}", state.login.modal).contains(secret));
+            assert!(state.input().is_empty());
+            press(&mut state, &commands, KeyCode::Enter);
+            let command = received.try_recv().unwrap();
+            assert!(!format!("{command:?}").contains(secret));
+            assert!(
+                matches!(command, TuiCommand::SaveApiKey { provider: route, key }
+            if route == provider && key.expose() == secret)
+            );
+            assert!(state.login.modal.is_none());
+        }
+    }
+
+    #[test]
+    fn chatgpt_login_keeps_the_callback_out_of_the_composer() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        for command in ["/login", "/login openai"] {
+            run_command(&mut state, &commands, command);
+            assert!(state.login.modal.is_none());
+            assert!(received.try_recv().is_err());
+        }
+
+        run_command(&mut state, &commands, "/login chatgpt");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
+        state.login.modal.as_mut().unwrap().authorization_url =
+            Some(dx_core::Secret::new("authorization-link"));
+        let callback = "http://127.0.0.1:1455/auth/callback?code=not-for-logs";
+        for ch in callback.chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        assert!(!format!("{:?}", state.login.modal).contains(callback));
+        assert!(state.input().is_empty());
+        press(&mut state, &commands, KeyCode::Enter);
+        let command = received.try_recv().unwrap();
+        assert!(!format!("{command:?}").contains(callback));
+        assert!(matches!(command, TuiCommand::ChatGptPaste(value) if value.expose() == callback));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptCancel)));
+    }
+
+    #[test]
+    fn bare_resume_opens_the_picker_and_enter_resumes_the_highlighted_session() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        load_sessions(
+            &mut state,
+            vec![
+                session("session-new", "fix the picker", 30),
+                session("session-old", "write the docs", 10),
+            ],
+        );
+        type_text(&mut state, &commands, "/resume");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert_eq!(state.sessions.picker, Some(0));
+        assert_eq!(state.status, "resume session");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        assert!(
+            received.try_recv().is_err(),
+            "a bare /resume must not resume the first row"
+        );
+
+        state.session_picker_push_char('o');
+        state.session_picker_push_char('l');
+        state.session_picker_push_char('d');
+
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ResumeSession(id)) if id == "session-old"
+        ));
+        assert!(state.sessions.picker.is_none());
+        assert_eq!(state.status, "switching session…");
+    }
+
+    #[test]
+    fn session_picker_typing_and_navigation_stay_inside_the_filtered_rows() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        load_sessions(
+            &mut state,
+            vec![
+                session("session-alpha", "fix the picker", 30),
+                session("session-beta", "write the docs", 10),
+                session("session-1", "current session", 50),
+            ],
+        );
+        state.open_session_picker();
+
+        assert_eq!(
+            state.session_picker_rows().len(),
+            2,
+            "current session hidden"
+        );
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.sessions.picker, Some(0));
+
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Down);
+        assert_eq!(state.sessions.picker, Some(1));
+
+        // A title fragment narrows the list to one row and the selection back
+        // to the top.
+        type_text(&mut state, &commands, "doc");
+
+        let rows = state.session_picker_rows();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "session-beta");
+        assert_eq!(state.session_picker_filter(), "doc");
+        assert_eq!(state.sessions.picker, Some(0));
+    }
+
+    #[test]
+    fn esc_closes_the_session_picker_and_tab_completes_a_resume_argument() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        state.open_session_picker();
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.sessions.picker.is_none());
+        assert_eq!(state.status, "session picker closed");
+        assert!(received.try_recv().is_err());
+
+        load_sessions(
+            &mut state,
+            vec![session("session-alpha", "fix the picker", 30)],
+        );
+        type_text(&mut state, &commands, "/resume alp");
+
+        assert!(state.completion_visible());
+
+        press(&mut state, &commands, KeyCode::Tab);
+
+        assert_eq!(state.input(), "/resume session-alpha");
+    }
+
+    #[test]
+    fn typing_narrows_the_model_picker_and_enter_applies_the_highlighted_model() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        state.catalog.models = vec![row("vendor/large"), row("vendor/small"), row("other/model")];
+        run_command(&mut state, &commands, "/model");
+        assert_eq!(state.catalog.picker, Some(0));
+
+        type_text(&mut state, &commands, "lrg");
+
+        assert_eq!(state.picker_rows(), vec![0]);
+
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::SelectModel(model)) if model.id == "vendor/large"
+        ));
+        assert!(state.catalog.picker.is_none());
+        assert_eq!(state.picker_filter(), "");
+
+        // Navigation never leaves the filtered rows.
+        state.catalog.models = vec![
+            row("vendor/large"),
+            row("vendor/large-mini"),
+            row("vendor/small"),
+        ];
+        run_command(&mut state, &commands, "/model");
+        type_text(&mut state, &commands, "large");
+
+        assert_eq!(state.picker_rows(), vec![0, 1]);
+
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(state.catalog.picker, Some(1));
+    }
+
+    #[test]
+    fn esc_closes_the_model_picker_and_a_catalog_update_keeps_the_highlight() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        state.catalog.models = vec![row("vendor/large")];
+        run_command(&mut state, &commands, "/model");
+        type_text(&mut state, &commands, "lar");
+
+        assert_eq!(state.picker_filter(), "lar");
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.catalog.picker.is_none());
+        assert_eq!(state.picker_filter(), "");
+        assert_eq!(state.status, "model picker closed");
+
+        // A refreshed catalog keeps the selected row when its filter matches.
+        state.catalog.models = vec![row("vendor/large"), row("vendor/small")];
+        run_command(&mut state, &commands, "/model");
+        type_text(&mut state, &commands, "small");
+        assert_eq!(
+            state.selected_model().map(|model| model.id),
+            Some("vendor/small".to_owned())
+        );
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Loaded {
+            models: vec![row("vendor/small"), row("vendor/large"), row("vendor/tiny")],
+        });
+
+        assert_eq!(state.picker_filter(), "small");
+        assert_eq!(
+            state.selected_model().map(|model| model.id),
+            Some("vendor/small".to_owned())
+        );
+    }
+
+    #[test]
+    fn show_reasoning_and_the_shortcuts_open_the_picker() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        run_command(&mut state, &commands, "/show-reasoning");
+
+        assert!(state.reasoning.show_reasoning);
+        assert_eq!(state.status, "reasoning shown");
+
+        state.reasoning.effort = ReasoningEffort::Medium;
+        run_command(&mut state, &commands, "/reasoning");
+
+        assert!(state.reasoning.picker.is_some());
+        assert_eq!(
+            state.reasoning.picker,
+            Some(state.reasoning_index()),
+            "the current effort is highlighted"
+        );
+        assert!(
+            state.reasoning.show_reasoning,
+            "/reasoning no longer toggles display"
+        );
+
+        state.close_picker();
+        state.reasoning.picker = None;
+        state.set_input("hello world");
+        state.input.set_cursor(0);
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.input_editor().cursor(), 0);
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.input_editor().cursor(), 11, "ctrl-e ends the line");
+        assert_eq!(state.reasoning.picker, None);
+
+        press_with(&mut state, &commands, KeyCode::Char('e'), KeyModifiers::ALT);
+
+        assert_eq!(state.reasoning.picker, Some(state.reasoning_index()));
+    }
+
+    #[test]
+    fn a_model_switch_clamps_an_effort_it_no_longer_offers() {
+        let mut state = state();
+
+        state.reasoning.effort = ReasoningEffort::Max;
+
+        let levels = crate::bridge::ReasoningSnapshot::Loaded {
+            levels: vec![
+                ReasoningEffort::Default,
+                ReasoningEffort::Off,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+            ],
+        };
+
+        state.apply_reasoning(crate::bridge::Versioned::new(0, levels));
+        assert_eq!(state.reasoning.effort, ReasoningEffort::High);
+        assert_eq!(state.reasoning_options(), &state.reasoning.levels);
+    }
+}

@@ -1,0 +1,146 @@
+# NixOS and Home Manager modules
+
+Both modules live under `programs.dx`, install the `dx` package, generate a non-secret `config.toml`, and link pinned skills. Neither writes credentials.
+
+| Flake output | Purpose |
+| --- | --- |
+| `packages.<system>.dx` (also `default`) | The `dx` binary (Linux only) |
+| `overlays.default` | Adds `pkgs.dx`, built against your nixpkgs |
+| `nixosModules.dx` | System layer, `/etc/xdg/dx` |
+| `homeModules.dx` | User layer, `$XDG_CONFIG_HOME/dx` |
+| `checks.<system>.dx-modules` | Evaluates both modules |
+
+By default the modules install the package built against dx's own nixpkgs pin. To use yours:
+
+```nix
+{
+  nixpkgs.overlays = [dx.overlays.default];
+  programs.dx.package = pkgs.dx;
+}
+```
+
+## Usage
+
+```nix
+# flake input: inputs.dx.url = "github:deathlesz/dioxide";
+# NixOS: add dx.nixosModules.dx — Home Manager: add dx.homeModules.dx
+programs.dx = {
+  enable = true;
+  settings.provider.model = "openrouter:anthropic/claude-sonnet-4";
+};
+```
+
+- **NixOS** adds `dx` to `environment.systemPackages`, writes `/etc/xdg/dx/config.toml`, and links skills at `/etc/xdg/dx/skills/<name>`. dx reads the first existing system config directory in `XDG_CONFIG_DIRS` (default `/etc/xdg`).
+- **Home Manager** adds `dx` to `home.packages`, writes `$XDG_CONFIG_HOME/dx/config.toml`, and links each skill individually, so skills added with `dx skills install` can sit beside declarative ones.
+
+Use both: host defaults in NixOS, per-user overrides in Home Manager.
+
+## Options
+
+| Option | Type | Notes |
+| --- | --- | --- |
+| `programs.dx.enable` | bool (`false`) | Install the package and write config. |
+| `programs.dx.package` | package | Defaults to `packages.<system>.dx`. |
+| `programs.dx.skills` | attrs of path (`{}`) | Pinned skills, linked as `<skills-root>/<name>`. |
+| `programs.dx.settings` | attrs (`{}`) | Non-secret settings. Unset options are omitted from the TOML, so they never override lower layers. |
+
+### `programs.dx.settings`
+
+Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default_timeout_ms`, where `0` disables the timeout.
+
+| Setting | Type | Notes |
+| --- | --- | --- |
+| `provider.model` | string | Default `route:model-id` pin (`--model` and `DX_MODEL` override it). |
+| `provider.base_url` | string | OpenRouter endpoint. **User layer only.** |
+| `provider.catalog_timeout_ms` | int | Model catalog deadline. |
+| `agent.max_steps` | int | Tool steps per turn; unlimited when unset. |
+| `agent.max_output_tokens` | int | Output token budget. |
+| `agent.context_limit` | int | Context window; overrides catalog metadata. |
+| `agent.context_limit_fallback` | int | Window assumed when metadata is missing. |
+| `agent.reasoning_effort` | enum | `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
+| `agent.mode` | `"coding"` \| `"plan"` | `plan` denies writes and sandboxes shell commands. |
+| `agent.system_prompt_extra` | lines | Appended to the system prompt. |
+| `shell.default_timeout_ms` | int | Default shell timeout. |
+| `shell.max_output_bytes` | int | Captured output cap. |
+| `shell.deny_env` | list of string | Env vars stripped from every tool shell. |
+| `ui.max_image_encoded_bytes` | int | Image attachment size cap. |
+| `ui.mouse` | bool | Mouse capture for scrolling and selection. |
+| `ui.show_reasoning` | bool | Render provider reasoning. |
+| `skills.paths` | list of path | Extra skill roots. **User layer only.** |
+| `tools.disabled` | list of string | Tools withheld from the model and child agents. |
+| `agents.enabled` | bool | Allow child agents (default on). |
+| `agents.max_concurrent` | int | Simultaneous children. |
+| `agents.max_spawns_per_turn` | int | Children per root turn. |
+| `agents.worktree_root` | string | Base directory for isolated worktrees. |
+| `agents.shared_target_dir` | string | `CARGO_TARGET_DIR` exported to children. |
+| `agents.wake_on_finish` | bool | Wake an idle agent when a child finishes. |
+| `agents.roles.<name>.instructions` | lines | Extra role instructions. |
+| `agents.roles.<name>.tools` | list of string | Omit to inherit, `[]` for none, a plain list to replace, or `"+name"`/`"-name"` entries to edit the inherited set. |
+| `agents.roles.<name>.isolation` | `"shared"` \| `"worktree"` | `worktree` gives the child its own `HEAD` checkout. |
+| `mcp.startup_timeout_ms` | int | MCP startup deadline (the only MCP option in system scope). |
+| `mcp.servers.<name>.command` | list of string | Local stdio command; exclusive with `url`. **User layer only.** |
+| `mcp.servers.<name>.cwd` | string | Working directory (relative to the project root). |
+| `mcp.servers.<name>.pass_env` | list of string | Env var *names* passed to a local server. |
+| `mcp.servers.<name>.url` | string | Remote Streamable HTTP URL; exclusive with `command`. **User layer only.** |
+| `mcp.servers.<name>.bearer_token_env` | string | Env var *name* holding a bearer token. |
+| `mcp.servers.<name>.headers` | attrs of string | Header name to env var *name*. |
+| `mcp.servers.<name>.plan` | `"read-only"` \| `"mutating"` | `read-only` allows the server in plan mode. |
+
+dx ignores `provider.base_url`, `skills.paths`, and `[mcp.servers.*]` in system config, because they redirect credentials, widen sandbox reads, or launch programs. The NixOS module therefore omits them; set them in Home Manager, via `DX_BASE_URL`, or in a `--config` file.
+
+### Subagent roles
+
+Built-in roles (`general`, `researcher`, `reviewer`, `architect`, `verifier`, `implementer`) need no configuration. A role configured under a built-in name replaces it entirely. A role's `tools` is resolved against the parent's tools, so a child never gains one the parent lacks, and `spawn_agents`, `agent_wait`, `agent_status`, `ask_user_question`, and `present_plan` are always excluded. A role with `bash` is not read-only. Details: [design.md](design.md) D13.
+
+```nix
+programs.dx.settings.agents.roles.reader = {
+  instructions = "Only read.";
+  tools = ["-bash"]; # edit the inherited set
+  isolation = "shared";
+};
+```
+
+Write-capable roles should use `isolation = "worktree"`. A dirty working tree refuses that spawn, and dx never merges or commits child work.
+
+## Credentials
+
+The Nix store is world-readable: never put keys or tokens in `programs.dx.settings`, `home.sessionVariables`, or any Nix-managed file. Provide `OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, or `GOOGLE_API_KEY` at runtime, or save one with `dx login <route>` or `/login <route>`. For ChatGPT, run `dx login chatgpt` and set `provider.model = "chatgpt:<id>";`. All saved credentials go to local XDG state, outside Nix.
+
+## Project trust
+
+Trusting a project's `.dx/config.toml` is an interactive runtime decision stored in `$XDG_STATE_HOME/dx/trust.json`. Nix cannot configure it. Manage decisions with `dx trust list` and `dx trust revoke`.
+
+## MCP servers
+
+```nix
+programs.dx.settings.mcp.servers = {
+  filesystem = {
+    command = ["npx" "-y" "@modelcontextprotocol/server-filesystem" "/work"];
+    pass_env = ["HOME"];
+    plan = "read-only";
+  };
+  linear = {
+    url = "https://mcp.linear.app/mcp";
+    bearer_token_env = "LINEAR_TOKEN";
+  };
+};
+```
+
+Export `LINEAR_TOKEN` in the shell that launches dx; a missing variable fails that server with an error naming it. Tools appear as `mcp__<server>__<tool>`. In plan mode a server runs only with `plan = "read-only"`, and a local one then runs inside the sandbox (no network, no writable paths), so launchers like `npx` usually fail there. Use a remote `url` for servers you need while planning.
+
+## Pinned skills
+
+```nix
+programs.dx.skills.commit = pkgs.fetchFromGitHub {
+  owner = "example";
+  repo = "dx-skill-commit";
+  rev = "0123456789abcdef0123456789abcdef01234567";
+  hash = "sha256-...";
+};
+```
+
+Names are one path segment of letters, digits, `.`, `_`, or `-`; anything else fails an assertion. Skill directories are trusted read roots in plan mode. `dx skills install` and `update` refuse to overwrite Nix-managed links.
+
+## Checks
+
+`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `provider.base_url` or `skills.paths`, skills link individually, and invalid skill names fail.

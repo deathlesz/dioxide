@@ -1,0 +1,269 @@
+use std::collections::HashMap;
+
+use dx_core::event::ProcessState;
+
+use crate::bridge::{ProcessSnapshot, Versioned};
+
+use super::{AppState, Entry, PendingProcessOutput, TOOL_PROGRESS_CAP, ToolRun};
+
+/// Managed processes the driver has published, plus the display-only output
+/// that has not been bound to a card yet.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Processes {
+    /// Running managed processes, one display line each.
+    pub(crate) lines: Vec<String>,
+    /// Full background-process rows for `/process`.
+    pub(crate) views: Vec<crate::bridge::ProcessView>,
+    pub(crate) loaded: bool,
+    /// Display-only output for a process that has not been bound to a Bash card
+    /// yet, or whose card is no longer live.
+    pub(crate) buffers: HashMap<String, PendingProcessOutput>,
+    /// Processes that exited before their Bash result linked the card.
+    pub(crate) exits: HashMap<String, (ProcessState, Option<i32>)>,
+    /// Process id a `/process stop` is waiting on, for the status line.
+    pub(crate) pending_stop: Option<String>,
+}
+
+impl AppState {
+    /// Apply TUI-only background-process state published by the driver.
+    pub fn apply_processes(&mut self, snapshot: Versioned<ProcessSnapshot>) {
+        if let Some(snapshot) = self.session_gates.processes.offer(snapshot) {
+            self.set_processes(snapshot);
+        }
+    }
+
+    pub(super) fn set_processes(&mut self, snapshot: ProcessSnapshot) {
+        match snapshot {
+            ProcessSnapshot::Pending => self.processes.loaded = false,
+            ProcessSnapshot::Loaded { processes } => {
+                self.processes.views = processes;
+                self.processes.loaded = true;
+                crate::activity::Activity::remember_selection(self);
+            }
+        }
+    }
+
+    pub fn processes_loaded(&self) -> bool {
+        self.processes.loaded
+    }
+
+    /// Remember a requested stop so the status line can report its outcome.
+    pub fn expect_process_stop(&mut self, id: impl Into<String>) {
+        self.processes.pending_stop = Some(id.into());
+    }
+
+    /// The multi-line `/process list` report.
+    pub fn process_report(&self) -> String {
+        if self.processes.views.is_empty() {
+            return "no background processes have been started".to_owned();
+        }
+
+        self.processes
+            .views
+            .iter()
+            .map(|process| {
+                let mut state = process.state.as_str().to_owned();
+
+                if let Some(code) = process.exit_code {
+                    state.push_str(&format!(" (exit {code})"));
+                }
+
+                if let Some(signal) = process.signal {
+                    state.push_str(&format!(" (signal {signal})"));
+                }
+
+                format!(
+                    "{:<12}  {:<16}  {:>7}  {} bytes  {}",
+                    process.id,
+                    state,
+                    format!("{:.1}s", process.elapsed_ms as f64 / 1000.0),
+                    process.total_bytes,
+                    process.command
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A managed process started; it occupies one running-process line.
+    pub(super) fn process_started(&mut self, process_id: String, command: String) {
+        self.processes
+            .lines
+            .push(format!("{process_id} running {command}"));
+    }
+
+    pub(super) fn process_status(
+        &mut self,
+        process_id: String,
+        state: ProcessState,
+        exit_code: Option<i32>,
+    ) {
+        if state != ProcessState::Running && !self.commit_process_run(&process_id) {
+            self.processes
+                .exits
+                .insert(process_id.clone(), (state, exit_code));
+        }
+
+        if self.processes.pending_stop.as_deref() == Some(process_id.as_str()) {
+            self.processes.pending_stop = None;
+            self.transcript.entries.push(Entry::Info(format!(
+                "{process_id} stopped ({})",
+                state.as_str()
+            )));
+        }
+
+        if let Some(view) = self
+            .processes
+            .views
+            .iter_mut()
+            .find(|view| view.id == process_id)
+        {
+            view.state = state;
+            view.exit_code = exit_code;
+        }
+
+        self.processes
+            .lines
+            .retain(|line| line.split_whitespace().next() != Some(process_id.as_str()));
+
+        // A finished process keeps its transcript result and can still be
+        // queried with process_status; it no longer occupies a running-process
+        // slot in the notice.
+        if state == ProcessState::Running {
+            let exit = exit_code
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default();
+
+            self.processes
+                .lines
+                .push(format!("{process_id} {}{exit}", state.as_str()));
+        }
+    }
+
+    pub(super) fn process_output(&mut self, process_id: String, chunk: String, truncated: bool) {
+        let marker = if truncated {
+            "\n[output truncated]"
+        } else {
+            ""
+        };
+
+        self.transcript.entries.push(Entry::Info(format!(
+            "{process_id} output:\n{chunk}{marker}"
+        )));
+    }
+
+    /// Stream display-only output for a process no card has claimed yet, and
+    /// mirror it onto the live card when one has.
+    pub(super) fn process_progress(
+        &mut self,
+        process_id: String,
+        chunk: String,
+        truncated: bool,
+        reset: bool,
+    ) {
+        let buffer = self
+            .processes
+            .buffers
+            .entry(process_id.clone())
+            .or_default();
+
+        if reset {
+            buffer.text = chunk;
+        } else {
+            let room = TOOL_PROGRESS_CAP.saturating_sub(buffer.text.len());
+            let mut take = chunk.len().min(room);
+
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+
+            buffer.text.push_str(&chunk[..take]);
+
+            if take < chunk.len() {
+                buffer.truncated = true;
+            }
+        }
+
+        buffer.truncated |= truncated;
+
+        if let Some(run) = self
+            .tools
+            .runs
+            .iter_mut()
+            .find(|run| run.process_id.as_deref() == Some(process_id.as_str()))
+        {
+            run.progress = buffer.text.clone();
+            run.truncated |= buffer.truncated;
+            run.generation = run.generation.wrapping_add(1);
+        }
+    }
+
+    /// Move a background Bash card from the live area into the transcript.
+    ///
+    /// The tool result and the streamed output are joined once; the result
+    /// stays authoritative and the process buffer is released.
+    pub(super) fn commit_process_run(&mut self, process_id: &str) -> bool {
+        let Some(index) = self
+            .tools
+            .runs
+            .iter()
+            .position(|run| run.process_id.as_deref() == Some(process_id))
+        else {
+            return false;
+        };
+
+        let run = self.remove_tool_run_at(index);
+        let ToolRun {
+            call_id,
+            tool,
+            title,
+            preview,
+            started,
+            progress,
+            mut truncated,
+            result,
+            placement,
+            ..
+        } = run;
+        let status = result
+            .as_ref()
+            .map(|result| result.status.clone())
+            .unwrap_or_else(|| "running".to_owned());
+        let mut content = result
+            .as_ref()
+            .map(|result| result.content.clone())
+            .unwrap_or_default();
+
+        if let Some(result) = &result {
+            truncated |= result.truncated;
+        }
+
+        if !progress.is_empty() {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+
+            content.push_str(&progress);
+        }
+
+        if truncated && !progress.is_empty() {
+            content.push_str("\n[streamed output truncated]\n");
+        }
+
+        self.processes.buffers.remove(process_id);
+        self.transcript.entries.push(Entry::Tool {
+            call_id,
+            name: tool,
+            status,
+            content,
+            truncated,
+            title,
+            preview,
+            duration: Some(started.elapsed()),
+            placement,
+            images: Vec::new(),
+        });
+
+        true
+    }
+}

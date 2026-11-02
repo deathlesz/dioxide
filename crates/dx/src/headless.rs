@@ -1,0 +1,980 @@
+//! Headless rendering.
+//!
+//! Text output is for people; JSON output is a versioned, one-object-per-line
+//! event stream on stdout. All diagnostics go to stderr so a consumer can pipe
+//! stdout straight into `jq`.
+
+use std::io::{self, BufWriter, Write};
+use std::time::Duration;
+
+use dx_core::event::SequencedEvent;
+use dx_core::tool::ToolStatus;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::OutputFormat;
+use crate::text::{terminal_safe, terminal_safe_line};
+
+/// Bump only with an incompatible change to the JSONL envelope or event schema.
+///
+/// dx removed the `tool_approval_requested` and `tool_approval_resolved` events
+/// when coding mode became autonomous. Consumers that matched those variants
+/// must tolerate their absence; the envelope and every remaining event field
+/// stay compatible, so the version is unchanged.
+pub const JSONL_SCHEMA_VERSION: u64 = 1;
+
+/// How many rendered events may wait for the writer thread.
+///
+/// The queue is bounded so a stalled reader costs a fixed amount of memory, and
+/// small enough that the turn loop notices it is ahead of the writer.
+const OUTPUT_QUEUE_DEPTH: usize = 64;
+
+/// How long shutdown waits for the writer thread before abandoning it.
+///
+/// It bounds both the drain of the trailing events and the final flush, so a
+/// stdout whose reader stopped can delay exit by at most this much.
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The handle the turn loop uses to hand events to the thread that owns stdout.
+///
+/// Rendering and flushing are blocking calls, so they run on a dedicated thread:
+/// the turn loop stays free to poll the agent and to observe cancellation while a
+/// pipe with no reader absorbs bytes.
+pub struct OutputWriter {
+    events: mpsc::Sender<SequencedEvent>,
+    done: oneshot::Receiver<io::Result<()>>,
+}
+
+/// What queueing an event produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The writer thread will print the event.
+    Queued,
+    /// Cancellation won while the queue was full; the event was dropped.
+    Cancelled,
+    /// The writer thread stopped, so the event cannot be printed.
+    Closed,
+}
+
+/// What queueing the events left over after the turn produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drain {
+    /// Every remaining event is queued for the writer.
+    Queued,
+    /// The writer thread stopped, so nothing more can be printed.
+    Closed,
+    /// The writer made no progress within `WRITER_SHUTDOWN_TIMEOUT`.
+    Stalled,
+}
+
+/// How the writer thread ended.
+#[derive(Debug)]
+pub enum WriterStop {
+    /// Every queued event was rendered and flushed.
+    Flushed,
+    /// The writer failed; its error is the one it hit.
+    Failed(io::Error),
+    /// The writer did not finish in `WRITER_SHUTDOWN_TIMEOUT` (or stopped
+    /// without reporting) and was abandoned.
+    Abandoned,
+}
+
+impl OutputWriter {
+    /// Start the writer thread that owns the process's stdout.
+    pub fn stdout(format: OutputFormat) -> io::Result<Self> {
+        Self::spawn(format, io::stdout())
+    }
+
+    /// Start the writer thread over `out`. The unit tests hand it a recording or
+    /// a permanently blocked writer.
+    pub fn spawn<W: Write + Send + 'static>(format: OutputFormat, out: W) -> io::Result<Self> {
+        let (events, queue) = mpsc::channel(OUTPUT_QUEUE_DEPTH);
+        let (done, finished) = oneshot::channel();
+
+        // A plain thread, not a blocking task: the runtime must never wait for
+        // this one, so an abandoned writer cannot hold up process exit.
+        std::thread::Builder::new()
+            .name("dx-output".to_owned())
+            .spawn(move || {
+                let result = render_queued(format, out, queue);
+
+                // The receiver is gone whenever shutdown abandoned the thread.
+                let _ = done.send(result);
+            })?;
+
+        Ok(Self {
+            events,
+            done: finished,
+        })
+    }
+
+    /// Hand one event to the writer thread.
+    ///
+    /// Cancellation wins over a full queue: the wait for room is abandoned as
+    /// soon as `cancel` fires, so a stalled reader can never keep the turn loop
+    /// from noticing Ctrl-C.
+    pub async fn send(&self, event: SequencedEvent, cancel: &CancellationToken) -> SendOutcome {
+        if cancel.is_cancelled() {
+            return SendOutcome::Cancelled;
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => SendOutcome::Cancelled,
+            queued = self.events.send(event) => {
+                if queued.is_ok() {
+                    SendOutcome::Queued
+                } else {
+                    SendOutcome::Closed
+                }
+            }
+        }
+    }
+
+    /// Queue what the turn left in `events`.
+    ///
+    /// A reader that does not drain costs at most `WRITER_SHUTDOWN_TIMEOUT` in
+    /// total; after that the tail is abandoned rather than blocking the exit.
+    pub async fn drain_tail(&self, events: &mut mpsc::UnboundedReceiver<SequencedEvent>) -> Drain {
+        let deadline = tokio::time::Instant::now() + WRITER_SHUTDOWN_TIMEOUT;
+
+        while let Ok(event) = events.try_recv() {
+            match tokio::time::timeout_at(deadline, self.events.send(event)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Drain::Closed,
+                Err(_) => return Drain::Stalled,
+            }
+        }
+
+        Drain::Queued
+    }
+
+    /// Close the queue, let the writer drain it, and wait a bounded time for it.
+    ///
+    /// A writer that does not finish is abandoned, never joined, so the caller's
+    /// exit code does not depend on a reader that stopped reading.
+    pub async fn shutdown(self) -> WriterStop {
+        drop(self.events);
+
+        match tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, self.done).await {
+            Ok(Ok(Ok(()))) => WriterStop::Flushed,
+            Ok(Ok(Err(error))) => WriterStop::Failed(error),
+            Ok(Err(_)) | Err(_) => WriterStop::Abandoned,
+        }
+    }
+}
+
+/// Write queued events until the queue closes, then flush what is left.
+fn render_queued<W: Write>(
+    format: OutputFormat,
+    out: W,
+    mut events: mpsc::Receiver<SequencedEvent>,
+) -> io::Result<()> {
+    let mut renderer = Renderer::with_writer(format, out);
+
+    while let Some(event) = events.blocking_recv() {
+        renderer.write(&event)?;
+    }
+
+    renderer.finish()
+}
+
+pub struct Renderer<W: Write> {
+    format: OutputFormat,
+    out: BufWriter<W>,
+    open_text: bool,
+}
+
+impl<W: Write> Renderer<W> {
+    /// Build a renderer over any writer. The unit tests render into a buffer;
+    /// the binary renders into stdout.
+    fn with_writer(format: OutputFormat, out: W) -> Self {
+        Self {
+            format,
+            out: BufWriter::new(out),
+            open_text: false,
+        }
+    }
+
+    pub fn write(&mut self, event: &SequencedEvent) -> io::Result<()> {
+        match self.format {
+            OutputFormat::Json => self.write_json(event),
+            OutputFormat::Text => self.write_text(event),
+        }
+    }
+
+    fn write_json(&mut self, event: &SequencedEvent) -> io::Result<()> {
+        let line = json!({
+            "v": JSONL_SCHEMA_VERSION,
+            "seq": event.seq,
+            "event": event.event,
+        });
+
+        writeln!(self.out, "{line}")?;
+        self.out.flush()
+    }
+
+    fn write_text(&mut self, event: &SequencedEvent) -> io::Result<()> {
+        match &event.event {
+            dx_core::event::AgentEvent::TextDelta { text } => {
+                write!(self.out, "{}", terminal_safe(text))?;
+                self.open_text = true;
+            }
+            dx_core::event::AgentEvent::TextCompleted { .. } => {
+                if self.open_text {
+                    writeln!(self.out)?;
+                    self.open_text = false;
+                }
+            }
+            dx_core::event::AgentEvent::ToolCallStarted {
+                tool, arguments, ..
+            } => {
+                self.close_text()?;
+
+                writeln!(
+                    self.out,
+                    "→ {} {}",
+                    terminal_safe_line(tool),
+                    terminal_safe(&arguments.to_string())
+                )?;
+            }
+            dx_core::event::AgentEvent::ToolResult {
+                tool,
+                status,
+                content,
+                truncated,
+                ..
+            } => {
+                self.close_text()?;
+
+                let marker = if *truncated { ", truncated" } else { "" };
+
+                writeln!(
+                    self.out,
+                    "[{}: {}{marker}]",
+                    terminal_safe_line(tool),
+                    status_label(*status)
+                )?;
+                writeln!(self.out, "{}", terminal_safe(content))?;
+            }
+            dx_core::event::AgentEvent::Error { message } => {
+                self.close_text()?;
+
+                writeln!(self.out, "error: {}", terminal_safe(message))?;
+            }
+            dx_core::event::AgentEvent::Warning { message } => {
+                self.close_text()?;
+
+                writeln!(self.out, "warning: {}", terminal_safe(message))?;
+            }
+            dx_core::event::AgentEvent::InputRequired { kind, detail } => {
+                self.close_text()?;
+
+                writeln!(
+                    self.out,
+                    "input required ({}): {}",
+                    terminal_safe_line(kind.as_str()),
+                    terminal_safe(detail)
+                )?;
+            }
+            dx_core::event::AgentEvent::ProcessStatus {
+                process_id,
+                state,
+                exit_code,
+            } => {
+                writeln!(
+                    self.out,
+                    "[{}: {}, exit {exit_code:?}]",
+                    terminal_safe_line(process_id),
+                    terminal_safe_line(state.as_str())
+                )?;
+            }
+            dx_core::event::AgentEvent::AgentSpawned {
+                agent,
+                role,
+                isolation,
+                worktree,
+                ..
+            } => {
+                self.close_text()?;
+
+                let where_ = worktree
+                    .as_deref()
+                    .map(|path| format!(", worktree {}", terminal_safe_line(path)))
+                    .unwrap_or_default();
+
+                writeln!(
+                    self.out,
+                    "[{} started: role {}, {}{where_}]",
+                    terminal_safe_line(agent),
+                    terminal_safe_line(role),
+                    terminal_safe_line(isolation)
+                )?;
+            }
+            dx_core::event::AgentEvent::AgentFinished {
+                agent,
+                status,
+                summary,
+                steps,
+                elapsed_ms,
+                worktree,
+                branch,
+                ..
+            } => {
+                self.close_text()?;
+
+                writeln!(
+                    self.out,
+                    "[{} {} after {steps} step(s) in {elapsed_ms} ms]",
+                    terminal_safe_line(agent),
+                    terminal_safe_line(status.as_str())
+                )?;
+
+                if let Some(path) = worktree {
+                    let path = terminal_safe_line(path);
+                    let branch_label =
+                        terminal_safe_line(branch.as_deref().unwrap_or("(detached)"));
+                    let branch_ref = terminal_safe_line(branch.as_deref().unwrap_or("HEAD"));
+
+                    writeln!(
+                        self.out,
+                        "[{} worktree {path} on branch {branch_label}]",
+                        terminal_safe_line(agent)
+                    )?;
+                    writeln!(self.out, "[inspect: git -C {path} diff {branch_ref}]")?;
+                }
+
+                if !summary.trim().is_empty() {
+                    writeln!(self.out, "{}", terminal_safe(summary))?;
+                }
+            }
+            dx_core::event::AgentEvent::TaskChanged {
+                id,
+                state,
+                title,
+                blocked,
+                ..
+            } => {
+                self.close_text()?;
+
+                let blocked = if *blocked { ", blocked" } else { "" };
+
+                writeln!(
+                    self.out,
+                    "[{} {}: {}{blocked}]",
+                    terminal_safe_line(id),
+                    terminal_safe_line(state.as_str()),
+                    terminal_safe_line(title)
+                )?;
+            }
+            _ => {}
+        }
+
+        self.out.flush()
+    }
+
+    fn close_text(&mut self) -> io::Result<()> {
+        if self.open_text {
+            writeln!(self.out)?;
+            self.open_text = false;
+        }
+
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        if self.open_text {
+            writeln!(self.out)?;
+            self.open_text = false;
+        }
+
+        self.out.flush()
+    }
+}
+
+fn status_label(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Ok => "ok",
+        ToolStatus::Error => "error",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Indeterminate => "indeterminate",
+        ToolStatus::NotExecuted => "not executed",
+        ToolStatus::InputRequired => "input required",
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use dx_core::event::AgentEvent;
+
+    use super::*;
+
+    /// Records every byte the renderer hands it, in order.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<u8>>>);
+
+    impl Recorder {
+        fn written(&self) -> Vec<u8> {
+            self.0.lock().expect("the recording buffer").clone()
+        }
+    }
+
+    impl Write for Recorder {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("the recording buffer")
+                .extend_from_slice(bytes);
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Announces its first flush and then waits until the test drops the gate,
+    /// which is what a stdout whose reader stopped consumes looks like.
+    struct Stalled {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        gate: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Write for Stalled {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(started) = self.started.take() {
+                let _ = started.send(());
+            }
+
+            let _ = self.gate.recv();
+
+            Ok(())
+        }
+    }
+
+    /// Fails on every write.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "no reader"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn event(seq: u64) -> SequencedEvent {
+        SequencedEvent {
+            seq,
+            event: AgentEvent::Warning {
+                message: format!("warning {seq}"),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_healthy_writer_prints_the_same_bytes_in_the_same_order() {
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            let events: Vec<SequencedEvent> = (1..=50).map(event).collect();
+
+            let expected = {
+                let mut written = Vec::new();
+
+                {
+                    let mut renderer = Renderer::with_writer(format, &mut written);
+
+                    for queued in &events {
+                        renderer.write(queued).expect("render into a buffer");
+                    }
+
+                    renderer.finish().expect("finish a buffer");
+                }
+
+                String::from_utf8(written).expect("the renderer writes utf-8")
+            };
+
+            let recorded = Recorder::default();
+            let output = OutputWriter::spawn(format, recorded.clone()).expect("a writer thread");
+            let cancel = CancellationToken::new();
+
+            for queued in &events {
+                assert_eq!(
+                    output.send(queued.clone(), &cancel).await,
+                    SendOutcome::Queued,
+                    "{format:?}"
+                );
+            }
+
+            assert!(matches!(output.shutdown().await, WriterStop::Flushed));
+            assert_eq!(
+                String::from_utf8(recorded.written()).expect("utf-8 output"),
+                expected,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_pre_empts_a_stalled_writer() {
+        let (gate, blocked) = std::sync::mpsc::channel::<()>();
+        let (started, watching) = tokio::sync::oneshot::channel();
+        let output = OutputWriter::spawn(
+            OutputFormat::Json,
+            Stalled {
+                started: Some(started),
+                gate: blocked,
+            },
+        )
+        .expect("a writer thread");
+        let cancel = CancellationToken::new();
+
+        assert_eq!(output.send(event(1), &cancel).await, SendOutcome::Queued);
+        watching.await.expect("the writer reaches its first flush");
+
+        // The writer holds one event and the queue holds the rest, so the next
+        // send has nowhere to go until the writer makes progress.
+        for seq in 2..=OUTPUT_QUEUE_DEPTH as u64 + 1 {
+            assert_eq!(output.send(event(seq), &cancel).await, SendOutcome::Queued);
+        }
+
+        let interrupt = tokio::spawn({
+            let cancel = cancel.clone();
+
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            }
+        });
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), output.send(event(1_000), &cancel))
+                .await
+                .expect("cancellation must release a send waiting on a stalled writer");
+
+        assert_eq!(outcome, SendOutcome::Cancelled);
+        interrupt.await.expect("the interrupting task finishes");
+
+        // Shutdown gives up on the stalled writer instead of waiting forever.
+        let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
+            .await
+            .expect("shutdown is bounded");
+
+        assert!(matches!(stop, WriterStop::Abandoned), "{stop:?}");
+
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_broken_writer_closes_the_queue_and_reports_its_error() {
+        let output = OutputWriter::spawn(OutputFormat::Json, Broken).expect("a writer thread");
+        let cancel = CancellationToken::new();
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            for seq in 1..=1_000 {
+                if output.send(event(seq), &cancel).await == SendOutcome::Closed {
+                    return;
+                }
+
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        assert!(closed.is_ok(), "a failed writer stops accepting events");
+        assert!(
+            matches!(output.shutdown().await, WriterStop::Failed(error)
+                if error.kind() == io::ErrorKind::BrokenPipe),
+            "the writer's own error is reported"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! What the headless renderer prints, per event and per format.
+    //!
+    //! These are the two stdout contracts a consumer depends on: a text stream for
+    //! people and a versioned JSON object per line for `jq`. Both tables drive the
+    //! renderer over a buffer instead of stdout, so an assertion on the output is
+    //! an assertion on the bytes a caller would pipe.
+
+    use dx_core::event::{AgentEvent, InputKind, ProcessState, SequencedEvent};
+    use dx_core::subagent::ChildStatus;
+    use dx_core::task::TaskState;
+    use dx_core::tool::ToolStatus;
+    use serde_json::{Value, json};
+
+    use super::{JSONL_SCHEMA_VERSION, Renderer};
+    use crate::cli::OutputFormat;
+
+    /// Render `events` in order, then finish, and return everything written.
+    fn render(format: OutputFormat, events: &[AgentEvent]) -> String {
+        let mut written = Vec::new();
+
+        {
+            let mut renderer = Renderer::with_writer(format, &mut written);
+
+            for (index, event) in events.iter().enumerate() {
+                let sequenced = SequencedEvent {
+                    seq: index as u64 + 1,
+                    event: event.clone(),
+                };
+
+                renderer.write(&sequenced).expect("write to a buffer");
+            }
+
+            renderer.finish().expect("finish a buffer");
+        }
+
+        String::from_utf8(written).expect("the renderer writes utf-8")
+    }
+
+    fn text(events: &[AgentEvent]) -> String {
+        render(OutputFormat::Text, events)
+    }
+
+    fn answer(contents: &str) -> Vec<AgentEvent> {
+        vec![
+            AgentEvent::TextDelta {
+                text: contents.to_owned(),
+            },
+            AgentEvent::TextCompleted {
+                text: contents.to_owned(),
+            },
+        ]
+    }
+
+    fn tool_result(tool: &str, status: ToolStatus, content: &str, truncated: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: tool.to_owned(),
+            status,
+            content: content.to_owned(),
+            truncated,
+            process_id: None,
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn text_output_follows_the_event_it_renders() {
+        let cases: Vec<(&str, Vec<AgentEvent>, &str)> = vec![
+            (
+                "deltas stream onto one line and the completion ends it",
+                vec![
+                    AgentEvent::TextDelta {
+                        text: "Hel".to_owned(),
+                    },
+                    AgentEvent::TextDelta {
+                        text: "lo".to_owned(),
+                    },
+                    AgentEvent::TextCompleted {
+                        text: "Hello".to_owned(),
+                    },
+                ],
+                "Hello\n",
+            ),
+            (
+                "two answers are separate lines",
+                [
+                    answer("first"),
+                    vec![AgentEvent::TextDelta {
+                        text: "second".to_owned(),
+                    }],
+                ]
+                .concat(),
+                "first\nsecond\n",
+            ),
+            (
+                "a tool call closes the answer line it interrupted",
+                vec![
+                    AgentEvent::TextDelta {
+                        text: "looking".to_owned(),
+                    },
+                    AgentEvent::ToolCallStarted {
+                        call_id: "call-1".to_owned(),
+                        tool: "read_file".to_owned(),
+                        arguments: json!({ "path": "a.txt" }),
+                    },
+                ],
+                "looking\n→ read_file {\"path\":\"a.txt\"}\n",
+            ),
+            (
+                "a tool result names the tool, its status, and its content",
+                vec![tool_result("read_file", ToolStatus::Ok, "contents", false)],
+                "[read_file: ok]\ncontents\n",
+            ),
+            (
+                "a truncated result says so",
+                vec![tool_result("bash", ToolStatus::Ok, "partial", true)],
+                "[bash: ok, truncated]\npartial\n",
+            ),
+            (
+                "an error ends the answer line and is labelled",
+                vec![
+                    AgentEvent::TextDelta {
+                        text: "so far".to_owned(),
+                    },
+                    AgentEvent::Error {
+                        message: "provider failed".to_owned(),
+                    },
+                ],
+                "so far\nerror: provider failed\n",
+            ),
+            (
+                "a warning ends the answer line and is labelled",
+                vec![AgentEvent::Warning {
+                    message: "catalog is stale".to_owned(),
+                }],
+                "warning: catalog is stale\n",
+            ),
+            (
+                "a question names its kind and detail",
+                vec![AgentEvent::InputRequired {
+                    kind: InputKind::Question,
+                    detail: "which file?".to_owned(),
+                }],
+                "input required (question): which file?\n",
+            ),
+            (
+                "a process status carries the exit code as written",
+                vec![AgentEvent::ProcessStatus {
+                    process_id: "p1".to_owned(),
+                    state: ProcessState::Exited,
+                    exit_code: Some(0),
+                }],
+                "[p1: exited, exit Some(0)]\n",
+            ),
+            (
+                "a child that started names its role and isolation",
+                vec![AgentEvent::AgentSpawned {
+                    agent: "a1".to_owned(),
+                    role: "worker".to_owned(),
+                    task: None,
+                    isolation: "shared".to_owned(),
+                    worktree: None,
+                }],
+                "[a1 started: role worker, shared]\n",
+            ),
+            (
+                "a child in a worktree names where it works",
+                vec![AgentEvent::AgentSpawned {
+                    agent: "a2".to_owned(),
+                    role: "worker".to_owned(),
+                    task: None,
+                    isolation: "worktree".to_owned(),
+                    worktree: Some("/tmp/tree".to_owned()),
+                }],
+                "[a2 started: role worker, worktree, worktree /tmp/tree]\n",
+            ),
+            (
+                "a finished child reports steps, time, its worktree, and its summary",
+                vec![AgentEvent::AgentFinished {
+                    agent: "a1".to_owned(),
+                    role: "worker".to_owned(),
+                    status: ChildStatus::Completed,
+                    summary: "edited two files".to_owned(),
+                    steps: 3,
+                    task: None,
+                    worktree: Some("/tmp/tree".to_owned()),
+                    branch: Some("dx/a1".to_owned()),
+                    elapsed_ms: 1_200,
+                }],
+                "[a1 completed after 3 step(s) in 1200 ms]\n\
+             [a1 worktree /tmp/tree on branch dx/a1]\n\
+             [inspect: git -C /tmp/tree diff dx/a1]\n\
+             edited two files\n",
+            ),
+            (
+                "a finished child without a summary prints no empty line",
+                vec![AgentEvent::AgentFinished {
+                    agent: "a1".to_owned(),
+                    role: "worker".to_owned(),
+                    status: ChildStatus::Cancelled,
+                    summary: "  ".to_owned(),
+                    steps: 0,
+                    task: None,
+                    worktree: None,
+                    branch: None,
+                    elapsed_ms: 5,
+                }],
+                "[a1 cancelled after 0 step(s) in 5 ms]\n",
+            ),
+            (
+                "a task change shows its state and blockage",
+                vec![AgentEvent::TaskChanged {
+                    id: "task-1".to_owned(),
+                    title: "schema".to_owned(),
+                    state: TaskState::Pending,
+                    blocked: true,
+                    owner: None,
+                }],
+                "[task-1 pending: schema, blocked]\n",
+            ),
+            (
+                "a terminal-safe line escapes what the tool name carries",
+                vec![AgentEvent::ToolCallStarted {
+                    call_id: "call-1".to_owned(),
+                    tool: "read\u{1b}[31m".to_owned(),
+                    arguments: json!(null),
+                }],
+                "→ read\\x1B[31m null\n",
+            ),
+            (
+                "an answer holds the newlines and tabs it was given",
+                vec![AgentEvent::TextDelta {
+                    text: "one\ntwo\tthree".to_owned(),
+                }],
+                "one\ntwo\tthree\n",
+            ),
+        ];
+
+        for (described, events, expected) in cases {
+            assert_eq!(text(&events), expected, "{described}");
+        }
+    }
+
+    #[test]
+    fn text_output_ignores_events_it_has_nothing_to_say_about() {
+        // Display-only and bookkeeping events stay off stdout: the text stream is
+        // the conversation, and reasoning in particular must never reach it.
+        let silent = [
+            AgentEvent::TurnStarted { turn: 1 },
+            AgentEvent::ModelStarted {
+                model: "vendor/model".to_owned(),
+                step: 1,
+            },
+            AgentEvent::ReasoningDelta {
+                text: "PRIVATE".to_owned(),
+            },
+            AgentEvent::ToolProgress {
+                call_id: "call-1".to_owned(),
+                chunk: "working".to_owned(),
+                truncated: false,
+            },
+            AgentEvent::TextCompleted {
+                text: "never streamed".to_owned(),
+            },
+            AgentEvent::UserMessage {
+                text: "hi".to_owned(),
+                source: dx_core::event::UserMessageSource::Submitted,
+                images: Vec::new(),
+            },
+            AgentEvent::TurnFinished {
+                turn: 1,
+                reason: dx_core::agent::TurnFinishReason::Stop,
+            },
+        ];
+
+        assert_eq!(text(&silent), "");
+    }
+
+    #[test]
+    fn ending_a_stream_closes_a_line_that_is_still_open() {
+        let unfinished = [AgentEvent::TextDelta {
+            text: "no completion".to_owned(),
+        }];
+
+        assert_eq!(text(&unfinished), "no completion\n");
+
+        let finished = answer("done");
+
+        assert_eq!(
+            text(&finished),
+            "done\n",
+            "a completed answer is not closed twice"
+        );
+    }
+
+    #[test]
+    fn every_tool_status_has_a_label() {
+        let cases = [
+            (ToolStatus::Ok, "ok"),
+            (ToolStatus::Error, "error"),
+            (ToolStatus::Denied, "denied"),
+            (ToolStatus::Indeterminate, "indeterminate"),
+            (ToolStatus::NotExecuted, "not executed"),
+            (ToolStatus::InputRequired, "input required"),
+        ];
+
+        for (status, label) in cases {
+            let rendered = text(&[tool_result("bash", status, "out", false)]);
+
+            assert_eq!(
+                rendered.lines().next(),
+                Some(format!("[bash: {label}]").as_str()),
+                "status {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_output_writes_one_versioned_object_per_event() {
+        let events = [
+            AgentEvent::TextDelta {
+                text: "hi".to_owned(),
+            },
+            AgentEvent::Error {
+                message: "boom".to_owned(),
+            },
+            AgentEvent::TextCompleted {
+                text: "hi".to_owned(),
+            },
+            AgentEvent::ReasoningDelta {
+                text: "still an event".to_owned(),
+            },
+        ];
+
+        let rendered = render(OutputFormat::Json, &events);
+        let lines: Vec<Value> = rendered
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+            .collect();
+
+        assert_eq!(lines.len(), events.len(), "{rendered}");
+
+        for (index, (line, event)) in lines.iter().zip(events.iter()).enumerate() {
+            assert_eq!(line["v"], json!(JSONL_SCHEMA_VERSION));
+            assert_eq!(line["seq"], json!(index as u64 + 1));
+            assert_eq!(line["event"], serde_json::to_value(event).expect("event"),);
+        }
+
+        assert!(!rendered.contains("→"), "{rendered}");
+    }
+
+    #[test]
+    fn the_sequence_number_is_the_one_the_event_was_stamped_with() {
+        let mut written = Vec::new();
+
+        {
+            let mut renderer = Renderer::with_writer(OutputFormat::Json, &mut written);
+
+            renderer
+                .write(&SequencedEvent {
+                    seq: 42,
+                    event: AgentEvent::Warning {
+                        message: "late".to_owned(),
+                    },
+                })
+                .expect("write to a buffer");
+            renderer.finish().expect("finish a buffer");
+        }
+
+        let line: Value =
+            serde_json::from_slice(&written).expect("one JSON object on the written line");
+
+        assert_eq!(line["seq"], json!(42));
+        assert_eq!(line["event"]["type"], json!("warning"));
+        assert_eq!(line["event"]["message"], json!("late"));
+    }
+}

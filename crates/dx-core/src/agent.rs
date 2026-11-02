@@ -1,0 +1,2406 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::compaction::{
+    CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor,
+};
+use crate::content::Content;
+use crate::context::{
+    ContextBudget, Projection, estimate_messages, estimate_projected, estimate_tokens,
+};
+use crate::continuation::Continuation;
+use crate::error::{AgentError, ProviderError};
+use crate::event::{AgentEvent, EventEmitter, UsageKind};
+use crate::journal::{AgentJournal, CompactionRecord, ModelAttempt, NullJournal, UsageRecord};
+use crate::message::{Conversation, Message};
+use crate::notice::Notice;
+use crate::policy::{Decision, Mode, Policy};
+use crate::provider::{
+    FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort, ReasoningProfile,
+};
+use crate::tool::{ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolStatus};
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub model: String,
+    pub system: String,
+    /// Prompt variants used when the user switches modes at a turn boundary.
+    pub system_coding: Option<String>,
+    pub system_plan: Option<String>,
+    /// Per-turn model step limit. `None` means a turn is unbounded and only
+    /// ends through a finish reason, input, a mode change, cancellation, or an
+    /// error.
+    pub max_steps: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    /// Effective context window, when known or configured.
+    pub context_limit: Option<u64>,
+    /// `Some(false)` means the selected model is known not to accept images.
+    pub supports_images: Option<bool>,
+    /// `Some(false)` means the selected model does not advertise reasoning.
+    pub supports_reasoning: Option<bool>,
+    pub agent_id: String,
+    /// Unique per run; keeps request IDs distinct across resumed sessions.
+    pub request_namespace: String,
+    /// The conversation this agent is recording into.
+    ///
+    /// Providers that need a stable per-conversation identifier on the wire use
+    /// this; an empty string means the session has not been allocated yet.
+    pub session_id: String,
+}
+
+impl AgentConfig {
+    pub fn new(model: impl Into<String>, system: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            system: system.into(),
+            system_coding: None,
+            system_plan: None,
+            max_steps: None,
+            max_output_tokens: None,
+            context_limit: None,
+            supports_images: None,
+            supports_reasoning: None,
+            agent_id: "root".to_owned(),
+            request_namespace: "run".to_owned(),
+            session_id: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnFinish {
+    Stop,
+    Length,
+    MaxSteps,
+    InputRequired,
+    PlanPresented,
+    ModeChanged,
+}
+
+impl TurnFinish {
+    pub fn label(self) -> &'static str {
+        TurnFinishReason::from(self).as_str()
+    }
+}
+
+/// Why a turn ended, as published on [`AgentEvent::TurnFinished`].
+///
+/// [`TurnFinish`] covers the way a turn ends on its own; a turn can also end
+/// cancelled or in error, which only the event reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnFinishReason {
+    Stop,
+    Length,
+    MaxSteps,
+    InputRequired,
+    PlanPresented,
+    ModeChanged,
+    /// The turn was cancelled before it finished.
+    Cancelled,
+    /// The turn ended with an error.
+    Error,
+}
+
+impl TurnFinishReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::MaxSteps => "max_steps",
+            Self::InputRequired => "input_required",
+            Self::PlanPresented => "plan_presented",
+            Self::ModeChanged => "mode_changed",
+            Self::Cancelled => "cancelled",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl From<TurnFinish> for TurnFinishReason {
+    fn from(finish: TurnFinish) -> Self {
+        match finish {
+            TurnFinish::Stop => Self::Stop,
+            TurnFinish::Length => Self::Length,
+            TurnFinish::MaxSteps => Self::MaxSteps,
+            TurnFinish::InputRequired => Self::InputRequired,
+            TurnFinish::PlanPresented => Self::PlanPresented,
+            TurnFinish::ModeChanged => Self::ModeChanged,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnOutcome {
+    pub steps: u32,
+    pub finish: TurnFinish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeRequest {
+    None,
+    Coding,
+    Plan,
+}
+
+impl ModeRequest {
+    fn from_raw(value: u8) -> Self {
+        match value {
+            1 => Self::Coding,
+            2 => Self::Plan,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UsageBaseline {
+    /// Number of raw conversation messages covered by the measured request.
+    message_index: usize,
+    tokens: u64,
+}
+
+/// One model step: what its stream produced and how it ended.
+struct StepOutput {
+    text: String,
+    calls: Vec<ToolCall>,
+    continuation: Option<Continuation>,
+    finish: FinishReason,
+    /// Provider-reported context size, the baseline for the next estimate.
+    context_tokens: Option<u64>,
+}
+
+/// What dispatching one assistant message's tool calls decided about the turn.
+///
+/// A batch can produce more than one closing condition — a plan presented
+/// before a call that then needs user input, a cancel whose remaining markers
+/// also failed to journal — so the variants are ranked by the precedence the
+/// turn applies: the journal failure wins over a cancel, which wins over a
+/// presented plan, which wins over a mode change, which wins over a steer,
+/// which wins over an input request.
+#[derive(Debug)]
+enum BatchOutcome {
+    /// Every call finished; the turn asks the model again.
+    Continue,
+    /// A steer is waiting; it is delivered before the next model step.
+    Steered,
+    /// A call needed a user answer, so the turn waits for the next prompt.
+    InputRequired,
+    /// `present_plan` produced a plan, which ends the turn.
+    PlanPresented { plan: Option<String> },
+    /// The user changed the mode, so the batch stops at a call boundary.
+    ModeChanged,
+    /// The user cancelled the turn.
+    Cancelled,
+    /// The journal failed, so the turn ends in error once the batch is closed.
+    Journal(AgentError),
+}
+
+impl BatchOutcome {
+    /// Keep whichever of two closing conditions the turn reports first.
+    fn escalate(self, other: Self) -> Self {
+        if other.precedence() > self.precedence() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The order the turn applies when a batch qualifies for several outcomes.
+    fn precedence(&self) -> u8 {
+        match self {
+            Self::Continue => 0,
+            Self::InputRequired => 1,
+            Self::Steered => 2,
+            Self::ModeChanged => 3,
+            Self::PlanPresented { .. } => 4,
+            Self::Cancelled => 5,
+            Self::Journal(_) => 6,
+        }
+    }
+}
+
+/// One closed batch: every call of the assistant message is answered.
+struct BatchDispatch {
+    results: Vec<ToolResult>,
+    outcome: BatchOutcome,
+}
+
+/// Why a batch stopped before its remaining calls.
+#[derive(Clone, Copy)]
+enum BatchStop {
+    /// The user cancelled the turn while a call was running.
+    Cancelled,
+    /// The user changed the mode before a call started.
+    ModeBeforeCall,
+    /// The user changed the mode after the current call finished.
+    ModeAfterCall,
+}
+
+impl BatchStop {
+    fn outcome(self) -> BatchOutcome {
+        match self {
+            Self::Cancelled => BatchOutcome::Cancelled,
+            Self::ModeBeforeCall | Self::ModeAfterCall => BatchOutcome::ModeChanged,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Cancelled => "not executed: the turn was cancelled",
+            Self::ModeBeforeCall => {
+                "not executed: the user changed the mode before this call started"
+            }
+            Self::ModeAfterCall => {
+                "not executed: the user changed the mode after the current call finished"
+            }
+        }
+    }
+}
+
+/// One compaction pass: the model that summarizes, the slice of the conversation
+/// it summarizes, and how its requests are identified.
+struct CompactionJob<'a> {
+    compactor: &'a dyn ContextCompactor,
+    messages: &'a [Message],
+    previous: Option<&'a Projection>,
+    covered: usize,
+    cut: crate::context::CompactionCut,
+    request_prefix: &'a str,
+    limit: u64,
+    accounting: &'a dyn CompactionAccounting,
+    cancel: &'a CancellationToken,
+}
+
+/// Journals the compaction work as it runs.
+///
+/// A summarize request is a billable model request, so its attempt and the usage
+/// it reports are recorded through the same journal hooks a turn uses, before
+/// the projection exists. A failed or cancelled compaction then still leaves the
+/// billable attempts behind, and none of them is repeated.
+struct JournalCompactionAccounting<'a> {
+    journal: &'a dyn AgentJournal,
+    events: &'a EventEmitter,
+}
+
+#[async_trait]
+impl<'a> CompactionAccounting for JournalCompactionAccounting<'a> {
+    async fn record_attempt(
+        &self,
+        attempt: &ModelAttempt,
+    ) -> Result<(), crate::journal::JournalError> {
+        self.journal.record_model_attempt(attempt).await?;
+
+        // The attempt is durable before the request it accounts for can be
+        // billed, the same barrier a turn's model request crosses.
+        self.journal.sync().await
+    }
+
+    async fn record_usage(&self, usage: &UsageRecord) -> Result<(), crate::journal::JournalError> {
+        self.journal.record_usage(usage).await?;
+        self.events.send(usage_event(usage));
+
+        Ok(())
+    }
+}
+
+/// Drives one conversation turn: request, stream, gate, dispatch, repeat.
+///
+/// The loop never retries a tool call. A call that already has a recorded result
+/// is refused, and a call interrupted mid-flight is reported as indeterminate,
+/// so a crash, cancellation, or resumed turn cannot repeat a side effect.
+pub struct Agent {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    policy: Policy,
+    config: AgentConfig,
+    context: ToolContext,
+    turns: AtomicU64,
+    compactions: AtomicU64,
+    journal: Arc<dyn AgentJournal>,
+    compactor: Option<Arc<dyn ContextCompactor>>,
+    projection: Mutex<Option<Projection>>,
+    /// Provider-reported request size for the newest assistant message.
+    usage_baseline: Mutex<Option<UsageBaseline>>,
+    steering: Mutex<VecDeque<String>>,
+    requested_mode: AtomicU8,
+    /// A real switch waiting to be announced in the next request built.
+    mode_change: Mutex<Option<(Mode, Mode)>>,
+    warned_unknown_images: AtomicBool,
+    reasoning_effort: Mutex<ReasoningEffort>,
+    /// The levels the selected model offers and their provider values.
+    reasoning_profile: ReasoningProfile,
+    /// What the running turn has sent, readable while it owns the conversation.
+    ///
+    /// A side question asked mid-turn needs the messages the turn is using, but
+    /// the turn borrows the conversation exclusively. The turn publishes a copy
+    /// per step instead, which is what makes `/btw` answerable while streaming.
+    snapshot: Option<ConversationSnapshot>,
+}
+
+/// The messages the running turn has sent, readable while it owns the
+/// conversation.
+///
+/// Cloning shares the cell, so a resumed session keeps publishing into the same
+/// one. `publish` is called once per model step, at dispatch, and `read` clones
+/// the `Arc` rather than the messages.
+#[derive(Clone, Default)]
+pub struct ConversationSnapshot(Arc<Mutex<Option<Arc<PublishedSnapshot>>>>);
+
+/// What a turn published for its current step.
+///
+/// The projection travels with the messages: a compaction between the publish
+/// and a side question must not pair a newer summary with an older message
+/// list.
+struct PublishedSnapshot {
+    messages: Arc<Vec<Message>>,
+    projection: Option<Projection>,
+}
+
+impl ConversationSnapshot {
+    /// Replace the published messages with what the turn is about to send.
+    ///
+    /// The turn publishes the very list its request carries, so a model step
+    /// builds the projection once and a side question costs no copy.
+    pub fn publish(&self, messages: Arc<Vec<Message>>, projection: Option<Projection>) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            Some(Arc::new(PublishedSnapshot {
+                messages,
+                projection,
+            }));
+    }
+
+    /// Forget what a previous turn published.
+    ///
+    /// Called when a turn starts, so a new conversation never answers a side
+    /// question from the conversation it replaced.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    /// The newest published messages, or `None` before the turn's first step.
+    pub fn read(&self) -> Option<Arc<Vec<Message>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|published| Arc::clone(&published.messages))
+    }
+
+    /// The messages and the projection summary they were built with.
+    fn published(&self) -> Option<(Arc<Vec<Message>>, Option<Projection>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|published| {
+                (
+                    Arc::clone(&published.messages),
+                    published.projection.clone(),
+                )
+            })
+    }
+}
+
+impl Agent {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        policy: Policy,
+        config: AgentConfig,
+        context: ToolContext,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            policy,
+            config,
+            context,
+            turns: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            journal: Arc::new(NullJournal),
+            compactor: None,
+            projection: Mutex::new(None),
+            usage_baseline: Mutex::new(None),
+            steering: Mutex::new(VecDeque::new()),
+            requested_mode: AtomicU8::new(0),
+            mode_change: Mutex::new(None),
+            warned_unknown_images: AtomicBool::new(false),
+            reasoning_effort: Mutex::new(ReasoningEffort::Default),
+            reasoning_profile: ReasoningProfile::unknown(),
+            snapshot: None,
+        }
+    }
+
+    /// Publish what the running turn sends into `snapshot`, so a side question
+    /// can read it while the turn owns the conversation.
+    pub fn set_snapshot(&mut self, snapshot: ConversationSnapshot) {
+        self.snapshot = Some(snapshot);
+    }
+
+    /// The provider this agent was built with.
+    ///
+    /// A side question streams from the same provider outside the agent loop,
+    /// which owns the conversation and journals every message.
+    pub fn provider(&self) -> Arc<dyn Provider> {
+        Arc::clone(&self.provider)
+    }
+
+    /// A no-tool request carrying `conversation` plus `question`.
+    ///
+    /// Side questions never carry tools, so they cannot mutate anything in
+    /// either mode and need no policy gate. They also never consume the pending
+    /// mode-change notice: that belongs to the next real turn.
+    pub fn side_request(&self, conversation: &Conversation, question: &str) -> ProviderRequest {
+        let projection = self.projection();
+        let mut messages =
+            Arc::unwrap_or_clone(Self::request_messages(conversation, projection.as_ref()));
+
+        messages.push(Message::user_text(question));
+
+        let system = with_summary(self.config.system.clone(), projection.as_ref());
+
+        self.build_side_request(system, messages)
+    }
+
+    /// The same request, built from what a running turn last published.
+    ///
+    /// `None` before the turn has sent its first request: there is nothing to
+    /// answer from yet.
+    pub fn side_request_snapshot(&self, question: &str) -> Option<ProviderRequest> {
+        let (published, projection) = self.snapshot.as_ref()?.published()?;
+        let mut messages = Arc::unwrap_or_clone(published);
+
+        messages.push(Message::user_text(question));
+
+        let system = with_summary(self.config.system.clone(), projection.as_ref());
+
+        Some(self.build_side_request(system, messages))
+    }
+
+    fn build_side_request(&self, system: String, messages: Vec<Message>) -> ProviderRequest {
+        let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
+
+        ProviderRequest {
+            model: self.config.model.clone(),
+            system,
+            // A side answer is a derived request even on the route that produced
+            // the state, so the opaque payload never travels with it.
+            messages: Arc::new(
+                messages
+                    .into_iter()
+                    .filter_map(Message::without_continuation)
+                    .collect::<Vec<_>>(),
+            ),
+            tools: Vec::new(),
+            max_output_tokens: self.config.max_output_tokens,
+            reasoning,
+            reasoning_value: self.reasoning_profile.provider_value(reasoning),
+            session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+        }
+    }
+
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    /// The tool names the live registry offers, in sorted order.
+    ///
+    /// Exposed for tests and diagnostics that have to prove a configured tool
+    /// was withheld rather than merely unused.
+    pub fn tool_names(&self) -> Vec<&str> {
+        self.tools.names()
+    }
+
+    /// Replace the tool registry at a turn boundary.
+    ///
+    /// The driver calls this while no turn is running, before the first
+    /// request, when discovery settled after the session was built. Replacing
+    /// mid-turn would change the advertised tool list under a request that is
+    /// already in flight.
+    pub fn set_tools(&mut self, tools: Arc<ToolRegistry>) {
+        self.tools = tools;
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    /// The tool context this agent dispatches with.
+    ///
+    /// Exposed so a caller can verify what a child inherited — the sandbox, the
+    /// limits, and any environment additions — without rebuilding it.
+    pub fn tool_context(&self) -> &ToolContext {
+        &self.context
+    }
+
+    pub fn set_journal(&mut self, journal: Arc<dyn AgentJournal>) {
+        self.journal = journal;
+    }
+
+    /// Replace the provider used for the next request.
+    ///
+    /// The agent keeps no provider state beyond the handle, so a credential
+    /// change never needs a rebuild of the running agent.
+    pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.provider = provider;
+    }
+
+    pub fn set_compactor(&mut self, compactor: Arc<dyn ContextCompactor>) {
+        self.compactor = Some(compactor);
+    }
+
+    pub fn set_projection(&self, projection: Option<Projection>) {
+        *self
+            .projection
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = projection;
+    }
+
+    pub fn projection(&self) -> Option<Projection> {
+        self.projection
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Apply the model's context and capability limits together with its name.
+    /// Context and output limits must never be left over from a previous model.
+    ///
+    /// A model that does not advertise reasoning drops a non-default effort
+    /// back to `default`; the returned message explains the reset so the
+    /// frontend can surface it.
+    pub fn set_model_profile(
+        &mut self,
+        model: impl Into<String>,
+        context_limit: u64,
+        max_output_tokens: u32,
+        supports_images: Option<bool>,
+        supports_reasoning: Option<bool>,
+    ) -> Option<String> {
+        self.config.model = model.into();
+        self.config.context_limit = Some(context_limit);
+        self.config.max_output_tokens = Some(max_output_tokens);
+        self.config.supports_images = supports_images;
+        self.config.supports_reasoning = supports_reasoning;
+        self.warned_unknown_images.store(false, Ordering::Relaxed);
+        self.clear_usage_baseline();
+
+        if supports_reasoning == Some(false) && self.reasoning_effort() != ReasoningEffort::Default
+        {
+            self.set_reasoning_effort(ReasoningEffort::Default);
+
+            return Some(format!(
+                "model `{}` does not advertise reasoning; reasoning effort was reset to default",
+                self.config.model
+            ));
+        }
+
+        None
+    }
+
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    /// Point the agent at a different conversation.
+    ///
+    /// Providers that require a per-conversation identifier on the wire read it
+    /// from every request, so a session switch must update it here.
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.config.session_id = session_id.into();
+    }
+
+    pub fn supports_reasoning(&self) -> Option<bool> {
+        self.config.supports_reasoning
+    }
+
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        *self
+            .reasoning_effort
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Install the selected model's reasoning levels.
+    ///
+    /// A current effort the new model does not offer is clamped, so switching
+    /// models never leaves an unsupported level selected. The returned message
+    /// reports that clamp so the frontend can surface it.
+    pub fn set_reasoning_profile(&mut self, profile: ReasoningProfile) -> Option<String> {
+        self.reasoning_profile = profile;
+
+        let requested = self.reasoning_effort();
+        let effective = self.reasoning_profile.clamp(requested);
+
+        if effective == requested {
+            return None;
+        }
+
+        self.set_reasoning_effort(effective);
+
+        Some(format!(
+            "model `{}` does not offer reasoning level `{}`; using `{}`",
+            self.config.model,
+            requested.label(),
+            effective.label()
+        ))
+    }
+
+    pub fn reasoning_profile(&self) -> &ReasoningProfile {
+        &self.reasoning_profile
+    }
+
+    pub fn set_reasoning_effort(&self, effort: ReasoningEffort) {
+        *self
+            .reasoning_effort
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = effort;
+    }
+
+    /// Apply the user's mode only at a turn boundary.
+    ///
+    /// This is the sync path used at startup and after resume: it changes the
+    /// gate and the prompt but does not announce the change, because the
+    /// conversation has no earlier mode to correct.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.policy.set_mode(mode);
+        self.context.mode = mode;
+
+        let system = match mode {
+            Mode::Coding => self.config.system_coding.as_ref(),
+            Mode::Plan => self.config.system_plan.as_ref(),
+        };
+
+        if let Some(system) = system {
+            self.config.system.clone_from(system);
+        }
+
+        self.requested_mode.store(0, Ordering::SeqCst);
+    }
+
+    /// Replace both mode prompts at a turn boundary.
+    ///
+    /// This is the same derivation [`Agent::set_mode`] makes, so the active
+    /// prompt always matches the mode the gate reports. It is used when a
+    /// deferred discovery step rebuilds the prompts from a wider tool list.
+    pub fn set_system_prompts(&mut self, coding: String, plan: String) {
+        self.config.system_coding = Some(coding);
+        self.config.system_plan = Some(plan);
+
+        let system = match self.policy.mode() {
+            Mode::Coding => self.config.system_coding.as_ref(),
+            Mode::Plan => self.config.system_plan.as_ref(),
+        };
+
+        if let Some(system) = system {
+            self.config.system.clone_from(system);
+        }
+    }
+
+    /// Apply a user-initiated switch and announce it in the next request.
+    ///
+    /// The notice names both modes so the model never has to read the live mode
+    /// from an older message. It is consumed when the next request is built,
+    /// even if that request fails; the mode section itself stays authoritative.
+    pub fn switch_mode(&mut self, mode: Mode) {
+        let previous = self.policy.mode();
+
+        self.set_mode(mode);
+
+        if previous == mode {
+            return;
+        }
+
+        *self
+            .mode_change
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((previous, mode));
+    }
+
+    fn take_mode_change(&self) -> Option<(Mode, Mode)> {
+        self.mode_change
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+
+    /// The system prompt for the next request, with a pending switch notice.
+    fn request_system(&self) -> String {
+        let mut system = self.config.system.clone();
+
+        if let Some((previous, mode)) = self.take_mode_change()
+            && let Some(section) = crate::policy::mode_change_section(previous, mode)
+        {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
+
+        system
+    }
+
+    /// Ask the running turn to stop dispatching at the next safe boundary.
+    pub fn request_mode(&self, mode: Mode) {
+        self.requested_mode.store(
+            match mode {
+                Mode::Coding => 1,
+                Mode::Plan => 2,
+            },
+            Ordering::SeqCst,
+        );
+    }
+
+    pub fn has_pending_mode_request(&self) -> bool {
+        self.requested_mode() != ModeRequest::None
+    }
+
+    pub fn steer(&self, text: impl Into<String>) {
+        let text = text.into();
+
+        if text.trim().is_empty() {
+            return;
+        }
+
+        self.steering
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push_back(text);
+    }
+
+    fn has_steering(&self) -> bool {
+        !self
+            .steering
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
+
+    fn take_steering(&self) -> Vec<String> {
+        self.steering
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// Drain steering that arrived after the turn reached its final boundary.
+    /// The driver turns these into follow-up prompts rather than losing them.
+    pub fn take_pending_steering(&self) -> Vec<String> {
+        self.take_steering()
+    }
+
+    /// Inject a completion notice from outside the loop.
+    ///
+    /// This is the single injection path: the driver uses it for an idle wake
+    /// and for the notices that precede the next submitted prompt. The notice
+    /// becomes a user-role message and is journaled exactly once; it never
+    /// touches steering, so no in-flight call is disturbed.
+    pub async fn deliver_notice(
+        &self,
+        notice: Notice,
+        conversation: &mut Conversation,
+        events: &EventEmitter,
+    ) -> Result<(), AgentError> {
+        let text = notice.render();
+        let message = Message::user_text(text);
+
+        self.journal
+            .record_message(&message)
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
+        conversation.push(message);
+
+        match notice {
+            Notice::Agent(notice) => {
+                events.send(AgentEvent::AgentNoticeDelivered {
+                    agent: notice.report.agent.to_string(),
+                });
+            }
+            Notice::Process(notice) => {
+                events.send(AgentEvent::ProcessNoticeDelivered {
+                    process_id: notice.process_id,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn requested_mode(&self) -> ModeRequest {
+        ModeRequest::from_raw(self.requested_mode.load(Ordering::SeqCst))
+    }
+
+    pub async fn run(
+        &self,
+        conversation: &mut Conversation,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome, AgentError> {
+        // What a previous turn published belongs to the conversation being
+        // replaced. A new turn renews it only when its own first request is
+        // dispatched.
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.clear();
+        }
+
+        let turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
+
+        events.send(AgentEvent::TurnStarted { turn });
+
+        let outcome = self.run_inner(conversation, events, cancel, turn).await;
+        let outcome = self.settle_turn(outcome).await;
+        let reason = match &outcome {
+            Ok(outcome) => TurnFinishReason::from(outcome.finish),
+            Err(AgentError::Cancelled) => TurnFinishReason::Cancelled,
+            Err(error) => {
+                events.send_turn_error(error);
+                TurnFinishReason::Error
+            }
+        };
+
+        events.send(AgentEvent::TurnFinished { turn, reason });
+        outcome
+    }
+
+    /// Make the turn's records durable before it is reported finished.
+    ///
+    /// The step boundary covers every step but the last, whose records — the
+    /// final assistant message and its usage — are still only in the page
+    /// cache. A cancelled or failed turn flushes here too, so what it managed to
+    /// record stays readable after a crash.
+    async fn settle_turn(
+        &self,
+        outcome: Result<TurnOutcome, AgentError>,
+    ) -> Result<TurnOutcome, AgentError> {
+        match self.journal.sync().await {
+            Ok(()) => outcome,
+            // A turn whose records cannot be flushed never happened: report the
+            // failure instead of work a crash could erase.
+            Err(sync) => match outcome {
+                Ok(_) => Err(AgentError::Journal(sync.0)),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        conversation: &mut Conversation,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+        turn: u64,
+    ) -> Result<TurnOutcome, AgentError> {
+        let tool_specs = self.tools.specs();
+        // Projections hide history from the provider, not from the ID check.
+        let mut known_ids: HashSet<_> = conversation
+            .messages()
+            .iter()
+            .flat_map(|message| {
+                message
+                    .tool_calls()
+                    .map(|call| call.id.clone())
+                    .chain(message.results().map(|result| result.call_id.clone()))
+            })
+            .collect();
+        let mut step = 0;
+
+        loop {
+            if self
+                .config
+                .max_steps
+                .is_some_and(|limit| step >= limit.max(1))
+            {
+                break;
+            }
+
+            if self.requested_mode() != ModeRequest::None {
+                return Ok(TurnOutcome {
+                    steps: step,
+                    finish: TurnFinish::ModeChanged,
+                });
+            }
+
+            if self.has_steering() {
+                self.deliver_steering(conversation, events).await?;
+            }
+
+            if self.should_compact(conversation, &tool_specs) {
+                self.compact(conversation, events, cancel).await?;
+            }
+
+            let projection = self.projection();
+            let messages = Self::request_messages(conversation, projection.as_ref());
+
+            self.check_image_support(&messages, events)?;
+
+            step += 1;
+
+            let request_id = format!("{}-{}-{}", self.config.request_namespace, turn, step);
+            let attempt = ModelAttempt {
+                request_id: request_id.clone(),
+                model: self.config.model.clone(),
+                agent: self.config.agent_id.clone(),
+                step,
+                max_output_tokens: self.config.max_output_tokens,
+                message_count: messages.len(),
+            };
+
+            self.journal
+                .record_model_attempt(&attempt)
+                .await
+                .map_err(|error| AgentError::Journal(error.0))?;
+
+            // The step boundary: everything the previous step recorded, and
+            // this attempt, is durable before the request can be billed.
+            self.journal
+                .sync()
+                .await
+                .map_err(|error| AgentError::Journal(error.0))?;
+
+            // Capture the same projection used to build these messages, so a
+            // later compaction cannot pair a new summary with this older list.
+            // The request below sends this very allocation.
+            if let Some(snapshot) = &self.snapshot {
+                snapshot.publish(Arc::clone(&messages), projection.clone());
+            }
+
+            events.send(AgentEvent::ModelStarted {
+                model: self.config.model.clone(),
+                step,
+            });
+
+            let system = with_summary(self.request_system(), projection.as_ref());
+            let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
+            let request = ProviderRequest {
+                model: self.config.model.clone(),
+                system,
+                messages,
+                tools: tool_specs.clone(),
+                max_output_tokens: self.config.max_output_tokens,
+                reasoning,
+                reasoning_value: self.reasoning_profile.provider_value(reasoning),
+                session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+            };
+
+            let step_output = self
+                .stream_step(request, &request_id, events, cancel)
+                .await?;
+            let StepOutput {
+                text,
+                calls,
+                continuation,
+                finish,
+                context_tokens,
+            } = step_output;
+
+            if !calls.is_empty()
+                && let Some(message) = invalid_batch(&calls, Some(&finish), &mut known_ids)
+            {
+                return Err(AgentError::Provider(ProviderError::MalformedStream(
+                    message,
+                )));
+            }
+
+            if !text.is_empty() || !calls.is_empty() || continuation.is_some() {
+                let mut content = Vec::new();
+
+                if !text.is_empty() {
+                    content.push(Content::text(text.clone()));
+                }
+
+                content.extend(calls.iter().cloned().map(Content::ToolCall));
+                // A signature can ride a text part the model left empty, so the
+                // response is recorded even when it has nothing else to show.
+                content.extend(continuation.clone().map(Content::Continuation));
+                let message = Message::assistant(content);
+
+                self.journal
+                    .record_message(&message)
+                    .await
+                    .map_err(|error| AgentError::Journal(error.0))?;
+                conversation.push(message);
+
+                if !text.is_empty() {
+                    events.send(AgentEvent::TextCompleted { text: text.clone() });
+                }
+            }
+
+            if let Some(tokens) = context_tokens {
+                self.set_usage_baseline(conversation.len(), tokens);
+            }
+
+            if calls.is_empty() {
+                if let Some(tag) = fabricated_markup(&text) {
+                    events.send(AgentEvent::Warning {
+                        message: format!(
+                            "the model wrote a `<{tag}>` block as text instead of calling a tool; \
+                             nothing was dispatched"
+                        ),
+                    });
+                }
+
+                if self.has_steering() {
+                    self.deliver_steering(conversation, events).await?;
+
+                    continue;
+                }
+
+                if self.requested_mode() != ModeRequest::None {
+                    return Ok(TurnOutcome {
+                        steps: step,
+                        finish: TurnFinish::ModeChanged,
+                    });
+                }
+
+                let turn_finish = match finish {
+                    FinishReason::Length => TurnFinish::Length,
+                    _ => TurnFinish::Stop,
+                };
+
+                return Ok(TurnOutcome {
+                    steps: step,
+                    finish: turn_finish,
+                });
+            }
+
+            let batch = self.dispatch_batch(&calls, events, cancel).await;
+
+            if let Some(finish) = self.close_batch(batch, conversation, events).await? {
+                return Ok(TurnOutcome {
+                    steps: step,
+                    finish,
+                });
+            }
+        }
+
+        Ok(TurnOutcome {
+            steps: step,
+            finish: TurnFinish::MaxSteps,
+        })
+    }
+
+    /// Dispatch one assistant message's tool calls and report what the batch
+    /// decided about the turn.
+    ///
+    /// Every call either runs or is answered with an in-memory marker, and the
+    /// batch is complete before the caller acts on the outcome: a provider
+    /// rejects the next request when a tool call has no result. A dispatch
+    /// intent is journaled before its call starts, and a call cancelled while
+    /// running is indeterminate and never replayed.
+    async fn dispatch_batch(
+        &self,
+        calls: &[ToolCall],
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> BatchDispatch {
+        let mut results: Vec<ToolResult> = Vec::with_capacity(calls.len());
+        let mut outcome = BatchOutcome::Continue;
+
+        for (index, call) in calls.iter().enumerate() {
+            if self.requested_mode() != ModeRequest::None {
+                outcome = self
+                    .stop_batch(
+                        outcome,
+                        BatchStop::ModeBeforeCall,
+                        &calls[index..],
+                        &mut results,
+                        events,
+                    )
+                    .await;
+
+                break;
+            }
+
+            events.send(AgentEvent::ToolCallStarted {
+                call_id: call.id.as_str().to_owned(),
+                tool: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+
+            let Some(tool) = self.tools.get(&call.name) else {
+                let result = ToolResult::denied(call, format!("unknown tool `{}`", call.name));
+
+                if let Err(error) = self
+                    .journal_result(result, None, &calls[index + 1..], &mut results, events)
+                    .await
+                {
+                    outcome = outcome.escalate(BatchOutcome::Journal(error));
+
+                    break;
+                }
+
+                continue;
+            };
+
+            if let Decision::Deny { reason } = self.policy.evaluate(tool.as_ref(), call) {
+                let result = ToolResult::denied(call, reason);
+
+                if let Err(error) = self
+                    .journal_result(result, None, &calls[index + 1..], &mut results, events)
+                    .await
+                {
+                    outcome = outcome.escalate(BatchOutcome::Journal(error));
+
+                    break;
+                }
+
+                continue;
+            }
+
+            if let Err(error) = self.journal.record_dispatch(call).await {
+                // This call never started and neither did the rest of the
+                // batch, so answer all of them before the error ends the turn.
+                answer_unreached(&calls[index..], &mut results, journal_failed());
+                outcome = outcome.escalate(BatchOutcome::Journal(AgentError::Journal(error.0)));
+
+                break;
+            }
+
+            // The intent has to survive a crash before the call can have a side
+            // effect, so this is a barrier of its own and not the step's.
+            if let Err(error) = self.journal.sync().await {
+                answer_unreached(&calls[index..], &mut results, journal_failed());
+                outcome = outcome.escalate(BatchOutcome::Journal(AgentError::Journal(error.0)));
+
+                break;
+            }
+
+            let context = self.tool_context_for(call, events);
+            let dispatched = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                outcome = tool.execute(call, &context) => Some(outcome),
+            };
+
+            let mut process_id = None;
+            let result = match dispatched {
+                None => ToolResult::new(
+                    call,
+                    ToolStatus::Indeterminate,
+                    "cancelled while running; the outcome is unknown and the call will not be replayed",
+                    false,
+                ),
+                Some(Ok(output)) => {
+                    process_id = output
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get("process_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+
+                    ToolResult::new(call, ToolStatus::Ok, output.content, output.truncated)
+                        .with_images(output.images)
+                }
+                Some(Err(ToolError::InputRequired(message))) => {
+                    outcome = outcome.escalate(BatchOutcome::InputRequired);
+
+                    ToolResult::new(call, ToolStatus::InputRequired, message, false)
+                }
+                Some(Err(error)) => {
+                    ToolResult::new(call, ToolStatus::Error, error.to_string(), false)
+                }
+            };
+
+            // Only a call cancelled while running is indeterminate, so its
+            // status is how the batch learns that the turn was cancelled.
+            let cancelled = result.status == ToolStatus::Indeterminate;
+
+            if cancelled {
+                outcome = outcome.escalate(BatchOutcome::Cancelled);
+            }
+
+            if result.status == ToolStatus::Ok && call.name == "present_plan" {
+                outcome = outcome.escalate(BatchOutcome::PlanPresented {
+                    plan: presented_plan(calls),
+                });
+            }
+
+            if let Err(error) = self
+                .journal_result(
+                    result,
+                    process_id,
+                    &calls[index + 1..],
+                    &mut results,
+                    events,
+                )
+                .await
+            {
+                outcome = outcome.escalate(BatchOutcome::Journal(error));
+
+                break;
+            }
+
+            if cancelled {
+                outcome = self
+                    .stop_batch(
+                        outcome,
+                        BatchStop::Cancelled,
+                        &calls[index + 1..],
+                        &mut results,
+                        events,
+                    )
+                    .await;
+
+                break;
+            }
+
+            if self.requested_mode() != ModeRequest::None {
+                outcome = self
+                    .stop_batch(
+                        outcome,
+                        BatchStop::ModeAfterCall,
+                        &calls[index + 1..],
+                        &mut results,
+                        events,
+                    )
+                    .await;
+
+                break;
+            }
+        }
+
+        // A steer never cancels a call. It is delivered only after every call in
+        // this assistant message has finished, immediately before the next
+        // model request, and it never displaces a terminal outcome.
+        if self.has_steering() {
+            outcome = outcome.escalate(BatchOutcome::Steered);
+        }
+
+        BatchDispatch { results, outcome }
+    }
+
+    /// Stop the batch at a boundary and answer every call it never reached.
+    async fn stop_batch(
+        &self,
+        outcome: BatchOutcome,
+        stop: BatchStop,
+        unreached: &[ToolCall],
+        results: &mut Vec<ToolResult>,
+        events: &EventEmitter,
+    ) -> BatchOutcome {
+        let outcome = outcome.escalate(stop.outcome());
+
+        match self
+            .mark_not_executed(unreached, stop.reason(), results, events)
+            .await
+        {
+            Some(error) => outcome.escalate(BatchOutcome::Journal(error)),
+            None => outcome,
+        }
+    }
+
+    /// Journal one result and announce it.
+    ///
+    /// A journal failure keeps the result the batch already knows in memory,
+    /// answers the calls it never reached, and returns the error for the caller
+    /// to report once the batch is closed.
+    async fn journal_result(
+        &self,
+        result: ToolResult,
+        process_id: Option<String>,
+        unreached: &[ToolCall],
+        results: &mut Vec<ToolResult>,
+        events: &EventEmitter,
+    ) -> Result<(), AgentError> {
+        if let Err(error) = self.journal.record_tool_result(&result).await {
+            results.push(result);
+            answer_unreached(unreached, results, journal_failed());
+
+            return Err(AgentError::Journal(error.0));
+        }
+
+        events.send(tool_result_event(&result, process_id));
+        results.push(result);
+
+        Ok(())
+    }
+
+    /// Close a dispatched batch and report the turn finish it decided.
+    ///
+    /// The results reach the conversation before anything else happens, so an
+    /// error or a cancelled turn never leaves a call unanswered.
+    async fn close_batch(
+        &self,
+        batch: BatchDispatch,
+        conversation: &mut Conversation,
+        events: &EventEmitter,
+    ) -> Result<Option<TurnFinish>, AgentError> {
+        let BatchDispatch { results, outcome } = batch;
+
+        if !results.is_empty() {
+            conversation.push(Message::tool_results(results));
+        }
+
+        match outcome {
+            BatchOutcome::Continue => Ok(None),
+            BatchOutcome::Steered => {
+                self.deliver_steering(conversation, events).await?;
+
+                Ok(None)
+            }
+            BatchOutcome::InputRequired => Ok(Some(TurnFinish::InputRequired)),
+            BatchOutcome::PlanPresented { plan } => {
+                if let Some(plan) = plan {
+                    events.send(AgentEvent::PlanPresented { plan });
+                }
+
+                Ok(Some(TurnFinish::PlanPresented))
+            }
+            BatchOutcome::ModeChanged => {
+                if self.has_steering() {
+                    self.deliver_steering(conversation, events).await?;
+                }
+
+                Ok(Some(TurnFinish::ModeChanged))
+            }
+            BatchOutcome::Cancelled => Err(AgentError::Cancelled),
+            // Reported only once the batch is closed: a provider rejects the
+            // next request when a tool call has no result.
+            BatchOutcome::Journal(error) => Err(error),
+        }
+    }
+
+    /// Stream one model response into its text, tool calls, and continuation.
+    ///
+    /// One usage row is journaled per request, even when the provider reports
+    /// none. A stream that ends without a finish reason is an incomplete
+    /// response, never a retry.
+    async fn stream_step(
+        &self,
+        request: ProviderRequest,
+        request_id: &str,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> Result<StepOutput, AgentError> {
+        let mut stream = self.provider.stream(request);
+        let mut text = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut continuation: Option<Continuation> = None;
+        let mut finish: Option<FinishReason> = None;
+
+        let mut usage_seen = false;
+        let mut context_tokens = None;
+
+        loop {
+            let next = tokio::select! {
+                () = cancel.cancelled() => {
+                    events.send(AgentEvent::Error {
+                        message: "turn cancelled while waiting for the model".to_owned(),
+                    });
+
+                    return Err(AgentError::Cancelled);
+                }
+                next = stream.next() => next,
+            };
+
+            let Some(item) = next else {
+                break;
+            };
+
+            match item {
+                Err(error) => {
+                    return Err(error.into());
+                }
+                Ok(ProviderEvent::ReasoningDelta(delta)) => {
+                    events.send(AgentEvent::ReasoningDelta { text: delta });
+                }
+                Ok(ProviderEvent::Warning(message)) => {
+                    events.send(AgentEvent::Warning { message });
+                }
+                Ok(ProviderEvent::TextDelta(delta)) => {
+                    events.send(AgentEvent::TextDelta {
+                        text: delta.clone(),
+                    });
+                    text.push_str(&delta);
+                }
+                Ok(ProviderEvent::ToolCallComplete(call)) => calls.push(call),
+                Ok(ProviderEvent::Continuation(next)) => {
+                    if continuation.is_some() {
+                        return Err(AgentError::Provider(ProviderError::MalformedStream(
+                            "the provider sent more than one continuation for one response"
+                                .to_owned(),
+                        )));
+                    }
+
+                    continuation = Some(next);
+                }
+                Ok(ProviderEvent::Usage(usage)) => {
+                    usage_seen = true;
+                    context_tokens = usage.context_tokens();
+                    let record = UsageRecord {
+                        request_id: request_id.to_owned(),
+                        model: self.config.model.clone(),
+                        agent: self.config.agent_id.clone(),
+                        kind: "turn".to_owned(),
+                        usage,
+                    };
+
+                    self.journal
+                        .record_usage(&record)
+                        .await
+                        .map_err(|error| AgentError::Journal(error.0))?;
+                    events.send(usage_event(&record));
+                }
+                Ok(ProviderEvent::Finished(reason)) => finish = Some(reason),
+            }
+        }
+
+        if !usage_seen {
+            let record = UsageRecord {
+                request_id: request_id.to_owned(),
+                model: self.config.model.clone(),
+                agent: self.config.agent_id.clone(),
+                kind: "turn".to_owned(),
+                usage: crate::usage::Usage::default(),
+            };
+
+            self.journal
+                .record_usage(&record)
+                .await
+                .map_err(|error| AgentError::Journal(error.0))?;
+            events.send(usage_event(&record));
+        }
+
+        let Some(finish) = finish else {
+            let message = "the provider stream ended without a finish reason; the response is \
+                           incomplete";
+
+            return Err(AgentError::Provider(ProviderError::IncompleteStream(
+                message.to_owned(),
+            )));
+        };
+
+        Ok(StepOutput {
+            text,
+            calls,
+            continuation,
+            finish,
+            context_tokens,
+        })
+    }
+
+    async fn deliver_steering(
+        &self,
+        conversation: &mut Conversation,
+        events: &EventEmitter,
+    ) -> Result<(), AgentError> {
+        for text in self.take_steering() {
+            // An empty steer is only a wake-up signal used to interrupt a turn;
+            // it carries no user message and must not appear in the transcript.
+            if text.trim().is_empty() {
+                continue;
+            }
+
+            let message = Message::user_text(text.clone());
+
+            self.journal
+                .record_message(&message)
+                .await
+                .map_err(|error| AgentError::Journal(error.0))?;
+            conversation.push(message);
+            events.send(AgentEvent::UserMessage {
+                text,
+                source: crate::event::UserMessageSource::Steered,
+                images: Vec::new(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// The agent's live model settings, for tools that start child agents.
+    fn spawn_context(&self) -> crate::SpawnContext {
+        crate::SpawnContext {
+            model: self.config.model.clone(),
+            context_limit: self.config.context_limit,
+            max_output_tokens: self.config.max_output_tokens,
+            reasoning_effort: self.reasoning_effort(),
+            supports_images: self.config.supports_images,
+            supports_reasoning: self.config.supports_reasoning,
+            reasoning_profile: self.reasoning_profile.clone(),
+        }
+    }
+
+    /// Clone the run context with a reporter scoped to this call.
+    ///
+    /// The reporter forwards lossy UTF-8 chunks to `ToolProgress` until the
+    /// context's output budget is spent, then stops; the final tool result is
+    /// still the only thing the journal or the conversation sees.
+    fn tool_context_for(&self, call: &ToolCall, events: &EventEmitter) -> ToolContext {
+        let mut context = self.context.clone();
+
+        // The copy a tool sees carries the agent's live mode and model settings.
+        // `spawn_agents` reads them from here, so a child starts with what the
+        // parent has now rather than what it had at construction.
+        context.mode = self.policy.mode();
+        context.spawn = self.spawn_context();
+
+        let call_id = call.id.as_str().to_owned();
+        let limit = self.context.max_output_bytes;
+        // stdout and stderr report concurrently, so the decoder and the byte
+        // budget share one lock: a split character is held until its tail, and
+        // the combined chunks never exceed the limit.
+        let state = Arc::new(std::sync::Mutex::new((
+            crate::tool::Utf8Stream::new(),
+            0_usize,
+        )));
+        let events = events.clone();
+
+        context.progress = Some(crate::tool::ProgressReporter::new(move |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+
+            let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            let (stream, sent) = &mut *state;
+
+            if *sent >= limit {
+                return;
+            }
+
+            let text = stream.push(bytes);
+
+            if text.is_empty() {
+                return;
+            }
+
+            let mut take = text.len().min(limit - *sent);
+
+            while take > 0 && !text.is_char_boundary(take) {
+                take -= 1;
+            }
+
+            let chunk = text[..take].to_owned();
+
+            *sent += take;
+
+            // The event that reaches the budget announces that later chunks are
+            // dropped; the frontend keeps whatever it already rendered.
+            let truncated = *sent >= limit;
+
+            drop(state);
+
+            let _ = events.send(AgentEvent::ToolProgress {
+                call_id: call_id.clone(),
+                chunk,
+                truncated,
+            });
+        }));
+
+        context
+    }
+
+    /// Record a result for calls the turn never started.
+    ///
+    /// A failure to journal one marker must not leave the batch unanswered, so
+    /// the marker is still pushed in memory and the first error is returned for
+    /// the caller to report once the batch is closed.
+    async fn mark_not_executed(
+        &self,
+        calls: &[ToolCall],
+        reason: &str,
+        results: &mut Vec<ToolResult>,
+        events: &EventEmitter,
+    ) -> Option<AgentError> {
+        let mut failure = None;
+
+        for call in calls {
+            let result = ToolResult::not_executed(call, reason);
+
+            if let Err(error) = self.journal.record_tool_result(&result).await {
+                failure.get_or_insert(AgentError::Journal(error.0));
+            }
+
+            events.send(tool_result_event(&result, None));
+            results.push(result);
+        }
+
+        failure
+    }
+
+    fn set_usage_baseline(&self, message_index: usize, tokens: u64) {
+        *self
+            .usage_baseline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(UsageBaseline {
+            message_index,
+            tokens,
+        });
+    }
+
+    fn clear_usage_baseline(&self) {
+        *self
+            .usage_baseline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    fn estimated_context_tokens(
+        &self,
+        conversation: &Conversation,
+        tools: &[crate::tool::ToolSpec],
+    ) -> u64 {
+        let projection = self.projection();
+        let baseline = *self
+            .usage_baseline
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if let Some(baseline) = baseline {
+            let covered = projection
+                .as_ref()
+                .map(|projection| projection.covered_messages)
+                .unwrap_or(0);
+            let messages = conversation.messages();
+
+            if baseline.message_index >= covered && baseline.message_index <= messages.len() {
+                return baseline
+                    .tokens
+                    .saturating_add(estimate_messages(&messages[baseline.message_index..]));
+            }
+        }
+
+        estimate_projected(
+            conversation.messages(),
+            projection.as_ref(),
+            tools,
+            estimate_tokens(&self.config.system),
+        )
+    }
+
+    /// The output budget every request asks for, in tokens.
+    ///
+    /// `None` means the request caps no output, so the compaction trigger keeps
+    /// only its fixed reserve.
+    fn output_budget(&self) -> Option<u64> {
+        self.config.max_output_tokens.map(u64::from)
+    }
+
+    fn should_compact(&self, conversation: &Conversation, tools: &[crate::tool::ToolSpec]) -> bool {
+        let Some(limit) = self.config.context_limit else {
+            return false;
+        };
+
+        ContextBudget::new(limit, self.output_budget())
+            .should_compact(self.estimated_context_tokens(conversation, tools))
+    }
+
+    async fn compact(
+        &self,
+        conversation: &Conversation,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentError> {
+        let Some(limit) = self.config.context_limit else {
+            return Ok(());
+        };
+        let previous = self.projection();
+        let Some(compactor) = &self.compactor else {
+            let error = AgentError::Compaction(
+                "the estimated context reached its limit, but automatic compaction is not \
+                 configured; no content was dropped"
+                    .to_owned(),
+            );
+
+            return self.keep_projection_after_failure(previous.as_ref(), error, events);
+        };
+
+        let estimated = self.estimated_context_tokens(conversation, &self.tools.specs());
+        let covered = previous
+            .as_ref()
+            .map(|projection| projection.covered_messages)
+            .unwrap_or(0);
+        let remaining = conversation.messages().get(covered..).unwrap_or_default();
+        let Some(cut) = ContextBudget::new(limit, self.output_budget()).cut_point(remaining) else {
+            // Nothing safe to summarize: the retention budget already covers the
+            // whole remainder. That is not a failure, so the turn continues and
+            // the provider bounds the request. Treating it as one would end a
+            // small-window session's turn before its first request, because the
+            // static system and tool estimate alone can reach the trigger.
+            events.send(AgentEvent::Warning {
+                message: "there is no safe compactable prefix: the recent context already fills \
+                          the retention budget; continuing without compaction"
+                    .to_owned(),
+            });
+
+            return Ok(());
+        };
+        let cut_index = covered + cut.cut;
+
+        events.send(AgentEvent::CompactionStarted {
+            estimated_tokens: estimated,
+            context_limit: limit,
+        });
+
+        let sequence = self.compactions.fetch_add(1, Ordering::Relaxed);
+        let request_prefix = format!("{}-compaction-{sequence}", self.config.request_namespace);
+        let accounting = JournalCompactionAccounting {
+            journal: self.journal.as_ref(),
+            events,
+        };
+        let output = match self
+            .summarize_compaction(CompactionJob {
+                compactor: compactor.as_ref(),
+                messages: conversation.messages(),
+                previous: previous.as_ref(),
+                covered,
+                cut,
+                request_prefix: &request_prefix,
+                limit,
+                accounting: &accounting,
+                cancel,
+            })
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return self.keep_projection_after_failure(previous.as_ref(), error, events);
+            }
+        };
+
+        let projection = Projection {
+            summary: output.summary.clone(),
+            covered_messages: cut_index,
+        };
+
+        self.journal
+            .record_compaction(&CompactionRecord {
+                summary: output.summary.clone(),
+                covered_messages: cut_index,
+                model: self.config.model.clone(),
+                chunks: output.chunks,
+            })
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
+
+        self.set_projection(Some(projection));
+        self.clear_usage_baseline();
+
+        events.send(AgentEvent::CompactionFinished {
+            covered_messages: cut_index,
+            summary_chars: output.summary.chars().count(),
+        });
+
+        Ok(())
+    }
+
+    /// A failed compaction is fatal only when there is no older summary to use.
+    fn keep_projection_after_failure(
+        &self,
+        previous: Option<&Projection>,
+        error: AgentError,
+        events: &EventEmitter,
+    ) -> Result<(), AgentError> {
+        // A cancel is never a compaction failure to recover from: the turn
+        // stops even when an earlier projection could carry it forward.
+        if previous.is_none() || matches!(error, AgentError::Cancelled) {
+            return Err(error);
+        }
+
+        events.send(AgentEvent::Warning {
+            message: format!("{error}; keeping the existing summary projection and continuing"),
+        });
+
+        Ok(())
+    }
+
+    async fn summarize_compaction(
+        &self,
+        job: CompactionJob<'_>,
+    ) -> Result<CompactionOutput, AgentError> {
+        let CompactionJob {
+            compactor,
+            messages,
+            previous,
+            covered,
+            cut,
+            request_prefix,
+            limit,
+            accounting,
+            cancel,
+        } = job;
+        let history_end = covered + cut.history_end;
+        let cut_index = covered + cut.cut;
+        let mut summary = String::new();
+        let mut chunks = 0_u32;
+
+        if cut.split_turn && history_end > covered {
+            let mut segment = Vec::new();
+
+            if let Some(previous) = previous {
+                segment.push(summary_message(previous));
+            }
+
+            segment.extend_from_slice(&messages[covered..history_end]);
+
+            let output = self
+                .summarize_segment(
+                    compactor,
+                    segment,
+                    format!("{request_prefix}-history"),
+                    limit,
+                    accounting,
+                    cancel,
+                )
+                .await?;
+
+            summary = output.summary;
+            chunks = output.chunks;
+        }
+
+        if cut.split_turn {
+            let mut segment = Vec::new();
+
+            if summary.is_empty()
+                && let Some(previous) = previous
+            {
+                segment.push(summary_message(previous));
+            }
+
+            segment.extend_from_slice(&messages[history_end..cut_index]);
+
+            let output = self
+                .summarize_segment(
+                    compactor,
+                    segment,
+                    format!("{request_prefix}-turn"),
+                    limit,
+                    accounting,
+                    cancel,
+                )
+                .await?;
+
+            if summary.is_empty() {
+                summary = output.summary;
+            } else {
+                summary.push_str("\n\n");
+                summary.push_str(&output.summary);
+            }
+
+            chunks += output.chunks;
+        } else {
+            let mut segment = Vec::new();
+
+            if let Some(previous) = previous {
+                segment.push(summary_message(previous));
+            }
+
+            segment.extend_from_slice(&messages[covered..cut_index]);
+
+            let output = self
+                .summarize_segment(
+                    compactor,
+                    segment,
+                    format!("{request_prefix}-history"),
+                    limit,
+                    accounting,
+                    cancel,
+                )
+                .await?;
+
+            summary = output.summary;
+            chunks = output.chunks;
+        }
+
+        Ok(CompactionOutput { summary, chunks })
+    }
+
+    async fn summarize_segment(
+        &self,
+        compactor: &dyn ContextCompactor,
+        prefix: Vec<Message>,
+        request_prefix: String,
+        limit: u64,
+        accounting: &dyn CompactionAccounting,
+        cancel: &CancellationToken,
+    ) -> Result<CompactionOutput, AgentError> {
+        // A summary is a derived request even when it targets the route that
+        // produced the state, so no compactor ever receives the opaque payload.
+        // The summary renderer keeps its own defense for the visible text.
+        let prefix = prefix
+            .into_iter()
+            .filter_map(Message::without_continuation)
+            .collect::<Vec<_>>();
+        let limits = crate::compaction::CompactionLimits {
+            context_limit: limit,
+            max_output_tokens: self.config.max_output_tokens,
+        };
+
+        match compactor
+            .summarize(
+                &prefix,
+                &self.config.model,
+                &self.config.agent_id,
+                &request_prefix,
+                limits,
+                accounting,
+                cancel,
+            )
+            .await
+        {
+            Ok(output) => Ok(output),
+            // A user cancel ends the turn as cancelled, not as a failed turn.
+            Err(CompactionError::Cancelled) => Err(AgentError::Cancelled),
+            Err(CompactionError::Truncated) => Err(AgentError::Compaction(
+                "context summarization was truncated by the model output limit; the original \
+                 context was retained"
+                    .to_owned(),
+            )),
+            Err(CompactionError::Failed(message)) => Err(AgentError::Compaction(format!(
+                "{message}; the original context was retained"
+            ))),
+        }
+    }
+
+    /// The messages a request carries: the conversation minus the prefix the
+    /// projection summary already covers.
+    ///
+    /// The summary rides the system prompt instead (see [`with_summary`]), so a
+    /// provider never sees it as a message and the projection the turn publishes
+    /// for a side question is the same one the request sends.
+    fn request_messages(
+        conversation: &Conversation,
+        projection: Option<&Projection>,
+    ) -> Arc<Vec<Message>> {
+        let messages = conversation.messages();
+
+        match projection {
+            Some(projection) => Arc::new(
+                messages
+                    .get(projection.covered_messages.min(messages.len())..)
+                    .unwrap_or_default()
+                    .to_vec(),
+            ),
+            None => Arc::new(messages.to_vec()),
+        }
+    }
+
+    fn check_image_support(
+        &self,
+        messages: &[Message],
+        events: &EventEmitter,
+    ) -> Result<(), AgentError> {
+        if !messages.iter().any(Message::carries_images) {
+            return Ok(());
+        }
+
+        match self.config.supports_images {
+            Some(false) => Err(AgentError::Provider(ProviderError::UnsupportedModel(
+                format!(
+                    "model `{}` does not accept image input; remove the attachment or choose an \
+                     image-capable model",
+                    self.config.model
+                ),
+            ))),
+            None if !self.warned_unknown_images.swap(true, Ordering::Relaxed) => {
+                events.send(AgentEvent::Warning {
+                    message: format!(
+                        "image capability for `{}` is unknown; attempting the request",
+                        self.config.model
+                    ),
+                });
+
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Validate a complete tool-call batch before it becomes conversation state.
+fn invalid_batch(
+    calls: &[ToolCall],
+    finish: Option<&FinishReason>,
+    known_ids: &mut HashSet<crate::CallId>,
+) -> Option<String> {
+    match finish {
+        Some(FinishReason::ToolCalls) => {}
+        Some(_) => {
+            return Some(
+                "the provider finished a tool-call batch with a non-tool finish reason".to_owned(),
+            );
+        }
+        None => {
+            return Some("the provider stream ended without a tool_calls finish reason".to_owned());
+        }
+    }
+
+    let mut seen = HashSet::with_capacity(calls.len());
+
+    for call in calls {
+        if !seen.insert(call.id.as_str()) {
+            return Some(format!(
+                "the provider repeated tool call id `{}` in one batch",
+                call.id
+            ));
+        }
+        if known_ids.contains(&call.id) {
+            return Some(format!(
+                "the provider reused tool call id `{}` from the conversation",
+                call.id
+            ));
+        }
+    }
+
+    known_ids.extend(calls.iter().map(|call| call.id.clone()));
+    None
+}
+
+/// The tag of a whole reply made of fabricated tool markup, if any.
+///
+/// Some models answer with the literal `<tool_result>…</tool_result>` block
+/// they wished a tool had produced. The text is kept and shown, but a
+/// frontend is told it was mistaken for a result. A mention inside a longer
+/// answer does not match.
+fn fabricated_markup(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+
+    for tag in ["tool_result", "tool_call", "function_call"] {
+        let open = format!("<{tag}");
+        let Some(rest) = trimmed.strip_prefix(open.as_str()) else {
+            continue;
+        };
+
+        if !rest.starts_with('>') && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+
+        let Some(attributes_end) = rest.find('>') else {
+            continue;
+        };
+
+        if rest[..attributes_end].contains('<') {
+            continue;
+        }
+
+        let close = format!("</{tag}>");
+
+        if trimmed.ends_with(close.as_str()) {
+            return Some(tag);
+        }
+    }
+
+    None
+}
+
+/// The plan text a batch that presented a plan carries.
+///
+/// The value travels on the call that asked for it, not on the tool's result,
+/// so it is read from the batch's first `present_plan` call.
+fn presented_plan(calls: &[ToolCall]) -> Option<String> {
+    calls
+        .iter()
+        .find(|call| call.name == "present_plan")
+        .and_then(|call| call.arguments.get("plan"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn tool_result_event(result: &ToolResult, process_id: Option<String>) -> AgentEvent {
+    AgentEvent::ToolResult {
+        call_id: result.call_id.as_str().to_owned(),
+        tool: result.name.clone(),
+        status: result.status,
+        content: result.content.clone(),
+        truncated: result.truncated,
+        process_id,
+        images: result.images.clone(),
+    }
+}
+
+/// Why a call in a batch that a journal failure cut short never started.
+fn journal_failed() -> &'static str {
+    "not executed: the journal failed before this call started"
+}
+
+/// Answer every call a batch never reached.
+///
+/// The assistant message carrying all the calls is already in the conversation,
+/// so each one needs a result or the next request is rejected. These markers are
+/// not journaled: the journal is what failed.
+fn answer_unreached(calls: &[ToolCall], results: &mut Vec<ToolResult>, reason: &str) {
+    for call in calls {
+        results.push(ToolResult::not_executed(call, reason));
+    }
+}
+
+fn summary_message(projection: &Projection) -> Message {
+    Message::system_text(format!(
+        "Previous conversation summary:\n{}",
+        projection.summary
+    ))
+}
+
+/// Append a projection summary to the system prompt.
+///
+/// The summary rides the system prompt rather than the message list, so the
+/// message list a turn publishes is exactly the one its request sends. The
+/// projection is passed in rather than read from the agent so a side request can
+/// use the summary its published messages were built with, even if the
+/// conversation has been compacted since.
+fn with_summary(system: String, projection: Option<&Projection>) -> String {
+    let Some(projection) = projection else {
+        return system;
+    };
+
+    format!(
+        "{system}\n\n[earlier conversation summary]\n{}",
+        projection.summary
+    )
+}
+
+fn usage_event(record: &UsageRecord) -> AgentEvent {
+    AgentEvent::UsageRecorded {
+        request_id: record.request_id.clone(),
+        model: record.model.clone(),
+        agent: record.agent.clone(),
+        kind: UsageKind::parse(&record.kind),
+        input_tokens: record.usage.input_tokens,
+        output_tokens: record.usage.output_tokens,
+        cost_usd: record.usage.cost_usd.clone(),
+        generation_id: record
+            .usage
+            .generation_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        cache_read_tokens: record.usage.cache_read_tokens,
+        cache_write_tokens: record.usage.cache_write_tokens,
+        reasoning_tokens: record.usage.reasoning_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::event::EventEmitter;
+    use crate::journal::JournalError;
+    use crate::provider::{ModelInfo, ProviderStream};
+    use crate::tool::{Tool, ToolEffect, ToolOutput, ToolSpec};
+
+    /// A journal whose barrier the tools and the provider can see.
+    #[derive(Default)]
+    struct BarrierJournal {
+        ops: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentJournal for BarrierJournal {
+        async fn record_message(&self, _message: &Message) -> Result<(), JournalError> {
+            self.push("message");
+
+            Ok(())
+        }
+
+        async fn record_model_attempt(&self, _attempt: &ModelAttempt) -> Result<(), JournalError> {
+            self.push("attempt");
+
+            Ok(())
+        }
+
+        async fn record_dispatch(&self, call: &ToolCall) -> Result<(), JournalError> {
+            self.push(&format!("dispatch:{}", call.id.as_str()));
+
+            Ok(())
+        }
+
+        async fn record_tool_result(&self, _result: &ToolResult) -> Result<(), JournalError> {
+            self.push("result");
+
+            Ok(())
+        }
+
+        async fn record_usage(&self, _usage: &UsageRecord) -> Result<(), JournalError> {
+            self.push("usage");
+
+            Ok(())
+        }
+
+        async fn record_compaction(
+            &self,
+            _projection: &CompactionRecord,
+        ) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn sync(&self) -> Result<(), JournalError> {
+            self.push("sync");
+
+            Ok(())
+        }
+    }
+
+    impl BarrierJournal {
+        fn push(&self, op: &str) {
+            self.ops.lock().unwrap().push(op.to_owned());
+        }
+    }
+
+    /// A provider that notes the moment its request is dispatched.
+    struct WatchingProvider {
+        steps: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+        ops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl WatchingProvider {
+        fn new(
+            steps: Vec<Vec<Result<ProviderEvent, ProviderError>>>,
+            ops: Arc<Mutex<Vec<String>>>,
+        ) -> Self {
+            Self {
+                steps: Mutex::new(steps.into()),
+                ops,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for WatchingProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            self.ops.lock().unwrap().push("request".to_owned());
+
+            let step = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+
+            Box::pin(futures_util::stream::iter(step))
+        }
+    }
+
+    /// A tool that reports what the journal held when it started running.
+    struct WatchingTool {
+        ops: Arc<Mutex<Vec<String>>>,
+        ran: Arc<Mutex<Option<Vec<String>>>>,
+    }
+
+    #[async_trait]
+    impl Tool for WatchingTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "inspect".to_owned(),
+                description: "reads the journal".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            // What the journal held at the moment the call started.
+            *self.ran.lock().unwrap() = Some(self.ops.lock().unwrap().clone());
+            self.ops.lock().unwrap().push("execute".to_owned());
+
+            Ok(ToolOutput::text("inspected"))
+        }
+    }
+
+    /// The no-replay contract: the dispatch intent is on the disk before the
+    /// call can have a side effect, and every other record of the step waits for
+    /// its own boundary instead of paying a barrier each.
+    #[tokio::test]
+    async fn a_dispatch_intent_is_durable_before_its_tool_runs() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let ran = Arc::new(Mutex::new(None));
+        let call = ToolCall::new("call-1", "inspect", json!({}));
+        let provider = WatchingProvider::new(
+            vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallComplete(call.clone())),
+                    Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+                ],
+                vec![
+                    Ok(ProviderEvent::TextDelta("done".to_owned())),
+                    Ok(ProviderEvent::Finished(FinishReason::Stop)),
+                ],
+            ],
+            Arc::clone(&ops),
+        );
+        let journal = Arc::new(BarrierJournal {
+            ops: Arc::clone(&ops),
+        });
+        let mut registry = ToolRegistry::new();
+
+        registry.register_arc(Arc::new(WatchingTool {
+            ops: Arc::clone(&ops),
+            ran: Arc::clone(&ran),
+        }));
+
+        let mut agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(registry),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_journal(Arc::clone(&journal) as Arc<dyn AgentJournal>);
+
+        let (emitter, _events) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+
+        conversation.push_user_text("go");
+
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("turn");
+
+        let started_with = ran.lock().unwrap().clone().expect("the tool ran");
+
+        assert_eq!(
+            started_with,
+            vec![
+                "attempt",
+                "sync",
+                "request",
+                "usage",
+                "message",
+                "dispatch:call-1",
+                "sync"
+            ],
+            "the intent and its barrier land before the tool starts"
+        );
+        assert_eq!(
+            ops.lock().unwrap().as_slice(),
+            [
+                "attempt",
+                "sync",
+                "request",
+                "usage",
+                "message",
+                "dispatch:call-1",
+                "sync",
+                "execute",
+                "result",
+                "attempt",
+                "sync",
+                "request",
+                "usage",
+                "message",
+                "sync",
+            ],
+            "one barrier per step boundary, and one for the turn's last records"
+        );
+    }
+}

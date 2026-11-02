@@ -1,0 +1,38 @@
+[package]
+name = "dx-tui"
+description = "Full-screen terminal frontend for dx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dx-core.workspace = true
+async-trait.workspace = true
+ratatui.workspace = true
+ratatui-image.workspace = true
+image.workspace = true
+pulldown-cmark.workspace = true
+serde_json.workspace = true
+syntect.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+divan.workspace = true
+
+[[bench]]
+name = "render"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,281 @@
+use std::time::Instant;
+
+use dx_core::tool::ToolStatus;
+
+use super::{
+    AppState, CardPlacement, Entry, TOOL_PROGRESS_CAP, ToolPreview, ToolRun, ToolRunResult,
+    friendly_tool_name, preview_from_result, question_entry, status_label,
+};
+
+/// Tool calls that have started and not finished, in dispatch order.
+#[derive(Debug, Clone, Default)]
+pub struct ToolRuns {
+    pub runs: Vec<ToolRun>,
+    pub(crate) index: std::collections::HashMap<String, usize>,
+    /// Dispatch counter behind [`CardPlacement::seq`].
+    pub(crate) next_card_seq: u64,
+}
+
+impl AppState {
+    /// Placement for a card dispatched now: after everything committed so far.
+    pub(super) fn next_card_placement(&mut self) -> CardPlacement {
+        let placement = CardPlacement {
+            anchor: self.transcript.entries.len(),
+            seq: self.tools.next_card_seq,
+        };
+
+        self.tools.next_card_seq = self.tools.next_card_seq.wrapping_add(1);
+
+        placement
+    }
+
+    /// A tool call started: the live card appears now and grows with progress.
+    pub(super) fn start_tool_call(
+        &mut self,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+    ) {
+        self.commit_reasoning();
+        self.set_status(format!("running {}", friendly_tool_name(&tool)));
+        self.push_tool_run(call_id, tool, arguments);
+    }
+
+    fn push_tool_run(&mut self, call_id: String, tool: String, arguments: serde_json::Value) {
+        let title = super::tool_title(&tool, &arguments);
+        let preview = super::tool_preview(&tool, &arguments);
+        let placement = self.next_card_placement();
+        let run = ToolRun {
+            call_id: call_id.clone(),
+            tool,
+            title,
+            preview,
+            arguments,
+            started: Instant::now(),
+            progress: String::new(),
+            truncated: false,
+            generation: 0,
+            process_id: None,
+            result: None,
+            placement,
+        };
+
+        self.tools.index.insert(call_id, self.tools.runs.len());
+        self.tools.runs.push(run);
+    }
+
+    /// Grow the live card of a call that is still running.
+    pub(super) fn record_tool_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
+        if let Some(index) = self.tools.index.get(call_id).copied() {
+            let run = &mut self.tools.runs[index];
+
+            if run.progress.len() < TOOL_PROGRESS_CAP {
+                let room = TOOL_PROGRESS_CAP - run.progress.len();
+                let mut take = chunk.len().min(room);
+
+                // Never split a character: the reporter hands over arbitrary
+                // byte chunks.
+                while take > 0 && !chunk.is_char_boundary(take) {
+                    take -= 1;
+                }
+
+                run.progress.push_str(&chunk[..take]);
+            }
+
+            run.truncated |= truncated;
+            run.generation = run.generation.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn take_tool_run(&mut self, call_id: &str) -> Option<ToolRun> {
+        let index = self.tools.index.remove(call_id)?;
+
+        Some(self.remove_tool_run_at(index))
+    }
+
+    pub(super) fn remove_tool_run_at(&mut self, index: usize) -> ToolRun {
+        let run = self.tools.runs.remove(index);
+
+        // Removing shifts every later index; rebuild the lookup.
+        self.tools.index.clear();
+
+        for (position, run) in self.tools.runs.iter().enumerate() {
+            self.tools.index.insert(run.call_id.clone(), position);
+        }
+
+        run
+    }
+
+    /// A turn boundary commits finished calls but keeps a background process
+    /// card live; its exit is not tied to the turn that started it.
+    pub(super) fn retain_process_tool_runs(&mut self) {
+        self.tools.runs.retain(|run| run.process_id.is_some());
+        self.tools.index.clear();
+
+        for (position, run) in self.tools.runs.iter().enumerate() {
+            self.tools.index.insert(run.call_id.clone(), position);
+        }
+    }
+
+    pub(super) fn clear_tool_runs(&mut self) {
+        self.tools.runs.clear();
+        self.tools.index.clear();
+    }
+}
+
+/// A finished tool call, as the frontend receives it.
+pub(super) struct ToolOutcome {
+    pub(super) call_id: String,
+    pub(super) tool: String,
+    pub(super) status: ToolStatus,
+    pub(super) content: String,
+    pub(super) truncated: bool,
+    pub(super) process_id: Option<String>,
+    pub(super) images: Vec<dx_core::content::ImageInput>,
+}
+
+impl AppState {
+    /// A tool call finished: either it commits as a card now, or it keeps a
+    /// live card because a background process owns the rest of its output.
+    pub(super) fn tool_result(&mut self, outcome: ToolOutcome) {
+        let ToolOutcome {
+            call_id,
+            tool,
+            status,
+            content,
+            truncated,
+            process_id,
+            images,
+        } = outcome;
+
+        self.commit_reasoning();
+
+        if tool == "ask_user_question" {
+            let run = self.take_tool_run(&call_id);
+            self.transcript
+                .entries
+                .push(question_entry(call_id, status, &content, run));
+            return;
+        }
+
+        // A background Bash result only says the process started. Keep
+        // its live card until the process exits so later output binds
+        // to it instead of creating a second card. Every other result,
+        // including `process_status`, `process_output`, `process_wait`,
+        // and `process_stop` (which also carry a process id), is an
+        // ordinary call and commits like one.
+        if tool == "bash"
+            && let Some(process_id) = process_id
+            && let Some(run) = self
+                .tools
+                .runs
+                .iter_mut()
+                .find(|run| run.call_id == call_id)
+        {
+            run.process_id = Some(process_id.clone());
+            run.result = Some(ToolRunResult {
+                status: status_label(status),
+                content,
+                truncated,
+            });
+
+            if let Some(buffer) = self.processes.buffers.get(&process_id) {
+                run.progress = buffer.text.clone();
+                run.truncated |= buffer.truncated;
+            }
+
+            run.generation = run.generation.wrapping_add(1);
+
+            // A fast process can exit before this result reaches the
+            // frontend. Commit now rather than leaving a live card
+            // that will never receive another event.
+            if self.processes.exits.remove(&process_id).is_some() {
+                self.commit_process_run(&process_id);
+            }
+
+            return;
+        }
+
+        let start = self.take_tool_run(&call_id);
+        // A result with no matching start event has no dispatch
+        // position, so it belongs where it arrived.
+        let placement = start
+            .as_ref()
+            .map(|start| start.placement)
+            .unwrap_or_else(|| self.next_card_placement());
+
+        // A successful plan is a document, not a tool card: the plan
+        // text from the call's own arguments renders as one block.
+        if tool == "present_plan" && status == ToolStatus::Ok {
+            let body = start
+                .as_ref()
+                .and_then(|start| start.arguments.get("plan"))
+                .and_then(serde_json::Value::as_str);
+
+            if let Some(body) = body {
+                self.transcript.entries.push(Entry::Plan {
+                    body: body.to_owned(),
+                    mode: self.header.mode,
+                    placement,
+                });
+                self.set_status("plan presented".to_owned());
+
+                // Display the proposal now, but don't offer actions until
+                // the turn settles. An early submission would be queued
+                // behind the very turn that presented the plan.
+                if self.header.mode == dx_core::policy::Mode::Plan {
+                    self.overlays.pending_plan = Some(body.to_owned());
+                }
+
+                return;
+            }
+        }
+
+        let preview = start
+            .as_ref()
+            .map(|start| {
+                preview_from_result(&tool, &start.arguments, &start.preview, status, &content)
+            })
+            .unwrap_or_default();
+
+        self.transcript.entries.push(Entry::Tool {
+            call_id,
+            name: tool,
+            status: status_label(status),
+            content,
+            truncated,
+            title: start
+                .as_ref()
+                .map(|start| start.title.clone())
+                .unwrap_or_default(),
+            preview,
+            duration: start.map(|start| start.started.elapsed()),
+            placement,
+            images,
+        });
+    }
+
+    /// A skill loaded on explicit user request gets the same card the `skill`
+    /// tool returns, so every activation path renders one way.
+    pub(super) fn skill_loaded(&mut self, name: String, content: String, truncated: bool) {
+        self.commit_reasoning();
+        let placement = self.next_card_placement();
+
+        self.transcript.entries.push(Entry::Tool {
+            call_id: format!("skill:{name}"),
+            name: "skill".to_owned(),
+            status: "ok".to_owned(),
+            content,
+            truncated,
+            title: name.clone(),
+            preview: ToolPreview::default(),
+            duration: None,
+            placement,
+            images: Vec::new(),
+        });
+
+        if !self.busy {
+            self.set_status(format!("skill {name} loaded"));
+        }
+    }
+}

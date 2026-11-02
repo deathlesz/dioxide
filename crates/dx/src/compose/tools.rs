@@ -1,0 +1,256 @@
+//! The tool registry a session starts with.
+//!
+//! Registration is one ordered pipeline: the builtins and recall, then the task
+//! and spawn tools when child agents are configured, with the configured
+//! withholds applied after each group. Order matters twice. The spawner's child
+//! runtime snapshots the registry when it is built, so a tool registered later
+//! is invisible to children; and the initial system prompt is rendered from this
+//! registry, so the `<tools>` section and the registry agree.
+
+use std::sync::{Arc, Mutex, RwLock};
+
+use dx_core::provider::Provider;
+use dx_core::subagent::AgentRegistry;
+use dx_core::task::TaskGraph;
+use dx_core::tool::{ToolContext, ToolRegistry};
+use dx_tools::ManagedProcesses;
+use dx_tools::builtin_registry;
+use dx_tools::recall::{RecallTool, SessionRecall};
+
+use super::{AgentEnv, Prompts};
+use crate::children::{ChildRuntime, RootView};
+use crate::config::Settings;
+use crate::providers::{RouteCell, RoutingProvider};
+use crate::session::SessionJournal;
+use crate::skills::SkillCatalog;
+
+/// The builtin tools and the per-session state they are wired to.
+pub(super) struct ToolSet {
+    pub(super) registry: ToolRegistry,
+    pub(super) processes: Arc<ManagedProcesses>,
+    pub(super) skills: Arc<SkillCatalog>,
+    pub(super) attachments: Arc<crate::attachments::SessionAttachments>,
+    pub(super) current_session: Arc<Mutex<Option<String>>>,
+}
+
+/// What the builtin registry is built from.
+pub(super) struct ToolInputs<'a> {
+    pub(super) settings: &'a Settings,
+    pub(super) journal: Option<&'a Arc<SessionJournal>>,
+    pub(super) recall: Option<&'a Arc<dyn SessionRecall>>,
+    pub(super) agent_env: Option<&'a AgentEnv>,
+}
+
+impl ToolSet {
+    /// Register the builtins and recall, then withhold what configuration disables.
+    pub(super) fn new(inputs: ToolInputs<'_>) -> Self {
+        let ToolInputs {
+            settings,
+            journal,
+            recall,
+            agent_env,
+        } = inputs;
+
+        let processes = Arc::new(ManagedProcesses::new(settings.max_output_bytes));
+        let skills = Arc::new(SkillCatalog::discover(&settings.skill_roots));
+        let skill_library: Arc<dyn dx_tools::skill::SkillLibrary> = skills.clone();
+
+        // Tool-returned images land in the live session's attachment directory. The
+        // entry point already resolved the state paths, so they are reused rather
+        // than resolved from the environment a second time. The store reads the
+        // session id at store time, so `/new` and `/resume` move it along with
+        // `current_session`.
+        let attachments = Arc::new(match agent_env {
+            Some(env) => crate::attachments::SessionAttachments::new(env.paths.clone()),
+            None => crate::attachments::SessionAttachments::unbound(),
+        });
+
+        attachments.set_session(
+            journal
+                .and_then(|journal| crate::session::SessionId::parse(journal.id().as_str()).ok()),
+        );
+
+        let mut registry: ToolRegistry = builtin_registry(
+            Arc::clone(&processes),
+            skill_library,
+            Arc::clone(&attachments) as Arc<dyn dx_tools::AttachmentStore>,
+        );
+
+        // The cell exists even when recall itself is withheld: the driver keeps it
+        // pointing at the live session regardless of which tools are registered.
+        let current_session = Arc::new(Mutex::new(journal.map(|journal| journal.id().to_string())));
+
+        if let Some(recall) = recall {
+            registry.register(RecallTool::new(
+                Arc::clone(recall),
+                Arc::clone(&current_session),
+            ));
+        }
+
+        super::withhold_tools(&mut registry, settings);
+
+        Self {
+            registry,
+            processes,
+            skills,
+            attachments,
+            current_session,
+        }
+    }
+}
+
+/// The tools and shared state that exist only when child agents are enabled.
+pub(super) struct ChildTools {
+    pub(super) agents: Option<Arc<crate::spawner::SpawnerState>>,
+    pub(super) tasks: Option<Arc<dx_tools::task_tools::SharedTasks>>,
+    pub(super) child_view: Option<Arc<RwLock<RootView>>>,
+}
+
+impl ChildTools {
+    /// No child runtime: the tools are absent, so the session cannot spawn.
+    pub(super) fn unavailable() -> Self {
+        Self {
+            agents: None,
+            tasks: None,
+            child_view: None,
+        }
+    }
+}
+
+/// Everything the spawn tools and the child runtime inherit from the parent build.
+pub(super) struct ChildInputs<'a> {
+    pub(super) settings: &'a Settings,
+    pub(super) env: &'a AgentEnv,
+    pub(super) journal: Option<&'a Arc<SessionJournal>>,
+    pub(super) provider: Arc<dyn Provider>,
+    pub(super) routing: Arc<RoutingProvider>,
+    pub(super) route_cell: RouteCell,
+    pub(super) context: &'a ToolContext,
+    pub(super) prompts: &'a Prompts,
+    pub(super) max_output_tokens: u32,
+}
+
+impl ChildInputs<'_> {
+    /// Register the task and spawn tools, then build the child factory.
+    ///
+    /// The task tools are registered before the child runtime snapshots the
+    /// registry: `tools_for` intersects a role's tool names with that snapshot,
+    /// so registering them afterwards silently denied every child the ability to
+    /// claim the task its own spawn created.
+    pub(super) async fn install(self, registry: &mut ToolRegistry) -> ChildTools {
+        let ChildInputs {
+            settings,
+            env,
+            journal,
+            provider,
+            routing,
+            route_cell,
+            context,
+            prompts,
+            max_output_tokens,
+        } = self;
+
+        let agents = AgentRegistry::new(settings.agents.limits);
+        let identity = journal
+            .map(|journal| journal.id().to_string())
+            .unwrap_or_else(|| "run".to_owned());
+        let worktrees = crate::spawner::discover_worktrees(settings, &env.paths, &identity).await;
+
+        // A resumed session rebuilds its graph from the journal, including
+        // dependencies and dangling references.
+        let task_graph = TaskGraph::restore(env.tasks.iter().cloned());
+
+        // The session this run records into. A `/resume` or `/new-session`
+        // switch re-points it together with the task graph.
+        let binding = Arc::new(Mutex::new(crate::children::SessionBinding {
+            id: identity.clone(),
+            journal: journal.cloned(),
+        }));
+
+        // Task records reach the journal through one ordered writer. Each
+        // record names its journal when the change is made, so a switch
+        // before the writer drains it cannot redirect it.
+        let task_records = crate::spawner::spawn_task_writer();
+
+        // One graph, shared by the spawn path and the `task_*` tools: a
+        // second copy here would hide a spawned child's task from task_list.
+        let tasks = Arc::new(dx_tools::task_tools::SharedTasks::new(
+            task_graph,
+            identity.clone(),
+            Arc::new(crate::spawner::JournalTaskSink {
+                records: task_records.clone(),
+                binding: Arc::clone(&binding),
+                events: env.events.clone(),
+            }),
+        ));
+
+        registry.register(dx_tools::task_tools::TaskCreateTool::new(Arc::clone(
+            &tasks,
+        )));
+        registry.register(dx_tools::task_tools::TaskUpdateTool::new(Arc::clone(
+            &tasks,
+        )));
+        registry.register(dx_tools::task_tools::TaskListTool::new(Arc::clone(&tasks)));
+
+        // Withhold before the snapshot below, so a child cannot inherit a
+        // namespace the root configuration took away.
+        super::withhold_tools(registry, settings);
+
+        // One shared view: a deferred MCP install rewrites it, so a child
+        // spawned later in the session inherits the settled tools and the
+        // prompts rebuilt from them.
+        let child_view = Arc::new(RwLock::new(RootView {
+            tools: Arc::new(registry.clone()),
+            system_coding: prompts.coding.clone(),
+            system_plan: prompts.plan.clone(),
+        }));
+
+        let runtime = ChildRuntime {
+            provider,
+            routing: Some((routing, route_cell)),
+            root: Arc::clone(&child_view),
+            context: (*context).clone(),
+            max_output_tokens,
+            roles: Arc::new(settings.agents.roles.clone()),
+            settings: Arc::new(settings.clone()),
+            paths: env.paths.clone(),
+            binding: Arc::clone(&binding),
+            tasks: Some(Arc::clone(&tasks)),
+            ledger: env.ledger.clone(),
+            registry: agents.clone(),
+            events: env.events.clone(),
+        };
+
+        let state = Arc::new(crate::spawner::SpawnerState {
+            registry: agents,
+            tasks: Arc::clone(&tasks),
+            runtime,
+            worktrees,
+            catalog: Arc::new(RwLock::new(Vec::new())),
+            events: env.events.clone(),
+            roles: settings.agents.roles.clone(),
+            wake_on_finish: settings.agents.wake_on_finish,
+            wake: Mutex::new(None),
+            task_writer: task_records,
+        });
+
+        let spawner = Arc::new(crate::spawner::SessionSpawner::new(Arc::clone(&state)));
+
+        registry.register(dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+        ));
+        registry.register(dx_tools::agent_tools::AgentWaitTool::new(
+            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+        ));
+        registry.register(dx_tools::agent_tools::AgentStatusTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        ));
+        super::withhold_tools(registry, settings);
+
+        ChildTools {
+            agents: Some(state),
+            tasks: Some(tasks),
+            child_view: Some(child_view),
+        }
+    }
+}

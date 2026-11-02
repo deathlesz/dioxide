@@ -1,0 +1,27 @@
+[package]
+name = "dx-openrouter"
+description = "OpenRouter provider for dx: authentication, discovery, streaming, and errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dx-core.workspace = true
+dx-http.workspace = true
+dx-openai.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+dx-openai = { workspace = true, features = ["test-support"] }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

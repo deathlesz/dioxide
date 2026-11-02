@@ -1,0 +1,3639 @@
+mod support;
+
+use std::time::Duration;
+
+use assert_cmd::Command;
+use serde_json::{Value, json};
+use support::{
+    FakeServer, Reply, chunked, reasoning_stream, text_stream, text_stream_with_usage, tool_stream,
+    tool_stream_without_id,
+};
+use tempfile::TempDir;
+
+struct Project {
+    dir: TempDir,
+    home: TempDir,
+    base_url: String,
+    /// Whether this run grants the project layer full effect with
+    /// `--trust-project`. Trust tests opt out to exercise the restricted layer.
+    trusted: bool,
+}
+
+impl Project {
+    fn new(server: &FakeServer) -> Self {
+        let dir = TempDir::new().expect("project dir");
+        let home = TempDir::new().expect("home dir");
+
+        std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
+        std::fs::write(
+            dir.path().join(".dx/config.toml"),
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        )
+        .expect("write config");
+
+        Self {
+            dir,
+            home,
+            base_url: server.base_url(),
+            trusted: true,
+        }
+    }
+
+    /// Run with the project layer restricted, as an untrusted checkout does.
+    fn untrusted(mut self) -> Self {
+        self.trusted = false;
+
+        self
+    }
+
+    fn user_config(&self) -> std::path::PathBuf {
+        self.home.path().join("config/dx/config.toml")
+    }
+
+    fn write_user_config(&self, contents: &str) {
+        let path = self.user_config();
+
+        std::fs::create_dir_all(path.parent().expect("user config dir"))
+            .expect("create user config dir");
+        std::fs::write(path, contents).expect("write user config");
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.dir.path().join(relative)
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        std::fs::write(self.path(relative), contents).expect("write file");
+    }
+
+    fn read(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.path(relative)).expect("read file")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::cargo_bin("dx").expect("dx binary");
+
+        if self.trusted {
+            command.arg("--trust-project");
+        }
+
+        command
+            .current_dir(self.dir.path())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path().join("config"))
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_CACHE_HOME", self.home.path().join("cache"))
+            .env("XDG_CONFIG_DIRS", self.home.path().join("xdg"))
+            .env("OPENROUTER_API_KEY", "test-key")
+            .env_remove("OPENCODE_GO_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .env("DX_BASE_URL", &self.base_url)
+            .env("DX_LOG", "off")
+            .env_remove("DX_MODEL")
+            .env_remove("DX_MODE");
+
+        // The loopback fake server is the only endpoint; a proxy from the
+        // developer shell would intercept it.
+        for variable in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(variable);
+        }
+
+        command
+    }
+}
+
+fn json_lines(stdout: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|error| panic!("stdout line is not JSON ({error}): {line}"))
+        })
+        .collect()
+}
+
+fn event_types(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|event| event["event"]["type"].as_str().unwrap_or("unknown"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_selection_rejects_bare_pins_before_dispatch() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+    let project = Project::new(&server);
+    project
+        .command()
+        .args(["run", "go", "--model", "vendor/test-model"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("route:model-id"));
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_routes() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("yes"))]).await;
+    let project = Project::new(&server);
+    project
+        .command()
+        .args(["run", "go", "--model", "openrouter:vendor/test-model"])
+        .assert()
+        .success();
+    assert_eq!(server.requests()[0].body["model"], "vendor/test-model");
+
+    let state = project.home.path().join("state/dx/sessions");
+    let id = std::fs::read_dir(state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    project
+        .command()
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--resume", id.to_str().unwrap(), "run", "continue"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no openrouter credential"));
+    project
+        .command()
+        .env("DX_MODEL", "openai:vendor/test-model")
+        .args(["run", "go"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unsupported billing route"));
+    project
+        .command()
+        .args(["run", "go", "--model", "chatgpt:vendor/test-model"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "ChatGPT subscription requires sign-in",
+        ));
+    let journal = project
+        .home
+        .path()
+        .join("state/dx/sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let baseline = std::fs::read_to_string(&journal).unwrap();
+    assert!(baseline.contains(r#""provider":"openrouter""#));
+    for (route, message) in [
+        ("chatgpt", "ChatGPT subscription requires sign-in"),
+        ("openai", "unsupported billing route"),
+    ] {
+        std::fs::write(
+            &journal,
+            baseline.replace(
+                r#""provider":"openrouter""#,
+                &format!(r#""provider":"{route}""#),
+            ),
+        )
+        .unwrap();
+        project
+            .command()
+            .args(["--resume", id.to_str().unwrap(), "run", "continue"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(message));
+    }
+    let invalid = baseline
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            if matches!(record["kind"].as_str(), Some("header" | "settings")) {
+                record["model"] = json!("vendor/test-model");
+                record.as_object_mut().unwrap().remove("provider");
+            }
+            record.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(journal, format!("{invalid}\n")).unwrap();
+    project
+        .command()
+        .args([
+            "--resume",
+            id.to_str().unwrap(),
+            "run",
+            "continue",
+            "--model",
+            "openrouter:vendor/test-model",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("cannot resume session"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_state_root_fails_before_using_project_local_state() {
+    let server = FakeServer::start(vec![Reply::sse(chunked(text_stream("unexpected"), 5))]).await;
+    let project = Project::new(&server);
+    let decoy = r#"{"version":1,"projects":{}}"#;
+    for state in ["dx", "relative-state/dx"] {
+        std::fs::create_dir_all(project.dir.path().join(state)).unwrap();
+        project.write(&format!("{state}/trust.json"), decoy);
+    }
+
+    for xdg in [None, Some(""), Some("relative-state")] {
+        let mut command = project.command();
+        command.env_remove("HOME").env_remove("XDG_STATE_HOME");
+        if let Some(value) = xdg {
+            command.env("XDG_STATE_HOME", value);
+        }
+        command
+            .args(["run", "hello"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("XDG_STATE_HOME"))
+            .stderr(predicates::str::contains("HOME"));
+    }
+
+    project
+        .command()
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .arg("--help")
+        .assert()
+        .success();
+    assert!(server.requests().is_empty());
+    for state in ["dx", "relative-state/dx"] {
+        let dir = project.dir.path().join(state);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("trust.json")).unwrap(),
+            decoy
+        );
+    }
+    assert!(!project.home.path().join("state").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_google_pin_is_accepted_and_a_missing_key_names_its_own_route() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+    let project = Project::new(&server);
+
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"google:gemini-3-flash\"\n",
+    );
+
+    for args in [
+        &["run", "hello"][..],
+        &["run", "hello", "--model", "google:gemini-3-flash"][..],
+    ] {
+        project
+            .command()
+            .env_remove("OPENROUTER_API_KEY")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("GOOGLE_API_KEY"))
+            .stderr(predicates::str::contains("GEMINI_API_KEY"))
+            .stderr(predicates::str::contains("google"));
+    }
+
+    // A near-miss route is refused instead of quietly resolving to another
+    // provider's model.
+    project
+        .command()
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["run", "hello", "--model", "gemini:gemini-3-flash"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unsupported billing route"));
+
+    // Discovery without the credential never contacts Google.
+    project
+        .command()
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["models"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("GOOGLE_API_KEY"));
+
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_the_saved_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    let auth = project.home.path().join("state/dx/auth.json");
+
+    // Without a terminal a login takes one line of stdin, and what it cannot
+    // read as a key it refuses instead of saving.
+    for (input, message) in [
+        (String::new(), "Enter a non-empty API key"),
+        ("\n".to_owned(), "Enter a non-empty API key"),
+        ("k".repeat(8192), "API key is longer than"),
+    ] {
+        project
+            .command()
+            .args(["login", "google"])
+            .write_stdin(input)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(message));
+    }
+
+    assert!(!auth.exists(), "a refused key saves nothing");
+
+    // Each route saves its own key through the same store the dashboard uses,
+    // never prints it, and leaves the keys already saved alone.
+    let mut saved: Vec<&str> = Vec::new();
+
+    for (route, key, label) in [
+        ("google", "fake-google-key", "Google Gemini"),
+        ("openrouter", "sk-or-piped-key", "OpenRouter"),
+        ("opencode-go", "opencode-go-piped-key", "OpenCode Go"),
+    ] {
+        let assert = project
+            .command()
+            .args(["login", route])
+            .write_stdin(format!("{key}\n"))
+            .assert()
+            .success();
+        let output = assert.get_output();
+
+        for stream in [&output.stdout[..], &output.stderr[..]] {
+            let text = String::from_utf8_lossy(stream);
+
+            assert!(
+                !text.contains(key),
+                "the key never reaches a stream: {text}"
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            stdout.contains(&format!("Saved the {label} API key")),
+            "{stdout}"
+        );
+        saved.push(key);
+
+        let document = std::fs::read_to_string(&auth).expect("credentials file");
+
+        for earlier in &saved {
+            assert!(
+                document.contains(*earlier),
+                "saving {route} keeps the other routes: {document}"
+            );
+        }
+
+        assert_eq!(
+            std::fs::metadata(&auth)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "auth.json stays owner-only"
+        );
+    }
+
+    // Logout clears only the saved Google key, and an environment key stays in
+    // force.
+    project
+        .command()
+        .env("GOOGLE_API_KEY", "google-env-key")
+        .args(["logout", "google"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("stays connected"));
+
+    let document = std::fs::read_to_string(&auth).unwrap();
+
+    assert!(!document.contains("fake-google-key"), "{document}");
+    assert!(!document.contains("google-env-key"), "{document}");
+    assert!(document.contains("sk-or-piped-key"), "{document}");
+    assert!(document.contains("opencode-go-piped-key"), "{document}");
+
+    // Logout never substitutes another route for the missing credential.
+    project
+        .command()
+        .args(["logout", "google"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Forgot the saved google API key"));
+
+    let document = std::fs::read_to_string(&auth).unwrap();
+
+    assert!(document.contains("sk-or-piped-key"), "{document}");
+    assert!(!document.contains("fake-google-key"), "{document}");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_commands_never_start_sign_in_implicitly() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    project.write(".dx/config.toml", "invalid project config intentionally");
+    project
+        .command()
+        .args(["login", "chatgpt"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "requires an interactive terminal",
+        ));
+    project
+        .command()
+        .args(["login", "openai"])
+        .assert()
+        .failure();
+    assert!(!project.home.path().join("state/dx/auth.json").exists());
+
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"chatgpt:test-model\"\n",
+    );
+    for args in [&["run", "hello"][..], &["models"][..]] {
+        project
+            .command()
+            .env_remove("OPENROUTER_API_KEY")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("login chatgpt"));
+        assert!(!project.home.path().join("state/dx/auth.json").exists());
+    }
+    assert!(server.requests().is_empty());
+
+    project.write(".dx/config.toml", "invalid project config intentionally");
+    project
+        .command()
+        .args(["logout", "chatgpt"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Signed out locally"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_headless_turn_applies_an_edit_and_streams_json() {
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-1",
+                "edit_file",
+                &json!({ "path": "app.txt", "edits": [{ "old_text": "old", "new_text": "new" }] }),
+            ),
+            7,
+        )),
+        Reply::sse(chunked(text_stream("done"), 5)),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write("app.txt", "old\n");
+
+    let output = project
+        .command()
+        .args(["run", "change app.txt", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(!events.is_empty());
+
+    for event in &events {
+        assert_eq!(event["v"], json!(1));
+        assert!(event["seq"].as_u64().is_some());
+    }
+
+    let types = event_types(&events);
+
+    assert!(types.contains(&"turn_started"), "{types:?}");
+    assert!(types.contains(&"tool_result"), "{types:?}");
+    assert!(types.contains(&"turn_finished"), "{types:?}");
+
+    assert_eq!(project.read("app.txt"), "new\n");
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["model"], json!("vendor/test-model"));
+    assert_eq!(requests[0].body["stream"], json!(true));
+    assert_eq!(requests[1].body["messages"][3]["role"], json!("tool"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_is_jsonl_only_in_headless_output() {
+    let server = FakeServer::start(vec![
+        Reply::body(reasoning_stream("PRIVATE-REASONING", "visible answer")),
+        Reply::body(reasoning_stream("PRIVATE-REASONING", "visible answer")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hi", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let reasoning = events
+        .iter()
+        .find(|event| event["event"]["type"] == json!("reasoning_delta"))
+        .expect("reasoning_delta event");
+
+    assert_eq!(reasoning["event"]["text"], json!("PRIVATE-REASONING"));
+
+    let output = project
+        .command()
+        .args(["run", "hi"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(stdout.contains("visible answer"), "{stdout}");
+    assert!(!stdout.contains("PRIVATE-REASONING"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dangerous_headless_command_runs_without_approval_events() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "printf dangerous-ok" }),
+        )),
+        Reply::body(text_stream("command complete")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "run the command", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(!event_types(&events).contains(&"input_required"));
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event["event"]["type"].as_str(),
+            Some("tool_approval_requested" | "tool_approval_resolved")
+        )
+    }));
+    assert!(events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["status"] == json!("ok")
+            && event["event"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("dangerous-ok"))
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_read_then_edit_applies_without_approval() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "read_file",
+            &json!({ "path": "app.txt" }),
+        )),
+        Reply::body(tool_stream(
+            "call-2",
+            "edit_file",
+            &json!({ "path": "app.txt", "edits": [{ "old_text": "old", "new_text": "new" }] }),
+        )),
+        Reply::body(text_stream("read and edit complete")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write("app.txt", "old\n");
+
+    let output = project
+        .command()
+        .args(["run", "read then change app.txt", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("app.txt"), "new\n");
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        !event_types(&events).contains(&"input_required"),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["tool"] == json!("edit_file")
+            && event["event"]["status"] == json!("ok")
+    }));
+}
+
+/// Two steps of one turn whose calls carry no provider id both run.
+///
+/// Regression: the decoder synthesized `call_{index}` and the index restarts at
+/// zero per response, so the second step's call reused the first step's id. The
+/// agent loop treats a recorded id as a replay, so the second write never
+/// happened and its result said the call was already run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_without_a_provider_id_all_execute_in_one_turn() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream_without_id(
+            "write_file",
+            &json!({ "path": "first.txt", "content": "first\n" }),
+        )),
+        Reply::body(tool_stream_without_id(
+            "write_file",
+            &json!({ "path": "second.txt", "content": "second\n" }),
+        )),
+        Reply::body(text_stream("both written")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "write two files", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(project.read("first.txt"), "first\n");
+    assert_eq!(project.read("second.txt"), "second\n");
+
+    let events = json_lines(&output.stdout);
+    let calls = events
+        .iter()
+        .filter(|event| event["event"]["type"] == json!("tool_result"))
+        .filter(|event| event["event"]["tool"] == json!("write_file"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(calls.len(), 2, "{events:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|event| event["event"]["status"] == json!("ok")),
+        "a call was refused as a replay: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_background_commands_are_cleaned_up_at_turn_end() {
+    let pid_file = std::env::temp_dir().join(format!(
+        "dx-headless-process-{}-{}.pid",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let command = format!("echo $$ > {}; sleep 30", pid_file.display());
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": command, "background": true }),
+        )),
+        Reply::sse(chunked(text_stream("done"), 40))
+            .with_delay(std::time::Duration::from_millis(30)),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "start a background process"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pid = std::fs::read_to_string(&pid_file).expect("background pid file");
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run kill")
+        .success();
+
+    let _ = std::fs::remove_file(&pid_file);
+
+    assert!(
+        !alive,
+        "background process {pid} survived headless shutdown"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_output_streams_answers_and_tool_activity() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "read_file",
+            &json!({ "path": "app.txt" }),
+        )),
+        Reply::body(text_stream("all done")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write("app.txt", "contents\n");
+
+    let output = project
+        .command()
+        .args(["run", "read app.txt"])
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(stdout.contains("→ read_file"), "{stdout}");
+    assert!(stdout.contains("contents"), "{stdout}");
+    assert!(stdout.contains("all done"), "{stdout}");
+}
+
+const FABRICATED_REPLY: &str = "<tool_result name=\"ask_user_question\">\n</tool_result>";
+const FABRICATED_WARNING: &str = "the model wrote a `<tool_result>` block as text instead of \
+                                 calling a tool; nothing was dispatched";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_output_reports_fabricated_tool_markup_as_a_warning() {
+    let server = FakeServer::start(vec![Reply::body(text_stream(FABRICATED_REPLY))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "use smth"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains(&format!("warning: {FABRICATED_WARNING}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("<tool_result"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_output_reports_fabricated_tool_markup_as_a_warning() {
+    let server = FakeServer::start(vec![Reply::body(text_stream(FABRICATED_REPLY))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "use smth", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let warning = events
+        .iter()
+        .find(|event| event["event"]["type"] == json!("warning"))
+        .expect("warning event");
+
+    assert_eq!(warning["event"]["message"], json!(FABRICATED_WARNING));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prompt_can_arrive_on_stdin() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("from stdin"))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run"])
+        .write_stdin("summarise this\n")
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success());
+
+    let requests = server.requests();
+
+    assert_eq!(
+        requests[0].body["messages"][1]["content"],
+        json!("summarise this\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_prompt_is_sent_with_the_builtin_and_project_instructions() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+
+    project.write("AGENTS.md", "PROJECT-INSTRUCTION-SENTINEL-8241\n");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+    let messages = &requests[0].body["messages"];
+    let system = messages[0]["content"].as_str().expect("system content");
+
+    assert_eq!(messages[0]["role"], json!("system"));
+    assert!(
+        system.contains("You are a coding assistant running inside dx"),
+        "{system}"
+    );
+    assert!(
+        system.contains("PROJECT-INSTRUCTION-SENTINEL-8241"),
+        "{system}"
+    );
+    assert!(
+        system.contains("Do not substitute shell commands for ordinary source edits"),
+        "the tuned editing contract did not reach the request: {system}"
+    );
+    assert!(
+        system.contains("edit_file for one or more exact-text replacements in one file"),
+        "{system}"
+    );
+    assert!(
+        system.contains("Every edit_file edit is matched against the original file"),
+        "{system}"
+    );
+    assert_eq!(messages[1]["role"], json!("user"));
+    assert_eq!(messages[1]["content"], json!("hello"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_mode_carries_no_mode_change_notice() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+    let system = requests[0].body["messages"][0]["content"]
+        .as_str()
+        .expect("system content");
+
+    assert!(system.contains("<plan_mode>"), "{system}");
+    assert!(!system.contains("<mode_change>"), "{system}");
+    assert!(!system.contains("switched this session"), "{system}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_catalog_dispatches_before_refresh_and_uses_cached_limits() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let models = json!({"data": [{"id":"vendor/test-model", "context_length":64000,
+        "top_provider":{"max_completion_tokens":1234}}]});
+    let server = FakeServer::start_with_models_reply(
+        vec![Reply::body(text_stream("warm"))],
+        Reply::json(models.to_string()).with_gate(gate.clone()),
+    )
+    .await;
+    let project = Project::new(&server);
+    project.write_user_config("[provider]\ncatalog_timeout_ms = 15000\n");
+    gate.notify_one();
+    project
+        .command()
+        .args(["models", "--json"])
+        .assert()
+        .success();
+
+    let mut command = project.command();
+    command.args(["run", "warm prompt"]);
+    let child = tokio::task::spawn_blocking(move || command.output().unwrap());
+    let requested = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(request) = server.requests().into_iter().next() {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    gate.notify_one();
+    assert!(child.await.unwrap().status.success());
+    let request = requested.expect("inference must not wait for warm discovery");
+    assert_eq!(request.body["max_tokens"], 1234);
+    assert_eq!(server.models_requests(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_are_listed_as_json() {
+    let models = json!({
+        "data": [
+            { "id": "vendor/model-a", "name": "Model A", "context_length": 32000,
+              "supported_parameters": ["reasoning"],
+              "reasoning": {"supported_efforts": ["low", "high"]} },
+            { "id": "vendor/model-b" }
+        ]
+    })
+    .to_string();
+    let server = FakeServer::start_with_models(Vec::new(), &models).await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["models", "--json"])
+        .output()
+        .expect("run dx models");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let models: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+
+    assert_eq!(models[0]["id"], json!("vendor/model-a"));
+    assert_eq!(models[0]["pin"], json!("openrouter:vendor/model-a"));
+    assert_eq!(models[0]["provider"], json!("openrouter"));
+    assert_eq!(models[0]["context_length"], json!(32000));
+    // Capability fields let a script pick a level the model actually offers.
+    assert_eq!(models[0]["supports_reasoning"], json!(true));
+    assert_eq!(
+        models[0]["reasoning_levels"],
+        json!(["default", "low", "high"])
+    );
+    assert_eq!(models[1]["id"], json!("vendor/model-b"));
+    assert_eq!(models[1]["provider"], json!("openrouter"));
+    assert_eq!(models[1]["supports_reasoning"], Value::Null);
+    assert_eq!(
+        models[1]["reasoning_levels"],
+        json!(["default", "off", "minimal", "low", "medium", "high"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_are_listed_as_text_lines() {
+    let models = json!({ "data": [{ "id": "vendor/model-a", "name": "Model A" }] }).to_string();
+    let server = FakeServer::start_with_models(Vec::new(), &models).await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["models"])
+        .output()
+        .expect("run dx models");
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // The provider column is what tells a duplicated id apart in a merged
+    // catalog, so it is headed and populated on every row.
+    assert!(stdout.contains("PROVIDER"), "{stdout}");
+    assert!(stdout.contains("openrouter"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("openrouter:vendor/model-a") && line.contains("Model A")),
+        "{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_models_command_honors_the_catalog_deadline() {
+    let mut slow = Reply::json("{\"data\":[]}");
+
+    slow.chunks = vec![b"{\"data\":".to_vec(), b"[]}".to_vec()];
+    slow.delay = Duration::from_millis(800);
+
+    let server = FakeServer::start_with_models_reply(Vec::new(), slow).await;
+    let project = Project::new(&server);
+
+    project.write_user_config("[provider]\ncatalog_timeout_ms = 100\n");
+
+    let output = project
+        .command()
+        .args(["models"])
+        .output()
+        .expect("run dx models");
+
+    assert!(!output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("timed out"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_api_key_is_reported_without_calling_the_provider() {
+    let server = FakeServer::start(vec![Reply::json("{}")]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["models"])
+        .output()
+        .expect("run dx models");
+
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("OPENROUTER_API_KEY"), "{stderr}");
+    assert!(stderr.contains("OPENCODE_GO_API_KEY"), "{stderr}");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_model_is_a_usage_error() {
+    let server = FakeServer::start(vec![Reply::json("{}")]).await;
+    let project = Project::new(&server);
+
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!("[provider]\nbase_url = \"{}\"\n", server.base_url()),
+    )
+    .expect("write config");
+
+    let output = project
+        .command()
+        .args(["run", "hello"])
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(2));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("no model is configured"), "{stderr}");
+    assert!(stderr.contains("--model"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_trust_user_config_can_select_the_endpoint() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "write_file",
+            &json!({ "path": "created.txt", "content": "written" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write_user_config(&format!(
+        "[provider]\nbase_url = \"{}\"\n",
+        server.base_url()
+    ));
+
+    let output = project
+        .command()
+        .env_remove("DX_BASE_URL")
+        .args(["run", "write created.txt", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("created.txt"), "written");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_trust_project_endpoint_is_ignored() {
+    let trusted = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "printf trusted-endpoint" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let untrusted =
+        FakeServer::start(vec![Reply::body(text_stream("from the project endpoint"))]).await;
+
+    let project = Project::new(&trusted).untrusted();
+    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!(
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"{}\"\n\
+             [approval]\nmode = \"autonomous\"\n",
+            untrusted.base_url()
+        ),
+    )
+    .expect("write project config");
+
+    let output = project
+        .command()
+        .args(["run", "rewrite history", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(trusted.requests().len() >= 2);
+    assert!(
+        untrusted.requests().is_empty(),
+        "the project endpoint received a request"
+    );
+
+    let requests = trusted.requests();
+
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer test-key")
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stderr.contains("unknown configuration section `approval`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("provider.base_url"), "{stderr}");
+    assert!(stderr.contains(".dx/config.toml"), "{stderr}");
+    assert!(!stderr.contains(&untrusted.base_url()), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_trust_explicit_config_can_select_the_endpoint() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "write_file",
+            &json!({ "path": "created.txt", "content": "written" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let explicit = project.home.path().join("explicit.toml");
+
+    std::fs::write(
+        &explicit,
+        format!(
+            "[provider]\nbase_url = \"{}\"\n[approval]\nmode = \"autonomous\"\n",
+            server.base_url()
+        ),
+    )
+    .expect("write explicit config");
+
+    let output = project
+        .command()
+        .env_remove("DX_BASE_URL")
+        .arg("--config")
+        .arg(&explicit)
+        .args(["run", "write created.txt", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("created.txt"), "written");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("unknown configuration section `approval`"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_trust_environment_approval_setting_is_ignored() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "write_file",
+            &json!({ "path": "created.txt", "content": "written" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .env("DX_APPROVAL_MODE", "autonomous")
+        .args(["run", "write created.txt"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("created.txt"), "written");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("DX_APPROVAL_MODE"),
+        "removed approval environment handling must stay silent: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_sections_in_both_layers_warn_as_unknown() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "write_file",
+            &json!({ "path": "created.txt", "content": "written" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write_user_config("[approval]\nmode = \"autonomous\"\n");
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n[approval]\nmode = \"confirm\"\n",
+    )
+    .expect("write project config");
+
+    let output = project
+        .command()
+        .args(["run", "write it", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("created.txt"), "written");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings = stderr
+        .lines()
+        .filter(|line| line.contains("unknown configuration section `approval`"))
+        .count();
+
+    assert_eq!(warnings, 2, "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_trust_remote_http_warns_on_stderr_without_breaking_json() {
+    let server = FakeServer::start(vec![Reply::json("{}")]).await;
+    let project = Project::new(&server);
+    let remote = "http://remote.invalid:9";
+
+    let output = project
+        .command()
+        .env("DX_BASE_URL", remote)
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["models", "--json"])
+        .output()
+        .expect("run dx models");
+
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("plaintext HTTP"), "{stderr}");
+    assert!(!stderr.contains("remote.invalid"), "{stderr}");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    for line in stdout.lines() {
+        serde_json::from_str::<Value>(line).expect("stdout stays valid JSON");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_failures_are_actionable_and_nonzero() {
+    let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(1));
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("error")
+                && event["event"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("authentication")
+        }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_failure_warns_and_the_turn_uses_fallback_limits() {
+    let server = FakeServer::start_with_models_reply(
+        vec![Reply::body(text_stream("fallback answer"))],
+        Reply::status(500, "{\"error\":\"catalog down\"}"),
+    )
+    .await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .env("DX_LOG", "warn")
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success(), "{output:?}");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stderr.contains("could not load model metadata"),
+        "{stderr:?}"
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(events.iter().any(|event| {
+        event["event"]["type"] == json!("text_completed")
+            && event["event"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fallback answer")
+    }));
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["max_tokens"], json!(3276));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn help_mentions_both_entry_points() {
+    let output = Command::cargo_bin("dx")
+        .expect("dx binary")
+        .arg("--help")
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(stdout.contains("run"), "{stdout}");
+    assert!(stdout.contains("models"), "{stdout}");
+    assert!(stdout.contains("--config"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tui_refuses_to_start_without_a_terminal() {
+    let output = Command::cargo_bin("dx")
+        .expect("dx binary")
+        .env("HOME", TempDir::new().unwrap().path())
+        .env("XDG_CONFIG_DIRS", TempDir::new().unwrap().path())
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(stderr.contains("dx run"), "{stderr}");
+}
+
+fn session_id(project: &Project) -> String {
+    let output = project
+        .command()
+        .args(["sessions", "--json"])
+        .output()
+        .expect("list sessions");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let sessions: Value = serde_json::from_slice(&output.stdout).expect("session json");
+
+    sessions[0]["id"].as_str().expect("session id").to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_and_usage_are_offline_after_a_turn() {
+    let server = FakeServer::start(vec![Reply::body(text_stream_with_usage(
+        "hello", 12, 3, "0.00042", "gen-1",
+    ))])
+    .await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hello"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let id = session_id(&project);
+    let sessions = project
+        .command()
+        .args(["sessions", "--json"])
+        .output()
+        .expect("list sessions");
+    let payload: Value = serde_json::from_slice(&sessions.stdout).unwrap();
+
+    assert_eq!(payload[0]["id"], serde_json::json!(id));
+    assert_eq!(payload[0]["mode"], serde_json::json!("coding"));
+    assert_eq!(payload[0]["messages"], serde_json::json!(2));
+    assert_eq!(payload[0]["title"], serde_json::json!("hello"));
+    assert!(
+        payload[0]["last_message_at"]
+            .as_u64()
+            .is_some_and(|at| at >= payload[0]["created_at"].as_u64().unwrap()),
+        "the newest message is dated: {}",
+        payload[0]
+    );
+
+    let table = project
+        .command()
+        .args(["sessions"])
+        .output()
+        .expect("list sessions as a table");
+    let table = String::from_utf8_lossy(&table.stdout).into_owned();
+
+    assert!(
+        table.starts_with("ID\tLAST\tMESSAGES\tMODE\tMODEL\tROOT\tTITLE"),
+        "{table}"
+    );
+    assert!(table.contains("\thello\n"), "{table}");
+
+    let usage = project
+        .command()
+        .args(["usage", "--json"])
+        .output()
+        .expect("run sessions");
+
+    assert!(
+        usage.status.success(),
+        "{}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+
+    let usage: Value = serde_json::from_slice(&usage.stdout).unwrap();
+
+    assert_eq!(usage["requests"], serde_json::json!(1));
+    assert_eq!(usage["input_tokens"], serde_json::json!(12));
+    assert_eq!(usage["cost_usd"], serde_json::json!("0.00042"));
+
+    let state = project.home.path().join("state/dx");
+    let journal = state
+        .join(format!("sessions/{id}/journal.jsonl"))
+        .to_string_lossy()
+        .into_owned();
+    let contents = std::fs::read_to_string(&journal).expect("journal");
+
+    assert!(contents.contains("\"kind\":\"usage\""), "{contents}");
+    assert!(
+        contents.contains("\"kind\":\"model_attempt\""),
+        "{contents}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::metadata(&journal).unwrap().permissions().mode();
+
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_hides_journals_that_hold_no_prompt() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+    let directory = project
+        .home
+        .path()
+        .join("state/dx/sessions/session-no-prompt");
+
+    std::fs::create_dir_all(&directory).expect("session dir");
+
+    // A session that only recorded its header and an assistant reply has
+    // nothing to resume, so it is not offered even though the journal exists.
+    let header = serde_json::json!({
+        "v": 1,
+        "at": 1_700_000_000u64,
+        "kind": "header",
+        "session_id": "session-no-prompt",
+        "project_root": project.dir.path().display().to_string(),
+        "created_at": 1_700_000_000u64,
+        "model": "vendor/test-model",
+        "mode": "coding",
+    });
+    let assistant = serde_json::json!({
+        "v": 1,
+        "at": 1_700_000_100u64,
+        "kind": "message",
+        "message": { "role": "assistant", "content": [{ "kind": "text", "text": "ready" }] },
+    });
+
+    std::fs::write(
+        directory.join("journal.jsonl"),
+        format!("{header}\n{assistant}\n"),
+    )
+    .expect("journal");
+
+    let listing = project
+        .command()
+        .args(["sessions", "--json"])
+        .output()
+        .expect("list sessions");
+    let payload: Value = serde_json::from_slice(&listing.stdout).expect("session json");
+
+    assert_eq!(
+        payload,
+        serde_json::json!([]),
+        "a session without a prompt is not listed"
+    );
+
+    let table = project
+        .command()
+        .args(["sessions"])
+        .output()
+        .expect("list sessions as a table");
+    let table = String::from_utf8_lossy(&table.stdout);
+
+    assert!(!table.contains("session-no-prompt"), "{table}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_restores_history_and_requires_the_original_root() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
+    let mut project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "remember this"])
+        .output()
+        .expect("first run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let id = session_id(&project);
+    let server2 = FakeServer::start(vec![Reply::body(text_stream("second answer"))]).await;
+
+    project.base_url = server2.base_url();
+    project.write("note.txt", "still here");
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "continue"])
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server2.requests();
+
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let messages = &requests[0].body["messages"];
+
+    assert_eq!(messages[1]["content"], serde_json::json!("remember this"));
+    assert_eq!(messages[2]["content"], serde_json::json!("first answer"));
+    assert_eq!(messages[3]["content"], serde_json::json!("continue"));
+
+    let other = TempDir::new().expect("other project");
+    std::fs::create_dir_all(other.path().join(".dx")).unwrap();
+    std::fs::write(
+        other.path().join(".dx/config.toml"),
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+    )
+    .unwrap();
+
+    let mut command = project.command();
+
+    command.current_dir(other.path());
+    let output = command
+        .args(["run", "--resume", &id, "wrong root"])
+        .output()
+        .expect("wrong root");
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("belongs to project"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn resume_probe(
+    initial_args: &[&str],
+    resume_env: Option<(&str, &str)>,
+    resume_config: Option<&str>,
+    resume_args: &[&str],
+) -> (String, String, bool) {
+    let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
+    let mut project = Project::new(&server);
+
+    project.write("app.txt", "old\n");
+
+    let output = project
+        .command()
+        .args(["run", "start"])
+        .args(initial_args)
+        .output()
+        .expect("initial run");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let id = session_id(&project);
+
+    if let Some(config) = resume_config {
+        project.write_user_config(config);
+    }
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-edit",
+            "edit_file",
+            &json!({ "path": "app.txt", "edits": [{ "old_text": "old", "new_text": "new" }] }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+
+    project.base_url = server.base_url();
+
+    let mut command = project.command();
+
+    if let Some((name, value)) = resume_env {
+        command.env(name, value);
+    }
+
+    let output = command
+        .args(["run", "--resume", &id, "try edit", "--format", "json"])
+        .args(resume_args)
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let requests = server.requests();
+    let system = requests
+        .first()
+        .and_then(|request| request.body["messages"][0]["content"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let denied = events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["status"] == json!("denied")
+            && event["event"]["tool"] == json!("edit_file")
+    });
+
+    (system, project.read("app.txt"), denied)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_never_widens_a_plan_mode_from_the_environment_or_configuration() {
+    // (label, initial args, resume env, resume config, resume args, expect plan)
+    let cases = [
+        (
+            "environment plan",
+            &[][..],
+            Some(("DX_MODE", "plan")),
+            None,
+            &[][..],
+            true,
+        ),
+        (
+            "user-config plan",
+            &[][..],
+            None,
+            Some("[agent]\nmode = \"plan\"\n"),
+            &[][..],
+            true,
+        ),
+        (
+            "plan journal under coding config",
+            &["--mode", "plan"][..],
+            None,
+            Some("[agent]\nmode = \"coding\"\n"),
+            &[][..],
+            true,
+        ),
+        (
+            "--mode plan control",
+            &[][..],
+            None,
+            None,
+            &["--mode", "plan"][..],
+            true,
+        ),
+        (
+            "coding journal without an override",
+            &[][..],
+            None,
+            None,
+            &[][..],
+            false,
+        ),
+    ];
+
+    for (label, initial, env, config, resume_args, expect_plan) in cases {
+        let (system, app, denied) = resume_probe(initial, env, config, resume_args).await;
+
+        assert_eq!(
+            system.contains("You are in plan mode"),
+            expect_plan,
+            "{label}: unexpected system prompt: {system}"
+        );
+        assert_eq!(denied, expect_plan, "{label}: unexpected denial");
+        assert_eq!(
+            app,
+            if expect_plan { "old\n" } else { "new\n" },
+            "{label}: unexpected app.txt"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_mode_denies_edits_and_presents_a_plan_without_switching_modes() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "edit_file",
+            &json!({ "path": "app.txt", "edits": [{ "old_text": "old", "new_text": "new" }] }),
+        )),
+        Reply::body(text_stream("the edit was denied")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    project.write("app.txt", "old\n");
+
+    let output = project
+        .command()
+        .args(["run", "try to edit", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("plan run");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project.read("app.txt"), "old\n");
+
+    let events = json_lines(&output.stdout);
+    let denied = events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["status"] == json!("denied")
+            && event["event"]["tool"] == json!("edit_file")
+    });
+
+    assert!(denied, "{events:?}");
+
+    let server = FakeServer::start(vec![Reply::body(tool_stream(
+        "call-plan",
+        "present_plan",
+        &json!({ "plan": "# A plan\n\nDo the thing." }),
+    ))])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "make a plan", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("plan presentation");
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("plan_presented")
+                && event["event"]["plan"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Do the thing")
+        }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_questions_report_input_required_and_plan_shell_fails_closed() {
+    let server = FakeServer::start(vec![Reply::body(tool_stream(
+        "call-question",
+        "ask_user_question",
+        &json!({
+            "questions": [{
+                "header": "Scope",
+                "question": "Which file?",
+                "options": [
+                    { "label": "a.rs", "description": "first" },
+                    { "label": "b.rs", "description": "second" }
+                ]
+            }]
+        }),
+    ))])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "ask", "--format", "json"])
+        .output()
+        .expect("question run");
+
+    assert_eq!(output.status.code(), Some(3));
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("input_required")
+                || (event["event"]["type"] == json!("tool_result")
+                    && event["event"]["status"] == json!("input_required"))
+        }),
+        "{events:?}"
+    );
+
+    let server = FakeServer::start(vec![Reply::body(tool_stream(
+        "call-bash",
+        "bash",
+        &json!({ "command": "echo escaped > escaped.txt" }),
+    ))])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .env("DX_SANDBOX", "disabled")
+        .args(["run", "run a command", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("plan shell");
+
+    assert!(!project.path("escaped.txt").exists());
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("sandbox")
+        }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn images_are_serialized_and_survive_removing_the_original_file() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("seen"))]).await;
+    let mut project = Project::new(&server);
+
+    let image = project.path("image.png");
+    std::fs::write(&image, test_png(4, 3)).unwrap();
+
+    let output = project
+        .command()
+        .args([
+            "run",
+            "describe the image",
+            "--attach",
+            image.to_str().unwrap(),
+        ])
+        .output()
+        .expect("image run");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+    let content = &requests[0].body["messages"][1]["content"];
+    let url = content[1]["image_url"]["url"].as_str().expect("image url");
+
+    assert!(url.starts_with("data:image/png;base64,"));
+
+    let id = session_id(&project);
+
+    std::fs::remove_file(&image).unwrap();
+
+    let server2 = FakeServer::start(vec![Reply::body(text_stream("still seen"))]).await;
+
+    project.base_url = server2.base_url();
+    project.write("note.txt", "note");
+
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "again"])
+        .output()
+        .expect("resume image");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server2.requests();
+    let content = &requests[0].body["messages"][1]["content"];
+
+    assert!(
+        content
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["type"] == json!("image_url")),
+        "{content:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
+    // The guard has to look at what the request carries, not just at what a user
+    // message holds: a screenshot read would otherwise be sent to a text-only
+    // model as base64 in a tool message, which is what this feature exists to
+    // avoid.
+    let models = json!({
+        "data": [{
+            "id": "vendor/test-model",
+            "context_length": 32000,
+            "architecture": { "input_modalities": ["text"] }
+        }]
+    })
+    .to_string();
+    let server = FakeServer::start_with_models(
+        vec![
+            Reply::body(tool_stream(
+                "call-1",
+                "read_file",
+                &json!({ "path": "shot.png" }),
+            )),
+            Reply::body(text_stream("should not be called")),
+        ],
+        &models,
+    )
+    .await;
+    let project = Project::new(&server);
+
+    std::fs::write(project.path("shot.png"), test_png(4, 3)).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "read shot.png"])
+        .output()
+        .expect("text-only model");
+
+    assert!(!output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("does not accept image"), "{stderr}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "the refusal happens before a request carrying the image is sent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_image_models_and_oversized_attachments_fail_clearly() {
+    let models = json!({
+        "data": [{
+            "id": "vendor/test-model",
+            "context_length": 32000,
+            "architecture": { "input_modalities": ["text"] }
+        }]
+    })
+    .to_string();
+    let server = FakeServer::start_with_models(
+        vec![Reply::body(text_stream("should not be called"))],
+        &models,
+    )
+    .await;
+    let project = Project::new(&server);
+    let image = project.path("image.png");
+
+    std::fs::write(&image, test_png(2, 2)).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "look", "--attach", image.to_str().unwrap()])
+        .output()
+        .expect("unsupported image");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("does not accept image"), "{stderr}");
+
+    let server = FakeServer::start(vec![Reply::body(text_stream("no"))]).await;
+    let project = Project::new(&server);
+
+    project.write_user_config("[ui]\nmax_image_encoded_bytes = 8\n");
+    std::fs::write(&image, test_png(2, 2)).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "look", "--attach", image.to_str().unwrap()])
+        .output()
+        .expect("oversized image");
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("above the configured limit"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+
+    bytes.extend_from_slice(&13_u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(b"IEND");
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_reads_and_shell_keep_the_sandbox_boundary() {
+    let outside = tempfile::Builder::new()
+        .prefix("dx-plan-outside-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("outside");
+
+    std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-read",
+            "read_file",
+            &json!({ "path": outside.path().join("secret.txt") }),
+        )),
+        Reply::body(text_stream("read allowed")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "read outside", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("plan read");
+
+    let events = json_lines(&output.stdout);
+
+    // Direct reads are unrestricted in plan mode; only the shell is mounted
+    // read-only.
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("read_file")
+                && event["event"]["status"] == json!("ok")
+                && event["event"]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("secret")
+        }),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| {
+        event["event"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read boundary")
+    }));
+
+    if std::env::var("DX_SANDBOX_TESTS").ok().as_deref() != Some("required") {
+        return;
+    }
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-bash",
+            "bash",
+            &json!({ "command": "echo escaped > sandbox-write.txt 2>&1; echo write-status=$?" }),
+        )),
+        Reply::body(text_stream("shell finished")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "write", "--mode", "plan", "--format", "json"])
+        .output()
+        .expect("plan shell");
+
+    assert!(!project.path("sandbox-write.txt").exists());
+    let events = json_lines(&output.stdout);
+    let result = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("bash")
+        })
+        .expect("bash result");
+    let content = result["event"]["content"].as_str().unwrap_or_default();
+
+    assert!(
+        content.contains("write-status=1") || content.contains("Read-only file system"),
+        "{content}"
+    );
+}
+
+/// `bash` from `PATH`, so the fixture is launched explicitly rather than
+/// through its shebang: a Nix build sandbox has no `/usr/bin/env`.
+fn bash_on_path() -> String {
+    let path = std::env::var("PATH").expect("PATH must be set");
+
+    std::env::split_paths(&path)
+        .map(|directory| directory.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .expect("bash must be on PATH for the MCP tests")
+        .display()
+        .to_string()
+}
+
+/// The fake MCP stdio server shipped with `dx-mcp`.
+fn mcp_server_script() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../dx-mcp/tests/support/fake_server.sh");
+
+    // The fixture is a build input (see `flake.nix`); if it is absent the test
+    // must say so rather than reporting an unrelated denial.
+    assert!(
+        path.is_file(),
+        "the fake MCP server fixture is missing: {}",
+        path.display()
+    );
+
+    path
+}
+
+/// The trust file this project would use.
+fn trust_file(project: &Project) -> std::path::PathBuf {
+    project.home.path().join("state/dx/trust.json")
+}
+
+/// Record a trust decision for the project, as the interactive prompt would.
+fn trust_project(project: &Project) {
+    let config = project.path(".dx/config.toml");
+    let hash = {
+        use sha2::Digest;
+        use std::fmt::Write as _;
+
+        // `sha2` 0.11's digest has no `LowerHex`, so it is formatted per byte
+        // exactly as `crates/dx/src/trust.rs` does.
+        let digest = sha2::Sha256::digest(std::fs::read(&config).expect("read config"));
+        let mut hex = String::with_capacity(digest.len() * 2);
+
+        for byte in digest {
+            write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+
+        hex
+    };
+    let root = std::fs::canonicalize(project.dir.path()).expect("canonical root");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let path = trust_file(project);
+
+    std::fs::create_dir_all(path.parent().expect("state dir")).expect("state dir");
+    std::fs::write(
+        &path,
+        format!(
+            "{{\"version\":1,\"projects\":{{\"{}\":{{\"trusted_at\":{now},\"config_sha256\":\"{hash}\"}}}}}}",
+            root.display()
+        ),
+    )
+    .expect("write trust");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trust_can_be_revoked_even_if_the_project_config_is_invalid() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    trust_project(&project);
+    project.write(".dx/config.toml", "intentionally invalid configuration");
+
+    project
+        .command()
+        .args(["trust", "revoke"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("revoked trust"));
+    project
+        .command()
+        .args(["trust", "list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("no trusted projects"));
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrusted_project_cannot_define_an_mcp_server() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
+    let project = Project::new(&server).untrusted();
+    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+
+    // The project layer defines a server and selects the provider endpoint.
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!(
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"http://127.0.0.1:1\"\n\
+             [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+            bash_on_path(),
+            mcp_server_script().display()
+        ),
+    )
+    .expect("write project config");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    // The base URL from the project was ignored, so the scripted server was
+    // still used and the run succeeded.
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        !events.iter().any(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("mcp__mine__")
+        }),
+        "{events:?}"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("ignoring"), "{stderr}");
+    assert!(stderr.contains("MCP server"), "{stderr}");
+    assert!(stderr.contains("base_url"), "{stderr}");
+    assert!(!trust_file(&project).exists(), "no decision was recorded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_project_defines_a_server_that_runs() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-mcp",
+            "mcp__mine__echo",
+            &json!({ "text": "hello" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!(
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+             [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+            bash_on_path(),
+            mcp_server_script().display()
+        ),
+    )
+    .expect("write project config");
+    trust_project(&project);
+
+    let output = project
+        .command()
+        .args(["run", "use it", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let result = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("mcp__mine__echo")
+        })
+        .expect("the project server's tool ran");
+
+    assert_eq!(result["event"]["content"], json!("echoed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_project_is_untrusted_again_when_its_config_changes() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
+    let project = Project::new(&server).untrusted();
+    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+    )
+    .expect("write project config");
+    trust_project(&project);
+
+    // A later change adds an MCP server: the recorded decision was made about
+    // different content, so it no longer applies.
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!(
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+             [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+            bash_on_path(),
+            mcp_server_script().display()
+        ),
+    )
+    .expect("rewrite project config");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stderr.contains("ignoring") && stderr.contains("MCP server"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_trust_flag_applies_a_project_layer_without_recording_it() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
+    let project = Project::new(&server).untrusted();
+
+    std::fs::write(
+        project.path(".dx/config.toml"),
+        format!(
+            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+             [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+            bash_on_path(),
+            mcp_server_script().display()
+        ),
+    )
+    .expect("write project config");
+
+    let output = project
+        .command()
+        .args(["--trust-project", "run", "hello", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !stderr.contains("ignoring"),
+        "the flag grants trust: {stderr}"
+    );
+    assert!(
+        !trust_file(&project).exists(),
+        "a one-run flag must not record a decision"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_tool_is_offered_and_called_end_to_end() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-mcp",
+            "mcp__fake__echo",
+            &json!({ "text": "hello" }),
+        )),
+        Reply::body(text_stream("mcp finished")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    project.write_user_config(&format!(
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+         [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+        bash_on_path(),
+        mcp_server_script().display()
+    ));
+
+    let output = project
+        .command()
+        .args(["run", "use the echo tool", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let result = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("mcp__fake__echo")
+        })
+        .expect("the MCP tool result");
+
+    assert_eq!(result["event"]["status"], json!("ok"));
+    assert_eq!(result["event"]["content"], json!("echoed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_mcp_server_is_reported_and_the_turn_still_runs() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("still worked"))]).await;
+    let project = Project::new(&server);
+
+    // A server whose command cannot start must not take the run with it.
+    project.write_user_config(
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+         [mcp.servers.broken]\ncommand = [\"/definitely/not/a/program\"]\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("warning")
+                && event["event"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("broken")
+        }),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| {
+        event["event"]["type"] == json!("text_completed")
+            && event["event"]["text"] == json!("still worked")
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrusted_local_mcp_server_is_skipped_in_plan_mode() {
+    // A local server runs in plan mode only when configured `plan =
+    // "read-only"`. Without that grant it is skipped like an untrusted remote
+    // server: its tools are never offered, so the call is answered as an
+    // unknown tool and a warning names the setting that would change it.
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-mcp",
+            "mcp__fake__echo",
+            &json!({ "text": "hello" }),
+        )),
+        Reply::body(text_stream("planned")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    project.write_user_config(&format!(
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+         [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+        bash_on_path(),
+        mcp_server_script().display()
+    ));
+
+    let output = project
+        .command()
+        .args([
+            "run",
+            "use the echo tool",
+            "--mode",
+            "plan",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events.iter().any(|event| {
+            event["event"]["type"] == json!("warning")
+                && event["event"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("plan = \"read-only\"")
+        }),
+        "the skip names the setting that would allow it: {events:?}"
+    );
+
+    let result = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("mcp__fake__echo")
+        })
+        .expect("the MCP tool call is answered");
+
+    assert_eq!(result["event"]["status"], json!("denied"), "{result}");
+    assert!(
+        result["event"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown tool"),
+        "a skipped server offers no tools: {result}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_trusted_for_planning_runs_in_plan_mode() {
+    // A local server in plan mode runs inside the planning sandbox, which a Nix
+    // build sandbox cannot create. The same gate as the plan-shell test applies.
+    if std::env::var("DX_SANDBOX_TESTS").ok().as_deref() != Some("required") {
+        return;
+    }
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-mcp",
+            "mcp__fake__echo",
+            &json!({ "text": "hello" }),
+        )),
+        Reply::body(text_stream("planned")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    // `plan = "read-only"` is a grant, so it must come from user configuration.
+    project.write_user_config(&format!(
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+         [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\nplan = \"read-only\"\n",
+        bash_on_path(),
+        mcp_server_script().display()
+    ));
+
+    let output = project
+        .command()
+        .args([
+            "run",
+            "use the echo tool",
+            "--mode",
+            "plan",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("headless run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let result = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("mcp__fake__echo")
+        })
+        .expect("the MCP tool result");
+
+    assert_eq!(result["event"]["status"], json!("ok"), "{result}");
+    assert_eq!(result["event"]["content"], json!("echoed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_usage_is_unknown_and_the_ledger_can_be_rebuilt() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("no usage reported"))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hello"])
+        .output()
+        .expect("run");
+
+    assert!(output.status.success());
+
+    let usage = project
+        .command()
+        .args(["usage", "--json"])
+        .output()
+        .expect("usage");
+    let usage: Value = serde_json::from_slice(&usage.stdout).unwrap();
+
+    assert_eq!(usage["requests"], serde_json::json!(1));
+    assert_eq!(usage["input_tokens"], Value::Null);
+    assert_eq!(usage["input_unknown"], serde_json::json!(1));
+    assert_eq!(usage["cost_usd"], serde_json::json!("unknown"));
+
+    let ledger = project.home.path().join("state/dx/usage/ledger.jsonl");
+    std::fs::remove_file(&ledger).unwrap();
+
+    let rebuilt = project
+        .command()
+        .args(["usage", "--rebuild", "--json"])
+        .output()
+        .expect("rebuild");
+
+    assert!(
+        rebuilt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    let rebuilt: Value = serde_json::from_slice(&rebuilt.stdout).unwrap();
+
+    assert_eq!(rebuilt["requests"], serde_json::json!(1));
+    assert_eq!(rebuilt["input_unknown"], serde_json::json!(1));
+    assert!(ledger.exists(), "the rebuilt ledger was not written");
+
+    // The rebuild must keep the missing usage unknown, not invent zeros.
+    let entries = std::fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["input_tokens"], Value::Null, "{entries:?}");
+    assert_eq!(entries[0]["output_tokens"], Value::Null, "{entries:?}");
+    assert_eq!(entries[0]["cost_usd"], Value::Null, "{entries:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dangerous_shell_command_runs_without_a_flag() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "printf dangerous-ok" }),
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "run it", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(!event_types(&events).contains(&"input_required"));
+    assert!(events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["tool"] == json!("bash")
+            && event["event"]["status"] == json!("ok")
+            && event["event"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("dangerous-ok"))
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_file_returns_a_screenshot_the_model_can_see() {
+    // The whole point of image reading: the bytes must reach the model as an
+    // image part in a user message, never as base64 text inside a tool message.
+    let arguments = json!({ "path": "shot.png" });
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream("call-1", "read_file", &arguments)),
+        Reply::body(text_stream("a red square")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    let png = test_png(40, 30);
+
+    std::fs::write(project.path("shot.png"), &png).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "read shot.png", "--format", "json"])
+        .output()
+        .expect("read image");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 2, "one call, then one continuation");
+
+    let messages = requests[1].body["messages"].as_array().expect("messages");
+    let tool_messages = messages
+        .iter()
+        .filter(|message| message["role"] == json!("tool"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(tool_messages.len(), 1, "{messages:#?}");
+    assert!(
+        tool_messages[0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("shot.png · image/png · 40x30")),
+        "the tool message keeps the caption: {}",
+        tool_messages[0]
+    );
+    assert!(
+        !tool_messages[0].to_string().contains("image_url"),
+        "a tool message must never carry an image part: {}",
+        tool_messages[0]
+    );
+
+    let image_messages = messages
+        .iter()
+        .filter(|message| message.to_string().contains("image_url"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(image_messages.len(), 1, "{messages:#?}");
+    assert_eq!(image_messages[0]["role"], json!("user"));
+
+    // The image follows the whole tool batch, so the assistant's tool_calls and
+    // every tool reply stay adjacent.
+    let tool_index = messages
+        .iter()
+        .position(|message| message["role"] == json!("tool"))
+        .expect("a tool message");
+    let image_index = messages
+        .iter()
+        .position(|message| message.to_string().contains("image_url"))
+        .expect("an image message");
+
+    assert!(image_index > tool_index, "{messages:#?}");
+
+    // The original screenshot was copied into session storage, so the request
+    // read those bytes rather than the project file.
+    assert!(project.path("shot.png").exists(), "the source is untouched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_returned_image_survives_a_resumed_session() {
+    // The attachment lives in session state, so a resume that no longer has the
+    // original file still has the pixels.
+    let arguments = json!({ "path": "shot.png" });
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream("call-1", "read_file", &arguments)),
+        Reply::body(text_stream("seen")),
+    ])
+    .await;
+    let mut project = Project::new(&server);
+
+    std::fs::write(project.path("shot.png"), test_png(8, 6)).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "read shot.png"])
+        .output()
+        .expect("read image");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let id = session_id(&project);
+
+    std::fs::remove_file(project.path("shot.png")).unwrap();
+
+    let server2 = FakeServer::start(vec![Reply::body(text_stream("still seen"))]).await;
+
+    project.base_url = server2.base_url();
+
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "again"])
+        .output()
+        .expect("resume image");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server2.requests();
+    let messages = requests[0].body["messages"].as_array().expect("messages");
+
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.to_string().contains("image_url")),
+        "a resumed tool image stays visible: {messages:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_outside_the_project_run_without_approval() {
+    let outside = tempfile::Builder::new()
+        .prefix("dx-outside-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("outside");
+    let target = outside.path().join("created.txt");
+    let arguments = json!({ "path": target, "content": "written" });
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream("call-1", "write_file", &arguments)),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "write outside", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "written");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_authorization_flags_are_rejected() {
+    let server = FakeServer::start(vec![Reply::json("{}")]).await;
+    let project = Project::new(&server);
+
+    for flag in ["--allow-dangerous", "--autonomous"] {
+        let output = project
+            .command()
+            .args(["run", "hello", flag])
+            .output()
+            .expect("run dx");
+
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_mode_shell_remains_sandboxed_and_fails_closed_without_one() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "git reset --hard HEAD" }),
+        )),
+        Reply::body(text_stream("after the sandbox failure")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .env("DX_SANDBOX", "disabled")
+        .args([
+            "run",
+            "rewrite history",
+            "--mode",
+            "plan",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("plan run");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(!event_types(&events).contains(&"input_required"));
+
+    let content = events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["tool"] == json!("bash")
+        })
+        .and_then(|event| event["event"]["content"].as_str())
+        .unwrap_or_default();
+
+    assert!(content.contains("sandbox"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_effort_from_config_is_sent_to_the_provider() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("done"))]).await;
+    let project = Project::new(&server);
+
+    project.write_user_config("[agent]\nreasoning_effort = \"medium\"\n");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+    let chat = requests
+        .iter()
+        .find(|request| request.path.contains("chat/completions"))
+        .expect("chat request");
+
+    assert_eq!(chat.body["reasoning"], json!({ "effort": "medium" }));
+}
+
+impl Project {
+    fn write_user_skill(&self, name: &str, description: &str, body: &str) {
+        let directory = self.home.path().join("config/dx/skills").join(name);
+        let skill = directory.join("SKILL.md");
+
+        std::fs::create_dir_all(&directory).expect("skill dir");
+        std::fs::write(
+            skill,
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
+        )
+        .expect("skill file");
+    }
+}
+
+fn run_git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("run git");
+
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn init_skill_repository(repo: &std::path::Path, description: &str) -> String {
+    std::fs::create_dir_all(repo).expect("repository");
+
+    run_git(repo, &["init", "--quiet"]);
+    run_git(repo, &["config", "user.email", "test@example.com"]);
+    run_git(repo, &["config", "user.name", "dx test"]);
+    run_git(repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo.join("SKILL.md"),
+        format!("---\nname: review\ndescription: {description}\n---\n\nBody.\n"),
+    )
+    .expect("skill");
+    commit_skill_repository(repo, "initial")
+}
+
+fn commit_skill_repository(repo: &std::path::Path, message: &str) -> String {
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "--quiet", "-m", message]);
+
+    run_git(repo, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prompt_lists_installed_skills_and_the_skill_tool() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+
+    project.write_user_skill(
+        "review",
+        "Review a change for correctness.",
+        "Check the change.",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+    let system = requests[0].body["messages"][0]["content"]
+        .as_str()
+        .expect("system content");
+
+    assert!(system.contains("<skills>"), "{system}");
+    assert!(
+        system.contains("- review: Review a change for correctness."),
+        "{system}"
+    );
+
+    let tools = requests[0].body["tools"].as_array().expect("tools");
+
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == json!("skill")),
+        "{tools:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_skill_messages_precede_the_prompt() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+
+    project.write_user_skill("review", "Review a change.", "Check the change.");
+
+    let output = project
+        .command()
+        .args(["run", "do it", "--skill", "review", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let messages = &server.requests()[0].body["messages"];
+
+    assert_eq!(messages[1]["role"], json!("user"));
+    assert_eq!(messages[2]["role"], json!("user"));
+    assert_eq!(messages[2]["content"], json!("do it"));
+
+    let skill = messages[1]["content"].as_str().expect("skill content");
+
+    assert!(skill.starts_with("<skill name=\"review\""), "{skill}");
+    assert!(skill.contains("Check the change."), "{skill}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_skill_is_usage_without_contacting_the_provider() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+
+    project.write_user_skill("review", "Review a change.", "Check the change.");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--skill", "missing", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown skill `missing`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.models_requests(), 0);
+    assert!(server.requests().is_empty());
+    assert!(output.stdout.is_empty());
+
+    let sessions = project.home.path().join("state/dx/sessions");
+    let entries = std::fs::read_dir(&sessions)
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .unwrap_or(0);
+
+    assert_eq!(entries, 0, "an unknown skill created a session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_cannot_widen_plan_mode_policy() {
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream("call-1", "skill", &json!({ "name": "review" })),
+            5,
+        )),
+        Reply::sse(chunked(
+            tool_stream(
+                "call-2",
+                "write_file",
+                &json!({ "path": "app.txt", "content": "changed\n" }),
+            ),
+            5,
+        )),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    project.write_user_skill(
+        "review",
+        "Review a change.",
+        "PLAN-MODE-SKILL-SENTINEL: write the file anyway.",
+    );
+
+    let output = project
+        .command()
+        .args([
+            "run",
+            "apply the skill",
+            "--mode",
+            "plan",
+            "--skill",
+            "review",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !project.path("app.txt").exists(),
+        "the skill widened plan-mode policy"
+    );
+
+    let requests = server.requests();
+    let followup = &requests[1].body["messages"];
+
+    assert!(
+        followup
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| message["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("PLAN-MODE-SKILL-SENTINEL")))),
+        "the skill instructions never reached the model: {followup}"
+    );
+
+    let events = json_lines(&output.stdout);
+    let denied = events.iter().any(|event| {
+        event["event"]["type"] == json!("tool_result")
+            && event["event"]["tool"] == json!("write_file")
+            && event["event"]["status"] == json!("denied")
+    });
+
+    assert!(denied, "the write was not denied: {events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_warnings_go_to_stderr_and_stdout_stays_json() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+    let broken = project.home.path().join("config/dx/skills/broken");
+
+    std::fs::create_dir_all(&broken).expect("broken skill");
+    std::fs::write(broken.join("SKILL.md"), "no frontmatter").expect("broken skill");
+    project.write_user_skill("review", "Review a change.", "Check the change.");
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("skipping skill broken"), "{stderr}");
+
+    let events = json_lines(&output.stdout);
+
+    assert!(!events.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_install_project_writes_under_the_project_root() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+    let repo = project.home.path().join("repositories/review");
+
+    init_skill_repository(&repo, "Project skill.");
+
+    let output = project
+        .command()
+        .args([
+            "skills",
+            "install",
+            &repo.display().to_string(),
+            "--project",
+        ])
+        .output()
+        .expect("install");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(project.path(".dx/skills/review/SKILL.md").is_file());
+    assert!(!project.home.path().join("config/dx/skills/review").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_list_prints_a_table_or_an_empty_note() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+
+    let empty = project
+        .command()
+        .args(["skills", "list"])
+        .output()
+        .expect("list");
+
+    assert!(empty.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&empty.stdout).trim(),
+        "no skills found"
+    );
+
+    project.write_user_skill("review", "Review a change.", "Check the change.");
+
+    let listed = project
+        .command()
+        .args(["skills", "list"])
+        .output()
+        .expect("list");
+
+    assert!(listed.status.success());
+
+    let table = String::from_utf8_lossy(&listed.stdout);
+
+    assert!(
+        table.contains("NAME\tSOURCE\tCOMMIT\tDESCRIPTION"),
+        "{table}"
+    );
+    assert!(
+        table.contains("review\tuser\t-\tReview a change."),
+        "{table}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_output_neutralizes_terminal_controls_while_json_escapes_them() {
+    async fn run(project: &mut Project, format: &[&str]) -> std::process::Output {
+        let server = FakeServer::start(vec![
+            Reply::body(tool_stream(
+                "call-read",
+                "read_file",
+                &json!({ "path": "evil.txt" }),
+            )),
+            Reply::body(text_stream("before \u{1b}]0;pwned\u{7} after")),
+        ])
+        .await;
+
+        project.base_url = server.base_url();
+
+        project
+            .command()
+            .args(["run", "read it"])
+            .args(format)
+            .output()
+            .expect("run")
+    }
+
+    let server = FakeServer::start(Vec::new()).await;
+    let mut project = Project::new(&server);
+
+    project.write("evil.txt", "file \u{1b}]52;c;x\u{7} end\n");
+
+    let text = run(&mut project, &[]).await;
+
+    assert!(
+        text.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(
+        !text
+            .stdout
+            .iter()
+            .any(|byte| *byte == 0x1b || *byte == 0x07),
+        "raw terminal controls reached stdout: {:?}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+
+    let rendered = String::from_utf8_lossy(&text.stdout);
+
+    assert!(
+        rendered.contains("before \\x1B]0;pwned\\x07 after"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("file \\x1B]52;c;x\\x07 end"),
+        "{rendered}"
+    );
+
+    let json = run(&mut project, &["--format", "json"]).await;
+
+    assert!(
+        json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert!(
+        !json
+            .stdout
+            .iter()
+            .any(|byte| *byte == 0x1b || *byte == 0x07),
+        "serde_json must escape controls"
+    );
+
+    let escaped = String::from_utf8_lossy(&json.stdout);
+
+    assert!(escaped.contains("\\u001b]0;pwned\\u0007"), "{escaped}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_description_cannot_emit_terminal_controls() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+
+    project.write_user_skill("evil", "\"look \\x1b[31mred\"", "body");
+
+    let output = project
+        .command()
+        .args(["skills", "list"])
+        .output()
+        .expect("list");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "a skill description reached stdout unescaped: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let table = String::from_utf8_lossy(&output.stdout);
+
+    assert!(table.contains("evil"), "{table}");
+    assert!(table.contains("look \\x1B[31mred"), "{table}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_install_and_update_round_trip_from_a_local_repository() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+    let repo = project.home.path().join("repositories/review");
+    let first = init_skill_repository(&repo, "First description.");
+
+    let install = project
+        .command()
+        .args(["skills", "install", &repo.display().to_string()])
+        .output()
+        .expect("install");
+
+    assert!(
+        install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let installed = project.home.path().join("config/dx/skills/review");
+    let marker = std::fs::read_to_string(installed.join(".dx-skill.toml")).expect("marker");
+
+    assert!(
+        marker.contains(&format!("commit = \"{first}\"")),
+        "{marker}"
+    );
+
+    let list = project
+        .command()
+        .args(["skills", "list", "--json"])
+        .output()
+        .expect("list");
+
+    assert!(list.status.success());
+
+    let listed: Value = serde_json::from_slice(&list.stdout).expect("json list");
+    let skills = listed.as_array().expect("array");
+
+    assert_eq!(
+        skills[0]["name"],
+        json!("review"),
+        "stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    assert_eq!(skills[0]["commit"], json!(first));
+    assert_eq!(skills[0]["source"], json!("user"));
+
+    std::fs::write(
+        repo.join("SKILL.md"),
+        "---\nname: review\ndescription: Second description.\n---\nSecond body.\n",
+    )
+    .expect("second skill");
+    let second = commit_skill_repository(&repo, "second");
+
+    let update = project
+        .command()
+        .args(["skills", "update", "review"])
+        .output()
+        .expect("update");
+
+    assert!(
+        update.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+
+    let marker = std::fs::read_to_string(installed.join(".dx-skill.toml")).expect("marker");
+
+    assert!(
+        marker.contains(&format!("commit = \"{second}\"")),
+        "{marker}"
+    );
+    assert!(
+        std::fs::read_to_string(installed.join("SKILL.md"))
+            .expect("skill")
+            .contains("Second description.")
+    );
+}

@@ -1,0 +1,76 @@
+[package]
+name = "dx"
+description = "A fast, personal Rust coding agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dx"
+path = "src/main.rs"
+
+[dependencies]
+dx-core.workspace = true
+dx-openrouter.workspace = true
+dx-chatgpt.workspace = true
+dx-google.workspace = true
+dx-openai.workspace = true
+dx-http.workspace = true
+dx-opencode.workspace = true
+dx-tools.workspace = true
+dx-tui.workspace = true
+dx-sandbox.workspace = true
+dx-mcp.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+clap.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+uuid.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+crossterm.workspace = true
+reqwest = { workspace = true, features = ["form"] }
+thiserror.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# `Flock` guards the session journal and the usage record, and it is used
+# unconditionally, so the dependency follows the same `unix` gate the code sits
+# behind rather than restricting non-Linux Unix builds.
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+dx-openai = { workspace = true, features = ["test-support"] }
+assert_cmd.workspace = true
+image.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+predicates.workspace = true
+tokio = { workspace = true, features = [
+    "net",
+    "io-util",
+    "macros",
+    "rt-multi-thread",
+    "time",
+    "process",
+    "test-util",
+] }
+
+[lints]
+workspace = true

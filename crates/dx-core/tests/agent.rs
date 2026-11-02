@@ -1,0 +1,4308 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dx_core::content::Content;
+use dx_core::error::{AgentError, ProviderError};
+use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
+use dx_core::message::Conversation;
+use dx_core::notice::{Notice, ProcessNotice};
+use dx_core::policy::{Mode, Policy};
+use dx_core::provider::{
+    FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
+    ReasoningEffort,
+};
+use dx_core::tool::{
+    Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+    ToolStatus,
+};
+use dx_core::{
+    Agent, AgentConfig, COMPACTION_RESERVE_TOKENS, Continuation, TurnFinishReason,
+    estimate_projected, estimate_tokens,
+};
+use serde_json::json;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+
+// ---------------------------------------------------------------------------
+// Scripted provider
+// ---------------------------------------------------------------------------
+
+type Step = Vec<Result<ProviderEvent, ProviderError>>;
+
+#[derive(Default)]
+struct ScriptedProvider {
+    steps: std::sync::Mutex<VecDeque<Step>>,
+    requests: Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+}
+
+impl ScriptedProvider {
+    fn new(steps: Vec<Step>) -> Self {
+        Self {
+            steps: std::sync::Mutex::new(steps.into()),
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn requests(&self) -> Arc<std::sync::Mutex<Vec<ProviderRequest>>> {
+        Arc::clone(&self.requests)
+    }
+
+    fn text_step(text: &str) -> Step {
+        vec![
+            Ok(ProviderEvent::TextDelta(text.to_owned())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]
+    }
+
+    fn tool_step(calls: Vec<ToolCall>) -> Step {
+        let mut step = calls
+            .into_iter()
+            .map(|call| Ok(ProviderEvent::ToolCallComplete(call)))
+            .collect::<Vec<_>>();
+
+        step.push(Ok(ProviderEvent::Finished(FinishReason::ToolCalls)));
+        step
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn stream(&self, request: ProviderRequest) -> ProviderStream {
+        self.requests.lock().expect("request log").push(request);
+
+        let step = self
+            .steps
+            .lock()
+            .expect("script lock")
+            .pop_front()
+            .unwrap_or_default();
+
+        Box::pin(futures_util::stream::iter(step))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counting tool
+// ---------------------------------------------------------------------------
+
+struct CountingTool {
+    name: &'static str,
+    effect: ToolEffect,
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
+    fail: bool,
+}
+
+impl CountingTool {
+    fn new(name: &'static str, effect: ToolEffect, calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            name,
+            effect,
+            calls,
+            delay: Duration::ZERO,
+            fail: false,
+        }
+    }
+
+    fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    fn failing(mut self) -> Self {
+        self.fail = true;
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for CountingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_owned(),
+            description: "counts invocations".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.effect
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+
+        if self.fail {
+            return Err(ToolError::Failed("tool exploded".to_owned()));
+        }
+
+        Ok(ToolOutput::text("tool ran"))
+    }
+}
+
+/// A tool whose generic plan-mode message would mislead, so it explains itself.
+struct ExplainingTool {
+    effect: ToolEffect,
+    reason: Option<&'static str>,
+}
+
+#[async_trait]
+impl Tool for ExplainingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "explaining".to_owned(),
+            description: "explains its denial".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.effect
+    }
+
+    fn denial_reason(&self) -> Option<String> {
+        self.reason.map(str::to_owned)
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("ran"))
+    }
+}
+
+/// A process tool whose arguments plan mode refuses, and which counts runs.
+struct ArgumentGatedTool {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for ArgumentGatedTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gated".to_owned(),
+            description: "refuses a background call while planning".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Process
+    }
+
+    fn plan_mode_denial(&self, call: &ToolCall) -> Option<String> {
+        call.arguments["background"]
+            .as_bool()
+            .filter(|background| *background)
+            .map(|_| "background managed processes are not available in plan mode".to_owned())
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+
+        Ok(ToolOutput::text("ran"))
+    }
+}
+
+/// Reports two display-only chunks before returning its real output.
+struct ProgressTool;
+
+#[async_trait]
+impl Tool for ProgressTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "noisy".to_owned(),
+            description: "streams progress".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.report_progress(b"first chunk");
+        ctx.report_progress(b"second chunk");
+
+        Ok(ToolOutput::text("final output"))
+    }
+}
+
+/// Records the spawn settings each dispatch carried, so a switch is observable
+/// to the tool that would start a child agent.
+struct SpawnRecordingTool {
+    snapshots: Arc<Mutex<Vec<SpawnSnapshot>>>,
+}
+
+/// What `ToolContext::spawn` held on one dispatch.
+type SpawnSnapshot = (String, Option<u64>, Option<u32>, ReasoningEffort);
+
+#[async_trait]
+impl Tool for SpawnRecordingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "record-spawn".to_owned(),
+            description: "records the spawn context".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.snapshots.lock().expect("spawn log").push((
+            ctx.spawn.model.clone(),
+            ctx.spawn.context_limit,
+            ctx.spawn.max_output_tokens,
+            ctx.spawn.reasoning_effort,
+        ));
+
+        Ok(ToolOutput::text("recorded"))
+    }
+}
+
+#[tokio::test]
+async fn a_model_specific_reasoning_profile_drives_the_request() {
+    use dx_core::provider::ReasoningProfile;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
+        "done",
+    )]));
+    let requests = provider.requests();
+    let (emitter, _events) = EventEmitter::channel();
+    let mut agent = Agent::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "system"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    // Only low and high exist here, and high maps to a provider-specific value.
+    let profile = ReasoningProfile::from_support(Some(true))
+        .with_mapped(ReasoningEffort::Minimal, None)
+        .with_mapped(ReasoningEffort::Medium, None)
+        .with_mapped(
+            ReasoningEffort::High,
+            Some("high-provider-value".to_owned()),
+        );
+
+    agent.set_reasoning_profile(profile);
+    agent.set_reasoning_effort(ReasoningEffort::Medium);
+
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("go");
+
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn");
+
+    let requests = requests.lock().expect("requests");
+    let request = requests.first().expect("request");
+
+    // Medium is unsupported, so it clamps up to high and sends the mapped value.
+    assert_eq!(request.reasoning, ReasoningEffort::High);
+    assert_eq!(
+        request.reasoning_value.as_deref(),
+        Some("high-provider-value")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct Harness {
+    agent: Agent,
+    conversation: Conversation,
+    events: mpsc::UnboundedReceiver<SequencedEvent>,
+    emitter: EventEmitter,
+    cancel: CancellationToken,
+}
+
+fn harness(provider: ScriptedProvider, tools: Vec<Box<dyn Tool>>) -> Harness {
+    let (emitter, events) = EventEmitter::channel();
+
+    let mut registry = ToolRegistry::new();
+
+    for tool in tools {
+        registry.register_arc(Arc::from(tool));
+    }
+
+    let context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
+    let config = AgentConfig::new("test/model", "you are a test agent");
+
+    let agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        config,
+        context,
+    );
+
+    Harness {
+        agent,
+        conversation: Conversation::new(),
+        events,
+        emitter,
+        cancel: CancellationToken::new(),
+    }
+}
+
+impl Harness {
+    async fn run(&mut self) -> Result<dx_core::TurnOutcome, AgentError> {
+        self.agent
+            .run(&mut self.conversation, &self.emitter, &self.cancel)
+            .await
+    }
+
+    fn drain(&mut self) -> Vec<AgentEvent> {
+        let mut collected = Vec::new();
+
+        while let Ok(event) = self.events.try_recv() {
+            collected.push(event.event);
+        }
+
+        collected
+    }
+
+    fn tool_results(&self) -> Vec<(String, ToolStatus, String)> {
+        self.conversation
+            .messages()
+            .iter()
+            .flat_map(|message| message.results())
+            .map(|result| {
+                (
+                    result.call_id.as_str().to_owned(),
+                    result.status,
+                    result.content.clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn call(id: &str, name: &str) -> ToolCall {
+    ToolCall::new(id, name, json!({ "path": "src/main.rs" }))
+}
+
+fn bash_call(id: &str, command: &str) -> ToolCall {
+    ToolCall::new(id, "bash", json!({ "command": command }))
+}
+
+// ---------------------------------------------------------------------------
+// Agent loop behavior
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_stream_ending_without_a_finish_reason_is_an_error() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![Ok(ProviderEvent::TextDelta(
+            "partial answer".to_owned(),
+        ))]]),
+        Vec::new(),
+    );
+
+    let error = harness
+        .run()
+        .await
+        .expect_err("an incomplete stream must not look successful");
+
+    assert!(
+        matches!(
+            error,
+            AgentError::Provider(ProviderError::IncompleteStream(_))
+        ),
+        "{error}"
+    );
+
+    let events = harness.drain();
+
+    assert!(
+        !events.contains(&AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Stop
+        }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_is_forwarded_before_text_and_never_enters_the_conversation() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::ReasoningDelta("private thoughts".to_owned())),
+            Ok(ProviderEvent::TextDelta("public answer".to_owned())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]),
+        Vec::new(),
+    );
+
+    harness.run().await.expect("turn");
+
+    let events = harness.drain();
+    let reasoning = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ReasoningDelta { .. }))
+        .expect("reasoning event");
+    let text = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::TextDelta { .. }))
+        .expect("text event");
+
+    assert!(reasoning < text, "{events:?}");
+    assert!(
+        harness
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| !message.text().contains("private thoughts")),
+        "{:?}",
+        harness.conversation.messages()
+    );
+    assert!(
+        harness
+            .conversation
+            .messages()
+            .iter()
+            .any(|message| message.text().contains("public answer"))
+    );
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_stamped_on_every_request() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut harness = harness(provider, Vec::new());
+
+    harness
+        .agent
+        .set_reasoning_effort(dx_core::provider::ReasoningEffort::High);
+    harness.run().await.expect("turn");
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].reasoning,
+        dx_core::provider::ReasoningEffort::High
+    );
+}
+
+#[test]
+fn an_unsupported_model_resets_reasoning_with_a_warning() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let mut harness = harness(provider, Vec::new());
+
+    harness
+        .agent
+        .set_reasoning_effort(dx_core::provider::ReasoningEffort::Medium);
+
+    let warning = harness
+        .agent
+        .set_model_profile("test/model", 8_000, 1_000, Some(true), Some(false))
+        .expect("warning");
+
+    assert!(
+        warning.contains("does not advertise reasoning"),
+        "{warning}"
+    );
+    assert_eq!(
+        harness.agent.reasoning_effort(),
+        dx_core::provider::ReasoningEffort::Default
+    );
+
+    harness
+        .agent
+        .set_reasoning_effort(dx_core::provider::ReasoningEffort::Low);
+
+    assert!(
+        harness
+            .agent
+            .set_model_profile("test/model", 8_000, 1_000, Some(true), Some(true))
+            .is_none()
+    );
+    assert_eq!(
+        harness.agent.reasoning_effort(),
+        dx_core::provider::ReasoningEffort::Low
+    );
+}
+
+#[tokio::test]
+async fn text_only_turn_finishes_without_tools() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::text_step("hello "),
+            ScriptedProvider::text_step("world"),
+        ]),
+        Vec::new(),
+    );
+
+    let outcome = harness.run().await.expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(harness.conversation.messages().len(), 1);
+    assert_eq!(harness.conversation.messages()[0].text(), "hello ");
+
+    let events = harness.drain();
+
+    assert!(events.contains(&AgentEvent::TextCompleted {
+        text: "hello ".to_owned()
+    }));
+    assert!(events.contains(&AgentEvent::TurnFinished {
+        turn: 1,
+        reason: TurnFinishReason::Stop
+    }));
+}
+
+#[tokio::test]
+async fn fabricated_tool_markup_in_a_text_only_reply_is_reported_as_a_warning() {
+    let reply = "<tool_result name=\"ask_user_question\">\n</tool_result>";
+    let mut harness = harness(
+        ScriptedProvider::new(vec![ScriptedProvider::text_step(reply)]),
+        Vec::new(),
+    );
+
+    let outcome = harness.run().await.expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+
+    let events = harness.drain();
+
+    assert!(
+        events.contains(&AgentEvent::Warning {
+            message: "the model wrote a `<tool_result>` block as text instead of calling a tool; \
+                      nothing was dispatched"
+                .to_owned(),
+        }),
+        "{events:?}"
+    );
+    assert_eq!(harness.conversation.messages().len(), 1);
+    assert_eq!(harness.conversation.messages()[0].text(), reply);
+    assert!(harness.tool_results().is_empty());
+    assert!(events.contains(&AgentEvent::TurnFinished {
+        turn: 1,
+        reason: TurnFinishReason::Stop,
+    }));
+}
+
+#[tokio::test]
+async fn a_tool_result_mentioned_inside_an_answer_is_not_a_fabrication() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![ScriptedProvider::text_step(
+            "The model may write <tool_result> markup by mistake.",
+        )]),
+        Vec::new(),
+    );
+
+    harness.run().await.expect("turn succeeds");
+
+    let events = harness.drain();
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Warning { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn mutating_tool_inside_the_project_runs_without_prompting() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "edit")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "edit",
+            ToolEffect::Mutating,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    let outcome = harness.run().await.expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(harness.tool_results()[0].1, ToolStatus::Ok);
+}
+
+#[tokio::test]
+async fn coding_mode_runs_a_dangerous_shell_command_without_prompting() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![bash_call("call-1", "rm -rf /tmp/outside")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "bash",
+            ToolEffect::Process,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    harness.run().await.expect("turn succeeds");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.tool_results()[0].1, ToolStatus::Ok);
+}
+
+#[tokio::test]
+async fn plan_mode_denies_mutation_without_dispatch_and_continues() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = agent_with(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "edit")]),
+            ScriptedProvider::text_step("the plan is ready"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "edit",
+            ToolEffect::Mutating,
+            Arc::clone(&calls),
+        ))],
+        Mode::Plan,
+    );
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let results = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .collect::<Vec<_>>();
+
+    assert_eq!(results[0].status, ToolStatus::Denied);
+    assert!(
+        results[0].content.contains("plan mode"),
+        "{}",
+        results[0].content
+    );
+}
+
+#[tokio::test]
+async fn read_only_tools_run_without_prompting() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "read_file")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "read_file",
+            ToolEffect::ReadOnly,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    harness.run().await.expect("turn succeeds");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unknown_tool_is_denied_without_dispatch() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "does_not_exist")]),
+            ScriptedProvider::text_step("ok"),
+        ]),
+        Vec::new(),
+    );
+
+    harness.run().await.expect("turn succeeds");
+
+    let results = harness.tool_results();
+
+    assert_eq!(results[0].1, ToolStatus::Denied);
+    assert!(results[0].2.contains("unknown tool"));
+}
+
+#[tokio::test]
+async fn failing_tool_reports_an_error_result_and_keeps_the_turn_alive() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "shell")]),
+            ScriptedProvider::text_step("recovered"),
+        ]),
+        vec![Box::new(
+            CountingTool::new("shell", ToolEffect::Process, Arc::clone(&calls)).failing(),
+        )],
+    );
+
+    let outcome = harness.run().await.expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(harness.tool_results()[0].1, ToolStatus::Error);
+    assert_eq!(
+        harness.conversation.messages().last().unwrap().text(),
+        "recovered"
+    );
+}
+
+/// Run one tool call in plan mode and return the recorded denial.
+async fn plan_mode_denial(tool: Box<dyn Tool>) -> (ToolStatus, String) {
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![call("call-1", "explaining")]),
+        ScriptedProvider::text_step("understood"),
+    ]);
+    let agent = agent_with(provider, vec![tool], Mode::Plan);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn succeeds");
+
+    let result = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .next()
+        .expect("one result");
+
+    (result.status, result.content.clone())
+}
+
+#[tokio::test]
+async fn a_tool_specific_denial_reason_replaces_the_generic_one() {
+    let (status, content) = plan_mode_denial(Box::new(ExplainingTool {
+        effect: ToolEffect::Mutating,
+        reason: Some("server `github` is not trusted for plan mode"),
+    }))
+    .await;
+
+    assert_eq!(status, ToolStatus::Denied);
+    assert!(content.contains("not trusted for plan mode"), "{content}");
+    assert!(
+        !content.contains("present a plan and leave plan mode"),
+        "the generic message must be replaced: {content}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_without_a_reason_keeps_the_generic_denial() {
+    let (status, content) = plan_mode_denial(Box::new(ExplainingTool {
+        effect: ToolEffect::Mutating,
+        reason: None,
+    }))
+    .await;
+
+    assert_eq!(status, ToolStatus::Denied);
+    assert!(
+        content.contains("present a plan and leave plan mode"),
+        "{content}"
+    );
+}
+
+#[tokio::test]
+async fn plan_mode_denies_an_argument_the_tool_refuses_without_running_or_recording_a_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal = Arc::new(FailingJournal::default());
+    let mut agent = agent_with(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![ToolCall::new(
+                "call-1",
+                "gated",
+                json!({ "background": true }),
+            )]),
+            ScriptedProvider::text_step("no background work while planning"),
+        ]),
+        vec![Box::new(ArgumentGatedTool {
+            calls: Arc::clone(&calls),
+        })],
+        Mode::Plan,
+    );
+    agent.set_journal(journal.clone());
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("a denial answers the call, it does not end the turn");
+
+    let results = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .collect::<Vec<_>>();
+
+    assert_eq!(results[0].status, ToolStatus::Denied);
+    assert!(
+        results[0]
+            .content
+            .contains("background managed processes are not available in plan mode"),
+        "{}",
+        results[0].content
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the tool never ran");
+    assert_eq!(
+        journal.dispatches.load(Ordering::SeqCst),
+        0,
+        "a denied call records no dispatch intent"
+    );
+    assert_eq!(
+        journal.results.load(Ordering::SeqCst),
+        1,
+        "the denial is journaled as the call's result"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_tool_is_indeterminate_and_never_replayed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "shell")]),
+            // The second run of the same conversation receives the same call.
+            ScriptedProvider::tool_step(vec![call("fresh", "shell"), call("call-1", "shell")]),
+        ]),
+        vec![Box::new(
+            CountingTool::new("shell", ToolEffect::Process, Arc::clone(&calls))
+                .with_delay(Duration::from_secs(30)),
+        )],
+    );
+
+    let canceller = harness.cancel.clone();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        canceller.cancel();
+    });
+
+    let error = harness.run().await.expect_err("turn is cancelled");
+
+    assert!(matches!(error, AgentError::Cancelled));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.tool_results()[0].1, ToolStatus::Indeterminate);
+
+    // A fresh turn over the same conversation must not repeat the action.
+    harness.cancel = CancellationToken::new();
+
+    let history = harness.conversation.clone();
+    harness.agent.set_projection(Some(dx_core::Projection {
+        summary: "already attempted the tool".to_owned(),
+        covered_messages: history.messages().len(),
+    }));
+    let journal = Arc::new(FailingJournal::default());
+    harness.agent.set_journal(journal.clone());
+    let error = harness
+        .run()
+        .await
+        .expect_err("the whole reused-ID batch is rejected");
+
+    assert!(error.to_string().contains("call-1"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.conversation, history);
+    assert_rejected_batch_journal(&journal);
+}
+
+#[tokio::test]
+async fn tool_batch_duplicate_ids_are_rejected_before_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step = vec![
+        Ok(ProviderEvent::ToolCallComplete(call("fresh", "edit"))),
+        Ok(ProviderEvent::ToolCallComplete(call("call-1", "edit"))),
+        Ok(ProviderEvent::ToolCallComplete(call("call-1", "edit"))),
+        Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+    ];
+    let mut harness = harness(
+        ScriptedProvider::new(vec![step]),
+        vec![Box::new(CountingTool::new(
+            "edit",
+            ToolEffect::Mutating,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    let journal = Arc::new(FailingJournal::default());
+    harness.agent.set_journal(journal.clone());
+    let error = harness
+        .run()
+        .await
+        .expect_err("duplicate batch is rejected");
+    assert_rejected_batch_journal(&journal);
+
+    assert!(matches!(error, AgentError::Provider(_)), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(harness.conversation.messages().is_empty());
+    assert!(harness.conversation.unanswered_tool_calls().is_empty());
+
+    let events = harness.drain();
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. })),
+        "events: {events:?}"
+    );
+    assert!(events.contains(&AgentEvent::TurnFinished {
+        turn: 1,
+        reason: TurnFinishReason::Error
+    }));
+}
+
+#[tokio::test]
+async fn tool_batch_without_a_finish_reason_is_rejected_before_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step = vec![Ok(ProviderEvent::ToolCallComplete(call("call-1", "edit")))];
+    let mut harness = harness(
+        ScriptedProvider::new(vec![step]),
+        vec![Box::new(CountingTool::new(
+            "edit",
+            ToolEffect::Mutating,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    let error = harness
+        .run()
+        .await
+        .expect_err("unfinished batch is rejected");
+
+    assert!(matches!(error, AgentError::Provider(_)), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(harness.conversation.messages().is_empty());
+    assert!(harness.conversation.unanswered_tool_calls().is_empty());
+}
+
+#[tokio::test]
+async fn tool_batch_with_a_non_tool_finish_is_rejected_before_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let step = vec![
+        Ok(ProviderEvent::ToolCallComplete(call("call-1", "edit"))),
+        Ok(ProviderEvent::Finished(FinishReason::Length)),
+    ];
+    let mut harness = harness(
+        ScriptedProvider::new(vec![step]),
+        vec![Box::new(CountingTool::new(
+            "edit",
+            ToolEffect::Mutating,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    let error = harness.run().await.expect_err("length batch is rejected");
+
+    assert!(matches!(error, AgentError::Provider(_)), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(harness.conversation.messages().is_empty());
+    assert!(harness.conversation.unanswered_tool_calls().is_empty());
+}
+
+#[tokio::test]
+async fn tool_batch_with_unique_ids_dispatches_each_call_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![
+                call("call-1", "read_file"),
+                call("call-2", "read_file"),
+            ]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "read_file",
+            ToolEffect::ReadOnly,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    harness.run().await.expect("valid batch runs");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.tool_results().len(), 2);
+    assert!(harness.conversation.unanswered_tool_calls().is_empty());
+}
+
+#[tokio::test]
+async fn max_steps_stops_a_runaway_loop() {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let steps = (0..3)
+        .map(|index| ScriptedProvider::tool_step(vec![call(&format!("call-{index}"), "read_file")]))
+        .collect::<Vec<_>>();
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "read_file",
+        ToolEffect::ReadOnly,
+        Arc::clone(&calls),
+    ));
+
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.max_steps = Some(3);
+
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(steps)),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    let mut conversation = Conversation::new();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn stops at the step limit");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::MaxSteps);
+    assert_eq!(outcome.steps, 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let mut seen = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        seen.push(event.event);
+    }
+
+    assert!(seen.contains(&AgentEvent::TurnFinished {
+        turn: 1,
+        reason: TurnFinishReason::MaxSteps
+    }));
+}
+
+#[tokio::test]
+async fn an_unbounded_turn_runs_past_the_old_default_step_limit() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut steps = (0..40)
+        .map(|index| ScriptedProvider::tool_step(vec![call(&format!("call-{index}"), "read_file")]))
+        .collect::<Vec<_>>();
+
+    steps.push(ScriptedProvider::text_step("done"));
+
+    let (emitter, _events) = EventEmitter::channel();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "read_file",
+        ToolEffect::ReadOnly,
+        Arc::clone(&calls),
+    ));
+
+    let config = AgentConfig::new("test/model", "you are a test agent");
+
+    assert_eq!(config.max_steps, None);
+
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(steps)),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    let mut conversation = Conversation::new();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("unbounded turn finishes with the model's stop reason");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(outcome.steps, 41);
+    assert_eq!(calls.load(Ordering::SeqCst), 40);
+}
+
+#[tokio::test]
+async fn usage_carries_cache_and_reasoning_counts() {
+    let step = vec![
+        Ok(ProviderEvent::Usage(dx_core::Usage {
+            input_tokens: Some(120),
+            output_tokens: Some(40),
+            cache_read_tokens: Some(60),
+            cache_write_tokens: Some(20),
+            reasoning_tokens: Some(15),
+            ..dx_core::Usage::default()
+        })),
+        Ok(ProviderEvent::TextDelta("hi".to_owned())),
+        Ok(ProviderEvent::Finished(FinishReason::Stop)),
+    ];
+
+    let mut harness = harness(ScriptedProvider::new(vec![step]), Vec::new());
+
+    harness.run().await.expect("turn succeeds");
+
+    let events = harness.drain();
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::UsageRecorded {
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+                ..
+            } => Some((*cache_read_tokens, *cache_write_tokens, *reasoning_tokens)),
+            _ => None,
+        })
+        .expect("usage event");
+
+    assert_eq!(usage, (Some(60), Some(20), Some(15)));
+}
+
+#[tokio::test]
+async fn a_process_notice_is_journaled_once_and_announced() {
+    let mut harness = harness(ScriptedProvider::new(Vec::new()), Vec::new());
+    let notice = Notice::Process(ProcessNotice {
+        process_id: "process-1".to_owned(),
+        command: "cargo watch".to_owned(),
+        state: "exited".to_owned(),
+        exit_code: Some(0),
+        signal: None,
+        elapsed_ms: 1200,
+        total_bytes: 12,
+        truncated: false,
+        output_tail: "done".to_owned(),
+    });
+
+    harness
+        .agent
+        .deliver_notice(notice, &mut harness.conversation, &harness.emitter)
+        .await
+        .expect("delivered");
+
+    let text = harness
+        .conversation
+        .messages()
+        .last()
+        .expect("notice message")
+        .text();
+
+    assert!(text.contains("process-1"), "{text}");
+    assert!(text.contains("cargo watch"), "{text}");
+
+    let events = harness.drain();
+    let delivered = events
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::ProcessNoticeDelivered { process_id } if process_id == "process-1"))
+        .count();
+
+    assert_eq!(delivered, 1);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::AgentNoticeDelivered { .. }))
+    );
+}
+
+#[tokio::test]
+async fn usage_is_forwarded_without_inventing_missing_values() {
+    let step = vec![
+        Ok(ProviderEvent::Usage(dx_core::Usage {
+            input_tokens: Some(12),
+            output_tokens: None,
+            cost_usd: Some("0.00042".to_owned()),
+            generation_id: None,
+            ..dx_core::Usage::default()
+        })),
+        Ok(ProviderEvent::TextDelta("hi".to_owned())),
+        Ok(ProviderEvent::Finished(FinishReason::Stop)),
+    ];
+
+    let mut harness = harness(ScriptedProvider::new(vec![step]), Vec::new());
+
+    harness.run().await.expect("turn succeeds");
+
+    let events = harness.drain();
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::UsageRecorded {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                ..
+            } => Some((*input_tokens, *output_tokens, cost_usd.clone())),
+            _ => None,
+        })
+        .expect("usage event");
+
+    assert_eq!(usage, (Some(12), None, Some("0.00042".to_owned())));
+}
+
+#[tokio::test]
+async fn conversation_tracks_unanswered_calls() {
+    let mut conversation = Conversation::new();
+
+    conversation.push(dx_core::Message::assistant(vec![Content::ToolCall(call(
+        "call-1",
+        "read_file",
+    ))]));
+
+    assert_eq!(conversation.unanswered_tool_calls().len(), 1);
+    assert!(!conversation.has_result_for("call-1"));
+
+    conversation.push(dx_core::Message::tool_results([dx_core::ToolResult::new(
+        &call("call-1", "read_file"),
+        ToolStatus::Ok,
+        "contents",
+        false,
+    )]));
+
+    assert!(conversation.unanswered_tool_calls().is_empty());
+    assert!(conversation.has_result_for("call-1"));
+}
+
+// ---------------------------------------------------------------------------
+// Steering, mode changes, and compaction
+// ---------------------------------------------------------------------------
+
+struct FixedCompactor {
+    outcome: Result<dx_core::CompactionOutput, dx_core::CompactionError>,
+    called: Arc<AtomicUsize>,
+    prefix_len: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl dx_core::ContextCompactor for FixedCompactor {
+    async fn summarize(
+        &self,
+        prefix: &[dx_core::Message],
+        _model: &str,
+        _agent: &str,
+        _request_prefix: &str,
+        _limits: dx_core::compaction::CompactionLimits,
+        _accounting: &dyn dx_core::compaction::CompactionAccounting,
+        _cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        self.called.fetch_add(1, Ordering::SeqCst);
+        self.prefix_len.store(prefix.len(), Ordering::SeqCst);
+
+        self.outcome.clone()
+    }
+}
+
+const TEST_CONTEXT_LIMIT: u64 = 40_000;
+
+fn push_large_turn(conversation: &mut Conversation, index: usize) {
+    conversation.push_user_text(format!("turn {index}\n{}", "x".repeat(5_000)));
+    conversation.push(dx_core::Message::assistant(vec![Content::text(
+        "y".repeat(5_000),
+    )]));
+}
+
+fn compactable_conversation(turns: usize) -> Conversation {
+    let mut conversation = Conversation::new();
+
+    for index in 0..turns {
+        push_large_turn(&mut conversation, index);
+    }
+
+    conversation
+}
+
+fn split_turn_conversation() -> Conversation {
+    let mut conversation = compactable_conversation(5);
+
+    conversation.push_user_text(format!("final request\n{}", "u".repeat(3_000)));
+    conversation.push(dx_core::Message::assistant(vec![Content::text(
+        "z".repeat(100_000),
+    )]));
+
+    conversation
+}
+
+fn agent_with(provider: ScriptedProvider, tools: Vec<Box<dyn Tool>>, mode: Mode) -> Agent {
+    let mut registry = ToolRegistry::new();
+
+    for tool in tools {
+        registry.register_arc(Arc::from(tool));
+    }
+
+    Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(mode),
+        AgentConfig::new("test/model", "you are a test agent"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    )
+}
+
+#[tokio::test]
+async fn steering_never_cancels_calls_and_is_delivered_before_the_next_model_step() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![call("call-1", "slow"), call("call-2", "slow")]),
+        ScriptedProvider::text_step("after steering"),
+    ]);
+    let requests = provider.requests();
+    let agent = agent_with(
+        provider,
+        vec![Box::new(
+            CountingTool::new("slow", ToolEffect::ReadOnly, Arc::clone(&calls))
+                .with_delay(Duration::from_millis(30)),
+        )],
+        dx_core::Mode::Coding,
+    );
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let run = agent.run(&mut conversation, &emitter, &cancel);
+    let steer = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        agent.steer("please change direction");
+    };
+
+    let (outcome, ()) = tokio::join!(run, steer);
+    let outcome = outcome.expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "a steer must not cancel the current step's calls"
+    );
+
+    let results = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .collect::<Vec<_>>();
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].status, ToolStatus::Ok);
+    assert_eq!(results[1].status, ToolStatus::Ok);
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(
+        requests.len(),
+        2,
+        "the steer should start one more model step"
+    );
+
+    let messages = &requests[1].messages;
+    let steer_index = messages
+        .iter()
+        .position(|message| {
+            message.role == dx_core::Role::User && message.text().contains("change direction")
+        })
+        .expect("the steer is in the next request");
+    let results_index = messages
+        .iter()
+        .rposition(|message| message.results().next().is_some())
+        .expect("the tool results are in the next request");
+
+    assert!(
+        results_index < steer_index,
+        "the steer must be delivered after the tool batch: {messages:#?}"
+    );
+
+    let events = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.event)
+        .collect::<Vec<_>>();
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished { reason, .. } if *reason == TurnFinishReason::Stop
+    )));
+}
+
+#[tokio::test]
+async fn delivered_steering_emits_one_user_message_and_skips_empty_wake_ups() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = agent_with(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "slow"), call("call-2", "slow")]),
+            ScriptedProvider::text_step("after steering"),
+        ]),
+        vec![Box::new(
+            CountingTool::new("slow", ToolEffect::ReadOnly, Arc::clone(&calls))
+                .with_delay(Duration::from_millis(40)),
+        )],
+        dx_core::Mode::Coding,
+    );
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let run = agent.run(&mut conversation, &emitter, &cancel);
+    let steer = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        agent.steer("first steer");
+        agent.steer("");
+        agent.steer("second steer");
+    };
+
+    let (outcome, ()) = tokio::join!(run, steer);
+
+    outcome.expect("turn succeeds");
+
+    let delivered = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.event)
+        .filter_map(|event| match event {
+            AgentEvent::UserMessage { text, source, .. } => Some((text, source)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        delivered,
+        vec![
+            (
+                "first steer".to_owned(),
+                dx_core::event::UserMessageSource::Steered
+            ),
+            (
+                "second steer".to_owned(),
+                dx_core::event::UserMessageSource::Steered
+            ),
+        ]
+    );
+
+    let user_messages = conversation
+        .messages()
+        .iter()
+        .filter(|message| message.role == dx_core::Role::User)
+        .count();
+
+    assert_eq!(user_messages, 2, "the empty wake-up steer is not a message");
+}
+
+#[tokio::test]
+async fn drained_steering_is_never_delivered() {
+    let agent = agent_with(
+        ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]),
+        vec![],
+        dx_core::Mode::Coding,
+    );
+
+    agent.steer("recalled by the user");
+
+    assert_eq!(
+        agent.take_pending_steering(),
+        vec!["recalled by the user".to_owned()]
+    );
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    let delivered = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.event)
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::UserMessage {
+                    source: dx_core::event::UserMessageSource::Steered,
+                    ..
+                }
+            )
+        })
+        .count();
+
+    assert_eq!(delivered, 0);
+    assert!(
+        conversation
+            .messages()
+            .iter()
+            .all(|message| !message.text().contains("recalled by the user"))
+    );
+}
+
+#[tokio::test]
+async fn tool_progress_is_forwarded_with_the_call_id_and_never_replaces_the_result() {
+    let agent = agent_with(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "noisy")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(ProgressTool)],
+        dx_core::Mode::Coding,
+    );
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    let events = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.event)
+        .collect::<Vec<_>>();
+    let progress = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolProgress {
+                call_id,
+                chunk,
+                truncated,
+            } => Some((call_id.as_str(), chunk.as_str(), *truncated)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        progress,
+        vec![
+            ("call-1", "first chunk", false),
+            ("call-1", "second chunk", false)
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolResult { content, .. } if content == "final output"
+    )));
+    assert_eq!(
+        conversation
+            .messages()
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn progress_stops_at_the_output_budget_and_announces_truncation() {
+    let mut context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
+
+    context.max_output_bytes = 4;
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let mut conversation = Conversation::new();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(ProgressTool);
+
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "noisy")]),
+            ScriptedProvider::text_step("done"),
+        ])),
+        Arc::new(registry),
+        Policy::new(dx_core::Mode::Coding),
+        AgentConfig::new("test/model", "you are a test agent"),
+        context,
+    );
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    let progress = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.event)
+        .filter_map(|event| match event {
+            AgentEvent::ToolProgress {
+                chunk, truncated, ..
+            } => Some((chunk, truncated)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        progress,
+        vec![("firs".to_owned(), true)],
+        "the cap keeps the first bytes and reports the cut once"
+    );
+}
+
+#[tokio::test]
+async fn a_switched_model_reaches_the_tool_context_at_the_next_dispatch() {
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "record-spawn")]),
+            ScriptedProvider::text_step("done"),
+            ScriptedProvider::tool_step(vec![call("call-2", "record-spawn")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(SpawnRecordingTool {
+            snapshots: Arc::clone(&snapshots),
+        })],
+    );
+
+    let first = harness.run().await.expect("first turn");
+
+    assert_eq!(first.finish, dx_core::TurnFinish::Stop);
+
+    harness
+        .agent
+        .set_model_profile("vendor/switched", 200_000, 16_384, None, None);
+    harness.agent.set_reasoning_effort(ReasoningEffort::High);
+
+    harness.run().await.expect("second turn");
+
+    assert_eq!(
+        *snapshots.lock().expect("spawn log"),
+        vec![
+            (
+                "test/model".to_owned(),
+                None,
+                None,
+                ReasoningEffort::Default
+            ),
+            (
+                "vendor/switched".to_owned(),
+                Some(200_000),
+                Some(16_384),
+                ReasoningEffort::High
+            ),
+        ],
+        "each dispatch carries the model, window, output budget, and reasoning level the \
+         agent has at that moment"
+    );
+}
+
+#[tokio::test]
+async fn mode_change_stops_before_dispatching_unstarted_calls() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = agent_with(
+        ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![
+            call("call-1", "slow"),
+            call("call-2", "slow"),
+        ])]),
+        vec![Box::new(
+            CountingTool::new("slow", ToolEffect::ReadOnly, Arc::clone(&calls))
+                .with_delay(Duration::from_millis(30)),
+        )],
+        dx_core::Mode::Coding,
+    );
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let run = agent.run(&mut conversation, &emitter, &cancel);
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        agent.request_mode(dx_core::Mode::Plan);
+    };
+
+    let (outcome, ()) = tokio::join!(run, change);
+
+    assert_eq!(
+        outcome.expect("turn succeeds").finish,
+        dx_core::TurnFinish::ModeChanged
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        conversation
+            .messages()
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .nth(1)
+            .expect("second result")
+            .status,
+        ToolStatus::NotExecuted
+    );
+}
+
+#[tokio::test]
+async fn a_switch_is_announced_once_in_the_next_request_only() {
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::text_step("first"),
+        ScriptedProvider::text_step("second"),
+    ]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
+
+    agent.switch_mode(dx_core::Mode::Plan);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("first turn");
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("second turn");
+
+    let requests = requests.lock().expect("request log");
+    let first = &requests[0].system;
+    let second = &requests[1].system;
+
+    assert!(first.contains("<mode_change>"), "{first}");
+    assert!(first.contains("from coding mode to plan mode"), "{first}");
+    assert!(first.contains("do not modify project files now"), "{first}");
+    assert!(!first.contains("from plan mode to coding mode"), "{first}");
+    assert!(!second.contains("<mode_change>"), "{second}");
+    assert!(second.contains("you are a test agent"), "{second}");
+}
+
+#[tokio::test]
+async fn startup_resume_and_the_opposite_switch_carry_the_right_notices() {
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::text_step("startup"),
+        ScriptedProvider::text_step("resume"),
+        ScriptedProvider::text_step("switch"),
+    ]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    // Startup: the agent is built in a mode, so nothing is announced.
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("startup turn");
+
+    // Resume: syncing to the journal's mode is not a user switch.
+    agent.set_mode(dx_core::Mode::Plan);
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("resumed turn");
+
+    // A real switch back to coding names both modes and its consequence.
+    agent.switch_mode(dx_core::Mode::Coding);
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("switch turn");
+
+    let requests = requests.lock().expect("request log");
+
+    assert!(!requests[0].system.contains("<mode_change>"));
+    assert!(!requests[1].system.contains("<mode_change>"));
+
+    let switched = &requests[2].system;
+
+    assert!(
+        switched.contains("from plan mode to coding mode"),
+        "{switched}"
+    );
+    assert!(
+        switched.contains("restrictions no longer apply"),
+        "{switched}"
+    );
+    assert!(
+        switched.contains("user's message is the instruction"),
+        "{switched}"
+    );
+}
+
+#[tokio::test]
+async fn switching_to_the_current_mode_stores_no_notice() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Plan);
+
+    agent.switch_mode(dx_core::Mode::Plan);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn");
+
+    let requests = requests.lock().expect("request log");
+
+    assert!(!requests[0].system.contains("<mode_change>"));
+}
+
+#[tokio::test]
+async fn separate_compactions_use_distinct_request_prefixes() {
+    let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::text_step("first"),
+        ScriptedProvider::text_step("second"),
+    ]);
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.max_output_tokens = Some(20);
+    config.request_namespace = "session-1".to_owned();
+
+    let mut agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(RecordingCompactor {
+        prefixes: Arc::clone(&prefixes),
+    }));
+
+    let mut conversation = compactable_conversation(10);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("first turn");
+
+    for index in 10..13 {
+        push_large_turn(&mut conversation, index);
+    }
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("second turn");
+
+    let prefixes = prefixes.lock().expect("prefix log");
+
+    assert_eq!(prefixes.len(), 2, "{prefixes:?}");
+    assert_ne!(prefixes[0], prefixes[1], "{prefixes:?}");
+}
+
+#[tokio::test]
+async fn compaction_commits_a_projection_only_after_success() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let prefix_len = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("finish")]);
+    let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
+    let mut config = agent.config().clone();
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.max_output_tokens = Some(20);
+    agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
+            "finish",
+        )])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "summary of the first turn".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::clone(&called),
+        prefix_len: Arc::clone(&prefix_len),
+    }));
+
+    let mut conversation = compactable_conversation(10);
+
+    let (emitter, mut _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(prefix_len.load(Ordering::SeqCst) >= 2);
+    assert!(agent.projection().is_some());
+
+    let mut seen = Vec::new();
+
+    while let Ok(event) = _events.try_recv() {
+        seen.push(event.event);
+    }
+
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionStarted {
+            estimated_tokens,
+            context_limit,
+        } if *context_limit == TEST_CONTEXT_LIMIT && *estimated_tokens > 0
+            && *estimated_tokens < TEST_CONTEXT_LIMIT
+    )));
+}
+
+#[tokio::test]
+async fn compaction_failure_retains_the_original_context_and_stops() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let agent = agent_with(
+        ScriptedProvider::new(vec![]),
+        Vec::new(),
+        dx_core::Mode::Coding,
+    );
+    let mut config = agent.config().clone();
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.max_output_tokens = Some(20);
+    let agent = {
+        let mut rebuilt = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        rebuilt.set_compactor(Arc::new(FixedCompactor {
+            outcome: Err(dx_core::CompactionError::Failed(
+                "summary provider failed".to_owned(),
+            )),
+            called: Arc::clone(&called),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }));
+        rebuilt
+    };
+    let mut conversation = compactable_conversation(10);
+
+    let before = conversation.clone();
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let error = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect_err("compaction failure");
+
+    assert!(matches!(error, AgentError::Compaction(_)), "{error}");
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert_eq!(conversation, before);
+    assert!(agent.projection().is_none());
+
+    let mut seen = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        seen.push(event.event);
+    }
+
+    assert!(
+        seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error { message } if message.contains("summary provider failed")
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&AgentEvent::TurnFinished {
+            turn: 1,
+            reason: TurnFinishReason::Error
+        }),
+        "{seen:?}"
+    );
+}
+
+/// Reports one billable attempt and its usage, then fails the compaction: the
+/// accounting has to reach the journal although no projection commits.
+struct AccountingThenFailingCompactor;
+
+#[async_trait]
+impl dx_core::ContextCompactor for AccountingThenFailingCompactor {
+    async fn summarize(
+        &self,
+        _prefix: &[dx_core::Message],
+        model: &str,
+        agent: &str,
+        request_prefix: &str,
+        _limits: dx_core::compaction::CompactionLimits,
+        accounting: &dyn dx_core::compaction::CompactionAccounting,
+        _cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        let request_id = format!("{request_prefix}-chunk-0");
+
+        accounting
+            .record_attempt(&dx_core::ModelAttempt {
+                request_id: request_id.clone(),
+                model: model.to_owned(),
+                agent: agent.to_owned(),
+                step: 0,
+                max_output_tokens: Some(64),
+                message_count: 1,
+            })
+            .await
+            .map_err(|error| dx_core::CompactionError::Failed(error.0))?;
+
+        accounting
+            .record_usage(&dx_core::UsageRecord {
+                request_id,
+                model: model.to_owned(),
+                agent: agent.to_owned(),
+                kind: "compaction".to_owned(),
+                usage: dx_core::usage::Usage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(2),
+                    ..dx_core::usage::Usage::default()
+                },
+            })
+            .await
+            .map_err(|error| dx_core::CompactionError::Failed(error.0))?;
+
+        Err(dx_core::CompactionError::Failed(
+            "summary provider failed".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_compaction_still_journals_its_attempts_and_usage() {
+    let agent = agent_with(
+        ScriptedProvider::new(vec![]),
+        Vec::new(),
+        dx_core::Mode::Coding,
+    );
+    let mut config = agent.config().clone();
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.max_output_tokens = Some(20);
+
+    let journal = Arc::new(FailingJournal::default());
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    agent.set_compactor(Arc::new(AccountingThenFailingCompactor));
+    agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+    let mut conversation = compactable_conversation(10);
+    let (emitter, _events) = EventEmitter::channel();
+    let error = agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect_err("compaction failure");
+
+    assert!(matches!(error, AgentError::Compaction(_)), "{error}");
+    assert!(agent.projection().is_none());
+
+    let attempts = journal.attempts.lock().unwrap();
+
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.request_id.contains("compaction-0")
+                && attempt.request_id.ends_with("-chunk-0")),
+        "the billable attempt must survive the failed compaction: {attempts:?}"
+    );
+
+    let usages = journal.usage.lock().unwrap();
+
+    assert_eq!(usages.len(), 1, "{usages:?}");
+    assert_eq!(usages[0].kind, "compaction");
+    assert_eq!(usages[0].usage.input_tokens, Some(11));
+}
+
+#[tokio::test]
+async fn provider_usage_is_the_compaction_baseline() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        vec![
+            Ok(ProviderEvent::Usage(dx_core::Usage {
+                input_tokens: Some(30_000),
+                output_tokens: Some(1_000),
+                ..dx_core::Usage::default()
+            })),
+            Ok(ProviderEvent::TextDelta("first".to_owned())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ],
+        ScriptedProvider::text_step("second"),
+    ]);
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+
+    let mut agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "usage summary".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::clone(&called),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let mut conversation = compactable_conversation(9);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("first turn");
+
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("second turn");
+
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(agent.projection().is_some());
+}
+
+#[tokio::test]
+async fn a_split_turn_is_summarized_as_two_ordered_segments() {
+    let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let agent = {
+        let mut agent = agent_with(
+            ScriptedProvider::new(vec![ScriptedProvider::text_step("finish")]),
+            Vec::new(),
+            dx_core::Mode::Coding,
+        );
+        let mut config = agent.config().clone();
+
+        config.context_limit = Some(TEST_CONTEXT_LIMIT);
+        agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![
+                ScriptedProvider::text_step("finish"),
+                ScriptedProvider::text_step("again"),
+            ])),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(Arc::new(RecordingCompactor {
+            prefixes: Arc::clone(&prefixes),
+        }));
+        agent
+    };
+    let mut conversation = split_turn_conversation();
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    let projection = agent.projection().expect("projection");
+    let seen = prefixes.lock().expect("prefix log").clone();
+
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].ends_with("-history"), "{seen:?}");
+    assert!(seen[1].ends_with("-turn"), "{seen:?}");
+    assert_eq!(projection.summary, "summary\n\nsummary");
+    assert!(projection.covered_messages > 0);
+
+    let calls = seen.len();
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn continues when no newer prefix can be compacted");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(prefixes.lock().expect("prefix log").len(), calls);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event.event,
+            AgentEvent::Warning { message } if message.contains("no safe compactable prefix")
+        ))
+    );
+}
+
+#[tokio::test]
+async fn compaction_failure_keeps_an_existing_projection_and_continues() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut agent = {
+        let mut agent = agent_with(
+            ScriptedProvider::new(vec![
+                ScriptedProvider::text_step("first"),
+                ScriptedProvider::text_step("second"),
+            ]),
+            Vec::new(),
+            dx_core::Mode::Coding,
+        );
+        let mut config = agent.config().clone();
+
+        config.context_limit = Some(TEST_CONTEXT_LIMIT);
+        agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![
+                ScriptedProvider::text_step("first"),
+                ScriptedProvider::text_step("second"),
+            ])),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "existing summary".to_owned(),
+                chunks: 1,
+            }),
+            called: Arc::clone(&called),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }));
+        agent
+    };
+    let mut conversation = compactable_conversation(10);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("first turn");
+
+    let covered = agent.projection().expect("projection").covered_messages;
+
+    for index in 10..13 {
+        push_large_turn(&mut conversation, index);
+    }
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Err(dx_core::CompactionError::Failed(
+            "summary provider failed".to_owned(),
+        )),
+        called: Arc::clone(&called),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn continues with the existing projection");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(
+        agent.projection().expect("projection").covered_messages,
+        covered
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event.event,
+            AgentEvent::Warning { message } if message.contains("summary provider failed")
+        ))
+    );
+}
+
+struct RecordingCompactor {
+    prefixes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl dx_core::ContextCompactor for RecordingCompactor {
+    async fn summarize(
+        &self,
+        _prefix: &[dx_core::Message],
+        _model: &str,
+        _agent: &str,
+        request_prefix: &str,
+        _limits: dx_core::compaction::CompactionLimits,
+        _accounting: &dyn dx_core::compaction::CompactionAccounting,
+        _cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        self.prefixes
+            .lock()
+            .expect("prefix log")
+            .push(request_prefix.to_owned());
+
+        Ok(dx_core::CompactionOutput {
+            summary: "summary".to_owned(),
+            chunks: 1,
+        })
+    }
+}
+
+#[derive(Default)]
+struct FailingJournal {
+    fail_attempt: bool,
+    fail_message: bool,
+    messages: Mutex<Vec<dx_core::Message>>,
+    attempts: Mutex<Vec<dx_core::ModelAttempt>>,
+    usage: Mutex<Vec<dx_core::UsageRecord>>,
+    fail_dispatch: bool,
+    fail_result: bool,
+    dispatches: Arc<AtomicUsize>,
+    results: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl dx_core::AgentJournal for FailingJournal {
+    async fn record_message(
+        &self,
+        message: &dx_core::Message,
+    ) -> Result<(), dx_core::JournalError> {
+        if self.fail_message {
+            return Err(dx_core::JournalError::new("assistant write failed"));
+        }
+
+        self.messages.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+
+    async fn record_model_attempt(
+        &self,
+        attempt: &dx_core::ModelAttempt,
+    ) -> Result<(), dx_core::JournalError> {
+        if self.fail_attempt {
+            return Err(dx_core::JournalError::new("model attempt write failed"));
+        }
+
+        self.attempts.lock().unwrap().push(attempt.clone());
+        Ok(())
+    }
+
+    async fn record_dispatch(&self, _call: &ToolCall) -> Result<(), dx_core::JournalError> {
+        self.dispatch_calls();
+
+        if self.fail_dispatch {
+            return Err(dx_core::JournalError::new("disk full before dispatch"));
+        }
+
+        Ok(())
+    }
+
+    async fn record_tool_result(
+        &self,
+        _result: &dx_core::ToolResult,
+    ) -> Result<(), dx_core::JournalError> {
+        self.result_calls();
+
+        if self.fail_result {
+            return Err(dx_core::JournalError::new("disk full after execution"));
+        }
+
+        Ok(())
+    }
+
+    async fn record_usage(
+        &self,
+        usage: &dx_core::UsageRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        self.usage.lock().unwrap().push(usage.clone());
+        Ok(())
+    }
+
+    async fn record_compaction(
+        &self,
+        _projection: &dx_core::CompactionRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+}
+
+fn assert_rejected_batch_journal(journal: &FailingJournal) {
+    assert!(journal.messages.lock().unwrap().is_empty());
+    assert_eq!(journal.usage.lock().unwrap().len(), 1);
+    assert_eq!(journal.dispatches.load(Ordering::SeqCst), 0);
+    assert_eq!(journal.results.load(Ordering::SeqCst), 0);
+}
+
+impl FailingJournal {
+    fn dispatch_calls(&self) {
+        self.dispatches.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn result_calls(&self) {
+        self.results.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn journalled_agent(journal: Arc<FailingJournal>, calls: Arc<AtomicUsize>) -> Agent {
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "write",
+        ToolEffect::Mutating,
+        Arc::clone(&calls),
+    ));
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "write")]),
+            ScriptedProvider::text_step("done"),
+        ])),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "test"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_journal(journal);
+
+    agent
+}
+
+#[tokio::test]
+async fn journal_failure_before_attempt_or_assistant_persistence_closes_the_turn() {
+    for fail_attempt in [true, false] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = journalled_agent(
+            Arc::new(FailingJournal {
+                fail_attempt,
+                fail_message: !fail_attempt,
+                ..FailingJournal::default()
+            }),
+            Arc::clone(&calls),
+        );
+        let (emitter, mut events) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+        let error = agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, AgentError::Journal(_)), "{error}");
+        assert!(conversation.messages().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let observed = assert_journal_turn_failure(
+            &mut events,
+            if fail_attempt {
+                "model attempt write failed"
+            } else {
+                "assistant write failed"
+            },
+        );
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ModelStarted { .. }))
+                .count(),
+            usize::from(!fail_attempt)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_journal_failure_before_dispatch_never_executes_the_tool() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal = Arc::new(FailingJournal {
+        fail_dispatch: true,
+        fail_result: false,
+        ..FailingJournal::default()
+    });
+    let agent = journalled_agent(journal, Arc::clone(&calls));
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let error = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect_err("journal failure");
+
+    assert!(matches!(error, AgentError::Journal(_)), "{error}");
+    assert_journal_turn_failure(&mut events, "disk full before dispatch");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        conversation.unanswered_tool_calls().is_empty(),
+        "a dispatch-journal failure left a call unanswered: {:?}",
+        conversation.unanswered_tool_calls()
+    );
+}
+
+#[tokio::test]
+async fn a_result_journal_failure_keeps_the_dispatch_intent_for_resume() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal = Arc::new(FailingJournal {
+        fail_dispatch: false,
+        fail_result: true,
+        ..FailingJournal::default()
+    });
+    let agent = journalled_agent(Arc::clone(&journal), Arc::clone(&calls));
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let error = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect_err("journal failure");
+
+    assert!(matches!(error, AgentError::Journal(_)), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.dispatches.load(Ordering::SeqCst), 1);
+    assert_journal_turn_failure(&mut events, "disk full after execution");
+
+    // The assistant message carrying the call is already in the conversation, so
+    // the turn must still leave a result for it: a provider rejects the next
+    // request when a tool call has no result.
+    assert!(
+        conversation.unanswered_tool_calls().is_empty(),
+        "a result-journal failure left a call unanswered: {:?}",
+        conversation.unanswered_tool_calls()
+    );
+}
+
+fn assert_journal_turn_failure(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<dx_core::event::SequencedEvent>,
+    cause: &str,
+) -> Vec<AgentEvent> {
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+    let terminal: Vec<_> = observed
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::TurnStarted { .. }
+                    | AgentEvent::Error { .. }
+                    | AgentEvent::TurnFinished { .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(terminal.as_slice(), [AgentEvent::TurnStarted { .. }, AgentEvent::Error { message }, AgentEvent::TurnFinished { reason, .. }]
+        if message.contains(cause) && *reason == TurnFinishReason::Error),
+        "{terminal:?}"
+    );
+    observed
+}
+
+/// A journal failure on the first result must not strand the rest of the batch.
+#[tokio::test]
+async fn a_result_journal_failure_answers_every_call_it_never_reached() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal = Arc::new(FailingJournal {
+        fail_dispatch: false,
+        fail_result: true,
+        ..FailingJournal::default()
+    });
+
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "write",
+        ToolEffect::Mutating,
+        Arc::clone(&calls),
+    ));
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("call-1", "write"), call("call-2", "write")]),
+            ScriptedProvider::text_step("done"),
+        ])),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "test"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_journal(journal);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    let error = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect_err("journal failure");
+
+    assert!(matches!(error, AgentError::Journal(_)), "{error}");
+    // Only the first call ran; the journal refused to record its result, so the
+    // second call must never start and must still be answered.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        conversation.unanswered_tool_calls().is_empty(),
+        "the batch left calls unanswered: {:?}",
+        conversation.unanswered_tool_calls()
+    );
+}
+
+/// A user cancel during compaction ends the turn as cancelled, never as a
+/// failed turn, whether or not an earlier projection could carry it forward.
+#[tokio::test]
+async fn cancelled_compaction_ends_the_turn_as_cancelled_and_retains_the_context() {
+    let earlier = dx_core::Projection {
+        summary: "earlier summary".to_owned(),
+        covered_messages: 2,
+    };
+
+    for previous in [None, Some(earlier)] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+        config.context_limit = Some(TEST_CONTEXT_LIMIT);
+        config.max_output_tokens = Some(20);
+
+        // No scripted steps: a turn that continued past the cancel would fail
+        // on its model request instead of reporting the cancel.
+        let mut agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![])),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_compactor(Arc::new(FixedCompactor {
+            outcome: Err(dx_core::CompactionError::Cancelled),
+            called: Arc::clone(&called),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }));
+        agent.set_projection(previous.clone());
+
+        let mut conversation = compactable_conversation(12);
+        let before = conversation.clone();
+        let (emitter, mut events) = EventEmitter::channel();
+        let cancel = CancellationToken::new();
+        let error = agent
+            .run(&mut conversation, &emitter, &cancel)
+            .await
+            .expect_err("cancelled compaction");
+
+        assert!(
+            matches!(error, AgentError::Cancelled),
+            "{previous:?}: {error}"
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1, "{previous:?}");
+        assert_eq!(conversation, before, "{previous:?}");
+        assert_eq!(agent.projection(), previous);
+
+        let observed: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. })),
+            "{previous:?}: {observed:?}"
+        );
+        assert!(
+            matches!(observed.last(), Some(AgentEvent::TurnFinished { reason, .. }) if *reason == TurnFinishReason::Cancelled),
+            "{previous:?}: {observed:?}"
+        );
+    }
+}
+
+/// A window with nothing safe to compact must still run its turn.
+///
+/// "No safe compactable prefix" is not a compaction failure: with a small
+/// window the static system and tool estimate alone can reach the trigger before
+/// the first request, and ending the turn there would make the fallback window
+/// unusable rather than merely uncompacted.
+#[tokio::test]
+async fn a_window_with_nothing_to_compact_still_runs_the_turn() {
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.context_limit = Some(500);
+    config.max_output_tokens = Some(50);
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
+            "answer",
+        )])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "unused".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::new(AtomicUsize::new(0)),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let mut conversation = Conversation::new();
+
+    // One message: it fills the trigger, and a single message can never be cut
+    // into a summarized prefix plus a retained suffix.
+    conversation.push_user_text("hello ".repeat(400));
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("a window with nothing to compact must not fail the turn");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+
+    let mut message = None;
+
+    while let Ok(event) = events.try_recv() {
+        if let AgentEvent::Warning { message: warning } = event.event
+            && warning.contains("no safe compactable prefix")
+        {
+            message = Some(warning);
+        }
+    }
+
+    let message = message.expect("the turn continued silently instead of reporting it");
+
+    // The diagnostic is shown as one sentence, so the line continuation in the
+    // source must not join the words it wraps.
+    assert!(
+        message.contains("already fills the retention budget"),
+        "unexpected warning text: {message}"
+    );
+}
+
+/// A backend that enforces `estimated input + max_tokens <= window`, the rule
+/// Chat Completions endpoints apply, so an unaffordable request fails the turn
+/// instead of being sent.
+struct WindowEnforcingProvider {
+    window: u64,
+    steps: Mutex<VecDeque<Step>>,
+    requests: Arc<Mutex<Vec<ProviderRequest>>>,
+    rejected: Arc<AtomicUsize>,
+}
+
+impl WindowEnforcingProvider {
+    fn new(window: u64, steps: Vec<Step>) -> Self {
+        Self {
+            window,
+            steps: Mutex::new(steps.into()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            rejected: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn estimate(request: &ProviderRequest) -> u64 {
+        estimate_projected(
+            &request.messages,
+            None,
+            &request.tools,
+            estimate_tokens(&request.system),
+        )
+    }
+}
+
+#[async_trait]
+impl Provider for WindowEnforcingProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn stream(&self, request: ProviderRequest) -> ProviderStream {
+        let estimated = Self::estimate(&request);
+        let requested = request.max_output_tokens.map(u64::from).unwrap_or(0);
+
+        self.requests
+            .lock()
+            .expect("request log")
+            .push(request.clone());
+
+        if estimated.saturating_add(requested) > self.window {
+            self.rejected.fetch_add(1, Ordering::SeqCst);
+
+            return Box::pin(futures_util::stream::iter(vec![Err(
+                ProviderError::Upstream {
+                    status: 400,
+                    message: format!(
+                        "context length exceeded: {estimated} input tokens + {requested} \
+                         max_tokens exceed the {} token window",
+                        self.window
+                    ),
+                },
+            )]));
+        }
+
+        let step = self
+            .steps
+            .lock()
+            .expect("script lock")
+            .pop_front()
+            .unwrap_or_default();
+
+        Box::pin(futures_util::stream::iter(step))
+    }
+}
+
+fn push_window_sized_turn(conversation: &mut Conversation, index: usize) {
+    conversation.push_user_text(format!("turn {index}\n{}", "x".repeat(34_000)));
+    conversation.push(dx_core::Message::assistant(vec![Content::text(
+        "y".repeat(34_000),
+    )]));
+}
+
+/// The trigger has to account for the output budget the request sends.
+///
+/// The conversation fills the window minus a 40,000 token output budget but not
+/// the window minus the fixed 16,384 reserve, so only the budget the request
+/// asks for makes the next request unaffordable.
+#[tokio::test]
+async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
+    const WINDOW: u64 = 200_000;
+    const OUTPUT_BUDGET: u32 = 40_000;
+
+    let compactions = Arc::new(AtomicUsize::new(0));
+    let provider =
+        WindowEnforcingProvider::new(WINDOW, vec![ScriptedProvider::text_step("answer")]);
+    let requests = Arc::clone(&provider.requests);
+    let rejected = Arc::clone(&provider.rejected);
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.context_limit = Some(WINDOW);
+    config.max_output_tokens = Some(OUTPUT_BUDGET);
+
+    let mut agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config.clone(),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "summary of the earlier turns".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::clone(&compactions),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let mut conversation = Conversation::new();
+
+    for index in 0..10 {
+        push_window_sized_turn(&mut conversation, index);
+    }
+
+    let estimated = estimate_projected(
+        conversation.messages(),
+        None,
+        &[],
+        estimate_tokens(&config.system),
+    );
+
+    assert!(
+        estimated + COMPACTION_RESERVE_TOKENS < WINDOW,
+        "the fixed reserve alone must not trigger: {estimated}"
+    );
+    assert!(
+        estimated + u64::from(OUTPUT_BUDGET) >= WINDOW,
+        "the output budget must trigger: {estimated}"
+    );
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the compacted request must fit the window");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    // A split turn summarizes its history and its current prefix separately, so
+    // the compactor runs more than once for one compaction.
+    assert!(
+        compactions.load(Ordering::SeqCst) > 0,
+        "the context is compacted before the request"
+    );
+    assert_eq!(
+        rejected.load(Ordering::SeqCst),
+        0,
+        "no request was rejected"
+    );
+    assert!(agent.projection().is_some());
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 1, "only the compacted request is sent");
+
+    let sent = &requests[0];
+    let sent_estimate = WindowEnforcingProvider::estimate(sent);
+    let sent_budget = u64::from(sent.max_output_tokens.expect("output budget"));
+
+    assert!(
+        sent_estimate + sent_budget <= WINDOW,
+        "the sent request must fit the window: {sent_estimate} + {sent_budget}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Side requests (`/btw`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_side_request_carries_the_conversation_without_tools() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("why is the build slow?");
+
+    let request = agent.side_request(&conversation, "what does the sandbox deny?");
+
+    assert!(request.tools.is_empty(), "{:?}", request.tools);
+    assert_eq!(request.messages.len(), 2, "{:?}", request.messages);
+    assert_eq!(
+        request.messages.last().map(dx_core::Message::text),
+        Some("what does the sandbox deny?".to_owned())
+    );
+    assert_eq!(request.system, agent.config().system);
+}
+
+#[test]
+fn a_side_request_snapshot_needs_a_published_conversation() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    assert!(agent.side_request_snapshot("q").is_none());
+
+    snapshot.publish(
+        std::sync::Arc::new(vec![
+            dx_core::Message::user_text("first"),
+            dx_core::Message::assistant(vec![Content::text("reply")]),
+        ]),
+        None,
+    );
+    agent.set_snapshot(snapshot);
+
+    let request = agent
+        .side_request_snapshot("q")
+        .expect("snapshot published");
+
+    assert!(request.tools.is_empty());
+    assert_eq!(request.messages.len(), 3);
+}
+
+#[tokio::test]
+async fn a_running_turn_publishes_what_it_sent() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    agent.set_snapshot(snapshot.clone());
+
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("first prompt");
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn runs");
+
+    let published = snapshot.read().expect("the turn published its messages");
+    let sent = requests.lock().expect("request log");
+
+    assert_eq!(published.len(), sent[0].messages.len());
+    assert_eq!(published[0].text(), "first prompt");
+}
+
+#[tokio::test]
+async fn a_step_builds_one_projection_for_the_request_and_the_snapshot() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    agent.set_snapshot(snapshot.clone());
+
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("first prompt");
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn runs");
+
+    let published = snapshot.read().expect("the turn published its messages");
+    let sent = requests.lock().expect("request log");
+
+    // One projection per step: the side-question snapshot and the request hold
+    // the same allocation, so a long conversation is never copied twice.
+    assert!(
+        std::sync::Arc::ptr_eq(&published, &sent[0].messages),
+        "the snapshot and the request copied the conversation separately"
+    );
+    assert_eq!(*published, *sent[0].messages);
+
+    // The snapshot is a frozen view of what the step sent: a conversation that
+    // grows afterwards never reaches it or a side question built from it.
+    conversation.push_user_text("later prompt");
+
+    assert!(
+        !published
+            .iter()
+            .any(|message| message.text() == "later prompt"),
+        "the snapshot followed the conversation: {published:?}"
+    );
+
+    let side = agent
+        .side_request_snapshot("q")
+        .expect("the turn published its messages");
+
+    assert!(
+        !side
+            .messages
+            .iter()
+            .any(|message| message.text() == "later prompt"),
+        "the side request followed the conversation: {:?}",
+        side.messages
+    );
+}
+
+#[tokio::test]
+async fn a_projection_summary_rides_the_system_prompt_not_the_messages() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    agent.set_snapshot(snapshot.clone());
+    agent.set_projection(Some(dx_core::Projection {
+        summary: "earlier turns".to_owned(),
+        covered_messages: 1,
+    }));
+
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("covered prompt");
+    conversation.push_user_text("kept prompt");
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn runs");
+
+    let published = snapshot.read().expect("the turn published its messages");
+    let sent = requests.lock().expect("request log");
+
+    assert!(
+        sent[0]
+            .system
+            .ends_with("[earlier conversation summary]\nearlier turns"),
+        "{}",
+        sent[0].system
+    );
+
+    let texts: Vec<_> = sent[0]
+        .messages
+        .iter()
+        .map(dx_core::Message::text)
+        .collect();
+
+    assert_eq!(texts, vec!["kept prompt".to_owned()], "{texts:?}");
+    assert!(std::sync::Arc::ptr_eq(&published, &sent[0].messages));
+
+    // A side question replays the summary its published messages were built
+    // with, so the summary is carried exactly once, in the system prompt.
+    let side = agent
+        .side_request_snapshot("q")
+        .expect("the turn published its messages");
+
+    assert!(side.system.ends_with("earlier turns"), "{}", side.system);
+
+    let side_texts: Vec<_> = side.messages.iter().map(dx_core::Message::text).collect();
+
+    assert_eq!(
+        side_texts,
+        vec!["kept prompt".to_owned(), "q".to_owned()],
+        "{side_texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_side_request_does_not_consume_a_pending_mode_change() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+
+    agent.switch_mode(Mode::Plan);
+
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("what now?");
+
+    // A side question asked right after a switch must not swallow the notice the
+    // next real turn is owed.
+    let side = agent.side_request(&conversation, "what does plan mode deny?");
+    assert!(!side.system.contains("mode"), "{}", side.system);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn runs");
+
+    let sent = requests.lock().expect("request log");
+
+    assert!(
+        sent[0].system.contains("plan"),
+        "the mode change was consumed by the side request: {}",
+        sent[0].system
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Continuation state
+// ---------------------------------------------------------------------------
+
+const CONTINUATION_SENTINEL: &str = "CONTINUATION-SENTINEL";
+
+fn continuation() -> Continuation {
+    Continuation::new(
+        "google",
+        "gemini-3-pro",
+        json!({ "opaque": CONTINUATION_SENTINEL }),
+    )
+}
+
+#[tokio::test]
+async fn a_completed_response_keeps_its_continuation_beside_the_assistant_text() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::TextDelta("public answer".to_owned())),
+            Ok(ProviderEvent::Continuation(continuation())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]),
+        Vec::new(),
+    );
+
+    harness.conversation.push_user_text("go");
+    harness.run().await.expect("turn");
+
+    let assistant = harness
+        .conversation
+        .messages()
+        .last()
+        .expect("assistant message");
+
+    assert_eq!(assistant.text(), "public answer");
+    assert_eq!(assistant.continuation(), Some(&continuation()));
+    assert_eq!(assistant.tool_calls().count(), 0);
+
+    // A frontend sees events, not conversation state, so nothing it streams may
+    // carry the payload.
+    let events = harness.drain();
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextCompleted { .. })),
+        "{events:?}"
+    );
+
+    for event in &events {
+        let encoded = serde_json::to_string(event).expect("events encode");
+
+        assert!(!encoded.contains(CONTINUATION_SENTINEL), "{encoded}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_turn_keeps_its_continuation_without_changing_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        vec![
+            Ok(ProviderEvent::ToolCallComplete(call("call-1", "probe"))),
+            Ok(ProviderEvent::Continuation(continuation())),
+            Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+        ],
+        ScriptedProvider::text_step("done"),
+    ]);
+    let requests = provider.requests();
+    let mut harness = harness(
+        provider,
+        vec![Box::new(CountingTool::new(
+            "probe",
+            ToolEffect::ReadOnly,
+            Arc::clone(&calls),
+        ))],
+    );
+
+    harness.conversation.push_user_text("go");
+    harness.run().await.expect("turn");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(harness.tool_results().len(), 1);
+    assert_eq!(harness.tool_results()[0].1, ToolStatus::Ok);
+
+    let messages = harness.conversation.messages();
+    let batch = &messages[1];
+
+    assert_eq!(batch.text(), "", "the provider sent no text for this turn");
+    assert_eq!(batch.tool_calls().count(), 1);
+    assert_eq!(batch.continuation(), Some(&continuation()));
+    assert_eq!(batch.content.len(), 2, "{:?}", batch.content);
+    assert!(
+        matches!(batch.content[1], Content::Continuation(_)),
+        "the opaque state is stored after the normalized text and calls: {:?}",
+        batch.content
+    );
+
+    // The originating route's own follow-up request still carries the state, so
+    // the adapter can replay it; only derived requests strip it.
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 2, "one request per model step");
+
+    let replay = requests[1]
+        .messages
+        .iter()
+        .find(|message| {
+            message
+                .tool_calls()
+                .any(|call| call.id.as_str() == "call-1")
+        })
+        .expect("the second request carries the tool batch");
+
+    assert_eq!(replay.continuation(), Some(&continuation()));
+}
+
+#[tokio::test]
+async fn a_response_that_is_only_continuation_state_is_still_journaled() {
+    // A signature can ride an empty text part, so the assistant turn exists even
+    // though there is nothing to display.
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::Continuation(continuation())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]),
+        Vec::new(),
+    );
+
+    harness.conversation.push_user_text("go");
+
+    let outcome = harness.run().await.expect("turn");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+
+    let assistant = harness
+        .conversation
+        .messages()
+        .last()
+        .expect("assistant message");
+
+    assert_eq!(assistant.role, dx_core::Role::Assistant);
+    assert_eq!(assistant.text(), "");
+    assert_eq!(
+        assistant.content,
+        vec![Content::Continuation(continuation())]
+    );
+}
+
+#[tokio::test]
+async fn a_second_continuation_in_one_response_is_rejected() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::TextDelta("public answer".to_owned())),
+            Ok(ProviderEvent::Continuation(continuation())),
+            Ok(ProviderEvent::Continuation(Continuation::new(
+                "google",
+                "gemini-3-pro",
+                json!({ "opaque": "SECOND-STATE" }),
+            ))),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]),
+        Vec::new(),
+    );
+
+    harness.conversation.push_user_text("go");
+
+    let error = harness
+        .run()
+        .await
+        .expect_err("a response carries at most one continuation");
+
+    assert!(
+        matches!(
+            error,
+            AgentError::Provider(ProviderError::MalformedStream(_))
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("continuation"), "{error}");
+    assert_eq!(
+        harness.conversation.messages().len(),
+        1,
+        "nothing was committed: {:?}",
+        harness.conversation.messages()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_stream_never_commits_its_continuation() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::TextDelta("partial".to_owned())),
+            Ok(ProviderEvent::Continuation(continuation())),
+            Err(ProviderError::Other("the connection dropped".to_owned())),
+        ]]),
+        Vec::new(),
+    );
+
+    harness.conversation.push_user_text("go");
+    harness
+        .run()
+        .await
+        .expect_err("a broken stream is not a response");
+
+    assert_eq!(
+        harness.conversation.messages().len(),
+        1,
+        "nothing was committed: {:?}",
+        harness.conversation.messages()
+    );
+}
+
+/// Sends part of a response and then stalls. The cancel fires from inside the
+/// stream once it is polled again, which only happens after the agent consumed
+/// the continuation, so the order of the two is fixed rather than timed.
+struct StallingProvider {
+    cancel: CancellationToken,
+}
+
+#[async_trait]
+impl Provider for StallingProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+        let cancel = self.cancel.clone();
+
+        Box::pin(futures_util::stream::unfold(0_u8, move |step| {
+            let cancel = cancel.clone();
+
+            async move {
+                match step {
+                    0 => Some((Ok(ProviderEvent::TextDelta("partial".to_owned())), 1)),
+                    1 => Some((Ok(ProviderEvent::Continuation(continuation())), 2)),
+                    _ => {
+                        cancel.cancel();
+
+                        futures_util::future::pending::<()>().await;
+
+                        None
+                    }
+                }
+            }
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_response_never_commits_its_continuation() {
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let agent = Agent::new(
+        Arc::new(StallingProvider {
+            cancel: cancel.clone(),
+        }),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "system"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("go");
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent.run(&mut conversation, &emitter, &cancel),
+    )
+    .await
+    .expect("the cancel is synchronized with the stream, not timed")
+    .expect_err("the turn is cancelled");
+
+    assert!(matches!(error, AgentError::Cancelled), "{error}");
+    assert_eq!(
+        conversation.messages().len(),
+        1,
+        "nothing was committed: {:?}",
+        conversation.messages()
+    );
+}
+
+#[test]
+fn a_side_request_never_carries_continuation_state() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("why is the build slow?");
+    conversation.push(dx_core::Message::assistant(vec![
+        Content::text("because the linker"),
+        Content::continuation(continuation()),
+    ]));
+
+    let request = agent.side_request(&conversation, "and the sandbox?");
+
+    assert_eq!(request.messages.len(), 3, "{:?}", request.messages);
+    assert_eq!(request.messages[1].text(), "because the linker");
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|message| message.continuation().is_none()),
+        "{:?}",
+        request.messages
+    );
+    assert!(
+        !format!("{:?}", request.messages).contains(CONTINUATION_SENTINEL),
+        "{:?}",
+        request.messages
+    );
+}
+
+#[test]
+fn a_side_request_snapshot_drops_a_message_that_only_carried_state() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    snapshot.publish(
+        std::sync::Arc::new(vec![
+            dx_core::Message::user_text("first"),
+            dx_core::Message::assistant(vec![
+                Content::text("reply"),
+                Content::continuation(continuation()),
+            ]),
+            dx_core::Message::assistant(vec![Content::continuation(continuation())]),
+        ]),
+        None,
+    );
+    agent.set_snapshot(snapshot);
+
+    let request = agent
+        .side_request_snapshot("q")
+        .expect("snapshot published");
+
+    assert_eq!(request.messages.len(), 3, "{:?}", request.messages);
+    assert_eq!(request.messages[1].text(), "reply");
+    assert!(
+        request
+            .messages
+            .iter()
+            .all(|message| message.continuation().is_none()),
+        "{:?}",
+        request.messages
+    );
+}
+
+/// Watches what a summary request actually receives.
+struct StateWatchingCompactor {
+    calls: Arc<AtomicUsize>,
+    leaked: Arc<AtomicUsize>,
+    visible: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl dx_core::ContextCompactor for StateWatchingCompactor {
+    async fn summarize(
+        &self,
+        prefix: &[dx_core::Message],
+        _model: &str,
+        _agent: &str,
+        _request_prefix: &str,
+        _limits: dx_core::compaction::CompactionLimits,
+        _accounting: &dyn dx_core::compaction::CompactionAccounting,
+        _cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.visible.fetch_add(
+            prefix
+                .iter()
+                .filter(|message| !message.text().is_empty())
+                .count(),
+            Ordering::SeqCst,
+        );
+
+        if prefix
+            .iter()
+            .any(|message| message.continuation().is_some())
+        {
+            self.leaked.fetch_add(1, Ordering::SeqCst);
+        }
+
+        Ok(dx_core::CompactionOutput {
+            summary: "summary".to_owned(),
+            chunks: 1,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_summary_never_receives_continuation_state() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let leaked = Arc::new(AtomicUsize::new(0));
+    let visible = Arc::new(AtomicUsize::new(0));
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.max_output_tokens = Some(20);
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
+            "finish",
+        )])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(StateWatchingCompactor {
+        calls: Arc::clone(&calls),
+        leaked: Arc::clone(&leaked),
+        visible: Arc::clone(&visible),
+    }));
+
+    let mut conversation = Conversation::new();
+
+    for index in 0..10 {
+        conversation.push_user_text(format!("turn {index}\n{}", "x".repeat(5_000)));
+        conversation.push(dx_core::Message::assistant(vec![
+            Content::text("y".repeat(5_000)),
+            Content::continuation(continuation()),
+        ]));
+    }
+
+    // A response that only carried state has nothing to summarize and must not
+    // become an item of its own either.
+    conversation.push(dx_core::Message::assistant(vec![Content::continuation(
+        continuation(),
+    )]));
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn succeeds");
+
+    assert!(calls.load(Ordering::SeqCst) > 0, "compaction ran");
+    assert_eq!(
+        leaked.load(Ordering::SeqCst),
+        0,
+        "a summary is a derived request, so opaque state never reaches the compactor"
+    );
+    assert!(
+        visible.load(Ordering::SeqCst) > 0,
+        "the visible text still reaches the compactor"
+    );
+}
+
+/// A journal that blocks the second model attempt, so a test can observe the
+/// moment between a turn starting and its first request being dispatched.
+#[derive(Default)]
+struct GatedJournal {
+    attempts: AtomicUsize,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl dx_core::journal::AgentJournal for GatedJournal {
+    async fn record_message(
+        &self,
+        _message: &dx_core::Message,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn record_model_attempt(
+        &self,
+        _attempt: &dx_core::ModelAttempt,
+    ) -> Result<(), dx_core::JournalError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+
+        if attempt == 2 {
+            self.entered.notify_one();
+            self.gate.notified().await;
+        }
+
+        Ok(())
+    }
+
+    async fn record_dispatch(
+        &self,
+        _call: &dx_core::tool::ToolCall,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn record_tool_result(
+        &self,
+        _result: &dx_core::tool::ToolResult,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn record_usage(
+        &self,
+        _usage: &dx_core::journal::UsageRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn record_compaction(
+        &self,
+        _projection: &dx_core::journal::CompactionRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_turn_start_hides_the_previous_turns_snapshot_until_it_dispatches() {
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::text_step("first answer"),
+        ScriptedProvider::text_step("second answer"),
+    ]);
+    let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
+
+    agent.set_snapshot(dx_core::ConversationSnapshot::default());
+
+    let journal = Arc::new(GatedJournal::default());
+    agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("first prompt");
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the first turn runs");
+
+    assert!(agent.side_request_snapshot("side question").is_some());
+
+    // A new conversation on the same agent: the published snapshot must not
+    // survive into the next turn, and the next turn must not publish until its
+    // first request is actually dispatched.
+    let mut conversation = Conversation::new();
+    conversation.push_user_text("second prompt");
+
+    let (turn, ()) = tokio::join!(agent.run(&mut conversation, &emitter, &cancel), async {
+        journal.entered.notified().await;
+        assert!(agent.side_request_snapshot("side question").is_none());
+        journal.gate.notify_one();
+    });
+    turn.expect("the second turn runs");
+
+    let request = agent
+        .side_request_snapshot("side question")
+        .expect("the second turn published its request");
+    let texts = request
+        .messages
+        .iter()
+        .map(dx_core::Message::text)
+        .collect::<Vec<_>>();
+
+    assert!(texts.iter().any(|text| text.contains("second prompt")));
+    assert!(
+        !texts.iter().any(|text| text.contains("first prompt")),
+        "the new conversation carried the previous one: {texts:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Batch termination rules
+// ---------------------------------------------------------------------------
+
+/// A journal hook that a scenario makes fail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalFault {
+    Dispatch,
+    Result,
+}
+
+/// A journal that records every hook in call order.
+///
+/// The order is what the no-replay contract rests on: a dispatch intent is
+/// recorded before its call runs, and a result only once it finished.
+#[derive(Default)]
+struct OrderJournal {
+    ops: Mutex<Vec<String>>,
+    fault: Option<JournalFault>,
+    /// Holds the assistant message open until the scenario is ready.
+    hold_assistant: Option<Arc<Hold>>,
+}
+
+/// A rendezvous between a journal hook and the scenario driving the turn.
+#[derive(Default)]
+struct Hold {
+    entered: Notify,
+    release: Notify,
+}
+
+impl OrderJournal {
+    fn push(&self, op: String) -> Result<(), dx_core::JournalError> {
+        self.ops.lock().expect("journal log").push(op);
+
+        Ok(())
+    }
+
+    fn fail_if(&self, fault: JournalFault, message: &str) -> Result<(), dx_core::JournalError> {
+        if self.fault == Some(fault) {
+            return Err(dx_core::JournalError::new(message));
+        }
+
+        Ok(())
+    }
+
+    fn ops(&self) -> Vec<String> {
+        self.ops.lock().expect("journal log").clone()
+    }
+}
+
+#[async_trait]
+impl dx_core::AgentJournal for OrderJournal {
+    async fn record_message(
+        &self,
+        message: &dx_core::Message,
+    ) -> Result<(), dx_core::JournalError> {
+        self.push(format!("message:{:?}", message.role))?;
+
+        if message.role == dx_core::Role::Assistant
+            && let Some(hold) = &self.hold_assistant
+        {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
+
+        Ok(())
+    }
+
+    async fn record_model_attempt(
+        &self,
+        attempt: &dx_core::ModelAttempt,
+    ) -> Result<(), dx_core::JournalError> {
+        self.push(format!("attempt:{}", attempt.step))
+    }
+
+    async fn record_dispatch(&self, call: &ToolCall) -> Result<(), dx_core::JournalError> {
+        self.push(format!("dispatch:{}", call.id.as_str()))?;
+
+        self.fail_if(
+            JournalFault::Dispatch,
+            "the dispatch intent was not recorded",
+        )
+    }
+
+    async fn record_tool_result(
+        &self,
+        result: &dx_core::tool::ToolResult,
+    ) -> Result<(), dx_core::JournalError> {
+        self.push(format!(
+            "result:{}:{}",
+            result.call_id.as_str(),
+            status_label(result.status)
+        ))?;
+
+        self.fail_if(JournalFault::Result, "the result was not recorded")
+    }
+
+    async fn record_usage(
+        &self,
+        usage: &dx_core::journal::UsageRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        self.push(format!("usage:{}", usage.request_id))
+    }
+
+    async fn record_compaction(
+        &self,
+        _record: &dx_core::journal::CompactionRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+
+    async fn sync(&self) -> Result<(), dx_core::JournalError> {
+        Ok(())
+    }
+}
+
+fn status_label(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Ok => "ok",
+        ToolStatus::Error => "error",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Indeterminate => "indeterminate",
+        ToolStatus::NotExecuted => "not_executed",
+        ToolStatus::InputRequired => "input_required",
+    }
+}
+
+/// A tool that needs a user answer this run cannot give.
+struct InputAskingTool;
+
+#[async_trait]
+impl Tool for InputAskingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask".to_owned(),
+            description: "asks the user".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::InputRequired("which file?".to_owned()))
+    }
+}
+
+/// A tool that announces its start and then waits, so a scenario can interrupt
+/// the batch at a fixed point in a running call instead of after a delay.
+struct GateTool {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for GateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gated".to_owned(),
+            description: "waits to be released".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+
+        Ok(ToolOutput::text("gated"))
+    }
+}
+
+/// How a scenario interrupts the batch.
+#[derive(Clone, Copy)]
+enum Interrupt {
+    /// Cancels the turn while a call is running.
+    Cancel,
+    /// Switches the mode while a call is running.
+    ModeSwitch,
+    /// Switches the mode while the assistant message is being journaled, which
+    /// is before the first call can start.
+    ModeBeforeDispatch,
+}
+
+struct BatchScenario {
+    name: &'static str,
+    /// The calls of the one assistant message this scenario streams.
+    calls: Vec<ToolCall>,
+    interrupt: Option<Interrupt>,
+    journal_fault: Option<JournalFault>,
+    expected_finish: &'static str,
+    expected_events: &'static [&'static str],
+    expected_journal: &'static [&'static str],
+    expected_results: &'static [&'static str],
+}
+
+fn plan_call(id: &str) -> ToolCall {
+    ToolCall::new(
+        id,
+        "present_plan",
+        json!({ "plan": "step one, then step two" }),
+    )
+}
+
+fn batch_scenarios() -> Vec<BatchScenario> {
+    vec![
+        BatchScenario {
+            name: "a cancel mid-batch is indeterminate and answers the rest",
+            calls: vec![call("call-1", "gated"), call("call-2", "quick")],
+            interrupt: Some(Interrupt::Cancel),
+            journal_fault: None,
+            expected_finish: "cancelled",
+            expected_events: &[
+                "call_started:call-1",
+                "result:call-1:indeterminate",
+                "result:call-2:not_executed",
+                "turn_finished:cancelled",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:call-1",
+                "result:call-1:indeterminate",
+                "result:call-2:not_executed",
+            ],
+            expected_results: &["call-1:indeterminate", "call-2:not_executed"],
+        },
+        BatchScenario {
+            name: "a presented plan ends the turn after its result",
+            calls: vec![plan_call("plan-1")],
+            interrupt: None,
+            journal_fault: None,
+            expected_finish: "plan_presented",
+            expected_events: &[
+                "call_started:plan-1",
+                "result:plan-1:ok",
+                "plan_presented",
+                "turn_finished:plan_presented",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:plan-1",
+                "result:plan-1:ok",
+            ],
+            expected_results: &["plan-1:ok"],
+        },
+        BatchScenario {
+            name: "an answered input request ends the turn",
+            calls: vec![call("ask-1", "ask")],
+            interrupt: None,
+            journal_fault: None,
+            expected_finish: "input_required",
+            expected_events: &[
+                "call_started:ask-1",
+                "result:ask-1:input_required",
+                "turn_finished:input_required",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:ask-1",
+                "result:ask-1:input_required",
+            ],
+            expected_results: &["ask-1:input_required"],
+        },
+        BatchScenario {
+            name: "a presented plan outranks an input request in the same batch",
+            calls: vec![call("ask-1", "ask"), plan_call("plan-2")],
+            interrupt: None,
+            journal_fault: None,
+            expected_finish: "plan_presented",
+            expected_events: &[
+                "call_started:ask-1",
+                "result:ask-1:input_required",
+                "call_started:plan-2",
+                "result:plan-2:ok",
+                "plan_presented",
+                "turn_finished:plan_presented",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:ask-1",
+                "result:ask-1:input_required",
+                "dispatch:plan-2",
+                "result:plan-2:ok",
+            ],
+            expected_results: &["ask-1:input_required", "plan-2:ok"],
+        },
+        BatchScenario {
+            name: "a mode change before the first call leaves the whole batch unanswered",
+            calls: vec![call("call-1", "quick"), call("call-2", "quick")],
+            interrupt: Some(Interrupt::ModeBeforeDispatch),
+            journal_fault: None,
+            expected_finish: "mode_changed",
+            expected_events: &[
+                "result:call-1:not_executed",
+                "result:call-2:not_executed",
+                "turn_finished:mode_changed",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "result:call-1:not_executed",
+                "result:call-2:not_executed",
+            ],
+            expected_results: &["call-1:not_executed", "call-2:not_executed"],
+        },
+        BatchScenario {
+            name: "a mode change after a finished call stops the batch",
+            calls: vec![call("call-1", "gated"), call("call-2", "quick")],
+            interrupt: Some(Interrupt::ModeSwitch),
+            journal_fault: None,
+            expected_finish: "mode_changed",
+            expected_events: &[
+                "call_started:call-1",
+                "result:call-1:ok",
+                "result:call-2:not_executed",
+                "turn_finished:mode_changed",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:call-1",
+                "result:call-1:ok",
+                "result:call-2:not_executed",
+            ],
+            expected_results: &["call-1:ok", "call-2:not_executed"],
+        },
+        BatchScenario {
+            name: "a cancel outranks a plan presented earlier in the batch",
+            calls: vec![plan_call("plan-1"), call("call-2", "gated")],
+            interrupt: Some(Interrupt::Cancel),
+            journal_fault: None,
+            expected_finish: "cancelled",
+            expected_events: &[
+                "call_started:plan-1",
+                "result:plan-1:ok",
+                "call_started:call-2",
+                "result:call-2:indeterminate",
+                "turn_finished:cancelled",
+            ],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:plan-1",
+                "result:plan-1:ok",
+                "dispatch:call-2",
+                "result:call-2:indeterminate",
+            ],
+            expected_results: &["plan-1:ok", "call-2:indeterminate"],
+        },
+        BatchScenario {
+            name: "a journal failure before dispatch never runs the batch",
+            calls: vec![call("call-1", "quick"), call("call-2", "quick")],
+            interrupt: None,
+            journal_fault: Some(JournalFault::Dispatch),
+            expected_finish: "journal_error",
+            expected_events: &["call_started:call-1", "error", "turn_finished:error"],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:call-1",
+            ],
+            expected_results: &["call-1:not_executed", "call-2:not_executed"],
+        },
+        BatchScenario {
+            name: "a journal failure after a result answers the calls it never reached",
+            calls: vec![call("call-1", "quick"), call("call-2", "quick")],
+            interrupt: None,
+            journal_fault: Some(JournalFault::Result),
+            expected_finish: "journal_error",
+            expected_events: &["call_started:call-1", "error", "turn_finished:error"],
+            expected_journal: &[
+                "attempt:1",
+                "usage:run-1-1",
+                "message:Assistant",
+                "dispatch:call-1",
+                "result:call-1:ok",
+            ],
+            expected_results: &["call-1:ok", "call-2:not_executed"],
+        },
+    ]
+}
+
+struct BatchObservation {
+    finish: String,
+    events: Vec<String>,
+    journal: Vec<String>,
+    results: Vec<String>,
+}
+
+/// The batch-relevant part of an emitted event stream, in order.
+fn batch_event(event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::ToolCallStarted { call_id, .. } => Some(format!("call_started:{call_id}")),
+        AgentEvent::ToolResult {
+            call_id, status, ..
+        } => Some(format!("result:{call_id}:{}", status_label(*status))),
+        AgentEvent::PlanPresented { .. } => Some("plan_presented".to_owned()),
+        AgentEvent::Error { .. } => Some("error".to_owned()),
+        AgentEvent::TurnFinished { reason, .. } => {
+            Some(format!("turn_finished:{}", reason.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn finish_label(result: &Result<dx_core::TurnOutcome, AgentError>) -> String {
+    match result {
+        Ok(outcome) => outcome.finish.label().to_owned(),
+        Err(AgentError::Cancelled) => "cancelled".to_owned(),
+        Err(AgentError::Journal(_)) => "journal_error".to_owned(),
+        Err(error) => format!("error:{error}"),
+    }
+}
+
+async fn observe_batch(scenario: &BatchScenario) -> BatchObservation {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "present_plan",
+        ToolEffect::ReadOnly,
+        Arc::clone(&ran),
+    ));
+    registry.register(CountingTool::new(
+        "quick",
+        ToolEffect::ReadOnly,
+        Arc::clone(&ran),
+    ));
+    registry.register(InputAskingTool);
+    registry.register(GateTool {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+
+    let hold = Arc::new(Hold::default());
+    let holds_assistant = matches!(scenario.interrupt, Some(Interrupt::ModeBeforeDispatch));
+    let journal = Arc::new(OrderJournal {
+        fault: scenario.journal_fault,
+        hold_assistant: holds_assistant.then(|| Arc::clone(&hold)),
+        ..OrderJournal::default()
+    });
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![ScriptedProvider::tool_step(
+            scenario.calls.clone(),
+        )])),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "test"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("go");
+
+    let interrupt = async {
+        let Some(interrupt) = scenario.interrupt else {
+            return;
+        };
+
+        match interrupt {
+            Interrupt::Cancel => {
+                started.notified().await;
+                cancel.cancel();
+            }
+            Interrupt::ModeSwitch => {
+                started.notified().await;
+                agent.request_mode(Mode::Plan);
+                release.notify_one();
+            }
+            Interrupt::ModeBeforeDispatch => {
+                hold.entered.notified().await;
+                agent.request_mode(Mode::Plan);
+                hold.release.notify_one();
+            }
+        }
+    };
+
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(agent.run(&mut conversation, &emitter, &cancel), interrupt)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("scenario `{}` hung", scenario.name));
+    let result = run.0;
+    let observed: Vec<AgentEvent> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    BatchObservation {
+        finish: finish_label(&result),
+        events: observed.iter().filter_map(batch_event).collect(),
+        journal: journal.ops(),
+        results: conversation
+            .messages()
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .map(|result| {
+                format!(
+                    "{}:{}",
+                    result.call_id.as_str(),
+                    status_label(result.status)
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The five rules the batch loop enforces — cancel, plan, input, mode change,
+/// and journal failure — plus their precedence when one batch triggers several.
+#[tokio::test]
+async fn a_batch_boundary_ends_the_turn_by_its_termination_rules() {
+    for scenario in batch_scenarios() {
+        let observed = observe_batch(&scenario).await;
+        let events: Vec<&str> = observed.events.iter().map(String::as_str).collect();
+        let journal: Vec<&str> = observed.journal.iter().map(String::as_str).collect();
+        let results: Vec<&str> = observed.results.iter().map(String::as_str).collect();
+
+        assert_eq!(
+            observed.finish, scenario.expected_finish,
+            "finish: {}",
+            scenario.name
+        );
+        assert_eq!(
+            events, scenario.expected_events,
+            "events: {}",
+            scenario.name
+        );
+        assert_eq!(
+            journal, scenario.expected_journal,
+            "journal order: {}",
+            scenario.name
+        );
+        assert_eq!(
+            results, scenario.expected_results,
+            "results: {}",
+            scenario.name
+        );
+    }
+}

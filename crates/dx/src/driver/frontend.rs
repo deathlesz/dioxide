@@ -1,0 +1,623 @@
+//! Everything the driver publishes to the frontend and never reads back.
+//!
+//! The forwarder that merges the two publication streams, the cross-session
+//! prompt ring, the `@` file index, the skill list, and the render helpers for
+//! restored transcripts live here, so the loop keeps only the ordering decisions.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dx_core::content::ImageInput;
+use dx_core::event::{
+    AgentEvent, HistoryEntry, HistoryRole, ProviderFailureSender, SequencedEvent, UsageKind,
+};
+use dx_core::journal::UsageRecord;
+use dx_core::tool::ToolStatus;
+use dx_tui::bridge::{
+    AgentsSnapshot, HistorySnapshot, ProjectFilesSnapshot, ScopedSender, SkillView, SkillsSnapshot,
+    TasksSnapshot, UiControl, UiEvent,
+};
+use tokio::sync::{mpsc, watch};
+
+use super::events::{Events, StampedControl};
+use crate::compose::Session;
+
+/// The frontend handles the driver owns for the whole run.
+pub(super) struct Frontend {
+    history: watch::Sender<HistorySnapshot>,
+    files: watch::Sender<ProjectFilesSnapshot>,
+    skills: watch::Sender<SkillsSnapshot>,
+    /// Filled by the forwarder; the agent reports a failure here when a
+    /// provider error is not its own to describe.
+    provider_failures: ProviderFailureSender,
+    /// Guards against overlapping project walks when turns finish quickly.
+    file_scan: Arc<AtomicBool>,
+}
+
+impl Frontend {
+    pub(super) fn new(
+        history: watch::Sender<HistorySnapshot>,
+        files: watch::Sender<ProjectFilesSnapshot>,
+        skills: watch::Sender<SkillsSnapshot>,
+        provider_failures: ProviderFailureSender,
+    ) -> Self {
+        Self {
+            history,
+            files,
+            skills,
+            provider_failures,
+            file_scan: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn provider_failures(&self) -> ProviderFailureSender {
+        self.provider_failures.clone()
+    }
+
+    /// Publish the cross-session prompt ring, once per driver run.
+    ///
+    /// The scan reads up to fifty journals, so it runs off the render loop; a
+    /// driver that never receives the snapshot keeps the ring's live part only.
+    pub(super) fn publish_prompt_history(
+        &self,
+        paths: &crate::state::StatePaths,
+        project_root: &Path,
+        current: Option<String>,
+    ) {
+        let sender = self.history.clone();
+        let paths = paths.clone();
+        let root = project_root.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            let prompts = crate::history::prompt_history(&paths, &root, current.as_deref());
+
+            let _ = sender.send(dx_tui::bridge::HistorySnapshot {
+                loaded: true,
+                prompts,
+            });
+        });
+    }
+
+    /// Rebuild the `@` file index without blocking the driver.
+    ///
+    /// A scan already in flight keeps the newer result; a turn can finish faster
+    /// than a large repository walk.
+    pub(super) fn refresh_project_files(&self, project_root: &Path) {
+        if self.file_scan.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let sender = self.files.clone();
+        let root: PathBuf = project_root.to_owned();
+        let scanning = Arc::clone(&self.file_scan);
+
+        tokio::task::spawn_blocking(move || {
+            let files = crate::files::project_files(&root);
+            let _ = sender.send(ProjectFilesSnapshot {
+                loaded: true,
+                files,
+            });
+            scanning.store(false, Ordering::Release);
+        });
+    }
+
+    /// Publish the discovered skills once per driver run. Skills are discovered
+    /// at session build time; there is no hot reload.
+    pub(super) fn publish_skills(&self, session: &Session) {
+        let skills = session
+            .skills
+            .skills()
+            .iter()
+            .map(|skill| SkillView {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                source: skill.source.label().to_owned(),
+                commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
+            })
+            .collect();
+
+        let _ = self.skills.send(SkillsSnapshot {
+            loaded: true,
+            skills,
+        });
+    }
+}
+
+/// Start the one task that merges the two publication streams and keeps the
+/// agent and task snapshots live.
+///
+/// Each stream arrives on its own channel, so this task is the single writer of
+/// the frontend bus: a consumer still reads one order. Control messages carry the
+/// stream position they were given when they were published, which is how the
+/// merge puts them back where they belong instead of at whatever moment the two
+/// channels happen to be polled. It sees every message, so it is also the one
+/// place that can refresh the agent and task snapshots without the turn loop
+/// polling, and it owns their senders after this task starts.
+pub(super) fn spawn_forwarder(
+    mut event_rx: mpsc::UnboundedReceiver<SequencedEvent>,
+    mut control_rx: mpsc::UnboundedReceiver<StampedControl>,
+    event_tx: mpsc::UnboundedSender<UiEvent>,
+    snapshot_agents: Option<Arc<crate::spawner::SpawnerState>>,
+    snapshot_tasks: Option<Arc<dx_tools::task_tools::SharedTasks>>,
+    agents_tx: ScopedSender<AgentsSnapshot>,
+    tasks_tx: ScopedSender<TasksSnapshot>,
+) -> (ProviderFailureSender, tokio::task::JoinHandle<()>) {
+    let (provider_failures, failures) = mpsc::unbounded_channel();
+
+    let mut bus = Bus {
+        event_tx,
+        failures,
+        pending_failures: std::collections::BTreeMap::new(),
+        held: std::collections::VecDeque::new(),
+        snapshot_agents,
+        snapshot_tasks,
+        agents_tx,
+        tasks_tx,
+    };
+
+    let forwarder = tokio::spawn(async move {
+        let mut events_open = true;
+        let mut control_open = true;
+
+        loop {
+            // Anything a control message displaced goes out before the bus is
+            // polled again, so a held event can never wait behind a later one.
+            while let Some(event) = bus.held.pop_front() {
+                if !bus.forward_agent(event) {
+                    return;
+                }
+            }
+
+            if !events_open && !control_open {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+
+                // Control first: on arrival it flushes the agent events it
+                // belongs after and holds the ones it belongs before, so the
+                // bias can only decide which channel is read next, never the
+                // order the TUI sees.
+                received = control_rx.recv(), if control_open => match received {
+                    Some((stamp, control)) => {
+                        bus.drain_agent_until(stamp, &mut event_rx);
+
+                        if !bus.forward_control(control) {
+                            return;
+                        }
+                    }
+                    None => control_open = false,
+                },
+                received = event_rx.recv(), if events_open => match received {
+                    Some(event) => {
+                        if !bus.forward_agent(event) {
+                            return;
+                        }
+                    }
+                    None => events_open = false,
+                },
+            }
+        }
+    });
+
+    (provider_failures, forwarder)
+}
+
+/// The merge state of one forwarder task.
+struct Bus {
+    event_tx: mpsc::UnboundedSender<UiEvent>,
+    /// Provider failures the agent reported verbatim, keyed by the event they
+    /// belong to.
+    failures: mpsc::UnboundedReceiver<(u64, &'static str, dx_core::error::ProviderFailure)>,
+    pending_failures:
+        std::collections::BTreeMap<u64, (&'static str, dx_core::error::ProviderFailure)>,
+    /// Agent events published after a control message that arrived first.
+    held: std::collections::VecDeque<SequencedEvent>,
+    snapshot_agents: Option<Arc<crate::spawner::SpawnerState>>,
+    snapshot_tasks: Option<Arc<dx_tools::task_tools::SharedTasks>>,
+    agents_tx: ScopedSender<AgentsSnapshot>,
+    tasks_tx: ScopedSender<TasksSnapshot>,
+}
+
+impl Bus {
+    /// Forward the agent events published before `stamp`, holding the rest.
+    ///
+    /// Draining stops as soon as the channel is empty: an event still in flight
+    /// with a lower number cannot be waited for, and the stamp is a lower bound
+    /// rather than a promise about a message that has not been sent yet.
+    fn drain_agent_until(
+        &mut self,
+        stamp: u64,
+        event_rx: &mut mpsc::UnboundedReceiver<SequencedEvent>,
+    ) {
+        let mut early = Vec::new();
+
+        while let Ok(event) = event_rx.try_recv() {
+            if event.seq < stamp {
+                early.push(event);
+            } else {
+                self.held.push_back(event);
+            }
+        }
+
+        for event in early {
+            if !self.forward_agent(event) {
+                return;
+            }
+        }
+    }
+
+    /// Forward one public event, with the failure message the agent described it
+    /// by. Returns `false` when the TUI has gone.
+    fn forward_agent(&mut self, mut event: SequencedEvent) -> bool {
+        while let Ok((seq, route, category)) = self.failures.try_recv() {
+            self.pending_failures.insert(seq, (route, category));
+        }
+
+        if let Some((route, category)) = self.pending_failures.remove(&event.seq)
+            && let AgentEvent::Error { message } = &mut event.event
+        {
+            *message = provider_failure_message(route, category);
+        }
+
+        let refresh = matches!(
+            event.event,
+            AgentEvent::AgentSpawned { .. }
+                | AgentEvent::AgentFinished { .. }
+                | AgentEvent::TaskChanged { .. }
+        );
+
+        if self.event_tx.send(event.event.into()).is_err() {
+            return false;
+        }
+
+        if refresh {
+            self.publish_state();
+        }
+
+        true
+    }
+
+    /// Forward one frontend message. Returns `false` when the TUI has gone.
+    fn forward_control(&mut self, control: UiControl) -> bool {
+        // A session switch replaces the task graph and the rows describing it,
+        // so the dashboard is refreshed here too.
+        let refresh = matches!(control, UiControl::SessionChanged { .. });
+
+        if self.event_tx.send(control.into()).is_err() {
+            return false;
+        }
+
+        if refresh {
+            self.publish_state();
+        }
+
+        true
+    }
+
+    fn publish_state(&self) {
+        publish_agent_state(
+            &self.snapshot_agents,
+            &self.snapshot_tasks,
+            &self.agents_tx,
+            &self.tasks_tx,
+        );
+    }
+}
+
+/// How a provider failure the agent reported verbatim is shown to the user.
+fn provider_failure_message(route: &str, category: dx_core::error::ProviderFailure) -> String {
+    use dx_core::error::ProviderFailure;
+    let (headline, explanation, next) = match category {
+        ProviderFailure::QuotaExhausted => (
+            "Quota exhausted",
+            "The provider reported a usage or capacity limit.",
+            "Check the route's usage limits.",
+        ),
+        ProviderFailure::CreditsExhausted => (
+            "Credits exhausted",
+            "The provider reported that the account is out of credits.",
+            "Check the route's credit balance.",
+        ),
+        ProviderFailure::PolicyBlocked => (
+            "Policy blocked",
+            "The provider blocked this request under its policy or eligibility rules.",
+            "Review the route's policy or account settings.",
+        ),
+    };
+
+    format!("{headline} · {route}\n{explanation} {next}")
+}
+
+/// One image the conversation now holds, as the tray adds it.
+pub(super) fn emit_attachment(events: &Events, attachment: &ImageInput) {
+    events.control(UiControl::AttachmentAdded {
+        path: attachment.path.display().to_string(),
+        media_type: attachment.media_type.clone(),
+        width: attachment.width,
+        height: attachment.height,
+        bytes: attachment.bytes,
+    });
+}
+
+/// One journaled usage record as the event the footer already understands.
+pub(super) fn usage_event(record: &UsageRecord) -> AgentEvent {
+    AgentEvent::UsageRecorded {
+        request_id: record.request_id.clone(),
+        model: record.model.clone(),
+        agent: record.agent.clone(),
+        kind: UsageKind::parse(&record.kind),
+        input_tokens: record.usage.input_tokens,
+        output_tokens: record.usage.output_tokens,
+        cost_usd: record.usage.cost_usd.clone(),
+        generation_id: record
+            .usage
+            .generation_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        cache_read_tokens: record.usage.cache_read_tokens,
+        cache_write_tokens: record.usage.cache_write_tokens,
+        reasoning_tokens: record.usage.reasoning_tokens,
+    }
+}
+
+/// Render the persisted conversation for a frontend that has no transcript yet.
+pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    let mut arguments = HashMap::new();
+
+    for message in conversation.messages() {
+        match message.role {
+            dx_core::message::Role::User => {
+                let text = message.text();
+                let images = message.images().cloned().collect::<Vec<_>>();
+
+                // A child report or process notice is an informational
+                // injection, not something the user typed. Resume must not
+                // present it as a user prompt.
+                if text.starts_with("<agent_notice ") || text.starts_with("<process_notice ") {
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Info,
+                        text,
+                        images: Vec::new(),
+                        tool: None,
+                        arguments: None,
+                        status: None,
+                        truncated: false,
+                    });
+                } else if let Some(name) = skill_name(&text) {
+                    let name = name.to_owned();
+
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Tool,
+                        text,
+                        images: Vec::new(),
+                        tool: Some("skill".to_owned()),
+                        arguments: Some(serde_json::json!({ "name": name })),
+                        status: Some(ToolStatus::Ok),
+                        truncated: false,
+                    });
+                } else if !text.is_empty() || !images.is_empty() {
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::User,
+                        text,
+                        images,
+                        tool: None,
+                        arguments: None,
+                        status: None,
+                        truncated: false,
+                    });
+                }
+            }
+            dx_core::message::Role::Assistant => {
+                for call in message.tool_calls() {
+                    arguments.insert(call.id.as_str().to_owned(), call.arguments.clone());
+                }
+
+                let text = message.text();
+
+                if !text.is_empty() {
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Assistant,
+                        text,
+                        images: Vec::new(),
+                        tool: None,
+                        arguments: None,
+                        status: None,
+                        truncated: false,
+                    });
+                }
+            }
+            dx_core::message::Role::Tool => {
+                for result in message.results() {
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Tool,
+                        text: result.content.clone(),
+                        images: result.images.clone(),
+                        tool: Some(result.name.clone()),
+                        arguments: arguments.get(result.call_id.as_str()).cloned(),
+                        status: Some(result.status),
+                        truncated: result.truncated,
+                    });
+                }
+            }
+            dx_core::message::Role::System => {}
+        }
+    }
+
+    entries
+}
+
+/// The skill name at the start of a journaled skill message.
+pub(super) fn skill_name(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<skill name=\"")?;
+    let end = rest.find('"')?;
+
+    Some(&rest[..end])
+}
+
+/// Give the session's spawner the wake a finished child uses.
+///
+/// The spawner state is created before the driver exists, so the wake is
+/// attached here rather than passed in at construction.
+pub(super) fn attach_idle_wake(
+    state: &Arc<crate::spawner::SpawnerState>,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    state.set_idle_wake(wake);
+}
+
+/// Publish agent and task rows from the shared state.
+pub(super) fn publish_agent_state(
+    agents_state: &Option<Arc<crate::spawner::SpawnerState>>,
+    tasks_state: &Option<Arc<dx_tools::task_tools::SharedTasks>>,
+    agents_tx: &ScopedSender<AgentsSnapshot>,
+    tasks_tx: &ScopedSender<TasksSnapshot>,
+) {
+    publish_agent_rows(agents_state, agents_tx);
+    publish_task_rows(tasks_state, tasks_tx);
+}
+
+fn publish_agent_rows(
+    state: &Option<Arc<crate::spawner::SpawnerState>>,
+    tx: &ScopedSender<AgentsSnapshot>,
+) {
+    let Some(state) = state else {
+        return;
+    };
+
+    let agents = state
+        .registry
+        .snapshots()
+        .into_iter()
+        .map(|snapshot| {
+            let report = state
+                .registry
+                .report(&snapshot.id)
+                .map(|report| report.render());
+
+            dx_tui::bridge::AgentView {
+                id: snapshot.id.to_string(),
+                role: snapshot.role,
+                status: snapshot.status,
+                elapsed_ms: snapshot.elapsed.as_millis(),
+                steps: snapshot.steps,
+                task: snapshot.task.as_ref().map(ToString::to_string),
+                worktree: snapshot
+                    .worktree
+                    .as_ref()
+                    .map(|tree| tree.path.display().to_string()),
+                branch: snapshot
+                    .worktree
+                    .as_ref()
+                    .and_then(|tree| tree.branch.clone()),
+                report,
+            }
+        })
+        .collect();
+
+    let _ = tx.send(dx_tui::bridge::AgentsSnapshot { agents });
+}
+
+fn publish_task_rows(
+    tasks: &Option<Arc<dx_tools::task_tools::SharedTasks>>,
+    tx: &ScopedSender<TasksSnapshot>,
+) {
+    let Some(tasks) = tasks else {
+        return;
+    };
+
+    let graph = tasks.graph();
+    let rows = graph
+        .rows()
+        .into_iter()
+        .map(|row| dx_tui::bridge::TaskView {
+            id: row.id.to_string(),
+            title: row.title,
+            state: row.state,
+            blocked: row.blocked,
+            owner: row.owner,
+            deps: row.deps.iter().map(ToString::to_string).collect(),
+        })
+        .collect();
+
+    let _ = tx.send(dx_tui::bridge::TasksSnapshot { tasks: rows });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use dx_core::event::{AgentEvent, EventEmitter, UsageKind};
+    use dx_tui::bridge::{AgentsSnapshot, SessionEpoch, TasksSnapshot, UiControl, UiEvent};
+    use tokio::sync::mpsc;
+
+    use super::{Events, spawn_forwarder};
+
+    /// The order the TUI sees is decided by the stream position a control message
+    /// carries, not by which channel the merge happens to poll first.
+    ///
+    /// Both messages are queued before the forwarder's first poll, and the agent
+    /// event is the older-looking one to a poller that only looks at readiness.
+    /// On a resume this is exactly the case that emptied the footer: the
+    /// restored usage arrived before the session switch that clears it.
+    #[tokio::test]
+    async fn a_stamped_control_message_keeps_its_place_ahead_of_later_events() {
+        let epoch = SessionEpoch::new();
+        let (agents_tx, _agents_rx) = epoch.scoped(AgentsSnapshot::default());
+        let (tasks_tx, _tasks_rx) = epoch.scoped(TasksSnapshot::default());
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (bus_tx, mut bus_rx) = mpsc::unbounded_channel();
+        let events = Events::new(emitter, control_tx);
+
+        // Published in this order: the session switch first, then the usage the
+        // resumed session replays.
+        events.control(UiControl::SessionChanged {
+            session_id: "ses_resumed".to_owned(),
+        });
+        events.send(AgentEvent::UsageRecorded {
+            request_id: "request-1".to_owned(),
+            model: "openrouter/test".to_owned(),
+            agent: "root".to_owned(),
+            kind: UsageKind::Turn,
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cost_usd: None,
+            generation_id: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        });
+
+        let (_failures, _forwarder) = spawn_forwarder(
+            event_rx, control_rx, bus_tx, None, None, agents_tx, tasks_tx,
+        );
+
+        let first = next(&mut bus_rx).await;
+        let second = next(&mut bus_rx).await;
+
+        assert!(
+            matches!(
+                first,
+                UiEvent::Control(UiControl::SessionChanged { ref session_id })
+                    if session_id == "ses_resumed"
+            ),
+            "the session switch must come first: {first:?}"
+        );
+        assert!(
+            matches!(second, UiEvent::Agent(AgentEvent::UsageRecorded { .. })),
+            "the replayed usage follows the switch: {second:?}"
+        );
+    }
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<UiEvent>) -> UiEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the forwarder keeps publishing")
+            .expect("the bus stays open")
+    }
+}

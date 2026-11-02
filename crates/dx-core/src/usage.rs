@@ -1,0 +1,581 @@
+//! Provider-reported usage, exact money, and running totals that stay honest.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::GenerationId;
+
+/// Provider-reported usage for one generation.
+///
+/// Every field is optional on purpose: a missing value stays `None` and is
+/// reported as unknown, never as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+
+    /// Prompt tokens served from a provider cache, when reported separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+
+    /// Prompt tokens written to a provider cache, when reported separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+
+    /// Reasoning tokens the provider counted. A subset of the output count, so
+    /// it is displayed but never added to [`Usage::context_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+
+    /// Decimal string so no currency precision is lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<GenerationId>,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+            && self.cost_usd.is_none()
+            && self.generation_id.is_none()
+    }
+
+    pub fn total_tokens(&self) -> Option<u64> {
+        match (self.input_tokens, self.output_tokens) {
+            (None, None) => None,
+            (input, output) => Some(input.unwrap_or(0) + output.unwrap_or(0)),
+        }
+    }
+
+    /// Tokens the provider counted for the request that produced this usage.
+    ///
+    /// This is the baseline for context compaction. The input count is the
+    /// provider's prompt token count, and the cache counts are subsets of it, so
+    /// the prompt is counted once and only the output is added: adding the cache
+    /// fields would inflate the baseline of every cached prompt. A usage record
+    /// without an input count is not a usable baseline.
+    pub fn context_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens?;
+
+        Some(input.saturating_add(self.output_tokens.unwrap_or(0)))
+    }
+
+    /// Fill in fields this record does not know, keeping known values intact.
+    pub fn fill_from(&mut self, other: &Self) {
+        if self.input_tokens.is_none() {
+            self.input_tokens = other.input_tokens;
+        }
+
+        if self.output_tokens.is_none() {
+            self.output_tokens = other.output_tokens;
+        }
+
+        if self.cache_read_tokens.is_none() {
+            self.cache_read_tokens = other.cache_read_tokens;
+        }
+
+        if self.cache_write_tokens.is_none() {
+            self.cache_write_tokens = other.cache_write_tokens;
+        }
+
+        if self.reasoning_tokens.is_none() {
+            self.reasoning_tokens = other.reasoning_tokens;
+        }
+
+        if self.cost_usd.is_none() {
+            self.cost_usd.clone_from(&other.cost_usd);
+        }
+
+        if self.generation_id.is_none() {
+            self.generation_id.clone_from(&other.generation_id);
+        }
+    }
+}
+
+/// One unit of [`Decimal`] is `10^-18`; the scale is the number of units in a
+/// whole unit.
+const SCALE: i128 = 1_000_000_000_000_000_000;
+
+/// Exact money, scaled to 18 fractional digits.
+///
+/// Floating point cannot hold the per-request costs providers report (an
+/// OpenRouter charge can be `0.0000004`), and reformatting a running `f64`
+/// total rounds small charges away on every event. Every operation here stays
+/// in scaled integers, so a total is exact however small its parts are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Decimal {
+    units: i128,
+}
+
+impl Decimal {
+    /// One cent: the threshold below which a cost display keeps a third digit.
+    pub const CENT: Self = Self { units: SCALE / 100 };
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let (negative, value) = match value.strip_prefix('-') {
+            Some(value) => (true, value),
+            None => (false, value),
+        };
+        let (value, exponent) = match value.find(['e', 'E']) {
+            Some(position) => {
+                let (value, exponent) = value.split_at(position);
+                (value, exponent[1..].parse::<i32>().ok()?)
+            }
+            None => (value, 0),
+        };
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        let whole = whole.trim();
+        let fraction = fraction.trim();
+
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+
+        let mut digits = String::with_capacity(whole.len() + fraction.len());
+
+        digits.push_str(whole);
+        digits.push_str(fraction);
+
+        if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+            return None;
+        }
+
+        let mut units = digits.parse::<i128>().ok()?;
+        let fraction_len = fraction.len() as i32;
+        let shift = 18 + exponent - fraction_len;
+
+        if shift > 0 {
+            units = units.checked_mul(10_i128.checked_pow(shift as u32)?)?;
+        } else if shift < 0 {
+            let divisor = 10_i128.checked_pow((-shift) as u32)?;
+
+            units /= divisor;
+        }
+
+        Some(Self {
+            units: if negative { -units } else { units },
+        })
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            units: self.units.saturating_add(other.units),
+        }
+    }
+
+    pub fn zero() -> Self {
+        Self { units: 0 }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.units == 0
+    }
+
+    pub fn render(self) -> String {
+        let negative = self.units < 0;
+        let units = self.units.unsigned_abs();
+        let whole = units / SCALE as u128;
+        let fraction = units % SCALE as u128;
+        let mut rendered = format!("{whole}.{fraction:018}");
+        let trimmed = rendered.trim_end_matches('0').to_owned();
+
+        rendered = if trimmed.ends_with('.') {
+            trimmed.trim_end_matches('.').to_owned()
+        } else {
+            trimmed
+        };
+
+        if negative {
+            rendered.insert(0, '-');
+        }
+
+        rendered
+    }
+
+    /// Render with exactly `decimals` fractional digits, rounding half up.
+    ///
+    /// A display rounds; the total it comes from stays exact. At most 18
+    /// fractional digits are representable, so a larger request is clamped.
+    pub fn render_fixed(self, decimals: usize) -> String {
+        let negative = self.units < 0;
+        let units = self.units.unsigned_abs();
+        let scale = SCALE as u128;
+        let decimals = decimals.min(18);
+        let factor = 10_u128.pow(decimals as u32);
+        let whole = units / scale;
+        let fraction = units % scale;
+        let rounded = (fraction * factor + scale / 2) / scale;
+        let (whole, rounded) = if rounded >= factor {
+            (whole + 1, 0)
+        } else {
+            (whole, rounded)
+        };
+        let mut rendered = if decimals == 0 {
+            whole.to_string()
+        } else {
+            format!("{whole}.{rounded:0width$}", width = decimals)
+        };
+
+        if negative && (whole != 0 || rounded != 0) {
+            rendered.insert(0, '-');
+        }
+
+        rendered
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+/// A value a [`Total`] can accumulate.
+///
+/// Addition saturates: an overflowed total must not read as a small one.
+pub trait Countable: Copy {
+    fn plus(self, other: Self) -> Self;
+}
+
+impl Countable for u64 {
+    fn plus(self, other: Self) -> Self {
+        self.saturating_add(other)
+    }
+}
+
+impl Countable for Decimal {
+    fn plus(self, other: Self) -> Self {
+        Decimal::plus(self, other)
+    }
+}
+
+/// An exact running total that remembers what it could not count.
+///
+/// A known reading is added exactly. An unknown reading makes the total
+/// [`Total::is_partial`] instead of adding zero, and a total that has only ever
+/// seen unknown readings stays unknown: [`Total::value`] is `None`, so a
+/// consumer reports it as unknown rather than inventing a zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Total<T> {
+    value: Option<T>,
+    partial: bool,
+}
+
+impl<T> Default for Total<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            partial: false,
+        }
+    }
+}
+
+impl<T: Copy> Total<T> {
+    /// The known part of the total, or `None` when no reading was known.
+    pub fn value(&self) -> Option<T> {
+        self.value
+    }
+
+    /// Whether a reading this total should have counted was unknown.
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+}
+
+impl<T: Countable> Total<T> {
+    /// Record one reading; `None` marks the total partial instead of adding
+    /// zero.
+    pub fn record(&mut self, value: Option<T>) {
+        match value {
+            Some(value) => {
+                self.value = Some(match self.value {
+                    Some(total) => total.plus(value),
+                    None => value,
+                });
+            }
+            None => self.partial = true,
+        }
+    }
+}
+
+impl<T> From<T> for Total<T> {
+    fn from(value: T) -> Self {
+        Self {
+            value: Some(value),
+            partial: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decimal, Total, Usage};
+    use crate::ids::GenerationId;
+
+    #[test]
+    fn decimal_arithmetic_is_exact() {
+        let one = Decimal::parse("0.000000000000000001").expect("one");
+        let two = Decimal::parse("0.000000000000000002").expect("two");
+
+        assert_eq!(one.plus(two).render(), "0.000000000000000003");
+        assert_eq!(Decimal::parse("1.5").expect("1.5").render(), "1.5");
+        assert_eq!(Decimal::parse("1e-3").expect("1e-3").render(), "0.001");
+        assert!(Decimal::parse("not-money").is_none());
+    }
+
+    #[test]
+    fn decimal_renders_a_fixed_number_of_digits() {
+        for (input, decimals, expected) in [
+            ("0.0031", 3, "0.003"),
+            ("0.28", 2, "0.28"),
+            ("0.5", 2, "0.50"),
+            ("19.999", 2, "20.00"),
+            ("0.0004", 3, "0.000"),
+        ] {
+            let value = Decimal::parse(input).expect("decimal");
+
+            assert_eq!(value.render_fixed(decimals), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_total_stays_exact_and_complete_while_every_reading_is_known() {
+        let mut total = Total::default();
+
+        total.record(Some(10_u64));
+        total.record(Some(5));
+
+        assert_eq!(total.value(), Some(15));
+        assert!(!total.is_partial());
+    }
+
+    #[test]
+    fn an_unknown_reading_makes_a_total_partial_instead_of_adding_zero() {
+        let cases: [(Vec<Option<u64>>, Option<u64>, bool); 7] = [
+            (vec![], None, false),
+            (vec![None], None, true),
+            (vec![None, None], None, true),
+            (vec![Some(4)], Some(4), false),
+            (vec![None, Some(4)], Some(4), true),
+            (vec![Some(4), None], Some(4), true),
+            (vec![Some(4), Some(6), None], Some(10), true),
+        ];
+
+        for (readings, value, partial) in cases {
+            let mut total = Total::default();
+
+            for reading in &readings {
+                total.record(*reading);
+            }
+
+            assert_eq!(total.value(), value, "{readings:?}");
+            assert_eq!(total.is_partial(), partial, "{readings:?}");
+        }
+    }
+
+    #[test]
+    fn an_unparseable_cost_is_unknown_rather_than_zero() {
+        let mut total = Total::default();
+
+        total.record(Decimal::parse("0.25"));
+        total.record(Decimal::parse("not-money"));
+
+        assert_eq!(total.value().map(Decimal::render), Some("0.25".to_owned()));
+        assert!(total.is_partial());
+
+        let mut unreadable = Total::default();
+
+        unreadable.record(Decimal::parse("not-money"));
+
+        assert_eq!(unreadable.value(), None);
+        assert!(unreadable.is_partial());
+    }
+
+    #[test]
+    fn sub_microdollar_costs_sum_exactly() {
+        let per_request = Decimal::parse("0.0000004").expect("cost");
+        let mut total = Total::default();
+
+        for _ in 0..1_000 {
+            total.record(Some(per_request));
+        }
+
+        assert_eq!(
+            total.value().map(Decimal::render),
+            Some("0.0004".to_owned())
+        );
+        assert!(!total.is_partial());
+    }
+
+    #[test]
+    fn a_usage_is_empty_only_while_every_field_is_unknown() {
+        assert!(Usage::default().is_empty());
+
+        // A reported zero is knowledge, not a gap, so it ends the empty state.
+        let reported = [
+            (
+                "input",
+                Usage {
+                    input_tokens: Some(0),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "output",
+                Usage {
+                    output_tokens: Some(0),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "cache read",
+                Usage {
+                    cache_read_tokens: Some(0),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "cache write",
+                Usage {
+                    cache_write_tokens: Some(0),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "reasoning",
+                Usage {
+                    reasoning_tokens: Some(0),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "cost",
+                Usage {
+                    cost_usd: Some("0".to_owned()),
+                    ..Usage::default()
+                },
+            ),
+            (
+                "generation",
+                Usage {
+                    generation_id: Some(GenerationId::new("gen-1")),
+                    ..Usage::default()
+                },
+            ),
+        ];
+
+        for (field, usage) in reported {
+            assert!(!usage.is_empty(), "{field} was reported");
+        }
+    }
+
+    #[test]
+    fn the_token_total_sums_what_the_provider_reported_and_stays_unknown_otherwise() {
+        for (input, output, expected) in [
+            (None, None, None),
+            (Some(10), None, Some(10)),
+            (None, Some(5), Some(5)),
+            (Some(10), Some(5), Some(15)),
+            (Some(0), Some(0), Some(0)),
+        ] {
+            let usage = Usage {
+                input_tokens: input,
+                output_tokens: output,
+                ..Usage::default()
+            };
+
+            assert_eq!(usage.total_tokens(), expected, "{input:?}/{output:?}");
+        }
+    }
+
+    #[test]
+    fn the_context_baseline_needs_an_input_count_and_ignores_token_subsets() {
+        // Without an input count there is no baseline, even when the output is known.
+        assert_eq!(
+            Usage {
+                output_tokens: Some(10),
+                ..Usage::default()
+            }
+            .context_tokens(),
+            None
+        );
+
+        // Cache and reasoning counts are subsets of the counts already added, so
+        // counting them again would inflate every cached prompt.
+        let cached = Usage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(50),
+            cache_read_tokens: Some(900),
+            cache_write_tokens: Some(100),
+            reasoning_tokens: Some(20),
+            ..Usage::default()
+        };
+
+        assert_eq!(cached.context_tokens(), Some(1_050));
+        assert_eq!(
+            Usage {
+                input_tokens: Some(7),
+                ..Usage::default()
+            }
+            .context_tokens(),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn filling_from_another_record_keeps_known_values_and_completes_the_gaps() {
+        let generation = GenerationId::new("gen-2");
+        let mut known = Usage {
+            // A reported zero is a known value and must survive the merge.
+            input_tokens: Some(0),
+            cost_usd: Some("1.5".to_owned()),
+            ..Usage::default()
+        };
+        let other = Usage {
+            input_tokens: Some(999),
+            output_tokens: Some(12),
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(4),
+            reasoning_tokens: Some(5),
+            cost_usd: Some("2.0".to_owned()),
+            generation_id: Some(generation.clone()),
+        };
+
+        known.fill_from(&other);
+
+        assert_eq!(
+            known,
+            Usage {
+                input_tokens: Some(0),
+                output_tokens: Some(12),
+                cache_read_tokens: Some(3),
+                cache_write_tokens: Some(4),
+                reasoning_tokens: Some(5),
+                cost_usd: Some("1.5".to_owned()),
+                generation_id: Some(generation),
+            }
+        );
+    }
+
+    #[test]
+    fn filling_from_an_empty_record_changes_nothing() {
+        let mut usage = Usage {
+            input_tokens: Some(4),
+            ..Usage::default()
+        };
+        let unchanged = usage.clone();
+
+        usage.fill_from(&Usage::default());
+
+        assert_eq!(usage, unchanged);
+    }
+}

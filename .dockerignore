@@ -1,0 +1,7 @@
+# Allow-list: only the build inputs enter the context. This keeps target/,
+# the untracked .env, .dx/, and scratch files out of every image layer.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/*/target/
