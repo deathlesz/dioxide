@@ -47,7 +47,8 @@ struct Line<'a, T: serde::Serialize> {
 /// The journal one child agent writes to.
 pub struct ChildJournal {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    /// The open file, shared with the blocking task that appends to it.
+    file: std::sync::Arc<Mutex<Option<File>>>,
     agent: String,
     session: String,
     ledger: Option<std::sync::Arc<UsageLedger>>,
@@ -105,7 +106,7 @@ impl ChildJournal {
     ) -> Self {
         Self {
             path: Self::path_for(session_dir, agent),
-            file: Mutex::new(None),
+            file: std::sync::Arc::new(Mutex::new(None)),
             agent: agent.to_owned(),
             session: session.to_owned(),
             ledger,
@@ -173,36 +174,11 @@ impl ChildJournal {
         &self.path
     }
 
-    fn open(&self) -> Result<std::sync::MutexGuard<'_, Option<File>>, JournalError> {
-        let mut guard = self
-            .file
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-
-        if guard.is_none() {
-            ensure_private_file(&self.path).map_err(|error| {
-                JournalError::new(format!("cannot create {}: {error}", self.path.display()))
-            })?;
-
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .map_err(|error| {
-                    JournalError::new(format!("cannot open {}: {error}", self.path.display()))
-                })?;
-
-            *guard = Some(file);
-        }
-
-        Ok(guard)
-    }
-
-    fn write<T: serde::Serialize>(
-        &self,
+    /// The line one record becomes: the envelope, the record, and a newline.
+    fn render_record<T: serde::Serialize>(
         kind: &'static str,
         record: &T,
-    ) -> Result<(), JournalError> {
+    ) -> Result<Vec<u8>, JournalError> {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
@@ -217,15 +193,30 @@ impl ChildJournal {
 
         rendered.push(b'\n');
 
-        let mut guard = self.open()?;
-        let file = guard.as_mut().expect("opened above");
+        Ok(rendered)
+    }
 
-        file.write_all(&rendered)
-            .map_err(|error| JournalError::new(format!("append failed: {error}")))?;
-        file.flush()
-            .map_err(|error| JournalError::new(format!("flush failed: {error}")))?;
+    /// Render one record, then append and flush it on a blocking thread.
+    ///
+    /// Serializing is cheap and stays on the caller; the append is a file write
+    /// and a flush, and a child's record can be tens of kilobytes. It runs off
+    /// the async workers because every task that shares the runtime — the
+    /// render loop of the interface among them — waits behind a blocking call
+    /// made on one of them. The append still completes, and is flushed, before
+    /// this returns: a record stays on disk before anything that depends on it
+    /// can observe it.
+    async fn record<T: serde::Serialize>(
+        &self,
+        kind: &'static str,
+        record: &T,
+    ) -> Result<(), JournalError> {
+        let rendered = Self::render_record(kind, record)?;
+        let file = std::sync::Arc::clone(&self.file);
+        let path = self.path.clone();
 
-        Ok(())
+        tokio::task::spawn_blocking(move || append_record(&file, &path, &rendered))
+            .await
+            .map_err(|error| JournalError::new(format!("the journal writer stopped: {error}")))?
     }
 
     /// Create the directory and file at startup so a failed child still leaves a
@@ -237,8 +228,51 @@ impl ChildJournal {
             })?;
         }
 
-        self.open().map(|_| ())
+        ensure_open(&self.file, &self.path)
     }
+}
+
+/// Open the journal file if it is not open yet, creating it.
+///
+/// The file is opened once and kept: a record is one append to an open handle,
+/// not an open and a close of the same path.
+fn ensure_open(file: &Mutex<Option<File>>, path: &Path) -> Result<(), JournalError> {
+    let mut guard = file.lock().unwrap_or_else(|poison| poison.into_inner());
+
+    if guard.is_none() {
+        ensure_private_file(path).map_err(|error| {
+            JournalError::new(format!("cannot create {}: {error}", path.display()))
+        })?;
+
+        let opened = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| {
+                JournalError::new(format!("cannot open {}: {error}", path.display()))
+            })?;
+
+        *guard = Some(opened);
+    }
+
+    Ok(())
+}
+
+/// Append one rendered record to the open file, and flush it.
+fn append_record(
+    file: &Mutex<Option<File>>,
+    path: &Path,
+    rendered: &[u8],
+) -> Result<(), JournalError> {
+    ensure_open(file, path)?;
+
+    let mut guard = file.lock().unwrap_or_else(|poison| poison.into_inner());
+    let file = guard.as_mut().expect("opened above");
+
+    file.write_all(rendered)
+        .map_err(|error| JournalError::new(format!("append failed: {error}")))?;
+    file.flush()
+        .map_err(|error| JournalError::new(format!("flush failed: {error}")))
 }
 
 #[async_trait]
@@ -249,11 +283,11 @@ impl AgentJournal for ChildJournal {
             message: &'a Message,
         }
 
-        self.write("message", &Record { message })
+        self.record("message", &Record { message }).await
     }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
-        self.write("model_attempt", attempt)
+        self.record("model_attempt", attempt).await
     }
 
     async fn record_dispatch(&self, call: &ToolCall) -> Result<(), JournalError> {
@@ -262,7 +296,7 @@ impl AgentJournal for ChildJournal {
             call: &'a ToolCall,
         }
 
-        self.write("dispatch", &Record { call })
+        self.record("dispatch", &Record { call }).await
     }
 
     async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError> {
@@ -271,7 +305,7 @@ impl AgentJournal for ChildJournal {
             result: &'a ToolResult,
         }
 
-        self.write("tool_result", &Record { result })
+        self.record("tool_result", &Record { result }).await
     }
 
     async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError> {
@@ -284,7 +318,7 @@ impl AgentJournal for ChildJournal {
             add_usage(&mut total, &usage.usage);
         }
 
-        self.write("usage", usage)?;
+        self.record("usage", usage).await?;
 
         // Metered for every member that belongs to a swarm; the hub ignores
         // records from anyone else.
@@ -328,7 +362,7 @@ impl AgentJournal for ChildJournal {
     }
 
     async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError> {
-        self.write("compaction", projection)
+        self.record("compaction", projection).await
     }
 
     /// A child journal has no barrier of its own.

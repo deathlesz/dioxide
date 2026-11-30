@@ -542,10 +542,10 @@ impl SwarmHub {
         };
         let (name, outcome, budget, spent, changed) = recorded;
 
-        // A record per request is a record per request too many: a request whose
-        // cost is zero, or that the provider does not report a cost for, leaves
-        // the total where it was, and every record rebuilds the whole board in
-        // every frontend. Only a spend that moved is worth either.
+        // One record per request is one record too many: a request whose cost is
+        // zero, or that the provider reports no cost for, leaves the total where
+        // it was, and every record rebuilds the whole board in every frontend.
+        // Only a spend that moved is worth either.
         if cost.is_some() && changed {
             self.append(JournalRecord::SwarmSpend {
                 name: name.clone(),
@@ -983,9 +983,8 @@ impl SwarmHub {
                 // The cursor moves when a turn starts with the notice, not here:
                 // a post buffered behind a working turn that is then interrupted
                 // has not been read, and the next wake must carry it again.
-                match self.registry.wake_board(&member.id, notice, upto) {
-                    Ok(_) => {}
-                    Err(error) => errors.push(error),
+                if let Err(error) = self.registry.wake_board(&member.id, notice, upto) {
+                    errors.push(error);
                 }
             }
         }
