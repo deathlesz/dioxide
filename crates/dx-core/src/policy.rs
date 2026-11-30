@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tool::{Tool, ToolCall, ToolEffect};
+use crate::subagent::AgentId;
+use crate::tool::{Availability, Tool, ToolCall, ToolEffect};
 
 /// Operation mode. Only explicit user input can change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -137,8 +138,11 @@ const GENERIC_MUTATION_DENIAL: &str = "plan mode does not allow file modificatio
 /// Central dispatch gate. Every dispatch path, including subagents and MCP
 /// tools, must go through [`Policy::evaluate`].
 ///
-/// Coding mode has no guardrails: writes outside the project and dangerous
-/// shell commands run, and no argument is second-guessed. Plan mode denies the
+/// Availability is checked first, in every mode: a tool live state does not
+/// offer right now is refused with the reason the tool gives, so a model that
+/// calls a tool from an older turn is told why instead of running it. Coding
+/// mode has no other guardrails: writes outside the project and dangerous shell
+/// commands run, and no argument is second-guessed. Plan mode denies the
 /// mutating tool effect, then asks the tool whether these particular arguments
 /// are refused too (a background shell, a worktree child). The shell boundary
 /// itself is enforced by the sandbox mounts rather than this gate.
@@ -160,7 +164,13 @@ impl Policy {
         self.mode = mode;
     }
 
-    pub fn evaluate(&self, tool: &dyn Tool, call: &ToolCall) -> Decision {
+    pub fn evaluate(&self, tool: &dyn Tool, call: &ToolCall, caller: &AgentId) -> Decision {
+        if let Availability::Unavailable(reason) = tool.availability(caller) {
+            return Decision::Deny {
+                reason: format!("`{}` is not available now ({reason})", call.name),
+            };
+        }
+
         if self.mode != Mode::Plan {
             return Decision::Allow;
         }
@@ -192,7 +202,8 @@ mod tests {
     use serde_json::json;
 
     use super::{Decision, Mode, Policy};
-    use crate::tool::{Tool, ToolCall, ToolEffect, ToolError, ToolOutput, ToolSpec};
+    use crate::subagent::AgentId;
+    use crate::tool::{Availability, Tool, ToolCall, ToolEffect, ToolError, ToolOutput, ToolSpec};
 
     /// One tool shape the gate has to judge.
     struct FakeTool {
@@ -202,6 +213,8 @@ mod tests {
         denial: Option<&'static str>,
         /// The argument-level plan rule, given the call's `background` flag.
         refuses_background: bool,
+        /// What live state says about the tool being offered at all.
+        availability: Availability,
     }
 
     #[async_trait]
@@ -229,6 +242,10 @@ mod tests {
                 .then(|| "background managed processes are not available in plan mode".to_owned())
         }
 
+        fn availability(&self, _caller: &AgentId) -> Availability {
+            self.availability.clone()
+        }
+
         async fn execute(
             &self,
             _call: &ToolCall,
@@ -244,6 +261,7 @@ mod tests {
             effect,
             denial: None,
             refuses_background: false,
+            availability: Availability::Always,
         }
     }
 
@@ -270,7 +288,11 @@ mod tests {
             json!({})
         };
 
-        policy.evaluate(tool, &ToolCall::new("call-1", tool.name, arguments))
+        policy.evaluate(
+            tool,
+            &ToolCall::new("call-1", tool.name, arguments),
+            &AgentId::root(),
+        )
     }
 
     /// Pins the outcome a table row expects: an allow row needs `Allow`, a deny
@@ -367,6 +389,32 @@ mod tests {
                 reason: "background managed processes are not available in plan mode".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn availability_is_checked_before_the_mode_rules() {
+        // A tool no live state offers is denied for the same reason in both
+        // modes, and in plan mode the availability answer wins over the
+        // mutation denial its effect would otherwise produce.
+        let unavailable = FakeTool {
+            availability: Availability::Unavailable(
+                "no managed processes in this session".to_owned(),
+            ),
+            ..tool("wait", ToolEffect::Mutating)
+        };
+
+        for mode in [Mode::Coding, Mode::Plan] {
+            let policy = Policy::new(mode);
+
+            assert_eq!(
+                decide(&policy, &unavailable, false),
+                Decision::Deny {
+                    reason: "`wait` is not available now (no managed processes in this session)"
+                        .to_owned(),
+                },
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

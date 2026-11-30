@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,9 +14,10 @@ use dx_core::provider::{
     FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
     ReasoningEffort,
 };
+use dx_core::subagent::AgentId;
 use dx_core::tool::{
-    Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
-    ToolStatus,
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry,
+    ToolSpec, ToolStatus,
 };
 use dx_core::{
     Agent, AgentConfig, COMPACTION_RESERVE_TOKENS, Continuation, TurnFinishReason,
@@ -213,6 +214,69 @@ impl Tool for ArgumentGatedTool {
     }
 }
 
+/// A tool the registry offers only while a shared switch is on.
+struct ToggledTool {
+    available: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for ToggledTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "toggle".to_owned(),
+            description: "Toggle the shared switch. The second sentence is never guidance."
+                .to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        if self.available.load(Ordering::SeqCst) {
+            Availability::Offered
+        } else {
+            Availability::Unavailable("the switch is off".to_owned())
+        }
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+
+        Ok(ToolOutput::text("toggled"))
+    }
+}
+
+/// Turns the switch `ToggledTool` reads, so one step can change the next
+/// request's tool list.
+struct FlipTool {
+    available: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Tool for FlipTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "flip".to_owned(),
+            description: "turn the switch on".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.available.store(true, Ordering::SeqCst);
+
+        Ok(ToolOutput::text("flipped"))
+    }
+}
+
 /// Reports two display-only chunks before returning its real output.
 struct ProgressTool;
 
@@ -402,6 +466,26 @@ fn bash_call(id: &str, command: &str) -> ToolCall {
     ToolCall::new(id, "bash", json!({ "command": command }))
 }
 
+fn request_tool_names(request: &ProviderRequest) -> Vec<&str> {
+    request
+        .tools
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect()
+}
+
+/// A config whose conditional-tool guidance names `toggle`.
+fn config_with_toggle_guidance() -> AgentConfig {
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.conditional_guidance = Arc::new(BTreeMap::from([(
+        "toggle".to_owned(),
+        "Toggle the switch, then report it".to_owned(),
+    )]));
+
+    config
+}
+
 // ---------------------------------------------------------------------------
 // Agent loop behavior
 // ---------------------------------------------------------------------------
@@ -437,6 +521,165 @@ async fn a_stream_ending_without_a_finish_reason_is_an_error() {
         }),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn a_conditional_tool_joins_the_next_request_after_it_became_available() {
+    let available = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![call("c1", "flip")]),
+        ScriptedProvider::text_step("done"),
+    ]);
+    let requests = provider.requests();
+    let (emitter, _events) = EventEmitter::channel();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(FlipTool {
+        available: Arc::clone(&available),
+    });
+    registry.register(ToggledTool {
+        available: Arc::clone(&available),
+        calls: Arc::clone(&calls),
+    });
+
+    let agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        config_with_toggle_guidance(),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("go");
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn");
+
+    let requests = requests.lock().expect("requests");
+
+    assert_eq!(requests.len(), 2, "one request per step");
+
+    let first = request_tool_names(&requests[0]);
+
+    assert!(!first.contains(&"toggle"), "{first:?}");
+    assert_eq!(requests[0].system, "you are a test agent");
+
+    let second = request_tool_names(&requests[1]);
+
+    assert!(second.contains(&"toggle"), "{second:?}");
+    assert_eq!(
+        requests[1].system,
+        "you are a test agent\n\n<conditional_tools>\nThese tools are available right now:\n\
+         - `toggle`: Toggle the switch, then report it\n</conditional_tools>"
+    );
+}
+
+#[tokio::test]
+async fn a_conditional_tool_without_configured_guidance_uses_its_description() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
+    let requests = provider.requests();
+    let (emitter, _events) = EventEmitter::channel();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(ToggledTool {
+        available: Arc::new(AtomicBool::new(true)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "you are a test agent"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("go");
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn");
+
+    let requests = requests.lock().expect("requests");
+
+    assert_eq!(
+        requests[0].system,
+        "you are a test agent\n\n<conditional_tools>\nThese tools are available right now:\n\
+         - `toggle`: Toggle the shared switch.\n</conditional_tools>"
+    );
+}
+
+#[tokio::test]
+async fn a_call_to_an_unavailable_conditional_tool_is_denied_without_running_it() {
+    let available = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("c1", "toggle")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(ToggledTool {
+            available: Arc::clone(&available),
+            calls: Arc::clone(&calls),
+        })],
+    );
+
+    harness.conversation.push_user_text("go");
+    harness.run().await.expect("turn");
+
+    let results = harness.tool_results();
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].0, "c1");
+    assert_eq!(results[0].1, ToolStatus::Denied);
+    assert_eq!(
+        results[0].2,
+        "`toggle` is not available now (the switch is off)"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a tool that is not offered must never execute"
+    );
+}
+
+#[tokio::test]
+async fn a_static_tool_request_carries_no_conditional_section() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
+    let requests = provider.requests();
+    let (emitter, _events) = EventEmitter::channel();
+    let mut registry = ToolRegistry::new();
+
+    registry.register(CountingTool::new(
+        "static",
+        ToolEffect::ReadOnly,
+        Arc::new(AtomicUsize::new(0)),
+    ));
+
+    let agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "you are a test agent"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("go");
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn");
+
+    let requests = requests.lock().expect("requests");
+    let request = requests.first().expect("request");
+
+    assert_eq!(request_tool_names(request), vec!["static"]);
+    assert_eq!(request.system, "you are a test agent");
 }
 
 #[tokio::test]

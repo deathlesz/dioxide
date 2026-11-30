@@ -1,7 +1,10 @@
 //! Render the mode-specific system prompt from the live tool and skill registries.
 
+use std::collections::BTreeMap;
+
 use dx_core::policy::Mode;
-use dx_core::tool::ToolRegistry;
+use dx_core::subagent::AgentId;
+use dx_core::tool::{Availability, ToolRegistry};
 
 use crate::config::Settings;
 use crate::instructions::Instructions;
@@ -179,7 +182,7 @@ fn tools_section(tools: &ToolRegistry) -> String {
     let mut section = String::from("<tools>");
 
     for (name, summary) in TOOL_GUIDANCE {
-        if tools.get(name).is_some() {
+        if is_static(tools, name) {
             section.push_str(&format!("\n- {name}: {summary}"));
         }
     }
@@ -205,6 +208,41 @@ fn tools_section(tools: &ToolRegistry) -> String {
     section.push_str("\n</tools>");
 
     section
+}
+
+/// Whether `name` belongs in the static tool list.
+///
+/// Only `Always` tools do. A conditional tool depends on live state, so the
+/// agent loop describes it in `<conditional_tools>` on the requests that offer
+/// it; naming it here would advertise a tool the request may not carry.
+fn is_static(tools: &ToolRegistry, name: &str) -> bool {
+    tools
+        .get(name)
+        .is_some_and(|tool| matches!(tool.availability(&AgentId::root()), Availability::Always))
+}
+
+/// The guidance line for each conditional tool in `tools`, keyed by name.
+///
+/// [`TOOL_GUIDANCE`] is the one place a builtin's summary lives, so the agent
+/// loop reads the same words here for the per-request section that the static
+/// section uses for a static tool.
+pub fn conditional_guidance(tools: &ToolRegistry) -> BTreeMap<String, String> {
+    let caller = AgentId::root();
+    let mut guidance = BTreeMap::new();
+
+    for (name, summary) in TOOL_GUIDANCE {
+        let Some(tool) = tools.get(name) else {
+            continue;
+        };
+
+        if matches!(tool.availability(&caller), Availability::Always) {
+            continue;
+        }
+
+        guidance.insert((*name).to_owned(), (*summary).to_owned());
+    }
+
+    guidance
 }
 
 /// The plan-mode contract, pointing at the plan channel this run actually has.
@@ -344,17 +382,23 @@ mod tests {
             "edit_file",
             "apply_patch",
             "bash",
-            "process_output",
             "process_status",
             "process_list",
-            "process_wait",
-            "process_stop",
             "ask_user_question",
             "present_plan",
             "skill",
             "recall",
         ] {
             assert!(prompt.contains(tool), "missing {tool}: {prompt}");
+        }
+
+        // Conditional tools are described by the request that offers one, so
+        // the static list never names them.
+        for tool in ["process_output", "process_wait", "process_stop"] {
+            assert!(
+                !prompt.contains(&format!("- {tool}:")),
+                "the static list named conditional {tool}: {prompt}"
+            );
         }
 
         assert!(prompt.contains("<tools>"));
@@ -397,6 +441,62 @@ mod tests {
                 "an MCP tool must not be in the static table: {name}"
             );
         }
+    }
+
+    /// A conditional tool that is currently offered under a builtin's name.
+    struct OfferedConditional;
+
+    #[async_trait::async_trait]
+    impl dx_core::tool::Tool for OfferedConditional {
+        fn spec(&self) -> dx_core::tool::ToolSpec {
+            dx_core::tool::ToolSpec {
+                name: "process_wait".to_owned(),
+                description: "wait for a process".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        fn availability(&self, _caller: &dx_core::subagent::AgentId) -> Availability {
+            Availability::Offered
+        }
+
+        async fn execute(
+            &self,
+            _call: &dx_core::tool::ToolCall,
+            _context: &dx_core::tool::ToolContext,
+        ) -> Result<dx_core::tool::ToolOutput, dx_core::tool::ToolError> {
+            Ok(dx_core::tool::ToolOutput::text("waited"))
+        }
+    }
+
+    #[test]
+    fn a_conditional_tool_stays_out_of_the_static_list_even_when_it_is_offered() {
+        let mut tools = registry();
+
+        tools.register(OfferedConditional);
+
+        let prompt = system_prompt(
+            &settings(),
+            &Instructions::default(),
+            &SkillCatalog::default(),
+            Mode::Coding,
+            &tools,
+        );
+
+        assert!(
+            !prompt.contains("- process_wait:"),
+            "the static list must not name a conditional tool: {prompt}"
+        );
+        assert_eq!(
+            conditional_guidance(&tools)
+                .get("process_wait")
+                .map(String::as_str),
+            Some("Wait for a managed background process to exit, or a bounded timeout")
+        );
+        assert!(
+            !conditional_guidance(&tools).contains_key("process_status"),
+            "a static tool has no conditional guidance"
+        );
     }
 
     #[test]

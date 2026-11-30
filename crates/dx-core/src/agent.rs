@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -25,7 +25,10 @@ use crate::policy::{Decision, Mode, Policy};
 use crate::provider::{
     FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort, ReasoningProfile,
 };
-use crate::tool::{ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolStatus};
+use crate::subagent::AgentId;
+use crate::tool::{
+    Availability, ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolSpec, ToolStatus,
+};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -53,6 +56,12 @@ pub struct AgentConfig {
     /// Providers that need a stable per-conversation identifier on the wire use
     /// this; an empty string means the session has not been allocated yet.
     pub session_id: String,
+    /// One guidance line per conditional tool, keyed by tool name.
+    ///
+    /// Conditional tools are not in the static `<tools>` section, so the
+    /// request that offers one appends the guidance here. A missing entry falls
+    /// back to the first sentence of the tool's spec description.
+    pub conditional_guidance: Arc<BTreeMap<String, String>>,
 }
 
 impl AgentConfig {
@@ -70,6 +79,7 @@ impl AgentConfig {
             agent_id: "root".to_owned(),
             request_namespace: "run".to_owned(),
             session_id: String::new(),
+            conditional_guidance: Arc::new(BTreeMap::new()),
         }
     }
 }
@@ -732,6 +742,46 @@ impl Agent {
             .take()
     }
 
+    /// The `<conditional_tools>` section for the next request, or an empty
+    /// string when no conditional tool is offered.
+    ///
+    /// The base prompt lists only static tools, so a conditional tool has to be
+    /// described where it is actually offered. Nothing is appended when the set
+    /// is empty, which keeps the prompt byte-identical to a run without
+    /// conditional tools and friendly to the provider's prompt cache.
+    fn conditional_tools_section(&self, caller: &AgentId) -> String {
+        let mut lines = String::new();
+
+        for name in self.tools.names() {
+            let Some(tool) = self.tools.get(name) else {
+                continue;
+            };
+
+            if !matches!(tool.availability(caller), Availability::Offered) {
+                continue;
+            }
+
+            let spec = tool.spec();
+            let guidance = self
+                .config
+                .conditional_guidance
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| first_sentence(&spec.description));
+
+            lines.push_str(&format!("\n- `{name}`: {guidance}"));
+        }
+
+        if lines.is_empty() {
+            return String::new();
+        }
+
+        format!(
+            "\n\n<conditional_tools>\nThese tools are available right now:{lines}\n\
+             </conditional_tools>"
+        )
+    }
+
     /// The system prompt for the next request, with a pending switch notice.
     fn request_system(&self) -> String {
         let mut system = self.config.system.clone();
@@ -897,7 +947,7 @@ impl Agent {
         cancel: &CancellationToken,
         turn: u64,
     ) -> Result<TurnOutcome, AgentError> {
-        let tool_specs = self.tools.specs();
+        let caller = AgentId::new(self.config.agent_id.clone());
         // Projections hide history from the provider, not from the ID check.
         let mut known_ids: HashSet<_> = conversation
             .messages()
@@ -931,8 +981,22 @@ impl Agent {
                 self.deliver_steering(conversation, events).await?;
             }
 
-            if self.should_compact(conversation, &tool_specs) {
-                self.compact(conversation, events, cancel).await?;
+            // The offered set and its prompt section are decided at each request
+            // boundary: a tool whose condition became true during the previous
+            // step joins this request instead of the next turn.
+            let tool_specs = self.tools.offered_specs(&caller);
+            let conditional = self.conditional_tools_section(&caller);
+            let system_for_estimate = format!("{}{}", self.config.system, conditional);
+
+            if self.should_compact(conversation, &tool_specs, &system_for_estimate) {
+                self.compact(
+                    conversation,
+                    &tool_specs,
+                    &system_for_estimate,
+                    events,
+                    cancel,
+                )
+                .await?;
             }
 
             let projection = self.projection();
@@ -976,7 +1040,10 @@ impl Agent {
                 step,
             });
 
-            let system = with_summary(self.request_system(), projection.as_ref());
+            let system = with_summary(
+                format!("{}{}", self.request_system(), conditional),
+                projection.as_ref(),
+            );
             let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
             let request = ProviderRequest {
                 model: self.config.model.clone(),
@@ -1100,6 +1167,7 @@ impl Agent {
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> BatchDispatch {
+        let caller = AgentId::new(self.config.agent_id.clone());
         let mut results: Vec<ToolResult> = Vec::with_capacity(calls.len());
         let mut outcome = BatchOutcome::Continue;
 
@@ -1139,7 +1207,7 @@ impl Agent {
                 continue;
             };
 
-            if let Decision::Deny { reason } = self.policy.evaluate(tool.as_ref(), call) {
+            if let Decision::Deny { reason } = self.policy.evaluate(tool.as_ref(), call, &caller) {
                 let result = ToolResult::denied(call, reason);
 
                 if let Err(error) = self
@@ -1642,10 +1710,13 @@ impl Agent {
             .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
 
+    /// Estimated context size of the next request, given its tool list and the
+    /// system prompt it will actually send.
     fn estimated_context_tokens(
         &self,
         conversation: &Conversation,
-        tools: &[crate::tool::ToolSpec],
+        tools: &[ToolSpec],
+        system: &str,
     ) -> u64 {
         let projection = self.projection();
         let baseline = *self
@@ -1671,7 +1742,7 @@ impl Agent {
             conversation.messages(),
             projection.as_ref(),
             tools,
-            estimate_tokens(&self.config.system),
+            estimate_tokens(system),
         )
     }
 
@@ -1683,18 +1754,25 @@ impl Agent {
         self.config.max_output_tokens.map(u64::from)
     }
 
-    fn should_compact(&self, conversation: &Conversation, tools: &[crate::tool::ToolSpec]) -> bool {
+    fn should_compact(
+        &self,
+        conversation: &Conversation,
+        tools: &[ToolSpec],
+        system: &str,
+    ) -> bool {
         let Some(limit) = self.config.context_limit else {
             return false;
         };
 
         ContextBudget::new(limit, self.output_budget())
-            .should_compact(self.estimated_context_tokens(conversation, tools))
+            .should_compact(self.estimated_context_tokens(conversation, tools, system))
     }
 
     async fn compact(
         &self,
         conversation: &Conversation,
+        tools: &[ToolSpec],
+        system: &str,
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<(), AgentError> {
@@ -1712,7 +1790,7 @@ impl Agent {
             return self.keep_projection_after_failure(previous.as_ref(), error, events);
         };
 
-        let estimated = self.estimated_context_tokens(conversation, &self.tools.specs());
+        let estimated = self.estimated_context_tokens(conversation, tools, system);
         let covered = previous
             .as_ref()
             .map(|projection| projection.covered_messages)
@@ -2155,6 +2233,17 @@ const SIDE_QUESTION_PREAMBLE: &str = concat!(
 /// The user message a side request ends with: the framing, then the question.
 fn side_question(question: &str) -> Message {
     Message::user_text(format!("{SIDE_QUESTION_PREAMBLE}\n\n{question}"))
+}
+
+/// The first sentence of a tool description, used as guidance when the config
+/// carries no entry for a conditional tool.
+fn first_sentence(description: &str) -> String {
+    let description = description.trim();
+
+    match description.find(". ") {
+        Some(cut) => description[..=cut].to_owned(),
+        None => description.to_owned(),
+    }
 }
 
 /// Append a projection summary to the system prompt.

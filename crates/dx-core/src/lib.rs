@@ -75,8 +75,8 @@ pub use subagent::{
 };
 pub use task::{Task, TaskError, TaskGraph, TaskId, TaskRecord, TaskRow, TaskState};
 pub use tool::{
-    SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry,
-    ToolResult, ToolSpec, ToolStatus, truncate_output,
+    Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,
+    ToolRegistry, ToolResult, ToolSpec, ToolStatus, truncate_output,
 };
 pub use usage::Usage;
 pub use worktree::{NoWorktrees, WorktreeError, Worktrees};

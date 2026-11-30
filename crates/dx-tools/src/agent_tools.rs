@@ -20,7 +20,8 @@ use dx_core::subagent::{
 };
 use dx_core::task::TaskId;
 use dx_core::tool::{
-    SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+    Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,
+    ToolSpec,
 };
 use dx_core::worktree::Worktrees;
 use serde::Deserialize;
@@ -577,6 +578,20 @@ fn render_report(report: &AgentReport) -> String {
     report.render()
 }
 
+/// Why the per-member tools are withheld: this session started no child yet.
+const NO_CHILDREN: &str = "no child agents in this session";
+
+/// Whether this session has a member the per-member tools can address.
+///
+/// `spawn_agents` stays static: it is how the first child comes to exist.
+fn agent_availability(registry: &AgentRegistry) -> Availability {
+    if registry.is_empty() {
+        Availability::Unavailable(NO_CHILDREN.to_owned())
+    } else {
+        Availability::Offered
+    }
+}
+
 /// Block until the named children stop.
 pub struct AgentWaitTool {
     spawner: Arc<dyn AgentSpawner>,
@@ -630,6 +645,10 @@ impl Tool for AgentWaitTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        agent_availability(&self.spawner.registry())
     }
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -768,6 +787,10 @@ impl Tool for AgentStatusTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        agent_availability(&self.spawner.registry())
     }
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dx_core::content::ImageInput;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolRegistry, ToolStatus};
+use dx_core::subagent::AgentId;
+use dx_core::tool::{
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolRegistry, ToolStatus,
+};
 use dx_tools::{
     AttachmentStore, BashTool, ManagedProcesses, NoSkills, SniffedImage, builtin_registry,
 };
@@ -1489,6 +1492,55 @@ async fn apply_patch_rejects_deletions() {
 // ---------------------------------------------------------------------------
 // bash and processes
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_process_inspection_tools_are_offered_only_while_a_process_is_listable() {
+    let fixture = Fixture::new();
+    let caller = AgentId::root();
+
+    // `process_list` and `process_status` stay static: they are how the model
+    // asks the question before any process exists.
+    let always = ["process_list", "process_status"];
+    let conditional = ["process_output", "process_wait", "process_stop"];
+
+    for name in conditional {
+        let tool = fixture.registry.get(name).expect("tool registered");
+
+        assert_eq!(
+            tool.availability(&caller),
+            Availability::Unavailable("no managed processes in this session".to_owned()),
+            "{name} before any process"
+        );
+    }
+
+    for name in always {
+        let tool = fixture.registry.get(name).expect("tool registered");
+
+        assert_eq!(tool.availability(&caller), Availability::Always, "{name}");
+    }
+
+    fixture
+        .ok("bash", json!({ "command": "sleep 30", "background": true }))
+        .await;
+
+    for name in conditional {
+        let tool = fixture.registry.get(name).expect("tool registered");
+
+        assert_eq!(
+            tool.availability(&caller),
+            Availability::Offered,
+            "{name} after a process started"
+        );
+    }
+
+    for name in always {
+        let tool = fixture.registry.get(name).expect("tool registered");
+
+        assert_eq!(tool.availability(&caller), Availability::Always, "{name}");
+    }
+
+    fixture.processes.shutdown().await;
+}
 
 #[tokio::test]
 async fn bash_runs_in_the_launch_directory_and_does_not_persist_state() {

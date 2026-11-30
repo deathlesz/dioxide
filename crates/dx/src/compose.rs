@@ -547,7 +547,7 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
     // settles.
     let prompts = Prompts::render(settings, instructions, &tools.skills, &tools.registry);
 
-    let config = agent_config(settings, journal.as_ref(), mode, &model, limits, &prompts);
+    let mut config = agent_config(settings, journal.as_ref(), mode, &model, limits, &prompts);
 
     // Child agents need the registry, the tools, and the session state, all of
     // which exist by now. The spawn tools are registered only when enabled, so a
@@ -571,6 +571,11 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
         }
         _ => tools::ChildTools::unavailable(),
     };
+
+    // Conditional guidance is read from the settled registry: the agent tools
+    // join it above, so the map has to be built after they are installed.
+    config.conditional_guidance =
+        Arc::new(crate::system_prompt::conditional_guidance(&tools.registry));
 
     // MCP tools are registered onto this snapshot, never onto the agent's live
     // registry, so an install can replace them instead of duplicating them.

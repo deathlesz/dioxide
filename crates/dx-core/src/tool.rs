@@ -14,6 +14,7 @@ use crate::provider::{ReasoningEffort, ReasoningProfile};
 use crate::question::QuestionRouter;
 use crate::readscope::ReadScope;
 use crate::sandbox::Sandbox;
+use crate::subagent::AgentId;
 
 /// Model-visible description of a tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,12 +464,35 @@ pub enum ToolError {
     InputRequired(String),
 }
 
+/// How a tool's availability is decided.
+///
+/// `Always` tools are static: listed in the base system prompt and offered on
+/// every request. Conditional tools return `Offered` or `Unavailable(reason)`
+/// from live state; the answer must not depend on `caller` for the
+/// Always-versus-conditional classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Always,
+    Offered,
+    Unavailable(String),
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::Mutating
+    }
+
+    /// Whether live state offers this tool to `caller` right now.
+    ///
+    /// `caller` is the id of the agent making the request
+    /// ([`AgentId::root`] for the root), so a tool shared by a parent and its
+    /// children can answer per agent. The default is static availability: such a
+    /// tool is listed in the base system prompt and offered on every request.
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        Availability::Always
     }
 
     /// A tool-specific explanation for the policy gate's denial.
@@ -520,6 +544,18 @@ impl ToolRegistry {
 
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.values().map(|tool| tool.spec()).collect()
+    }
+
+    /// The specs offered to `caller` right now, in registry order.
+    ///
+    /// The registry keeps its tools sorted by name, so the order is stable
+    /// across requests even as the set shrinks or grows.
+    pub fn offered_specs(&self, caller: &AgentId) -> Vec<ToolSpec> {
+        self.tools
+            .values()
+            .filter(|tool| !matches!(tool.availability(caller), Availability::Unavailable(_)))
+            .map(|tool| tool.spec())
+            .collect()
     }
 
     pub fn names(&self) -> Vec<&str> {

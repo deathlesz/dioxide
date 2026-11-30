@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dx_core::notice::ProcessNotice;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use dx_core::subagent::AgentId;
+use dx_core::tool::{
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -57,6 +60,24 @@ fn status_line(snapshot: &ProcessSnapshot) -> String {
     )
 }
 
+/// Why `process_output`, `process_wait` and `process_stop` are withheld.
+///
+/// `process_list` and `process_status` stay static: they answer the question
+/// before any process exists.
+const NO_PROCESSES: &str = "no managed processes in this session";
+
+/// Whether this session has a managed process to inspect at all.
+///
+/// A finished process stays listable for the session's life, so the condition
+/// is "one exists", not "one is running".
+fn process_availability(processes: &ProcessManager) -> Availability {
+    if processes.is_empty() {
+        Availability::Unavailable(NO_PROCESSES.to_owned())
+    } else {
+        Availability::Offered
+    }
+}
+
 #[derive(Debug)]
 pub struct ProcessOutputTool {
     processes: Arc<ProcessManager>,
@@ -88,6 +109,10 @@ impl Tool for ProcessOutputTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        process_availability(&self.processes)
     }
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -291,6 +316,10 @@ impl Tool for ProcessWaitTool {
         ToolEffect::ReadOnly
     }
 
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        process_availability(&self.processes)
+    }
+
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: ProcessWaitArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
@@ -408,6 +437,10 @@ impl Tool for ProcessStopTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::Control
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        process_availability(&self.processes)
     }
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {

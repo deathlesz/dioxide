@@ -313,6 +313,9 @@ impl ChildFactory for SessionChildFactory {
             std::process::id(),
             request.id.as_str()
         );
+        // The child's own registry decides which tools are conditional, so the
+        // guidance map is built from the tools this child actually holds.
+        config.conditional_guidance = Arc::new(crate::system_prompt::conditional_guidance(&tools));
 
         // An isolated child sees its own tree as the project root, so relative
         // paths and the shell's start directory match what it is allowed to touch.
@@ -1127,6 +1130,7 @@ pub(crate) mod tests {
         let decision = child.agent.policy().evaluate(
             write.as_ref(),
             &ToolCall::new("c1", "write_file", serde_json::json!({})),
+            &AgentId::root(),
         );
 
         assert!(

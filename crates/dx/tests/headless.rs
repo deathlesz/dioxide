@@ -632,6 +632,164 @@ async fn a_dangerous_headless_command_runs_without_approval_events() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_tools_are_offered_only_once_their_condition_holds() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "sleep 30", "background": true }),
+        )),
+        Reply::body(text_stream("process started")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "start a process", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 2, "one request per step");
+
+    let tool_names = |request: &support::RequestRecord| -> Vec<String> {
+        request.body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let system = |request: &support::RequestRecord| -> String {
+        request.body["messages"][0]["content"]
+            .as_str()
+            .expect("system content")
+            .to_owned()
+    };
+    let first_tools = tool_names(&requests[0]);
+    let first_system = system(&requests[0]);
+
+    for name in [
+        "process_wait",
+        "process_output",
+        "process_stop",
+        "agent_wait",
+        "agent_status",
+    ] {
+        assert!(
+            !first_tools.iter().any(|tool| tool == name),
+            "the first request must not offer {name}: {first_tools:?}"
+        );
+        assert!(
+            !first_system.contains(&format!("- {name}:")),
+            "the first <tools> list must not name {name}: {first_system}"
+        );
+    }
+
+    assert!(
+        !first_system.contains("<conditional_tools>"),
+        "nothing conditional is offered, so the section is absent: {first_system}"
+    );
+
+    let second_tools = tool_names(&requests[1]);
+    let second_system = system(&requests[1]);
+
+    assert!(
+        second_tools.iter().any(|tool| tool == "process_wait"),
+        "{second_tools:?}"
+    );
+    assert!(
+        second_system.contains("<conditional_tools>"),
+        "{second_system}"
+    );
+    assert!(
+        second_system.contains(
+            "- `process_wait`: Wait for a managed background process to exit, or a bounded timeout"
+        ),
+        "{second_system}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_disabled_removes_a_conditional_tool_entirely() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &json!({ "command": "sleep 30", "background": true }),
+        )),
+        Reply::body(text_stream("process started")),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    // A conditional tool's name is still a valid `[tools] disabled` entry, and
+    // disabling one removes it instead of making every call a denial.
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[tools]\ndisabled = [\"process_wait\"]\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "start a process", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 2, "one request per step");
+
+    for (index, request) in requests.iter().enumerate() {
+        let tools = request.body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect::<Vec<_>>();
+        let system = request.body["messages"][0]["content"]
+            .as_str()
+            .expect("system content");
+
+        assert!(
+            !tools.contains(&"process_wait"),
+            "request {index} offered a disabled tool: {tools:?}"
+        );
+        assert!(
+            !system.contains("- process_wait:") && !system.contains("- `process_wait`:"),
+            "request {index} advertised a disabled tool: {system}"
+        );
+    }
+
+    let second_tools = requests[1].body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+
+    assert!(
+        second_tools.contains(&"process_output"),
+        "the tools that were not disabled follow the live condition: {second_tools:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_read_then_edit_applies_without_approval() {
     let server = FakeServer::start(vec![
         Reply::body(tool_stream(
