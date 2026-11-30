@@ -357,6 +357,36 @@ pub enum AgentEvent {
         kind: InputKind,
         detail: String,
     },
+    /// A swarm board post. Emitted after the journal append, so a resumed
+    /// session and a live one see the same posts in the same order.
+    BoardPosted {
+        swarm: String,
+        id: u64,
+        from: String,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+    },
+    SwarmStarted {
+        name: String,
+        budget_usd: String,
+    },
+    /// The coordinator marked the swarm done; members may still be working.
+    SwarmDone {
+        name: String,
+    },
+    SwarmFinished {
+        name: String,
+        spent_usd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integration_branch: Option<String>,
+    },
+    SwarmBudget {
+        name: String,
+        budget_usd: String,
+        spent_usd: String,
+        exhausted: bool,
+    },
 }
 
 /// An event with the position it holds in its run's stream.

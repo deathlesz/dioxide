@@ -32,8 +32,10 @@ use dx_core::journal::UsageRecord;
 use dx_core::message::{Conversation, Message, Role};
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
+use dx_core::swarm::Swarm;
 use dx_core::task::TaskRecord;
 use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
+use dx_core::usage::Decimal;
 
 use super::journal_read;
 use super::{
@@ -79,6 +81,7 @@ pub(super) fn load_from_bytes(
         attachments: pending.attachments,
         usage: scan.usage,
         tasks: scan.tasks,
+        swarm: scan.swarm,
         last_message_at: replayed.last_message_at,
         records: scan.records,
     })
@@ -184,6 +187,7 @@ struct JournalScan {
     attachments: Vec<ImageInput>,
     usage: Vec<UsageRecord>,
     tasks: Vec<TaskRecord>,
+    swarm: Option<Swarm>,
     records: u64,
 }
 
@@ -223,6 +227,7 @@ impl JournalScan {
             attachments: Vec::new(),
             usage: Vec::new(),
             tasks: Vec::new(),
+            swarm: None,
             records: 1,
         })
     }
@@ -339,10 +344,65 @@ impl JournalScan {
             // separately; they never contribute conversation messages.
             JournalRecord::Task(record) => self.tasks.push(record),
             JournalRecord::AgentSpawned { .. } | JournalRecord::AgentFinished { .. } => {}
+            JournalRecord::SwarmStarted {
+                name,
+                task,
+                budget_usd,
+                at_ms,
+            } => {
+                self.swarm = Some(Swarm::start(name, task, journaled_usd(&budget_usd), at_ms));
+            }
+            JournalRecord::BoardPost { swarm, post } => {
+                if let Some(current) = self.current_swarm(&swarm) {
+                    current.board_mut().apply(post);
+                }
+            }
+            JournalRecord::BoardRead {
+                swarm,
+                reader,
+                upto,
+            } => {
+                if let Some(current) = self.current_swarm(&swarm) {
+                    current.board_mut().mark_read(&reader, upto);
+                }
+            }
+            JournalRecord::SwarmDone { name } => {
+                if let Some(current) = self.current_swarm(&name) {
+                    current.mark_done();
+                }
+            }
+            JournalRecord::SwarmBudget { name, budget_usd } => {
+                if let Some(current) = self.current_swarm(&name) {
+                    let _ = current.raise_budget(journaled_usd(&budget_usd));
+                }
+            }
+            JournalRecord::SwarmSpend { name, spent_usd } => {
+                if let Some(current) = self.current_swarm(&name) {
+                    current.restore_spent(journaled_usd(&spent_usd));
+                }
+            }
+            JournalRecord::SwarmFinished { name, spent_usd } => {
+                if let Some(current) = self.current_swarm(&name) {
+                    current.restore_spent(journaled_usd(&spent_usd));
+                    current.finish();
+                }
+            }
         }
 
         Ok(())
     }
+
+    /// The swarm a board record belongs to, when it names the one this journal
+    /// replays. Records for a superseded swarm are history and are dropped.
+    fn current_swarm(&mut self, name: &str) -> Option<&mut Swarm> {
+        self.swarm.as_mut().filter(|swarm| swarm.name() == name)
+    }
+}
+
+/// A journaled dollar amount. Records are written from parsed amounts, so a
+/// value that does not parse counts as zero, the same way an unknown cost does.
+fn journaled_usd(value: &str) -> Decimal {
+    Decimal::parse(value).unwrap_or_else(Decimal::zero)
 }
 
 /// Decode one journal line, refusing a version this build cannot read.
@@ -642,6 +702,9 @@ fn pending_inputs(
 
 #[cfg(test)]
 mod tests {
+    use dx_core::swarm::SwarmPhase;
+    use dx_core::usage::Decimal;
+
     use super::load_from_bytes;
     use crate::session::SessionError;
 
@@ -756,5 +819,89 @@ mod tests {
         assert_eq!(loaded.conversation.messages().len(), 1);
         assert_eq!(loaded.projection.map(|it| it.covered_messages), Some(1));
         assert_eq!(loaded.records, 3);
+    }
+
+    const SWARM_STARTED: &str = r#"{"v":1,"at":10,"kind":"swarm_started","name":"auth-fix","task":"fix the auth flow","budget_usd":"5","at_ms":1000}"#;
+    const FIRST_POST: &str = r#"{"v":1,"at":11,"kind":"board_post","swarm":"auth-fix","post":{"id":1,"at_ms":1100,"from":"coordinator","to":["all"],"text":"the brief","done":false}}"#;
+    const SECOND_POST: &str = r#"{"v":1,"at":12,"kind":"board_post","swarm":"auth-fix","post":{"id":2,"at_ms":1200,"from":"a2","to":["coordinator"],"text":"parser checked"}}"#;
+    const THIRD_POST: &str = r#"{"v":1,"at":13,"kind":"board_post","swarm":"auth-fix","post":{"id":3,"at_ms":1300,"from":"a2","to":["a3","review"],"text":"your turn"}}"#;
+    const BOARD_READ: &str =
+        r#"{"v":1,"at":14,"kind":"board_read","swarm":"auth-fix","reader":"a2","upto":2}"#;
+    const SWARM_SPEND: &str =
+        r#"{"v":1,"at":15,"kind":"swarm_spend","name":"auth-fix","spent_usd":"1.20"}"#;
+    const SWARM_FINISHED: &str =
+        r#"{"v":1,"at":16,"kind":"swarm_finished","name":"auth-fix","spent_usd":"1.20"}"#;
+
+    /// A swarm replays from the records it wrote: the same posts and ids, the
+    /// read cursor, the spend, and the phase it ended in.
+    #[test]
+    fn a_swarm_replays_from_its_journal_records() {
+        let body = [
+            line(HEADER),
+            line(SWARM_STARTED),
+            line(FIRST_POST),
+            line(SECOND_POST),
+            line(THIRD_POST),
+            line(BOARD_READ),
+            line(SWARM_SPEND),
+            line(SWARM_FINISHED),
+        ]
+        .concat();
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an accepted journal");
+        let swarm = loaded.swarm.expect("the swarm replays");
+
+        assert_eq!(swarm.name(), "auth-fix");
+        assert_eq!(swarm.task(), "fix the auth flow");
+        assert_eq!(swarm.started_at_ms(), 1_000);
+        assert_eq!(swarm.budget(), Decimal::parse("5").expect("a budget"));
+        assert_eq!(swarm.spent(), Decimal::parse("1.2").expect("a spend"));
+        assert_eq!(swarm.phase(), SwarmPhase::Finished);
+        assert!(!swarm.is_active());
+        assert_eq!(
+            swarm
+                .board()
+                .posts()
+                .iter()
+                .map(|post| post.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(swarm.board().posts()[2].text, "your turn");
+        assert_eq!(swarm.board().last_read("a2"), 2);
+        assert_eq!(loaded.conversation.messages().len(), 0);
+    }
+
+    /// A session runs one swarm at a time, so a later start replaces the one
+    /// before it instead of merging two boards.
+    #[test]
+    fn a_later_swarm_replaces_the_one_before_it() {
+        let second_start = SWARM_STARTED.replace("auth-fix", "loader-fix");
+        let second_post = r#"{"v":1,"at":21,"kind":"board_post","swarm":"loader-fix","post":{"id":1,"at_ms":2100,"from":"coordinator","to":["all"],"text":"second brief"}}"#;
+        let body = [
+            line(HEADER),
+            line(SWARM_STARTED),
+            line(FIRST_POST),
+            line(&second_start),
+            line(second_post),
+        ]
+        .concat();
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an accepted journal");
+        let swarm = loaded.swarm.expect("the latest swarm replays");
+
+        assert_eq!(swarm.name(), "loader-fix");
+        assert_eq!(swarm.board().posts().len(), 1);
+        assert_eq!(swarm.board().posts()[0].text, "second brief");
+    }
+
+    /// Journals written before swarms existed must keep loading.
+    #[test]
+    fn a_journal_without_swarm_records_loads_with_no_swarm() {
+        let body = format!("{}{}", line(HEADER), line(USER));
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an old journal");
+
+        assert!(loaded.swarm.is_none());
     }
 }

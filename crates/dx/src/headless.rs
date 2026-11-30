@@ -367,6 +367,74 @@ impl<W: Write> Renderer<W> {
                     terminal_safe_line(title)
                 )?;
             }
+            dx_core::event::AgentEvent::BoardPosted {
+                id, from, to, text, ..
+            } => {
+                self.close_text()?;
+
+                let first = text.lines().next().unwrap_or_default();
+
+                writeln!(
+                    self.out,
+                    "[board #{} {} → {}: {}]",
+                    id,
+                    terminal_safe_line(from),
+                    terminal_safe_line(&to.join(", ")),
+                    terminal_safe_line(first)
+                )?;
+            }
+            dx_core::event::AgentEvent::SwarmStarted { name, budget_usd } => {
+                self.close_text()?;
+
+                writeln!(
+                    self.out,
+                    "[swarm {} started, budget ${}]",
+                    terminal_safe_line(name),
+                    terminal_safe_line(budget_usd)
+                )?;
+            }
+            dx_core::event::AgentEvent::SwarmDone { name } => {
+                self.close_text()?;
+
+                writeln!(self.out, "[swarm {} done]", terminal_safe_line(name))?;
+            }
+            dx_core::event::AgentEvent::SwarmFinished {
+                name,
+                spent_usd,
+                integration_branch,
+            } => {
+                self.close_text()?;
+
+                let integration = integration_branch
+                    .as_deref()
+                    .map(|branch| format!(", integration {}", terminal_safe_line(branch)))
+                    .unwrap_or_default();
+
+                writeln!(
+                    self.out,
+                    "[swarm {} finished, spent ${}{integration}]",
+                    terminal_safe_line(name),
+                    terminal_safe_line(spent_usd)
+                )?;
+            }
+            dx_core::event::AgentEvent::SwarmBudget {
+                name,
+                budget_usd,
+                spent_usd,
+                exhausted,
+            } => {
+                self.close_text()?;
+
+                let marker = if *exhausted { ", exhausted" } else { "" };
+
+                writeln!(
+                    self.out,
+                    "[swarm {} budget ${}, spent ${}{marker}]",
+                    terminal_safe_line(name),
+                    terminal_safe_line(budget_usd),
+                    terminal_safe_line(spent_usd)
+                )?;
+            }
             _ => {}
         }
 
@@ -841,6 +909,93 @@ mod tests {
 
         for (described, events, expected) in cases {
             assert_eq!(text(&events), expected, "{described}");
+        }
+    }
+
+    #[test]
+    fn swarm_events_render_as_bracketed_lines() {
+        let cases = vec![
+            (
+                "a board post names its number, sender, recipients, and first line",
+                AgentEvent::BoardPosted {
+                    swarm: "auth-fix".to_owned(),
+                    id: 3,
+                    from: "coordinator".to_owned(),
+                    to: vec!["verifier".to_owned(), "all".to_owned()],
+                    text: "first line\nsecond line".to_owned(),
+                    done: false,
+                },
+                "[board #3 coordinator → verifier, all: first line]\n",
+            ),
+            (
+                "a control character in a post is escaped",
+                AgentEvent::BoardPosted {
+                    swarm: "auth-fix".to_owned(),
+                    id: 1,
+                    from: "a1".to_owned(),
+                    to: vec!["all".to_owned()],
+                    text: "bad\u{1b}[31m".to_owned(),
+                    done: false,
+                },
+                "[board #1 a1 → all: bad\\x1B[31m]\n",
+            ),
+            (
+                "a swarm start carries its budget",
+                AgentEvent::SwarmStarted {
+                    name: "auth-fix".to_owned(),
+                    budget_usd: "5".to_owned(),
+                },
+                "[swarm auth-fix started, budget $5]\n",
+            ),
+            (
+                "a done swarm is marked done",
+                AgentEvent::SwarmDone {
+                    name: "auth-fix".to_owned(),
+                },
+                "[swarm auth-fix done]\n",
+            ),
+            (
+                "a finished swarm reports what it spent",
+                AgentEvent::SwarmFinished {
+                    name: "auth-fix".to_owned(),
+                    spent_usd: "1.20".to_owned(),
+                    integration_branch: None,
+                },
+                "[swarm auth-fix finished, spent $1.20]\n",
+            ),
+            (
+                "a finished swarm names the branch its work landed on",
+                AgentEvent::SwarmFinished {
+                    name: "auth-fix".to_owned(),
+                    spent_usd: "1.20".to_owned(),
+                    integration_branch: Some("dx/s1/swarm-auth-fix".to_owned()),
+                },
+                "[swarm auth-fix finished, spent $1.20, integration dx/s1/swarm-auth-fix]\n",
+            ),
+            (
+                "an exhausted budget says so",
+                AgentEvent::SwarmBudget {
+                    name: "auth-fix".to_owned(),
+                    budget_usd: "5".to_owned(),
+                    spent_usd: "5.10".to_owned(),
+                    exhausted: true,
+                },
+                "[swarm auth-fix budget $5, spent $5.10, exhausted]\n",
+            ),
+            (
+                "a raised budget is reported without the exhaustion marker",
+                AgentEvent::SwarmBudget {
+                    name: "auth-fix".to_owned(),
+                    budget_usd: "8".to_owned(),
+                    spent_usd: "5.10".to_owned(),
+                    exhausted: false,
+                },
+                "[swarm auth-fix budget $8, spent $5.10]\n",
+            ),
+        ];
+
+        for (described, event, expected) in cases {
+            assert_eq!(text(&[event]), expected, "{described}");
         }
     }
 

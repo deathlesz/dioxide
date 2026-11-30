@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dx_core::subagent::{AgentId, Worktree};
-use dx_core::worktree::{NoWorktrees, WorktreeError, Worktrees};
+use dx_core::worktree::{LandError, Landing, NoWorktrees, WorktreeError, Worktrees};
 
 /// Paths in the parent tree that a worktree from `HEAD` would not contain.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,30 @@ fn summarize(paths: &[String]) -> String {
         0 => shown,
         extra => format!("{shown} and {extra} more"),
     }
+}
+
+/// The refusal a dirty tree produces, naming what a worktree would miss.
+fn dirty_error(status: &TreeStatus) -> WorktreeError {
+    let ignored = match status.ignored.is_empty() {
+        true => String::new(),
+        false => format!(
+            "; ignored paths are not copied either: {}",
+            summarize(&status.ignored)
+        ),
+    };
+
+    WorktreeError::Dirty {
+        paths: format!("{}{ignored}", summarize(&status.blocked)),
+    }
+}
+
+/// True for a name reserved for a swarm's integration worktree.
+///
+/// Integration worktrees share the session root and the branch prefix with
+/// child worktrees, but they are not children: reporting one as an id would
+/// make the allocator skip an id no child holds.
+fn is_integration_name(name: &str) -> bool {
+    name.starts_with("swarm-")
 }
 
 /// Creates worktrees under a state directory.
@@ -188,6 +212,7 @@ impl GitWorktrees {
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(|line| line.trim().strip_prefix(&prefix))
+            .filter(|name| !is_integration_name(name))
             .map(AgentId::new)
             .collect())
     }
@@ -203,8 +228,69 @@ impl GitWorktrees {
 
         Ok(entries
             .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().to_str().map(AgentId::new))
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| !is_integration_name(name))
+            .map(AgentId::new)
             .collect())
+    }
+
+    /// Add a worktree for `branch` at `path`, based on `base_commit`.
+    ///
+    /// A path a previous run left behind is refused rather than reused: its
+    /// branch may hold someone else's work.
+    async fn add_worktree(
+        &self,
+        branch: &str,
+        path: &Path,
+        base_commit: &str,
+        ignored_paths: Vec<String>,
+    ) -> Result<Worktree, WorktreeError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                WorktreeError::Failed(format!(
+                    "cannot create the worktree directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        if path.exists() {
+            return Err(WorktreeError::Failed(format!(
+                "{} already exists; a previous worktree was left there. Inspect it with \
+                 `git -C {} status` and remove it with `git worktree remove {}` before retrying",
+                path.display(),
+                path.display(),
+                path.display()
+            )));
+        }
+
+        let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["worktree", "add", "-b"])
+            .arg(branch)
+            .arg(path)
+            .arg(base_commit)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| {
+                WorktreeError::Failed(format!("cannot run git worktree add: {error}"))
+            })?;
+
+        if !output.status.success() {
+            return Err(WorktreeError::Failed(format!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        Ok(Worktree {
+            path: path.to_path_buf(),
+            branch: Some(branch.to_owned()),
+            base_commit: Some(base_commit.to_owned()),
+            ignored_paths,
+        })
     }
 }
 
@@ -232,17 +318,7 @@ impl Worktrees for GitWorktrees {
         let status = self.tree_status().await?;
 
         if !status.blocked.is_empty() {
-            let ignored = match status.ignored.is_empty() {
-                true => String::new(),
-                false => format!(
-                    "; ignored paths are not copied either: {}",
-                    summarize(&status.ignored)
-                ),
-            };
-
-            return Err(WorktreeError::Dirty {
-                paths: format!("{}{ignored}", summarize(&status.blocked)),
-            });
+            return Err(dirty_error(&status));
         }
 
         let base_commit = git_output(&self.repo, &["rev-parse", "HEAD"])
@@ -250,54 +326,120 @@ impl Worktrees for GitWorktrees {
         let branch = self.branch_for(agent);
         let path = self.root().join(agent.as_str());
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                WorktreeError::Failed(format!(
-                    "cannot create the worktree directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
-        }
+        self.add_worktree(&branch, &path, &base_commit, status.ignored)
+            .await
+    }
 
-        // A stale worktree from an interrupted run must not block a new one, and
-        // must not be silently reused: its branch may hold someone else's work.
+    async fn integration(&self, swarm: &str) -> Result<Worktree, WorktreeError> {
+        let branch = format!("dx/{}/swarm-{swarm}", self.session);
+        let path = self.root().join(format!("swarm-{swarm}"));
+
+        // Checked before the clean-tree rule: a later member joins an
+        // integration branch that already holds work, and the root it joins from
+        // is not necessarily clean by then.
         if path.exists() {
-            return Err(WorktreeError::Failed(format!(
-                "{} already exists; a previous worktree was left there. Inspect it with \
-                 `git -C {} status` and remove it with `git worktree remove {}` before retrying",
-                path.display(),
-                path.display(),
-                path.display()
-            )));
+            let tip = git_query(&self.repo, &["rev-parse", &branch])
+                .await
+                .map_err(|error| {
+                    WorktreeError::Failed(format!(
+                        "{} exists without branch {branch} ({error}); inspect it with \
+                         `git -C {} status`",
+                        path.display(),
+                        path.display()
+                    ))
+                })?;
+
+            return Ok(Worktree {
+                path,
+                branch: Some(branch),
+                base_commit: Some(tip),
+                ignored_paths: Vec::new(),
+            });
         }
 
-        let output = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(["worktree", "add", "-b"])
-            .arg(&branch)
-            .arg(&path)
-            .arg(&base_commit)
-            .stdin(Stdio::null())
-            .output()
+        let status = self.tree_status().await?;
+
+        if !status.blocked.is_empty() {
+            return Err(dirty_error(&status));
+        }
+
+        let base_commit = git_query(&self.repo, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|error| WorktreeError::Failed(format!("cannot resolve HEAD: {error}")))?;
+
+        self.add_worktree(&branch, &path, &base_commit, status.ignored)
+            .await
+    }
+
+    async fn create_from(
+        &self,
+        agent: &AgentId,
+        base: &Worktree,
+    ) -> Result<Worktree, WorktreeError> {
+        // The base is a committed branch, so the parent's uncommitted work is
+        // irrelevant here and no clean-tree check runs.
+        let base_commit = git_query(&base.path, &["rev-parse", "HEAD"])
             .await
             .map_err(|error| {
-                WorktreeError::Failed(format!("cannot run git worktree add: {error}"))
+                WorktreeError::Failed(format!(
+                    "cannot resolve the tip of the integration worktree {}: {error}",
+                    base.path.display()
+                ))
+            })?;
+        let branch = self.branch_for(agent);
+        let path = self.root().join(agent.as_str());
+
+        self.add_worktree(&branch, &path, &base_commit, Vec::new())
+            .await
+    }
+
+    async fn land(
+        &self,
+        member: &Worktree,
+        integration: &Worktree,
+        message: &str,
+    ) -> Result<Landing, LandError> {
+        integration_is_clean(integration).await?;
+        commit_member(member, message).await?;
+
+        let tip = git_query(&integration.path, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|error| {
+                LandError::Failed(format!("cannot resolve the integration tip: {error}"))
             })?;
 
-        if !output.status.success() {
-            return Err(WorktreeError::Failed(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+        if commits_beyond(member, &tip).await? == 0 {
+            return Err(LandError::Nothing);
         }
 
-        Ok(Worktree {
-            path,
-            branch: Some(branch),
-            base_commit: Some(base_commit),
-            ignored_paths: status.ignored,
-        })
+        let member_head = git_query(&member.path, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|error| {
+                LandError::Failed(format!("cannot resolve the member HEAD: {error}"))
+            })?;
+
+        rebase_onto(member, &tip).await?;
+
+        // A fast-forward moves the integration branch and nothing else, so a
+        // refusal leaves it exactly where it was.
+        let reference = member.branch.as_deref().unwrap_or(&member_head);
+        let merged = git_call(&integration.path, &[], &["merge", "--ff-only", reference])
+            .await
+            .map_err(LandError::Failed)?;
+
+        if !merged.passed() {
+            return Err(LandError::Failed(
+                merged.refused("git merge --ff-only failed in the integration worktree"),
+            ));
+        }
+
+        let landed = git_query(&integration.path, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|error| {
+                LandError::Failed(format!("cannot resolve the landed commit: {error}"))
+            })?;
+
+        describe_landing(&integration.path, &tip, &landed).await
     }
 
     async fn remove(&self, worktree: &Worktree) -> Result<(), WorktreeError> {
@@ -394,6 +536,36 @@ impl Worktrees for SessionWorktrees {
         }
     }
 
+    async fn integration(&self, swarm: &str) -> Result<Worktree, WorktreeError> {
+        match self.source() {
+            Some(trees) => trees.integration(swarm).await,
+            None => NoWorktrees.integration(swarm).await,
+        }
+    }
+
+    async fn create_from(
+        &self,
+        agent: &AgentId,
+        base: &Worktree,
+    ) -> Result<Worktree, WorktreeError> {
+        match self.source() {
+            Some(trees) => trees.create_from(agent, base).await,
+            None => NoWorktrees.create_from(agent, base).await,
+        }
+    }
+
+    async fn land(
+        &self,
+        member: &Worktree,
+        integration: &Worktree,
+        message: &str,
+    ) -> Result<Landing, LandError> {
+        match self.source() {
+            Some(trees) => trees.land(member, integration, message).await,
+            None => NoWorktrees.land(member, integration, message).await,
+        }
+    }
+
     async fn remove(&self, worktree: &Worktree) -> Result<(), WorktreeError> {
         match self.source() {
             Some(trees) => trees.remove(worktree).await,
@@ -422,35 +594,391 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// How much of `git diff --stat` text a [`Landing`] carries.
+const LANDING_STAT_LIMIT: usize = 4_000;
+
+/// One finished git command.
+struct GitCall {
+    /// Exit code, `None` when a signal ended the command.
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl GitCall {
+    /// Whether the command succeeded.
+    fn passed(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// The message a failed command produces, with its stderr.
+    fn refused(&self, what: &str) -> String {
+        format!("{what}: {}", self.stderr.trim())
+    }
+}
+
+/// Run one git command in `dir`, with `-c key=value` settings when they are
+/// needed.
+///
+/// Settings go through `-c` rather than a configuration file: a landing fills in
+/// a missing commit identity without ever writing to the user's Git config.
+async fn git_call(dir: &Path, settings: &[&str], args: &[&str]) -> Result<GitCall, String> {
+    let mut command = tokio::process::Command::new("git");
+
+    command.arg("-C").arg(dir);
+
+    for setting in settings {
+        command.arg("-c").arg(setting);
+    }
+
+    let output = command
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| {
+            format!(
+                "cannot run `git {}` in {}: {error}",
+                args.join(" "),
+                dir.display()
+            )
+        })?;
+
+    Ok(GitCall {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    })
+}
+
+/// Run one git query in `dir` and return its trimmed stdout.
+async fn git_query(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let call = git_call(dir, &[], args).await?;
+
+    match call.passed() {
+        true => Ok(call.stdout),
+        false => Err(call.refused(&format!("`git {}` failed", args.join(" ")))),
+    }
+}
+
+/// Refuse a landing when the integration worktree holds uncommitted work.
+async fn integration_is_clean(integration: &Worktree) -> Result<(), LandError> {
+    let status = git_call(
+        &integration.path,
+        &[],
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .await
+    .map_err(LandError::Failed)?;
+
+    if !status.passed() {
+        return Err(LandError::Failed(
+            status.refused("git status failed in the integration worktree"),
+        ));
+    }
+
+    let blocked = parse_status(&status.stdout).blocked;
+
+    match blocked.is_empty() {
+        true => Ok(()),
+        false => Err(LandError::IntegrationDirty {
+            paths: summarize(&blocked),
+        }),
+    }
+}
+
+/// Commit everything the member's worktree holds, under `message`.
+async fn commit_member(member: &Worktree, message: &str) -> Result<(), LandError> {
+    let added = git_call(&member.path, &[], &["add", "-A"])
+        .await
+        .map_err(LandError::Failed)?;
+
+    if !added.passed() {
+        return Err(LandError::Failed(
+            added.refused("git add failed in the member worktree"),
+        ));
+    }
+
+    let staged = git_call(&member.path, &[], &["diff", "--cached", "--quiet"])
+        .await
+        .map_err(LandError::Failed)?;
+
+    match staged.code {
+        // Exit 0 means the index already matches HEAD: nothing to commit.
+        Some(0) => return Ok(()),
+        // Exit 1 is how `--quiet` reports a difference.
+        Some(1) => {}
+        other => {
+            return Err(LandError::Failed(format!(
+                "git diff --cached --quiet ended with {other:?}"
+            )));
+        }
+    }
+
+    let email = identity_settings(&member.path).await?;
+
+    // Hooks run on purpose: this commit is the user's, in the user's repository.
+    let committed = git_call(&member.path, email, &["commit", "-m", message])
+        .await
+        .map_err(LandError::Failed)?;
+
+    match committed.passed() {
+        true => Ok(()),
+        false => Err(LandError::Failed(
+            committed.refused("git commit failed in the member worktree"),
+        )),
+    }
+}
+
+/// The `-c` settings a commit or a rebase needs when the worktree has no
+/// identity.
+///
+/// A rebase rewrites commits, so it needs the same identity a commit does. Both
+/// get it through `-c`, so no Git configuration file is ever written.
+async fn identity_settings(dir: &Path) -> Result<&'static [&'static str], LandError> {
+    let email = git_call(dir, &[], &["config", "user.email"])
+        .await
+        .map_err(LandError::Failed)?;
+
+    Ok(match email.stdout.is_empty() {
+        true => &["user.name=dx", "user.email=dx@localhost"],
+        false => &[],
+    })
+}
+
+/// How many commits the member holds that `tip` does not.
+async fn commits_beyond(member: &Worktree, tip: &str) -> Result<usize, LandError> {
+    let range = format!("{tip}..HEAD");
+    let listed = git_query(&member.path, &["rev-list", "--count", &range])
+        .await
+        .map_err(|error| {
+            LandError::Failed(format!("cannot count the member's commits: {error}"))
+        })?;
+
+    listed.parse::<usize>().map_err(|error| {
+        LandError::Failed(format!("git rev-list --count printed {listed:?}: {error}"))
+    })
+}
+
+/// Replay the member's commits on top of `tip`.
+///
+/// A conflict is undone: the rebase is aborted and the member's branch is
+/// checked to be back where it started, so a refused landing never costs the
+/// member its commit.
+async fn rebase_onto(member: &Worktree, tip: &str) -> Result<(), LandError> {
+    let head = git_query(&member.path, &["rev-parse", "HEAD"])
+        .await
+        .map_err(|error| LandError::Failed(format!("cannot resolve the member HEAD: {error}")))?;
+
+    let identity = identity_settings(&member.path).await?;
+    let rebase = git_call(&member.path, identity, &["rebase", tip])
+        .await
+        .map_err(LandError::Failed)?;
+
+    if rebase.passed() {
+        return Ok(());
+    }
+
+    let conflicts = git_query(&member.path, &["diff", "--name-only", "--diff-filter=U"])
+        .await
+        .unwrap_or_default();
+
+    let aborted = git_call(&member.path, &[], &["rebase", "--abort"])
+        .await
+        .map_err(LandError::Failed)?;
+
+    if !aborted.passed() {
+        return Err(LandError::Failed(
+            aborted.refused("cannot abort the conflicted rebase"),
+        ));
+    }
+
+    let restored = git_query(&member.path, &["rev-parse", "HEAD"])
+        .await
+        .map_err(|error| LandError::Failed(format!("cannot resolve the member HEAD: {error}")))?;
+
+    if restored != head {
+        return Err(LandError::Failed(format!(
+            "the rebase was aborted but {} is at {restored}, not {head}",
+            member.branch.as_deref().unwrap_or("the member worktree")
+        )));
+    }
+
+    let files = conflicts
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+    Err(LandError::Conflict {
+        files: match files.is_empty() {
+            true => {
+                "the rebase stopped without naming a file; see `git status` in the member worktree"
+                    .to_owned()
+            }
+            false => summarize(&files),
+        },
+    })
+}
+
+/// Summarize what `from..to` added to the integration worktree.
+async fn describe_landing(dir: &Path, from: &str, to: &str) -> Result<Landing, LandError> {
+    let range = format!("{from}..{to}");
+    let shortstat = git_query(dir, &["diff", "--shortstat", &range])
+        .await
+        .map_err(|error| LandError::Failed(format!("cannot summarize the landing: {error}")))?;
+    let (files_changed, insertions, deletions) = parse_shortstat(&shortstat);
+
+    // The stat text is cosmetic: a branch that already moved is not undone
+    // because its summary could not be read.
+    let stat = git_query(dir, &["diff", "--stat", &range])
+        .await
+        .unwrap_or_default();
+
+    Ok(Landing {
+        commit: to.to_owned(),
+        files_changed,
+        insertions,
+        deletions,
+        stat: bounded(&stat, LANDING_STAT_LIMIT),
+    })
+}
+
+/// Read `<n> files changed, <n> insertions(+), <n> deletions(-)`.
+fn parse_shortstat(text: &str) -> (usize, usize, usize) {
+    let mut files_changed = 0;
+    let mut insertions = 0;
+    let mut deletions = 0;
+
+    for part in text.split(',') {
+        let count = part
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        if part.contains("file") {
+            files_changed = count;
+        } else if part.contains("insertion") {
+            insertions = count;
+        } else if part.contains("deletion") {
+            deletions = count;
+        }
+    }
+
+    (files_changed, insertions, deletions)
+}
+
+/// Cut `text` to at most `limit` bytes, on a character boundary.
+fn bounded(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+
+    let mut end = limit;
+
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    format!("{}\n…", &text[..end])
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use dx_core::subagent::AgentId;
-    use dx_core::worktree::{WorktreeError, Worktrees};
+    use dx_core::subagent::{AgentId, Worktree};
+    use dx_core::worktree::{LandError, WorktreeError, Worktrees};
 
-    use super::{GitWorktrees, SessionWorktrees};
+    use super::{GitWorktrees, SessionWorktrees, bounded};
 
     /// Run one git command with the developer's global configuration ignored.
     ///
     /// A signed-commit policy, a commit template, or a hooks path in the real
     /// `~/.gitconfig` would otherwise decide whether these tests pass.
     pub(crate) fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = git_command(dir).args(args).status().expect("git runs");
+
+        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+    }
+
+    /// A git command with the developer's global configuration ignored.
+    ///
+    /// Kept in one place so every read and every write in these tests sees the
+    /// same Git environment.
+    fn git_command(dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(dir)
-            .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .status()
-            .expect("git runs");
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
 
-        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        command
+    }
+
+    /// The trimmed stdout of one git query.
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let output = git_command(dir).args(args).output().expect("git runs");
+
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Everything a landing must leave alone in the user's checkout.
+    fn checkout_snapshot(repo: &Path) -> String {
+        [
+            "rev-parse HEAD",
+            "rev-parse --abbrev-ref HEAD",
+            "status --porcelain",
+            "stash list",
+            "diff --cached",
+        ]
+        .map(|query| {
+            let args = query.split(' ').collect::<Vec<_>>();
+
+            format!("{query}: {}", git_stdout(repo, &args))
+        })
+        .join("\n")
+    }
+
+    /// Whether a rebase is under way in `dir`.
+    fn rebase_in_progress(dir: &Path) -> bool {
+        ["rebase-merge", "rebase-apply"].into_iter().any(|name| {
+            let listed = git_stdout(dir, &["rev-parse", "--git-path", name]);
+            let path = Path::new(&listed);
+
+            match path.is_absolute() {
+                true => path.to_path_buf(),
+                false => dir.join(path),
+            }
+            .exists()
+        })
+    }
+
+    /// A swarm integration worktree and its first member, branched from its tip.
+    async fn swarm(repo: &Path, state: &Path) -> (GitWorktrees, Worktree, Worktree) {
+        let trees = GitWorktrees::discover(repo, state, "s1").expect("discovered");
+        let integration = trees.integration("alpha").await.expect("integration");
+        let member = trees
+            .create_from(&AgentId::new("a1"), &integration)
+            .await
+            .expect("member");
+
+        (trees, integration, member)
     }
 
     /// A repository with one commit, so `HEAD` resolves.
@@ -750,5 +1278,329 @@ pub(crate) mod tests {
             .create(&id)
             .await
             .expect("the new id has no worktree or branch yet");
+    }
+
+    // A swarm's integration worktree and landings. Every one of these tests
+    // works on temp repositories: the user's checkout is observed, never
+    // written.
+    #[tokio::test]
+    async fn an_integration_worktree_starts_from_head_on_its_own_branch() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
+
+        let integration = trees.integration("alpha").await.expect("created");
+
+        assert_eq!(integration.branch.as_deref(), Some("dx/s1/swarm-alpha"));
+        assert_eq!(
+            integration.path,
+            state.path().join("worktrees/s1/swarm-alpha")
+        );
+        assert_eq!(
+            git_stdout(&integration.path, &["rev-parse", "HEAD"]),
+            git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        );
+        assert!(integration.path.join("README.md").exists());
+        assert_eq!(
+            git_stdout(repo.path(), &["log", "-1", "--format=%s"]),
+            "initial"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dirty_root_refuses_integration_creation_and_a_created_one_is_returned_again() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
+
+        std::fs::write(repo.path().join("new.txt"), "untracked\n").expect("write");
+
+        match trees.integration("alpha").await {
+            Err(WorktreeError::Dirty { paths }) => assert!(paths.contains("new.txt"), "{paths}"),
+            other => panic!("a dirty root must refuse the integration worktree: {other:?}"),
+        }
+
+        assert!(!state.path().join("worktrees/s1/swarm-alpha").exists());
+
+        std::fs::remove_file(repo.path().join("new.txt")).expect("remove");
+
+        let first = trees.integration("alpha").await.expect("created");
+
+        std::fs::write(repo.path().join("README.md"), "dirty again\n").expect("write");
+
+        let again = trees.integration("alpha").await.expect("idempotent");
+
+        assert_eq!(
+            again, first,
+            "a second member joins the existing integration worktree without a clean root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_worktree_branches_from_the_integration_tip() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
+        let integration = trees.integration("alpha").await.expect("integration");
+
+        // The repository moves on after the integration branch was cut. A member
+        // still starts from the integration tip, not from the repository's HEAD.
+        std::fs::write(repo.path().join("later.txt"), "later\n").expect("write");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-m", "later"]);
+
+        let member = trees
+            .create_from(&AgentId::new("a1"), &integration)
+            .await
+            .expect("member");
+
+        assert_eq!(
+            git_stdout(&member.path, &["rev-parse", "HEAD"]),
+            git_stdout(&integration.path, &["rev-parse", "HEAD"])
+        );
+        assert!(!member.path.join("later.txt").exists());
+        assert_eq!(member.branch.as_deref(), Some("dx/s1/a1"));
+        assert!(member.base_commit.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_successful_land_fast_forwards_the_integration_branch() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+        std::fs::remove_file(member.path.join("README.md")).expect("remove");
+
+        let landing = trees
+            .land(&member, &integration, "@w1: add x")
+            .await
+            .expect("landed");
+
+        let landed = git_stdout(&integration.path, &["rev-parse", "HEAD"]);
+
+        assert_eq!(landed, git_stdout(&member.path, &["rev-parse", "HEAD"]));
+        assert_eq!(landing.commit, landed);
+        assert_eq!(
+            git_stdout(&member.path, &["log", "-1", "--format=%s"]),
+            "@w1: add x"
+        );
+        assert_eq!(landing.files_changed, 2);
+        assert_eq!(landing.insertions, 1);
+        assert_eq!(landing.deletions, 1);
+        assert!(landing.stat.contains("member.txt"), "{}", landing.stat);
+        assert!(integration.path.join("member.txt").exists());
+        assert!(!integration.path.join("README.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_successful_land_never_touches_the_user_checkout() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+
+        // User work of every kind: a stash entry, a staged change, and an
+        // untracked file. None of it may move.
+        std::fs::write(repo.path().join("README.md"), "user stash\n").expect("write");
+        git(repo.path(), &["stash", "push", "-m", "user work"]);
+        std::fs::write(repo.path().join("README.md"), "user staged\n").expect("write");
+        git(repo.path(), &["add", "README.md"]);
+        std::fs::write(repo.path().join("user.txt"), "untracked\n").expect("write");
+
+        let before = checkout_snapshot(repo.path());
+
+        assert!(
+            before.contains("user work"),
+            "the snapshot has to see the stash: {before}"
+        );
+
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+
+        trees
+            .land(&member, &integration, "@w1: add x")
+            .await
+            .expect("landed");
+
+        assert_eq!(checkout_snapshot(repo.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_land_aborts_the_rebase_and_leaves_both_branches_intact() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, first) = swarm(repo.path(), state.path()).await;
+        let second = trees
+            .create_from(&AgentId::new("a2"), &integration)
+            .await
+            .expect("second member");
+
+        std::fs::write(first.path.join("shared.txt"), "one\n").expect("write");
+        trees
+            .land(&first, &integration, "@w1: one")
+            .await
+            .expect("the first member lands");
+
+        std::fs::write(second.path.join("shared.txt"), "two\n").expect("write");
+
+        let member_head = git_stdout(&second.path, &["rev-parse", "HEAD"]);
+        let integration_tip = git_stdout(&integration.path, &["rev-parse", "HEAD"]);
+        let checkout = checkout_snapshot(repo.path());
+
+        match trees.land(&second, &integration, "@w2: two").await {
+            Err(LandError::Conflict { files }) => assert!(files.contains("shared.txt"), "{files}"),
+            other => panic!("the clash has to be reported as a conflict: {other:?}"),
+        }
+
+        assert_eq!(
+            git_stdout(&integration.path, &["rev-parse", "HEAD"]),
+            integration_tip,
+            "a conflicted landing leaves the integration branch where it was"
+        );
+        assert_eq!(
+            git_stdout(&second.path, &["rev-parse", "HEAD~1"]),
+            member_head,
+            "the landing committed the member's work and the aborted rebase kept it there"
+        );
+        assert_eq!(
+            git_stdout(&second.path, &["log", "-1", "--format=%s"]),
+            "@w2: two"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.path.join("shared.txt")).expect("read"),
+            "two\n",
+            "the member's own work is untouched"
+        );
+        assert!(!rebase_in_progress(&second.path), "the rebase was aborted");
+        assert_eq!(git_stdout(&second.path, &["status", "--porcelain"]), "");
+        assert_eq!(checkout_snapshot(repo.path()), checkout);
+    }
+
+    #[tokio::test]
+    async fn a_dirty_integration_worktree_refuses_and_leaves_the_member_uncommitted() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+        std::fs::write(integration.path.join("stray.txt"), "unlanded\n").expect("write");
+
+        let member_head = git_stdout(&member.path, &["rev-parse", "HEAD"]);
+
+        match trees.land(&member, &integration, "@w1: add x").await {
+            Err(LandError::IntegrationDirty { paths }) => {
+                assert!(paths.contains("stray.txt"), "{paths}");
+            }
+            other => panic!("a dirty integration worktree has to refuse: {other:?}"),
+        }
+
+        assert_eq!(
+            git_stdout(&member.path, &["rev-parse", "HEAD"]),
+            member_head,
+            "the dirty check runs first, so nothing was committed"
+        );
+        assert!(
+            git_stdout(&member.path, &["status", "--porcelain"]).contains("member.txt"),
+            "the member's work is still there, uncommitted and unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_branched_before_a_landing_rebases_onto_it_and_lands() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, first) = swarm(repo.path(), state.path()).await;
+        let second = trees
+            .create_from(&AgentId::new("a2"), &integration)
+            .await
+            .expect("second member");
+
+        std::fs::write(first.path.join("one.txt"), "one\n").expect("write");
+
+        let landed = trees
+            .land(&first, &integration, "@w1: one")
+            .await
+            .expect("the first member lands");
+
+        std::fs::write(second.path.join("two.txt"), "two\n").expect("write");
+
+        let landing = trees
+            .land(&second, &integration, "@w2: two")
+            .await
+            .expect("the second member lands on top");
+
+        assert_eq!(
+            landing.commit,
+            git_stdout(&second.path, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            git_stdout(&integration.path, &["rev-parse", "HEAD"]),
+            landing.commit
+        );
+        assert_eq!(
+            git_stdout(&second.path, &["rev-parse", "HEAD~1"]),
+            landed.commit,
+            "the rebased member sits on top of the first landing"
+        );
+        assert!(integration.path.join("one.txt").exists());
+        assert!(integration.path.join("two.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn landing_a_member_with_nothing_new_reports_nothing() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+
+        match trees.land(&member, &integration, "@w1: nothing").await {
+            Err(LandError::Nothing) => {}
+            other => panic!("an untouched member has nothing to land: {other:?}"),
+        }
+
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+        trees
+            .land(&member, &integration, "@w1: add x")
+            .await
+            .expect("landed");
+
+        match trees.land(&member, &integration, "@w1: add x").await {
+            Err(LandError::Nothing) => {}
+            other => panic!("a landed member has nothing left to land: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_diff_stat_is_cut_on_a_character_boundary() {
+        let short = "src/a.rs | 2 +\n";
+        assert_eq!(bounded(short, 4_000), short);
+
+        // Two lines of three-byte characters: a naive byte cut would split one.
+        let long = "→→→\n".repeat(1_000);
+        let cut = bounded(&long, 1_000);
+
+        assert!(cut.len() <= 1_000 + 4, "{} bytes", cut.len());
+        assert!(cut.ends_with('…'), "the cut is marked: {cut:?}");
+        assert!(cut.starts_with("→→→\n"));
+    }
+
+    #[tokio::test]
+    async fn existing_ignores_the_integration_worktree_and_branch() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, _member) = swarm(repo.path(), state.path()).await;
+
+        let mut names = trees
+            .existing()
+            .await
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>();
+
+        names.sort();
+        names.dedup();
+
+        assert_eq!(
+            names,
+            ["a1"],
+            "a swarm's {} is not a child id",
+            integration.branch.as_deref().unwrap_or("branch")
+        );
     }
 }

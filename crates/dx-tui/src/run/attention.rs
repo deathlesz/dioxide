@@ -161,6 +161,11 @@ fn event_is_urgent(event: &UiEvent) -> bool {
                 | AgentEvent::AgentSpawned { .. }
                 | AgentEvent::AgentFinished { .. }
                 | AgentEvent::TaskChanged { .. }
+                | AgentEvent::BoardPosted { .. }
+                | AgentEvent::SwarmStarted { .. }
+                | AgentEvent::SwarmDone { .. }
+                | AgentEvent::SwarmFinished { .. }
+                | AgentEvent::SwarmBudget { .. }
         )
     )
 }

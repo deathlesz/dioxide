@@ -16,12 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use dx_core::board::Post;
 use dx_core::content::ImageInput;
 use dx_core::context::Projection;
 use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttempt, UsageRecord};
 use dx_core::message::{Conversation, Message};
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
+use dx_core::swarm::Swarm;
 use dx_core::task::TaskRecord;
 use dx_core::tool::{ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,9 @@ pub struct LoadedSession {
     pub usage: Vec<UsageRecord>,
     /// Task-graph changes in append order, ready for `TaskGraph::restore`.
     pub tasks: Vec<TaskRecord>,
+    /// The latest swarm this session ran, rebuilt from its journal records. A
+    /// finished swarm stays here so its board and spend remain readable.
+    pub swarm: Option<Swarm>,
     /// Unix seconds of the newest journaled message, or zero when the journal
     /// predates per-record timestamps.
     pub last_message_at: u64,
@@ -189,6 +194,39 @@ pub enum JournalRecord {
         steps: u32,
         elapsed_ms: u64,
         worktree: Option<String>,
+    },
+    /// A swarm opened. A later record replaces the swarm a session replays.
+    SwarmStarted {
+        name: String,
+        task: String,
+        budget_usd: String,
+        at_ms: u64,
+    },
+    /// One board post, journaled before it is delivered.
+    BoardPost {
+        swarm: String,
+        post: Post,
+    },
+    /// A reader's board cursor moved.
+    BoardRead {
+        swarm: String,
+        reader: String,
+        upto: u64,
+    },
+    SwarmDone {
+        name: String,
+    },
+    SwarmBudget {
+        name: String,
+        budget_usd: String,
+    },
+    SwarmSpend {
+        name: String,
+        spent_usd: String,
+    },
+    SwarmFinished {
+        name: String,
+        spent_usd: String,
     },
 }
 

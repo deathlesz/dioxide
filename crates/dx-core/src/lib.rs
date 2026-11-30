@@ -8,6 +8,7 @@
 //! messages stay out of it.
 
 pub mod agent;
+pub mod board;
 pub mod compaction;
 pub mod content;
 pub mod context;
@@ -28,6 +29,7 @@ pub mod readscope;
 pub mod route;
 pub mod sandbox;
 pub mod subagent;
+pub mod swarm;
 pub mod task;
 pub mod tool;
 pub mod usage;
@@ -36,6 +38,7 @@ pub mod worktree;
 pub use agent::{
     Agent, AgentConfig, ConversationSnapshot, TurnFinish, TurnFinishReason, TurnOutcome,
 };
+pub use board::{Addressee, BOARD_NOTICE_POST_BYTES, Board, Post, Recipients, resolve_recipients};
 pub use compaction::{CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor};
 pub use content::{Content, ImageInput};
 pub use context::{
@@ -73,6 +76,7 @@ pub use subagent::{
     Isolation, NoticeQueue, RoleProfile, SpawnError, SpawnRequest, ToolEdit, ToolSelection,
     ToolSelectionError, Worktree,
 };
+pub use swarm::{SpendOutcome, Swarm, SwarmPhase, Watchdog};
 pub use task::{Task, TaskError, TaskGraph, TaskId, TaskRecord, TaskRow, TaskState};
 pub use tool::{
     Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,

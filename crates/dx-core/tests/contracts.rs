@@ -372,6 +372,56 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
             },
             r#"{"type":"process_status","process_id":"process-1","state":"failed","exit_code":null}"#,
         ),
+        (
+            AgentEvent::BoardPosted {
+                swarm: "auth-fix".to_owned(),
+                id: 3,
+                from: "coordinator".to_owned(),
+                to: vec!["verifier".to_owned(), "all".to_owned()],
+                text: "the brief".to_owned(),
+                done: false,
+            },
+            r#"{"type":"board_posted","swarm":"auth-fix","id":3,"from":"coordinator","to":["verifier","all"],"text":"the brief","done":false}"#,
+        ),
+        (
+            AgentEvent::SwarmStarted {
+                name: "auth-fix".to_owned(),
+                budget_usd: "5".to_owned(),
+            },
+            r#"{"type":"swarm_started","name":"auth-fix","budget_usd":"5"}"#,
+        ),
+        (
+            AgentEvent::SwarmDone {
+                name: "auth-fix".to_owned(),
+            },
+            r#"{"type":"swarm_done","name":"auth-fix"}"#,
+        ),
+        (
+            AgentEvent::SwarmFinished {
+                name: "auth-fix".to_owned(),
+                spent_usd: "1.20".to_owned(),
+                integration_branch: Some("dx/s1/swarm-auth-fix".to_owned()),
+            },
+            r#"{"type":"swarm_finished","name":"auth-fix","spent_usd":"1.20","integration_branch":"dx/s1/swarm-auth-fix"}"#,
+        ),
+        (
+            // No integration branch means no key at all, not a null one.
+            AgentEvent::SwarmFinished {
+                name: "auth-fix".to_owned(),
+                spent_usd: "1.20".to_owned(),
+                integration_branch: None,
+            },
+            r#"{"type":"swarm_finished","name":"auth-fix","spent_usd":"1.20"}"#,
+        ),
+        (
+            AgentEvent::SwarmBudget {
+                name: "auth-fix".to_owned(),
+                budget_usd: "5".to_owned(),
+                spent_usd: "5.10".to_owned(),
+                exhausted: true,
+            },
+            r#"{"type":"swarm_budget","name":"auth-fix","budget_usd":"5","spent_usd":"5.10","exhausted":true}"#,
+        ),
     ];
 
     for (event, expected) in cases {

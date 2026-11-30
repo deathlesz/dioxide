@@ -776,6 +776,14 @@ impl AppState {
             } => {
                 self.task_changed(id, title, state, blocked, owner);
             }
+            // The swarm board and its budget are displayed by the swarm panel,
+            // which owns their screen state; no transcript entry is derived
+            // from them here.
+            AgentEvent::BoardPosted { .. }
+            | AgentEvent::SwarmStarted { .. }
+            | AgentEvent::SwarmDone { .. }
+            | AgentEvent::SwarmFinished { .. }
+            | AgentEvent::SwarmBudget { .. } => {}
         }
     }
 
