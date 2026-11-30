@@ -1,4 +1,5 @@
-//! Owns child agents: building them, running them, and reporting when they stop.
+//! Owns child agents: building them, running their turns, and reporting when a
+//! turn ends.
 //!
 //! This is the one place that knows how to turn a [`SpawnRequest`] into a running
 //! [`Agent`], because it is the only place with the provider, the tool registry,

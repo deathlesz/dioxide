@@ -61,8 +61,12 @@ let
         instructions = "Hold no tools.";
         tools = [ ];
       };
-      inheriting.instructions = "Inherit every eligible tool.";
+      inheriting = {
+        instructions = "Inherit every eligible tool.";
+        isolation = "integration";
+      };
     };
+    swarm.budget_usd = "2.50";
     mcp.servers.linear = {
       url = "https://mcp.linear.app/mcp";
       bearer_token_env = "LINEAR_TOKEN";
@@ -166,8 +170,7 @@ let
       message = "Home Manager: dx/skills/demo does not point at the pinned skill source";
     }
     {
-      failed =
-        homeDisabled.xdg.configFile ? "dx/config.toml" || lib.elem dx homeDisabled.home.packages;
+      failed = homeDisabled.xdg.configFile ? "dx/config.toml" || lib.elem dx homeDisabled.home.packages;
       message = "Home Manager: a disabled module still installs dx or writes its config";
     }
     {

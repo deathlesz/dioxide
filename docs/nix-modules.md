@@ -46,7 +46,7 @@ Use both: host defaults in NixOS, per-user overrides in Home Manager.
 
 ### `programs.dx.settings`
 
-Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default_timeout_ms`, where `0` disables the timeout.
+Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default_timeout_ms`, where `0` disables the timeout. Money is a decimal string (`swarm.budget_usd`), because dx keeps amounts exact.
 
 | Setting | Type | Notes |
 | --- | --- | --- |
@@ -73,10 +73,11 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `agents.max_spawns_per_turn` | int | Children per root turn. |
 | `agents.worktree_root` | string | Base directory for isolated worktrees. |
 | `agents.shared_target_dir` | string | `CARGO_TARGET_DIR` exported to children. |
-| `agents.wake_on_finish` | bool | Wake an idle agent when a child finishes. |
+| `agents.wake_on_finish` | bool | Wake an idle agent when a member ends a turn or a board post addresses it. |
 | `agents.roles.<name>.instructions` | lines | Extra role instructions. |
 | `agents.roles.<name>.tools` | list of string | Omit to inherit, `[]` for none, a plain list to replace, or `"+name"`/`"-name"` entries to edit the inherited set. |
-| `agents.roles.<name>.isolation` | `"shared"` \| `"worktree"` | `worktree` gives the child its own `HEAD` checkout. |
+| `agents.roles.<name>.isolation` | `"shared"` \| `"worktree"` \| `"integration"` | `worktree` gives the child its own `HEAD` checkout; `integration` runs a swarm member inside the swarm's integration worktree. |
+| `swarm.budget_usd` | string | Budget for one `/swarm` run in US dollars, e.g. `"5"` or `"12.50"`; `5` when unset. An untrusted project may lower it but not raise it. |
 | `mcp.startup_timeout_ms` | int | MCP startup deadline (the only MCP option in system scope). |
 | `mcp.servers.<name>.command` | list of string | Local stdio command; exclusive with `url`. **User layer only.** |
 | `mcp.servers.<name>.cwd` | string | Working directory (relative to the project root). |
@@ -90,7 +91,7 @@ dx ignores `provider.base_url`, `skills.paths`, and `[mcp.servers.*]` in system 
 
 ### Subagent roles
 
-Built-in roles (`general`, `researcher`, `reviewer`, `architect`, `verifier`, `implementer`) need no configuration. A role configured under a built-in name replaces it entirely. A role's `tools` is resolved against the parent's tools, so a child never gains one the parent lacks, and `spawn_agents`, `agent_wait`, `agent_status`, `ask_user_question`, and `present_plan` are always excluded. A role with `bash` is not read-only. Details: [design.md](design.md) D13.
+Built-in roles (`general`, `researcher`, `reviewer`, `architect`, `verifier`, `implementer`) need no configuration. A role configured under a built-in name replaces it entirely. A role's `tools` is resolved against the parent's tools, so a child never gains one the parent lacks, and `spawn_agents`, `agent_steer`, `agent_remove`, `agent_update`, `agent_wait`, `agent_status`, `ask_user_question`, and `present_plan` are always excluded. A role with `bash` is not read-only. Details: [design.md](design.md) D13.
 
 ```nix
 programs.dx.settings.agents.roles.reader = {
@@ -100,7 +101,7 @@ programs.dx.settings.agents.roles.reader = {
 };
 ```
 
-Write-capable roles should use `isolation = "worktree"`. A dirty working tree refuses that spawn, and dx never merges or commits child work.
+Write-capable roles should use `isolation = "worktree"`. A dirty working tree refuses that spawn, and dx never merges or commits child work. Inside a swarm the worktree is cut from the swarm's own integration branch and the member lands on it with `swarm_land`; `isolation = "integration"` instead runs the member inside that worktree, which is where a verifier reviews the assembled branch.
 
 ## Credentials
 

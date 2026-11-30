@@ -224,10 +224,12 @@ in
                       (types.enum [
                         "shared"
                         "worktree"
+                        "integration"
                       ])
                       ''
-                        Whether the role edits the parent's tree or gets its own Git
-                        worktree based on HEAD.
+                        Whether the role edits the parent's tree, gets its own Git
+                        worktree based on HEAD, or (inside a swarm) runs in the
+                        swarm's integration worktree.
                       '';
                 };
               }
@@ -257,6 +259,15 @@ in
               Environment variables removed from every shell command dx runs.
             '';
           };
+        };
+
+        swarm = {
+          budget_usd = optional types.str ''
+            Budget for one `/swarm` run, in US dollars, written as a decimal string
+            (`"5"`, `"12.50"`). It covers the coordinator's turns and every swarm
+            member; exhaustion pauses the working members. Five dollars when unset.
+            An untrusted project may lower it but not raise it.
+          '';
         };
 
         tools = {

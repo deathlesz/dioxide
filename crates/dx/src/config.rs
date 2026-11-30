@@ -47,6 +47,7 @@ pub fn known_tool_names() -> Vec<&'static str> {
         "agent_update",
         "board_post",
         "board_read",
+        "swarm_land",
     ]);
 
     names

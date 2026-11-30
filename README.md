@@ -65,7 +65,9 @@ In the TUI:
 | `/attach`, `@path` | Attach an image / mention a file |
 | `/btw <question>` | Side question that never enters the conversation |
 | `/handoff` | Summarize and continue in a fresh session |
-| `/activity`, `/agents`, `/tasks`, `/mcp` | Inspect subagents, processes, tasks, MCP servers |
+| `/activity`, `/agents`, `↓` | Open the activity menu, or the swarm board while a swarm is live |
+| `/swarm <task>` | Start a swarm of coordinated members |
+| `/tasks`, `/mcp` | Inspect the task graph and MCP servers |
 | `/login`, `/logout` | Manage credentials |
 | `↑` / `↓` | Recall earlier prompts |
 
@@ -105,7 +107,22 @@ The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). S
 
 - **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`.
 - **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`.
-- **Subagents** (`spawn_agents`) run in parallel with their own context. Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
+- **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
+
+## Swarms
+
+`/swarm <task>` makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board.
+
+```text
+/swarm audit the retry path and fix what it finds
+```
+
+The coordinator posts each member's brief to the board and delegates over it. Every `spawn_agents` entry joins the swarm while one is live, so `name`, `count`, and `brief` decide the roster.
+
+- **Addressing.** `@name` and `@group` message a member from the composer, and `@all` addresses everyone while a swarm is live. `↓` with a one-line draft (when prompt history does not take it) opens the board: roster, posts, and the selected post in full, with `Enter` opening a member's live conversation.
+- **Budget.** `[swarm] budget_usd` (default `5`) or `/swarm --budget <usd>` caps the coordinator's and the members' spend. `/swarm budget <usd>` raises it; on exhaustion dx posts once and every member pauses after its current step.
+- **Landing.** Worktree members are cut from the swarm's own integration branch (`dx/<session>/swarm-<name>`) and land on it with `swarm_land`, which commits, rebases, and fast-forwards. A conflict aborts with the files named; the user's checkout, branch, and index are never touched, and no worktree or branch is ever deleted.
+- **Ending.** `/swarm finish` marks the members removed, keeps their worktrees and branches, and reports where the integration branch is so you can review and merge it yourself.
 
 ## Development
 
