@@ -23,13 +23,15 @@ mod modals;
 mod mouse;
 
 use self::attention::{absorb_one, drain_events};
-
-#[doc(hidden)]
-pub use self::attention::drain_events as bench_drain_events;
 use self::commands::apply_skill_snapshot;
 use self::copy::finish_copy;
 use self::keys::handle_key;
 use self::mouse::handle_mouse;
+
+/// The event drain, exposed for the render benchmark so it can measure the path
+/// the run loop uses instead of a copy of it.
+#[doc(hidden)]
+pub use self::attention::drain_events as bench_drain_events;
 
 /// Minimum gap between content-driven redraws.
 ///
