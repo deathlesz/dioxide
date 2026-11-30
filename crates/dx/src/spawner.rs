@@ -11,14 +11,16 @@ use async_trait::async_trait;
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::provider::{ModelInfo, ReasoningEffort};
 use dx_core::subagent::{
-    AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, RoleProfile, SpawnRequest,
+    AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, MemberHandle, MemberLauncher,
+    RestoredMember, RoleProfile, SpawnRequest, WakeOutcome,
 };
 use dx_core::task::{TaskGraph, TaskRecord};
+use dx_core::tool::SpawnContext;
 use dx_core::worktree::Worktrees;
 use dx_tools::agent_tools::{AgentSpawner, SpawnSelection};
 use dx_tools::task_tools::{SharedTasks, TaskSink};
 
-use crate::children::{ChildOutcome, ChildRuntime, SessionBinding, run_child};
+use crate::children::{ChildRuntime, SessionBinding, run_member};
 use crate::session::SessionJournal;
 use crate::worktrees::{GitWorktrees, SessionWorktrees};
 
@@ -41,7 +43,8 @@ pub struct SpawnerState {
     /// Whether a finished child starts a turn on an idle parent.
     pub wake_on_finish: bool,
     /// Shared with the driver's idle wake, so a finish can wake a sleeping parent.
-    pub wake: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The runtime holds the same handle: a member loop wakes the parent itself.
+    pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
     pub task_writer: tokio::sync::mpsc::UnboundedSender<TaskWrite>,
 }
 
@@ -63,22 +66,31 @@ impl SpawnerState {
             .map_err(|_| "the task writer did not acknowledge the recovery barrier")
     }
 
-    /// Point the spawner and its children at another session.
+    /// Point the spawner and its members at another session.
     ///
     /// The registered `spawn_agents` and `task_*` tools hold clones of this state
     /// for the life of the process, so a `/resume` or `/new-session` switch
     /// re-points the shared binding and replaces the task graph in place instead
     /// of rebuilding them.
-    pub fn rebind(&self, journal: Option<Arc<SessionJournal>>, records: &[TaskRecord]) {
+    ///
+    /// Nothing of the session left behind keeps running: every working member is
+    /// paused first, which journals the interruption into the journal it belongs
+    /// to, and only then are the members forgotten. The roster of the session
+    /// switched to is restored without a live loop, so no turn is ever replayed.
+    pub async fn rebind(
+        &self,
+        journal: Option<Arc<SessionJournal>>,
+        records: &[TaskRecord],
+        members: Vec<RestoredMember>,
+    ) {
         let id = journal
             .as_ref()
             .map(|journal| journal.id().to_string())
             .unwrap_or_else(|| "run".to_owned());
 
-        // The previous session's children must not outlive the switch: they
+        // The previous session's members must not outlive the switch: they
         // would mark the new session's task ids and journal those changes here.
-        // Cancelling is best effort, so the completion path and the children's
-        // task tools are also pinned to the session that spawned them.
+        self.pause_members().await;
         self.registry.abandon_all();
 
         switch_session(
@@ -93,9 +105,76 @@ impl SpawnerState {
         // its worktree and branch carry the session id, and the ids it is
         // allocated above are scanned under the same prefix.
         self.worktrees.rebind(&id);
+
+        // The roster is restored without a loop: a restored member runs again
+        // only when something wakes it.
+        self.registry.restore(members);
+    }
+
+    /// Pause every member, and record the interruption in the journal it
+    /// belongs to.
+    ///
+    /// A paused member's turn was cancelled, so its outcome is unknown and it is
+    /// never resumed automatically. The record is written before the switch, so
+    /// it lands in the session the member was part of. A member whose turn
+    /// reported while the pause was being recorded is left as its report says.
+    /// Returns how many interruptions were recorded.
+    pub async fn pause_members(&self) -> usize {
+        let paused = self.registry.pause_all();
+
+        if paused.is_empty() {
+            return 0;
+        }
+
+        let journal = self.runtime.journal();
+        let mut recorded = 0;
+
+        for id in &paused {
+            let snapshot = self.registry.snapshots_of(std::slice::from_ref(id)).pop();
+
+            // The turn may have ended between the pause and this record — the
+            // runtime reports a turn that finished just before the cancel — and
+            // then the member is no longer interrupted. Recording `paused` over
+            // its own report would make the journal disagree with the registry.
+            if snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.status != ChildStatus::Paused)
+            {
+                continue;
+            }
+
+            recorded += 1;
+
+            if let Some(journal) = &journal
+                && let Err(error) = journal
+                    .append(crate::session::JournalRecord::MemberState {
+                        agent: id.to_string(),
+                        status: ChildStatus::Paused,
+                    })
+                    .await
+            {
+                tracing::warn!(
+                    target: "dx::agents",
+                    agent = %id,
+                    "cannot journal the pause: {error}"
+                );
+            }
+
+            self.events.send(AgentEvent::MemberState {
+                agent: id.to_string(),
+                name: snapshot.and_then(|snapshot| snapshot.name),
+                status: ChildStatus::Paused,
+                queued: false,
+            });
+        }
+
+        recorded
     }
 
     /// Attach the driver's wake. Called once, when the driver starts.
+    ///
+    /// The runtime holds the same cell, because a member loop wakes the parent
+    /// itself when its turn ends.
     pub fn set_idle_wake(&self, wake: Arc<tokio::sync::Notify>) {
         *self
             .wake
@@ -107,13 +186,103 @@ impl SpawnerState {
     pub fn wake_on_finish(&self) -> bool {
         self.wake_on_finish
     }
+}
 
-    fn idle_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.wake
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+/// Runs member loops for the registry.
+///
+/// The registry decides who runs and when and never runs a turn itself; this
+/// turns each launch into a task. A member that panics is a report, not a
+/// registry entry that stays working forever.
+#[derive(Debug)]
+pub struct SpawnerLauncher {
+    state: std::sync::Weak<SpawnerState>,
+}
+
+impl SpawnerLauncher {
+    pub fn new(state: &Arc<SpawnerState>) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+        }
     }
+}
+
+impl MemberLauncher for SpawnerLauncher {
+    fn launch(&self, request: SpawnRequest, handle: MemberHandle) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+
+        let runtime = Arc::new(state.runtime.clone());
+        let reported = Arc::clone(&runtime);
+        let unreported = request.clone();
+
+        tokio::spawn(async move {
+            let Err(error) = tokio::spawn(run_member(runtime, request, handle)).await else {
+                return;
+            };
+
+            // The member loop only unwinds on a panic: every other exit is a
+            // report the loop made itself. The slot has to be released either
+            // way, or every later spawn would queue behind a member that can
+            // never finish, and the turn has to reach the same finishing path so
+            // the event stream, the journal, and the registry agree.
+            let (status, summary) = match error.is_cancelled() {
+                true => (
+                    ChildStatus::Paused,
+                    "the agent was cancelled before it reported".to_owned(),
+                ),
+                false => (
+                    ChildStatus::Failed,
+                    format!("the agent task stopped unexpectedly: {error}"),
+                ),
+            };
+
+            crate::children::finish_turn(
+                &reported,
+                &unreported,
+                AgentReport {
+                    agent: unreported.id.clone(),
+                    role: unreported.role.clone(),
+                    status,
+                    summary,
+                    steps: 0,
+                    usage: dx_core::usage::Usage::default(),
+                    task: unreported.task.clone(),
+                    worktree: unreported.worktree.clone(),
+                    elapsed_ms: 0,
+                },
+                status,
+            )
+            .await;
+        });
+    }
+}
+
+/// The members a resumed session restored as interrupted, named for a warning.
+///
+/// A restored member is `paused` when its last turn was still running when the
+/// process ended: the turn died with the process, so its outcome is unknown and
+/// nothing is replayed.
+pub fn interrupted_members(agents: &Option<Arc<SpawnerState>>) -> Vec<String> {
+    let Some(state) = agents else {
+        return Vec::new();
+    };
+
+    state
+        .registry
+        .snapshots()
+        .into_iter()
+        .filter(|snapshot| snapshot.status == ChildStatus::Paused)
+        .map(|snapshot| snapshot.name.unwrap_or_else(|| snapshot.id.to_string()))
+        .collect()
+}
+
+/// What a person reads when a member was interrupted.
+pub fn interrupted_warning(label: &str) -> String {
+    format!(
+        "@{label} was interrupted; the outcome of its last turn is unknown. It continues only \
+         when woken."
+    )
 }
 
 /// Move the task graph and the session binding to another session together.
@@ -160,16 +329,20 @@ impl SessionSpawner {
     pub fn new(state: Arc<SpawnerState>) -> Self {
         Self { state }
     }
-}
 
-#[async_trait]
-impl AgentSpawner for SessionSpawner {
-    fn role(&self, name: &str) -> Option<RoleProfile> {
-        self.state.roles.get(name).cloned()
-    }
-
-    fn preflight(&self, selection: &SpawnSelection) -> Result<ChildProfile, String> {
-        let parent = &selection.parent;
+    /// The profile a spawn pin or a model change resolves to.
+    ///
+    /// `base` is what an omitted field inherits: the parent's live selection for
+    /// a spawn, the member's current profile for `agent_update`. The pin
+    /// rules are one function so a model that a spawn would refuse cannot be set
+    /// on a member later, or the other way round.
+    fn resolve_profile(
+        &self,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        base: &ChildProfile,
+        inherited_note: &str,
+    ) -> Result<ChildProfile, String> {
         let settings = &self.state.runtime.settings;
 
         let (
@@ -180,17 +353,15 @@ impl AgentSpawner for SessionSpawner {
             supports_images,
             supports_reasoning,
             reasoning_profile,
-        ) = match selection.model.as_deref() {
+        ) = match model {
             None => (
-                None,
-                parent.model.clone(),
-                parent
-                    .context_limit
-                    .unwrap_or(dx_core::DEFAULT_CONTEXT_LIMIT_FALLBACK),
-                parent.max_output_tokens,
-                parent.supports_images,
-                parent.supports_reasoning,
-                parent.reasoning_profile.clone(),
+                base.route.clone(),
+                base.model.clone(),
+                base.context_limit,
+                base.max_output_tokens,
+                base.supports_images,
+                base.supports_reasoning,
+                base.reasoning_profile.clone(),
             ),
             Some(raw) => {
                 let pin = crate::model_select::ModelPin::parse(raw)?;
@@ -228,7 +399,7 @@ impl AgentSpawner for SessionSpawner {
             }
         };
 
-        let (reasoning_effort, inherited) = match selection.reasoning_effort.as_deref() {
+        let (reasoning_effort, inherited) = match reasoning_effort {
             Some(raw) => (
                 ReasoningEffort::parse(raw).ok_or_else(|| {
                     format!(
@@ -242,7 +413,7 @@ impl AgentSpawner for SessionSpawner {
                 })?,
                 false,
             ),
-            None => (parent.reasoning_effort, true),
+            None => (base.reasoning_effort, true),
         };
 
         // A level the effective model does not offer is refused, never clamped
@@ -250,10 +421,7 @@ impl AgentSpawner for SessionSpawner {
         // level nobody named has to say so, or the caller retries unchanged.
         if !reasoning_profile.supports(reasoning_effort) {
             let provenance = match inherited {
-                true => {
-                    " (inherited from your current selection; name a reasoning_effort this model \
-                     offers)"
-                }
+                true => inherited_note,
                 false => "",
             };
 
@@ -279,6 +447,40 @@ impl AgentSpawner for SessionSpawner {
             reasoning_effort,
             reasoning_profile,
         })
+    }
+
+    /// The profile an omitted spawn field inherits from the parent's selection.
+    fn profile_of_parent(parent: &SpawnContext) -> ChildProfile {
+        ChildProfile {
+            route: None,
+            model: parent.model.clone(),
+            context_limit: parent
+                .context_limit
+                .unwrap_or(dx_core::DEFAULT_CONTEXT_LIMIT_FALLBACK),
+            max_output_tokens: parent.max_output_tokens,
+            supports_images: parent.supports_images,
+            supports_reasoning: parent.supports_reasoning,
+            reasoning_effort: parent.reasoning_effort,
+            reasoning_profile: parent.reasoning_profile.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentSpawner for SessionSpawner {
+    fn role(&self, name: &str) -> Option<RoleProfile> {
+        self.state.roles.get(name).cloned()
+    }
+
+    fn preflight(&self, selection: &SpawnSelection) -> Result<ChildProfile, String> {
+        let base = Self::profile_of_parent(&selection.parent);
+
+        self.resolve_profile(
+            selection.model.as_deref(),
+            selection.reasoning_effort.as_deref(),
+            &base,
+            " (inherited from your current selection; name a reasoning_effort this model offers)",
+        )
     }
 
     fn registry(&self) -> AgentRegistry {
@@ -318,6 +520,12 @@ impl AgentSpawner for SessionSpawner {
         let shared = &self.state.tasks;
         let mut graph = shared.graph();
 
+        // Work that already finished keeps its outcome: a member removed after
+        // reporting success cannot journal a cancellation over its own report.
+        if graph.get(id).is_some_and(|task| task.state.is_done()) {
+            return;
+        }
+
         if graph
             .set_state(id, dx_core::task::TaskState::Cancelled)
             .is_ok()
@@ -343,153 +551,203 @@ impl AgentSpawner for SessionSpawner {
     }
 
     async fn start(&self, request: SpawnRequest) -> Result<(), String> {
-        // Pin the session once, before the child task exists: the spawn record,
-        // the child's journal directory, and its request namespace all name this
-        // id even if a switch lands before the task is first polled.
+        // Pin the session once, before the member loop exists: the roster
+        // record, the child's journal directory, and its request namespace all
+        // name this id even if a switch lands before the loop is first polled.
         let state = Arc::clone(&self.state);
-        let journal = state.runtime.journal();
         let mut request = request;
-        let mut runtime = state.runtime.clone();
-        if let Some((routing, route)) = runtime.routing.take() {
-            runtime.provider = match request.profile.route.as_deref() {
-                // A pinned child bills the route its pin names, not the route
-                // the parent is on now.
-                Some(id) => {
-                    let pinned = crate::providers::Route::from_id(id)
-                        .ok_or_else(|| format!("`{id}` is not a billing route"))?;
-
-                    Arc::new(crate::providers::RouteSelector::new(
-                        routing,
-                        Arc::new(std::sync::Mutex::new(pinned)),
-                    ))
-                }
-                None => crate::providers::RouteSelector::snapshot(routing, &route),
-            };
-        }
 
         request.session_id = state.runtime.session_id();
 
-        // Register and spawn with no await between them: the slot is held and
-        // the task exists before the tool returns, so no caller can observe a
-        // registered child that has not started.
-        let cancel = state.registry.register(request.clone())?;
-        // Children are single level: every child reports to the root.
-        let parent = AgentId::root();
-        let started = std::time::Instant::now();
+        // A request the registry would refuse must leave no roster entry behind:
+        // a resumed session would restore a member that never started. The
+        // registry re-checks everything under the lock it inserts under, so this
+        // only decides what is worth recording.
+        state.registry.check_registerable(&request)?;
 
-        tokio::spawn(async move {
-            // The root journal is the session's record, but a failure to append
-            // must not strand the child: its own journal is authoritative.
-            if let Some(journal) = &journal
+        // The roster entry is written before the member can end its first turn,
+        // so the journal order is the order the member lived. A failure to
+        // append must not strand the member: its own journal is authoritative.
+        if let Some(journal) = state.runtime.journal()
+            && let Err(error) = journal
+                .append(crate::session::JournalRecord::MemberAdded {
+                    request: Box::new(request.clone()),
+                })
+                .await
+        {
+            tracing::warn!(
+                target: "dx::agents",
+                agent = %request.id,
+                "cannot journal the spawn: {error}"
+            );
+        }
+
+        state.events.send(AgentEvent::AgentSpawned {
+            agent: request.id.to_string(),
+            role: request.role.clone(),
+            task: request.task.as_ref().map(ToString::to_string),
+            isolation: request.isolation.as_str().to_owned(),
+            worktree: request
+                .worktree
+                .as_ref()
+                .map(|tree| tree.path.display().to_string()),
+        });
+
+        // The registry launches the loop and schedules the first turn, so the
+        // slot is held and the turn is queued before the tool returns: no caller
+        // can observe a member that has not started.
+        state.registry.register(request.clone())?;
+
+        // A first turn that waits for a slot has no loop running yet to
+        // announce it, so the queued state is published here. When the slot
+        // frees, the member loop's own `working` state replaces it.
+        if let Some(snapshot) = state
+            .registry
+            .snapshots_of(std::slice::from_ref(&request.id))
+            .pop()
+            && snapshot.queued
+        {
+            state.events.send(AgentEvent::MemberState {
+                agent: request.id.to_string(),
+                name: request.name.clone(),
+                status: ChildStatus::Sleeping,
+                queued: true,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn steer(&self, agent: &AgentId, message: String) -> Result<WakeOutcome, String> {
+        let state = &self.state;
+        let was_queued = state
+            .registry
+            .snapshots_of(std::slice::from_ref(agent))
+            .first()
+            .is_some_and(|snapshot| snapshot.queued);
+        let outcome = state.registry.wake(agent, message)?;
+
+        // A wake that waits for a slot has no turn to announce it, so the
+        // transition is recorded here. Without it the member would look idle
+        // in every frontend until a slot freed.
+        if outcome == WakeOutcome::Queued
+            && !was_queued
+            && let Some(snapshot) = state
+                .registry
+                .snapshots_of(std::slice::from_ref(agent))
+                .pop()
+        {
+            if let Some(journal) = state.runtime.journal()
                 && let Err(error) = journal
-                    .append(crate::session::JournalRecord::AgentSpawned {
-                        agent: request.id.to_string(),
-                        role: request.role.clone(),
-                        task: request.task.as_ref().map(ToString::to_string),
-                        isolation: request.isolation.as_str().to_owned(),
-                        worktree: request
-                            .worktree
-                            .as_ref()
-                            .map(|tree| tree.path.display().to_string()),
-                        branch: request
-                            .worktree
-                            .as_ref()
-                            .and_then(|tree| tree.branch.clone()),
+                    .append(crate::session::JournalRecord::MemberState {
+                        agent: agent.to_string(),
+                        status: ChildStatus::Sleeping,
                     })
                     .await
             {
                 tracing::warn!(
                     target: "dx::agents",
-                    agent = %request.id,
-                    "cannot journal the spawn: {error}"
+                    agent = %agent,
+                    "cannot journal the queued wake: {error}"
                 );
             }
 
-            state.events.send(AgentEvent::AgentSpawned {
-                agent: request.id.to_string(),
-                role: request.role.clone(),
-                task: request.task.as_ref().map(ToString::to_string),
-                isolation: request.isolation.as_str().to_owned(),
-                worktree: request
-                    .worktree
-                    .as_ref()
-                    .map(|tree| tree.path.display().to_string()),
+            state.events.send(AgentEvent::MemberState {
+                agent: agent.to_string(),
+                name: snapshot.name,
+                status: ChildStatus::Sleeping,
+                queued: true,
             });
+        }
 
-            // The child runs in its own task so a panic or an abort becomes a
-            // report instead of a permanently running registry entry.
-            let child_request = request.clone();
-            let inner =
-                tokio::spawn(
-                    async move { run_child(Arc::new(runtime), child_request, cancel).await },
+        Ok(outcome)
+    }
+
+    async fn remove(&self, agents: &[AgentId]) -> Result<(), String> {
+        let state = &self.state;
+        let snapshots = state.registry.snapshots_of(agents);
+        let removed = state.registry.remove(agents)?;
+
+        for id in &removed {
+            let snapshot = snapshots.iter().find(|snapshot| &snapshot.id == id);
+
+            if let Some(journal) = state.runtime.journal()
+                && let Err(error) = journal
+                    .append(crate::session::JournalRecord::MemberRemoved {
+                        agent: id.to_string(),
+                    })
+                    .await
+            {
+                tracing::warn!(
+                    target: "dx::agents",
+                    agent = %id,
+                    "cannot journal the removal: {error}"
                 );
+            }
 
-            let outcome = match inner.await {
-                Ok(outcome) => outcome,
-                Err(error) if error.is_cancelled() => ChildOutcome {
-                    report: AgentReport {
-                        agent: request.id.clone(),
-                        role: request.role.clone(),
-                        status: ChildStatus::Cancelled,
-                        summary: "the agent was cancelled before it reported".to_owned(),
-                        steps: 0,
-                        usage: dx_core::usage::Usage::default(),
-                        task: request.task.clone(),
-                        worktree: request.worktree.clone(),
-                        elapsed_ms: started.elapsed().as_millis(),
-                    },
-                },
-                Err(error) => ChildOutcome {
-                    report: AgentReport {
-                        agent: request.id.clone(),
-                        role: request.role.clone(),
-                        status: ChildStatus::Failed,
-                        summary: format!("the agent task stopped unexpectedly: {error}"),
-                        steps: 0,
-                        usage: dx_core::usage::Usage::default(),
-                        task: request.task.clone(),
-                        worktree: request.worktree.clone(),
-                        elapsed_ms: started.elapsed().as_millis(),
-                    },
-                },
-            };
-            let report = outcome.report;
-
-            state.events.send(AgentEvent::AgentFinished {
-                agent: report.agent.to_string(),
-                role: report.role.clone(),
-                status: report.status,
-                summary: report.summary.clone(),
-                steps: report.steps,
-                task: report.task.as_ref().map(ToString::to_string),
-                worktree: report
-                    .worktree
-                    .as_ref()
-                    .map(|tree| tree.path.display().to_string()),
-                branch: report
-                    .worktree
-                    .as_ref()
-                    .and_then(|tree| tree.branch.clone()),
-                elapsed_ms: u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX),
+            state.events.send(AgentEvent::MemberRemoved {
+                agent: id.to_string(),
             });
 
-            // A child abandoned by a session switch must not mark the new
-            // session's task graph, journal into it, or wake it.
-            if request.session_id != state.runtime.session_id() {
-                return;
+            // A task that is still open is cancelled, because the work stopped
+            // without finishing. One its last report completed keeps that
+            // outcome: removal deletes nothing the member produced.
+            if let Some(task) = snapshot.and_then(|snapshot| snapshot.task.clone()) {
+                self.cancel_task(&task);
             }
-
-            // The check above is not atomic with a switch, so the graph update
-            // checks the session again under the graph guard.
-            finish_task(&state.tasks, &request.session_id, &report);
-            state.registry.finish(report.clone(), &parent);
-
-            if let Some(wake) = state.idle_wake() {
-                wake.notify_one();
-            }
-        });
+        }
 
         Ok(())
+    }
+
+    async fn update(
+        &self,
+        agent: &AgentId,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<ChildProfile, String> {
+        let state = &self.state;
+        let base = state
+            .registry
+            .profile(agent)
+            .ok_or_else(|| format!("unknown agent `{agent}`"))?;
+        let profile = self.resolve_profile(
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+            &base,
+            " (inherited from the member's current setting; name a reasoning_effort this model \
+             offers)",
+        )?;
+
+        // The registry owns the state rule: only a sleeping (not queued) or
+        // paused member may change, because a turn in flight named a model.
+        state.registry.set_profile(agent, profile.clone())?;
+
+        // Recorded here rather than in the member loop: a restored member has no
+        // loop yet, and the roster has to remember the change for the resume
+        // that follows.
+        if let Some(journal) = state.runtime.journal()
+            && let Err(error) = journal
+                .append(crate::session::JournalRecord::MemberModel {
+                    agent: agent.to_string(),
+                    profile: profile.clone(),
+                })
+                .await
+        {
+            tracing::warn!(
+                target: "dx::agents",
+                agent = %agent,
+                "cannot journal the member's model: {error}"
+            );
+        }
+
+        state.events.send(AgentEvent::MemberModel {
+            agent: agent.to_string(),
+            model: profile.model.clone(),
+            reasoning_effort: Some(profile.reasoning_effort.label().to_owned()),
+        });
+
+        Ok(profile)
     }
 }
 
@@ -499,19 +757,18 @@ impl AgentSpawner for SessionSpawner {
 /// switch leaves the graph alone: its task id names a task in the session it
 /// was spawned from, and the same id in the session switched to is a
 /// different task.
-fn finish_task(tasks: &SharedTasks, session: &str, report: &AgentReport) {
+pub(crate) fn finish_task(tasks: &SharedTasks, session: &str, report: &AgentReport) {
     let Some(task) = &report.task else {
         return;
     };
 
-    // A cancelled child records `cancelled` rather than leaving the task
-    // untouched: the work stopped, and a task that still looks pending would
-    // suggest it is still going to happen.
+    // A member that finished its turn completed the task it was given. An
+    // interrupted or removed one leaves the task alone: the work stopped
+    // without finishing, and a task that still looks pending says exactly that.
     let graph_state = match report.status {
-        ChildStatus::Completed => dx_core::task::TaskState::Completed,
+        ChildStatus::Sleeping => dx_core::task::TaskState::Completed,
         ChildStatus::Failed => dx_core::task::TaskState::Pending,
-        ChildStatus::Cancelled => dx_core::task::TaskState::Cancelled,
-        ChildStatus::Running => return,
+        ChildStatus::Working | ChildStatus::Paused | ChildStatus::Removed => return,
     };
 
     let Some(mut graph) = tasks.graph_in(session) else {
@@ -884,6 +1141,8 @@ mod tests {
             ledger: None,
             registry: registry.clone(),
             events: EventEmitter::channel().0,
+            mode: Arc::new(std::sync::RwLock::new(dx_core::policy::Mode::Coding)),
+            wake: Arc::new(std::sync::Mutex::new(None)),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -894,9 +1153,15 @@ mod tests {
             events: EventEmitter::channel().0,
             roles: std::collections::BTreeMap::new(),
             wake_on_finish: false,
-            wake: std::sync::Mutex::new(None),
+            wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
         });
+
+        // The real launcher: a fixture that starts a member runs the same loop
+        // the process does.
+        state
+            .registry
+            .set_launcher(Arc::new(super::SpawnerLauncher::new(&state)));
 
         Fixture {
             context: ToolContext::new(project.clone(), project.clone()),
@@ -1051,7 +1316,7 @@ mod tests {
             &AgentReport {
                 agent: AgentId::new("a1"),
                 role: "worker".to_owned(),
-                status: ChildStatus::Completed,
+                status: ChildStatus::Sleeping,
                 summary: "done".to_owned(),
                 steps: 1,
                 usage: dx_core::usage::Usage::default(),
@@ -1168,6 +1433,8 @@ mod tests {
     fn spawn_request(id: &str, session: &str) -> SpawnRequest {
         SpawnRequest {
             id: AgentId::new(id),
+            name: None,
+            group: None,
             role: "worker".to_owned(),
             prompt: "look at the parser".to_owned(),
             system_prompt: None,
@@ -1194,7 +1461,7 @@ mod tests {
         AgentReport {
             agent: AgentId::new(agent),
             role: "worker".to_owned(),
-            status: ChildStatus::Completed,
+            status: ChildStatus::Sleeping,
             summary: "done".to_owned(),
             steps: 1,
             usage: dx_core::usage::Usage::default(),
@@ -1239,21 +1506,26 @@ mod tests {
 
         run(&create, &fixture.context, json!({ "title": "schema" })).await;
 
-        let cancel = fixture
+        fixture
             .state
             .registry
             .register(spawn_request("a1", fixture.first.id().as_str()))
             .expect("a child fits in the registry");
+
         let notices = fixture.state.registry.notices_for(&AgentId::new("a1"));
 
         notices.push(AgentNotice {
             report: report("a1"),
         });
 
-        fixture.state.rebind(
-            Some(Arc::clone(&fixture.second)),
-            &[created("task-7", "restored")],
-        );
+        fixture
+            .state
+            .rebind(
+                Some(Arc::clone(&fixture.second)),
+                &[created("task-7", "restored")],
+                Vec::new(),
+            )
+            .await;
 
         assert_eq!(
             fixture.state.runtime.session_id(),
@@ -1270,12 +1542,8 @@ mod tests {
             "the root journal of the next child is the new session's"
         );
         assert!(
-            cancel.is_cancelled(),
-            "the child of the session left behind is stopped"
-        );
-        assert!(
             fixture.state.registry.is_empty(),
-            "the registry starts the new session with no children"
+            "the child of the session left behind is stopped and forgotten"
         );
         assert!(
             notices.is_empty(),
@@ -1314,13 +1582,13 @@ mod tests {
             "the child journal did not land in the session left behind"
         );
 
-        let spawned = fixture.records(&fixture.second, "agent_spawned");
+        let spawned = fixture.records(&fixture.second, "member_added");
 
         assert_eq!(spawned.len(), 1, "{spawned:?}");
-        assert_eq!(spawned[0]["agent"], json!("a2"));
-        assert_eq!(spawned[0]["role"], json!("worker"));
+        assert_eq!(spawned[0]["request"]["id"], json!("a2"));
+        assert_eq!(spawned[0]["request"]["role"], json!("worker"));
         assert!(
-            fixture.records(&fixture.first, "agent_spawned").is_empty(),
+            fixture.records(&fixture.first, "member_added").is_empty(),
             "the session left behind records no spawn of the new one"
         );
     }
@@ -1361,7 +1629,10 @@ mod tests {
             "the branch names the session that is running"
         );
 
-        fixture.state.rebind(Some(Arc::clone(&fixture.second)), &[]);
+        fixture
+            .state
+            .rebind(Some(Arc::clone(&fixture.second)), &[], Vec::new())
+            .await;
 
         let after = spawner.allocate().await.expect("the new session has room");
 
@@ -1402,7 +1673,7 @@ mod tests {
         run(&create, &fixture.context, json!({ "title": "schema" })).await;
 
         // What `/new-session` in a run that keeps no journal does.
-        fixture.state.rebind(None, &[]);
+        fixture.state.rebind(None, &[], Vec::new()).await;
 
         assert_eq!(fixture.state.runtime.session_id(), "run");
         assert!(
@@ -1881,6 +2152,684 @@ mod tests {
         assert_eq!(
             profile.context_limit, 48_000,
             "the padded id matched its catalog row instead of falling back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod member_tests {
+    //! A session switch is the `/new`, `/resume`, and exit path in one place: no
+    //! member of the session left behind may keep running, and the interruption
+    //! has to be visible in the journal that member belongs to.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use dx_core::ProviderError;
+    use dx_core::event::AgentEvent;
+    use dx_core::event::EventEmitter;
+    use dx_core::policy::Mode;
+    use dx_core::provider::{
+        FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
+        ReasoningEffort, ReasoningProfile,
+    };
+    use dx_core::subagent::{
+        AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
+        MemberHandle, MemberLauncher, RestoredMember, SpawnRequest, ToolSelection,
+    };
+    use dx_core::task::TaskId;
+    use dx_core::tool::{
+        Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+    };
+    use dx_tools::agent_tools::AgentSpawner;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::{
+        SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, finish_task,
+        spawn_task_writer,
+    };
+    use crate::children::{ChildRuntime, RootView};
+
+    /// A provider these tests never run: they drive the registry and the
+    /// journal, not a model.
+    struct NoProvider;
+
+    #[async_trait]
+    impl Provider for NoProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    /// Starts each member and never runs it, so its turn stays in flight.
+    #[derive(Default)]
+    struct HoldingMembers {
+        handles: std::sync::Mutex<Vec<MemberHandle>>,
+    }
+
+    impl MemberLauncher for HoldingMembers {
+        fn launch(&self, _request: SpawnRequest, handle: MemberHandle) {
+            self.handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(handle);
+        }
+    }
+
+    /// A spawner over one journal, with a registry whose members never run.
+    fn spawner(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+    ) -> (Arc<SpawnerState>, Arc<HoldingMembers>) {
+        let (state, launcher, _) = spawner_with_events(dir, journal, AgentLimits::default());
+
+        (state, launcher)
+    }
+
+    /// The same, with the limits and the event stream a test wants to read.
+    fn spawner_with_events(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+        limits: AgentLimits,
+    ) -> (
+        Arc<SpawnerState>,
+        Arc<HoldingMembers>,
+        UnboundedReceiver<dx_core::event::SequencedEvent>,
+    ) {
+        let registry = AgentRegistry::new(limits);
+        let launcher = Arc::new(HoldingMembers::default());
+
+        registry.set_launcher(launcher.clone());
+
+        let (events, received) = EventEmitter::channel();
+
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: journal.id().to_string(),
+            journal: Some(Arc::clone(&journal)),
+        }));
+        let runtime = ChildRuntime {
+            provider: Arc::new(NoProvider),
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(ToolRegistry::new()),
+                system_coding: "coding".to_owned(),
+                system_plan: "plan".to_owned(),
+            })),
+            context: ToolContext::new(dir.to_path_buf(), dir.to_path_buf()),
+            max_output_tokens: 1_024,
+            roles: Arc::new(std::collections::BTreeMap::new()),
+            settings: Arc::new(crate::children::tests::test_settings()),
+            paths: crate::state::StatePaths {
+                root: dir.to_path_buf(),
+                sessions: dir.join("sessions"),
+                usage: dir.join("usage"),
+            },
+            binding,
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events: events.clone(),
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let state = Arc::new(SpawnerState {
+            registry,
+            tasks: Arc::new(dx_tools::task_tools::SharedTasks::new(
+                dx_core::task::TaskGraph::new(),
+                journal.id().to_string(),
+                Arc::new(dx_tools::task_tools::NullTaskSink),
+            )),
+            runtime,
+            worktrees: Arc::new(crate::worktrees::SessionWorktrees::unavailable()),
+            events,
+            roles: std::collections::BTreeMap::new(),
+            catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            wake_on_finish: false,
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            task_writer: spawn_task_writer(),
+        });
+
+        (state, launcher, received)
+    }
+
+    /// A finished-turn report for a test member.
+    fn report(id: &str, status: ChildStatus) -> AgentReport {
+        AgentReport {
+            agent: AgentId::new(id),
+            role: "general".to_owned(),
+            status,
+            summary: "done".to_owned(),
+            steps: 1,
+            usage: dx_core::usage::Usage::default(),
+            task: None,
+            worktree: None,
+            elapsed_ms: 10,
+        }
+    }
+
+    fn pending_journal(
+        dir: &std::path::Path,
+    ) -> (
+        crate::state::StatePaths,
+        Arc<crate::session::SessionJournal>,
+    ) {
+        let paths = crate::state::StatePaths {
+            root: dir.to_path_buf(),
+            sessions: dir.join("sessions"),
+            usage: dir.join("usage"),
+        };
+        let journal = crate::session::SessionJournal::pending(
+            &paths,
+            dir,
+            Some("openrouter:vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            None,
+            None,
+        )
+        .expect("journal");
+
+        (paths, Arc::new(journal))
+    }
+
+    fn request(id: &str) -> SpawnRequest {
+        SpawnRequest {
+            id: AgentId::new(id),
+            name: None,
+            group: None,
+            role: "general".to_owned(),
+            prompt: "long job".to_owned(),
+            system_prompt: None,
+            task: None,
+            isolation: Isolation::Shared,
+            tools: Some(ToolSelection::parse(&["read_file".to_owned()]).expect("selection")),
+            profile: ChildProfile {
+                route: None,
+                model: "vendor/model".to_owned(),
+                context_limit: 8_192,
+                max_output_tokens: Some(1_024),
+                supports_images: None,
+                supports_reasoning: None,
+                reasoning_effort: ReasoningEffort::Default,
+                reasoning_profile: ReasoningProfile::unknown(),
+            },
+            mode: Mode::Coding,
+            session_id: String::new(),
+            worktree: None,
+        }
+    }
+
+    /// A tool that unwinds instead of returning: the member's task dies with it.
+    struct Boom;
+
+    #[async_trait]
+    impl Tool for Boom {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "boom".to_owned(),
+                description: "panics".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            panic!("the member's tool panicked");
+        }
+    }
+
+    /// A provider that asks the member to call the panicking tool.
+    struct BoomProvider;
+
+    #[async_trait]
+    impl Provider for BoomProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
+                    "call-boom",
+                    "boom",
+                    serde_json::json!({}),
+                ))),
+                Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+            ]))
+        }
+    }
+
+    /// A spawner whose members really run, over a provider that panics.
+    fn panicking_spawner(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+    ) -> (
+        Arc<SpawnerState>,
+        UnboundedReceiver<dx_core::event::SequencedEvent>,
+    ) {
+        let (state, launcher) = spawner(dir, journal);
+
+        // The registry holds the real launcher, so a member loop actually runs.
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        drop(launcher);
+
+        let (events, received) = EventEmitter::channel();
+        let mut tools = ToolRegistry::new();
+
+        tools.register(Boom);
+
+        let runtime = ChildRuntime {
+            provider: Arc::new(BoomProvider),
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tools),
+                system_coding: "coding".to_owned(),
+                system_plan: "plan".to_owned(),
+            })),
+            events: events.clone(),
+            ..state.runtime.clone()
+        };
+        let state = Arc::new(SpawnerState {
+            registry: state.registry.clone(),
+            tasks: Arc::clone(&state.tasks),
+            runtime,
+            worktrees: Arc::clone(&state.worktrees),
+            events,
+            roles: std::collections::BTreeMap::new(),
+            catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            wake_on_finish: false,
+            wake: Arc::clone(&state.wake),
+            task_writer: spawn_task_writer(),
+        });
+
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        (state, received)
+    }
+
+    /// The `member_state` statuses a root journal holds, in order.
+    fn member_states(
+        paths: &crate::state::StatePaths,
+        journal: &crate::session::SessionJournal,
+    ) -> Vec<String> {
+        let text =
+            std::fs::read_to_string(paths.journal_path(journal.id().as_str())).expect("journal");
+
+        text.lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+            .filter(|line| line["kind"] == serde_json::json!("member_state"))
+            .filter_map(|line| line["status"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_session_switch_pauses_every_member_and_records_it() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let (state, launcher) = spawner(dir.path(), Arc::clone(&journal));
+
+        state
+            .registry
+            .register(request("a1"))
+            .expect("the member starts");
+
+        assert_eq!(state.registry.working(), 1, "one member is running");
+
+        // What `/new` does: adopt a session that has no roster of its own.
+        state
+            .rebind(Some(Arc::clone(&journal)), &[], Vec::new())
+            .await;
+
+        assert!(state.registry.is_empty(), "no member outlives the switch");
+        assert_eq!(
+            member_states(&paths, &journal),
+            vec!["paused".to_owned()],
+            "the interruption is recorded in the journal the member belonged to"
+        );
+
+        let handles = launcher
+            .handles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        assert_eq!(
+            handles.len(),
+            1,
+            "the member was started once, not replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_spawn_leaves_no_roster_entry() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let (state, _launcher) = spawner(dir.path(), Arc::clone(&journal));
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+
+        let mut first = request("a1");
+
+        first.name = Some("worker-1".to_owned());
+        spawner.start(first).await.expect("the first member starts");
+
+        let mut second = request("a2");
+
+        second.name = Some("worker-1".to_owned());
+
+        let error = spawner.start(second).await.expect_err("the name is taken");
+
+        assert!(error.contains("worker-1"), "{error}");
+
+        // A refused spawn must record nothing: a resume that read the roster
+        // would otherwise restore a member that never existed.
+        let loaded = crate::session::load_read_only(&paths, journal.id())
+            .expect("the journal of the running session");
+
+        assert_eq!(loaded.members.len(), 1, "{:?}", loaded.members);
+        assert_eq!(loaded.members[0].request.id.as_str(), "a1");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_member_reports_its_failure_and_releases_its_slot() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let (state, mut emitted) = panicking_spawner(dir.path(), Arc::clone(&journal));
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+
+        // The member is given the panicking tool and nothing else.
+        let mut request = request("a1");
+
+        request.tools =
+            Some(ToolSelection::parse(&["boom".to_owned()]).expect("the panicking tool"));
+
+        spawner.start(request).await.expect("the member starts");
+
+        assert!(
+            state
+                .registry
+                .wait_for_change(
+                    &[AgentId::new("a1")],
+                    Some(std::time::Duration::from_secs(10))
+                )
+                .await,
+            "the member's task ended"
+        );
+
+        let snapshot = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("one member");
+
+        assert_eq!(snapshot.status, ChildStatus::Failed);
+        assert_eq!(
+            state.registry.working(),
+            0,
+            "a panicked member releases its slot"
+        );
+
+        // The finishing path is the one a failed turn uses, in the journal too.
+        assert_eq!(
+            member_states(&paths, &journal),
+            vec!["working".to_owned(), "failed".to_owned()]
+        );
+
+        let text =
+            std::fs::read_to_string(paths.journal_path(journal.id().as_str())).expect("journal");
+        let finished = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+            .filter(|line| line["kind"] == serde_json::json!("agent_finished"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["status"], serde_json::json!("failed"));
+
+        // The parent still hears about it: a crash is a report, not silence.
+        let mut reported = Vec::new();
+
+        while let Ok(sequenced) = emitted.try_recv() {
+            if let AgentEvent::AgentFinished {
+                status, summary, ..
+            } = sequenced.event
+            {
+                reported.push((status, summary));
+            }
+        }
+
+        assert_eq!(reported.len(), 1, "one report for the crashed member");
+        assert_eq!(reported[0].0, ChildStatus::Failed);
+        assert!(
+            reported[0].1.contains("stopped unexpectedly"),
+            "{}",
+            reported[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_that_waits_for_a_slot_is_announced_as_queued() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let (state, _launcher, mut emitted) = spawner_with_events(
+            dir.path(),
+            Arc::clone(&journal),
+            AgentLimits {
+                max_concurrent: 1,
+                max_spawns_per_turn: 8,
+            },
+        );
+
+        state.registry.register(request("a1")).expect("a1 starts");
+        state
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        // a2 takes the only slot, so waking a1 has to wait.
+        state.registry.register(request("a2")).expect("a2 starts");
+
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+        let outcome = spawner
+            .steer(&AgentId::new("a1"), "more work".to_owned())
+            .await
+            .expect("the wake is accepted");
+
+        assert_eq!(outcome, dx_core::subagent::WakeOutcome::Queued);
+        assert_eq!(
+            member_states(&paths, &journal),
+            vec!["sleeping".to_owned()],
+            "the queued wake is in the journal the member belongs to"
+        );
+
+        let queued = tokio::time::timeout(Duration::from_secs(5), emitted.recv())
+            .await
+            .expect("the queued transition is announced")
+            .expect("the event stream is open");
+
+        assert!(
+            matches!(
+                &queued.event,
+                AgentEvent::MemberState {
+                    agent,
+                    status: ChildStatus::Sleeping,
+                    queued: true,
+                    ..
+                } if agent == "a1"
+            ),
+            "{:?}",
+            queued.event
+        );
+
+        // When the working member ends its turn the queued one starts, so the
+        // queued label cannot outlive the wait.
+        state
+            .registry
+            .end_turn(report("a2", ChildStatus::Sleeping), &AgentId::root());
+
+        let snapshot = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("a1 is a member");
+
+        assert_eq!(snapshot.status, ChildStatus::Working);
+        assert!(
+            !snapshot.queued,
+            "the queued flag is cleared when it starts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spawn_that_waits_for_a_slot_is_announced_as_queued() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_paths, journal) = pending_journal(dir.path());
+        let (state, _launcher, mut emitted) = spawner_with_events(
+            dir.path(),
+            Arc::clone(&journal),
+            AgentLimits {
+                max_concurrent: 1,
+                max_spawns_per_turn: 8,
+            },
+        );
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+
+        spawner.start(request("a1")).await.expect("a1 starts");
+        spawner.start(request("a2")).await.expect("a2 is accepted");
+
+        let snapshot = |id: &str| {
+            state
+                .registry
+                .snapshots_of(&[AgentId::new(id)])
+                .pop()
+                .expect("the member")
+        };
+
+        assert!(snapshot("a2").queued, "a2 waits for the only slot");
+
+        let mut queued = Vec::new();
+
+        while let Ok(sequenced) = emitted.try_recv() {
+            if let AgentEvent::MemberState {
+                agent,
+                status: ChildStatus::Sleeping,
+                queued: true,
+                ..
+            } = sequenced.event
+            {
+                queued.push(agent);
+            }
+        }
+
+        assert_eq!(
+            queued,
+            vec!["a2".to_owned()],
+            "the spawn beyond the cap announces its queued state"
+        );
+
+        // When the working member ends its turn, the queued one starts and its
+        // loop announces the working state.
+        state
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        let started = snapshot("a2");
+
+        assert_eq!(started.status, ChildStatus::Working);
+        assert!(!started.queued, "the queued flag is cleared when it starts");
+    }
+
+    #[tokio::test]
+    async fn removing_a_member_keeps_a_completed_task_completed() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_paths, journal) = pending_journal(dir.path());
+        let (state, _launcher) = spawner(dir.path(), Arc::clone(&journal));
+
+        let task = state.tasks.graph().create("delegated", []).expect("a task");
+        let mut member = request("a1");
+
+        member.task = Some(task.clone());
+
+        state.registry.register(member).expect("a1 starts");
+
+        finish_task(
+            &state.tasks,
+            journal.id().as_str(),
+            &AgentReport {
+                task: Some(task.clone()),
+                ..report("a1", ChildStatus::Sleeping)
+            },
+        );
+
+        let task_state = |id: &TaskId| {
+            state
+                .tasks
+                .graph()
+                .get(id)
+                .map(|task| task.state)
+                .expect("the task")
+        };
+
+        assert_eq!(task_state(&task), dx_core::task::TaskState::Completed);
+
+        SessionSpawner::new(Arc::clone(&state))
+            .remove(&[AgentId::new("a1")])
+            .await
+            .expect("removed");
+
+        assert_eq!(
+            task_state(&task),
+            dx_core::task::TaskState::Completed,
+            "removing a member cannot un-finish the work it reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_restores_the_roster_without_starting_anything() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_paths, journal) = pending_journal(dir.path());
+        let (state, launcher) = spawner(dir.path(), journal);
+
+        state.registry.restore(vec![RestoredMember {
+            request: request("a1"),
+            status: ChildStatus::Sleeping,
+            report: None,
+            turns: 2,
+        }]);
+
+        let snapshot = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("the restored member");
+
+        assert_eq!(snapshot.status, ChildStatus::Sleeping);
+        assert_eq!(snapshot.turns, 2, "the journal's turn count is restored");
+        assert_eq!(
+            state.registry.working(),
+            0,
+            "a restored member spends nothing until it is woken"
+        );
+        assert!(
+            launcher
+                .handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "restoring a member does not start it"
         );
     }
 }

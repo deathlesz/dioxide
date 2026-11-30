@@ -760,6 +760,20 @@ impl AppState {
             AgentEvent::AgentEvent { agent, event } => {
                 self.agent_event(agent, *event);
             }
+            AgentEvent::MemberState {
+                agent,
+                status,
+                queued,
+                ..
+            } => {
+                self.member_state(agent, status, queued);
+            }
+            AgentEvent::MemberRemoved { agent } => {
+                self.member_removed(agent);
+            }
+            // A model change is not part of a row's display yet; the member's
+            // next report carries the work it did on the new model.
+            AgentEvent::MemberModel { .. } => {}
             AgentEvent::AgentNoticeDelivered { agent } => {
                 self.set_status(format!("{agent} reported"));
             }
@@ -1690,11 +1704,11 @@ fn notice_entry(text: &str) -> Option<Entry> {
             title: format!("Agent {} · {}", notice.agent, notice.status_text()),
             body: notice.body,
             status: match notice.status {
-                Some(ChildStatus::Completed) => "ok",
-                Some(ChildStatus::Failed | ChildStatus::Cancelled) => "error",
-                // A child that never stopped, and a word this build does not
-                // know, both stay informational.
-                Some(ChildStatus::Running) | None => "info",
+                Some(ChildStatus::Sleeping) => "ok",
+                Some(ChildStatus::Failed | ChildStatus::Removed) => "error",
+                // A member that is working, interrupted, or holding a word this
+                // build does not know stays informational.
+                Some(ChildStatus::Working | ChildStatus::Paused) | None => "info",
             }
             .to_owned(),
         },
@@ -1855,7 +1869,7 @@ mod tests {
             agents: vec![crate::bridge::AgentView {
                 id: "child-1".to_owned(),
                 role: "worker".to_owned(),
-                status: ChildStatus::Running,
+                status: ChildStatus::Working,
                 elapsed_ms: 0,
                 steps: 0,
                 task: None,
@@ -2131,19 +2145,21 @@ mod tests {
     #[test]
     fn a_resumed_agent_notice_colors_each_status_and_keeps_an_unknown_word() {
         for (reported, expected) in [
-            ("completed", "ok"),
+            ("sleeping", "ok"),
             ("failed", "error"),
-            ("cancelled", "error"),
-            ("running", "info"),
-            // A notice written by another build: the card still names the word
-            // it was journaled with and stays informational.
+            ("removed", "error"),
             ("working", "info"),
+            ("paused", "info"),
+            // A word this build does not name: the card still shows the word it
+            // was journaled with and stays informational.
+            ("interrupted", "info"),
         ] {
             let mut state = state();
             let envelope = format!(
                 "<agent_notice agent=\"a1\" status=\"{reported}\">\na1 (researcher) {reported} \
-                 after 1 step in 5 ms\n</agent_notice>\nThe agent above stopped on its own. Nothing \
-                 it produced was applied to your working tree."
+                 after 1 step in 5 ms\n</agent_notice>\nThe agent above ended its turn and is now \
+                 sleeping. Nothing it produced was applied to your working tree. Wake it with \
+                 agent_steer if it should continue."
             );
 
             state.apply_event(UiControl::HistoryRestored {

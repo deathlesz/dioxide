@@ -453,6 +453,9 @@ pub struct AgentEnv {
     pub events: dx_core::event::EventEmitter,
     /// Task records from a resumed session, ready for `TaskGraph::restore`.
     pub tasks: Vec<dx_core::task::TaskRecord>,
+    /// The member roster a resumed session left behind. Nothing in it runs
+    /// until something wakes a member.
+    pub members: Vec<dx_core::subagent::RestoredMember>,
 }
 
 impl std::fmt::Debug for AgentEnv {
@@ -565,6 +568,7 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
                 context: &context,
                 prompts: &prompts,
                 max_output_tokens: limits.max_output_tokens,
+                mode,
             }
             .install(&mut tools.registry)
             .await
@@ -1335,6 +1339,7 @@ pub(crate) mod tests {
                 ledger: None,
                 events,
                 tasks: Vec::new(),
+                members: Vec::new(),
             }),
         })
         .await

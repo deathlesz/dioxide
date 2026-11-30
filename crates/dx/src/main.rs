@@ -664,6 +664,10 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
             .as_ref()
             .map(|loaded| loaded.tasks.clone())
             .unwrap_or_default(),
+        members: loaded
+            .as_ref()
+            .map(|loaded| loaded.members.clone())
+            .unwrap_or_default(),
     };
 
     let session = match compose::build_interactive(compose::SessionInputs {
@@ -961,6 +965,10 @@ async fn headless_session(
             .as_ref()
             .map(|loaded| loaded.tasks.clone())
             .unwrap_or_default(),
+        members: loaded
+            .as_ref()
+            .map(|loaded| loaded.members.clone())
+            .unwrap_or_default(),
     };
 
     let mut session: Session = compose::build(compose::SessionInputs {
@@ -981,6 +989,14 @@ async fn headless_session(
 
         exit::FAILURE
     })?;
+
+    // A member the resumed session left interrupted says so before the turn
+    // starts: nothing about its last turn is replayed.
+    for label in crate::spawner::interrupted_members(&session.agents) {
+        emitter.send(dx_core::event::AgentEvent::Warning {
+            message: crate::spawner::interrupted_warning(&label),
+        });
+    }
 
     session.seed_catalog().await;
 
@@ -1135,7 +1151,7 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
         tokio::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
                 cancel.cancel();
-                cancel_headless_children(&agents, &emitter);
+                pause_headless_children(&agents, &emitter).await;
             }
         })
     };
@@ -1165,9 +1181,9 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
 
     interrupts.abort();
 
-    // A headless run is one turn. Children that outlive it have nobody to read
-    // their reports, so they are stopped rather than left spending money.
-    cancel_headless_children(agents, emitter);
+    // A headless run is one turn. Members that outlive it have nobody to read
+    // their reports, so they are paused rather than left spending money.
+    pause_headless_children(agents, emitter).await;
 
     match output.drain_tail(events).await {
         Drain::Queued => {}
@@ -1252,8 +1268,12 @@ fn report_catalog_result(result: Result<Option<String>, String>) {
     }
 }
 
-/// Stop any child that outlived a headless turn, and say how many.
-fn cancel_headless_children(
+/// Pause any member that outlived a headless turn, and say how many.
+///
+/// A headless run is one turn, so nothing it started may keep working after it.
+/// The members are paused rather than forgotten: the interruption is journaled,
+/// and a later `dx resume` restores them without replaying a turn.
+async fn pause_headless_children(
     agents: &Option<Arc<crate::spawner::SpawnerState>>,
     events: &dx_core::event::EventEmitter,
 ) {
@@ -1261,14 +1281,14 @@ fn cancel_headless_children(
         return;
     };
 
-    let cancelled = state.registry.cancel_all();
+    let paused = state.pause_members().await;
 
-    if cancelled > 0 {
+    if paused > 0 {
         events.send(dx_core::event::AgentEvent::Warning {
             message: format!(
-                "cancelled {cancelled} child agent{} when the headless turn ended; their \
-                 worktrees were kept",
-                if cancelled == 1 { "" } else { "s" }
+                "paused {paused} child agent{} when the headless turn ended; their worktrees \
+                 were kept",
+                if paused == 1 { "" } else { "s" }
             ),
         });
     }
@@ -2495,6 +2515,7 @@ mod tests {
                         ledger: Some(Arc::clone(&self.ledger)),
                         events: emitter,
                         tasks: Vec::new(),
+                        members: Vec::new(),
                     }),
                 })
                 .await

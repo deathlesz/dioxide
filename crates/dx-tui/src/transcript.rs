@@ -1631,10 +1631,11 @@ struct AgentCard<'a> {
 /// thing a delegating turn adds to the page.
 fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool) -> EntryLayout {
     let border = match card.status {
-        ChildStatus::Running => theme.accent,
-        ChildStatus::Completed => theme.success,
+        ChildStatus::Working => theme.accent,
+        ChildStatus::Sleeping => theme.success,
+        ChildStatus::Paused => theme.warning,
         ChildStatus::Failed => theme.error,
-        ChildStatus::Cancelled => theme.warning,
+        ChildStatus::Removed => theme.dim,
     };
     let mut heading = format!(
         "Agent {} · {} · {}",

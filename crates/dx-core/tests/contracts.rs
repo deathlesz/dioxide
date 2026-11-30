@@ -248,7 +248,7 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
             AgentEvent::AgentFinished {
                 agent: "a1".to_owned(),
                 role: "worker".to_owned(),
-                status: ChildStatus::Running,
+                status: ChildStatus::Working,
                 summary: "done".to_owned(),
                 steps: 2,
                 task: None,
@@ -256,13 +256,13 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
                 branch: None,
                 elapsed_ms: 9,
             },
-            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"running","summary":"done","steps":2,"elapsed_ms":9}"#,
+            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"working","summary":"done","steps":2,"elapsed_ms":9}"#,
         ),
         (
             AgentEvent::AgentFinished {
                 agent: "a1".to_owned(),
                 role: "worker".to_owned(),
-                status: ChildStatus::Completed,
+                status: ChildStatus::Sleeping,
                 summary: "done".to_owned(),
                 steps: 2,
                 task: None,
@@ -270,7 +270,7 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
                 branch: None,
                 elapsed_ms: 9,
             },
-            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"completed","summary":"done","steps":2,"elapsed_ms":9}"#,
+            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"sleeping","summary":"done","steps":2,"elapsed_ms":9}"#,
         ),
         (
             AgentEvent::AgentFinished {
@@ -290,7 +290,7 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
             AgentEvent::AgentFinished {
                 agent: "a1".to_owned(),
                 role: "worker".to_owned(),
-                status: ChildStatus::Cancelled,
+                status: ChildStatus::Paused,
                 summary: "done".to_owned(),
                 steps: 2,
                 task: None,
@@ -298,7 +298,21 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
                 branch: None,
                 elapsed_ms: 9,
             },
-            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"cancelled","summary":"done","steps":2,"elapsed_ms":9}"#,
+            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"paused","summary":"done","steps":2,"elapsed_ms":9}"#,
+        ),
+        (
+            AgentEvent::AgentFinished {
+                agent: "a1".to_owned(),
+                role: "worker".to_owned(),
+                status: ChildStatus::Removed,
+                summary: "done".to_owned(),
+                steps: 2,
+                task: None,
+                worktree: None,
+                branch: None,
+                elapsed_ms: 9,
+            },
+            r#"{"type":"agent_finished","agent":"a1","role":"worker","status":"removed","summary":"done","steps":2,"elapsed_ms":9}"#,
         ),
         (
             AgentEvent::TaskChanged {

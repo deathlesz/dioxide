@@ -73,8 +73,9 @@ pub use sandbox::{Sandbox, SandboxError, SandboxedCommand, SandboxedProcess};
 pub use subagent::{
     ALWAYS_EXCLUDED_CHILD_TOOLS, AgentId, AgentLimits, AgentNotice, AgentRegistry, AgentReport,
     BUILTIN_ROLES, BuiltinRole, ChildAgent, ChildFactory, ChildProfile, ChildSnapshot, ChildStatus,
-    Isolation, NoticeQueue, RoleProfile, SpawnError, SpawnRequest, ToolEdit, ToolSelection,
-    ToolSelectionError, Worktree,
+    Isolation, MemberCommand, MemberHandle, MemberLauncher, NoticeQueue, RESERVED_MEMBER_NAMES,
+    RestoredMember, RoleProfile, SpawnError, SpawnRequest, ToolEdit, ToolSelection,
+    ToolSelectionError, WakeOutcome, Worktree, validate_member_name,
 };
 pub use swarm::{SpendOutcome, Swarm, SwarmPhase, Watchdog};
 pub use task::{Task, TaskError, TaskGraph, TaskId, TaskRecord, TaskRow, TaskState};

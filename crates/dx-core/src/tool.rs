@@ -466,10 +466,10 @@ pub enum ToolError {
 
 /// How a tool's availability is decided.
 ///
-/// `Always` tools are static: listed in the base system prompt and offered on
-/// every request. Conditional tools return `Offered` or `Unavailable(reason)`
-/// from live state; the answer must not depend on `caller` for the
-/// Always-versus-conditional classification.
+/// `Always` tools are static: listed in the base system prompt when it has a
+/// static guidance row, and offered on every request. Conditional tools return
+/// `Offered` or `Unavailable(reason)` from live state; the answer must not
+/// depend on `caller` for the Always-versus-conditional classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
     Always,
@@ -490,7 +490,8 @@ pub trait Tool: Send + Sync {
     /// `caller` is the id of the agent making the request
     /// ([`AgentId::root`] for the root), so a tool shared by a parent and its
     /// children can answer per agent. The default is static availability: such a
-    /// tool is listed in the base system prompt and offered on every request.
+    /// tool is offered on every request, and listed in the base system prompt
+    /// only when it has a static guidance row there.
     fn availability(&self, _caller: &AgentId) -> Availability {
         Availability::Always
     }
@@ -565,8 +566,8 @@ impl ToolRegistry {
     /// Remove the named tools and report how many were present.
     ///
     /// Withholding happens at registration rather than at dispatch: the model
-    /// receives `specs()`, so a disabled tool is never offered and no call can
-    /// arrive for it.
+    /// receives `offered_specs()`, so a disabled tool is never offered and no
+    /// call can arrive for it.
     pub fn without(&mut self, disabled: &BTreeSet<String>) -> usize {
         let mut removed = 0;
 

@@ -40,6 +40,9 @@ pub fn known_tool_names() -> Vec<&'static str> {
         "spawn_agents",
         "agent_wait",
         "agent_status",
+        "agent_steer",
+        "agent_remove",
+        "agent_update",
     ]);
 
     names

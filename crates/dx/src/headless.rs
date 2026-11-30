@@ -367,6 +367,47 @@ impl<W: Write> Renderer<W> {
                     terminal_safe_line(title)
                 )?;
             }
+            dx_core::event::AgentEvent::MemberState {
+                agent,
+                status,
+                queued,
+                ..
+            } => {
+                self.close_text()?;
+
+                let marker = if *queued { " (queued)" } else { "" };
+
+                writeln!(
+                    self.out,
+                    "[{} {}{marker}]",
+                    terminal_safe_line(agent),
+                    terminal_safe_line(status.as_str())
+                )?;
+            }
+            dx_core::event::AgentEvent::MemberRemoved { agent } => {
+                self.close_text()?;
+
+                writeln!(self.out, "[{} removed]", terminal_safe_line(agent))?;
+            }
+            dx_core::event::AgentEvent::MemberModel {
+                agent,
+                model,
+                reasoning_effort,
+            } => {
+                self.close_text()?;
+
+                let effort = reasoning_effort
+                    .as_deref()
+                    .map(|level| format!(" ({})", terminal_safe_line(level)))
+                    .unwrap_or_default();
+
+                writeln!(
+                    self.out,
+                    "[{} model → {}{effort}]",
+                    terminal_safe_line(agent),
+                    terminal_safe_line(model)
+                )?;
+            }
             dx_core::event::AgentEvent::BoardPosted {
                 id, from, to, text, ..
             } => {
@@ -846,11 +887,43 @@ mod tests {
                 "[a2 started: role worker, worktree, worktree /tmp/tree]\n",
             ),
             (
+                "a member's state and queued flag are one line",
+                vec![
+                    AgentEvent::MemberState {
+                        agent: "a3".to_owned(),
+                        name: Some("worker-3".to_owned()),
+                        status: ChildStatus::Paused,
+                        queued: false,
+                    },
+                    AgentEvent::MemberState {
+                        agent: "a4".to_owned(),
+                        name: None,
+                        status: ChildStatus::Sleeping,
+                        queued: true,
+                    },
+                ],
+                "[a3 paused]\n[a4 sleeping (queued)]\n",
+            ),
+            (
+                "a removed member and a model change are one line each",
+                vec![
+                    AgentEvent::MemberRemoved {
+                        agent: "a3".to_owned(),
+                    },
+                    AgentEvent::MemberModel {
+                        agent: "a5".to_owned(),
+                        model: "vendor/other".to_owned(),
+                        reasoning_effort: Some("high".to_owned()),
+                    },
+                ],
+                "[a3 removed]\n[a5 model → vendor/other (high)]\n",
+            ),
+            (
                 "a finished child reports steps, time, its worktree, and its summary",
                 vec![AgentEvent::AgentFinished {
                     agent: "a1".to_owned(),
                     role: "worker".to_owned(),
-                    status: ChildStatus::Completed,
+                    status: ChildStatus::Sleeping,
                     summary: "edited two files".to_owned(),
                     steps: 3,
                     task: None,
@@ -858,7 +931,7 @@ mod tests {
                     branch: Some("dx/a1".to_owned()),
                     elapsed_ms: 1_200,
                 }],
-                "[a1 completed after 3 step(s) in 1200 ms]\n\
+                "[a1 sleeping after 3 step(s) in 1200 ms]\n\
              [a1 worktree /tmp/tree on branch dx/a1]\n\
              [inspect: git -C /tmp/tree diff dx/a1]\n\
              edited two files\n",
@@ -868,7 +941,7 @@ mod tests {
                 vec![AgentEvent::AgentFinished {
                     agent: "a1".to_owned(),
                     role: "worker".to_owned(),
-                    status: ChildStatus::Cancelled,
+                    status: ChildStatus::Paused,
                     summary: "  ".to_owned(),
                     steps: 0,
                     task: None,
@@ -876,7 +949,7 @@ mod tests {
                     branch: None,
                     elapsed_ms: 5,
                 }],
-                "[a1 cancelled after 0 step(s) in 5 ms]\n",
+                "[a1 paused after 0 step(s) in 5 ms]\n",
             ),
             (
                 "a task change shows its state and blockage",

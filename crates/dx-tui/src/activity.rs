@@ -3,7 +3,6 @@
 use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::AppState;
 use dx_core::event::ProcessState;
-use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
 use tokio::sync::mpsc;
 
@@ -60,7 +59,7 @@ impl Activity {
                 .map(|a| Row {
                     id: &a.id,
                     status: a.status.as_str(),
-                    running: a.status == ChildStatus::Running,
+                    running: a.status.is_working(),
                     elapsed_ms: a.elapsed_ms,
                     description: a
                         .task

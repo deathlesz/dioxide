@@ -1718,7 +1718,7 @@ fn queue_notice(state: &AppState, width: usize) -> Option<String> {
         .agents
         .views
         .iter()
-        .filter(|agent| agent.status.is_running())
+        .filter(|agent| agent.status.is_working())
         .count();
     if processes == 0 && agents == 0 {
         return None;
@@ -1735,7 +1735,7 @@ fn queue_notice(state: &AppState, width: usize) -> Option<String> {
 
     if agents > 0 {
         parts.push(format!(
-            "{agents} agent{} running",
+            "{agents} agent{} working",
             if agents == 1 { "" } else { "s" }
         ));
     }

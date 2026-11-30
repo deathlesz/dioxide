@@ -5909,8 +5909,10 @@ async fn cancel_stops_children_a_parent_is_waiting_on() {
         session.screen
     );
 
-    // The child's task records the cancellation rather than looking pending.
-    wait_for_journal(&fixture, "\"state\":\"cancelled\"").await;
+    // Cancelling the turn pauses the member: its in-flight turn was
+    // interrupted, so its outcome is unknown and its task is left as it was
+    // rather than being claimed as completed or cancelled.
+    wait_for_journal(&fixture, "\"status\":\"paused\"").await;
 
     let (success, screen) = session.quit();
 

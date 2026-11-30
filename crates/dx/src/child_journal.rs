@@ -4,8 +4,8 @@
 //! `sessions/<session>/agents/<agent>/journal.jsonl`. It uses the same record
 //! schema as the root journal, so the same reader can inspect it, but the two
 //! never interleave: a child's message, dispatch, result, and usage records land
-//! in its own file, and the root journal keeps one `AgentSpawned` /
-//! `AgentFinished` pair plus the notice it delivered.
+//! in its own file, and the root journal keeps the member's roster and state
+//! records plus one `AgentFinished` per turn.
 //!
 //! Usage records still reach the shared ledger, so cost is attributed per agent
 //! without a screen of the child's conversation passing through the parent.
@@ -114,6 +114,39 @@ impl ChildJournal {
     /// The running total of this child's usage.
     pub fn usage(&self) -> std::sync::Arc<std::sync::Mutex<Usage>> {
         std::sync::Arc::clone(&self.usage)
+    }
+
+    /// Rebuild a member's conversation from the journal it left behind.
+    ///
+    /// A member that is restored continues the conversation it had: dropping it
+    /// would throw away every tool result it collected, and replaying it would
+    /// repeat side effects. A journal that does not exist is a member that never
+    /// ran a turn, so the conversation starts empty.
+    pub fn load_conversation(
+        session_dir: &Path,
+        agent: &str,
+    ) -> Result<dx_core::message::Conversation, JournalError> {
+        let path = Self::path_for(session_dir, agent);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(dx_core::message::Conversation::new());
+            }
+            Err(error) => {
+                return Err(JournalError::new(format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+
+        if bytes.is_empty() {
+            return Ok(dx_core::message::Conversation::new());
+        }
+
+        crate::session::load::replay_child_journal(&bytes).map_err(|error| {
+            JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+        })
     }
 
     /// The file this journal appends to.
@@ -266,9 +299,11 @@ impl AgentJournal for ChildJournal {
 
     /// A child journal has no barrier of its own.
     ///
-    /// It is never resumed: a child's records exist so a report or an
-    /// inspection can read what it did, and the parent's report is what
-    /// survives. The append itself (a buffered write) is the whole contract.
+    /// It has no separate barrier because it is the member's own record: a
+    /// restored member replays this file through [`Self::load_conversation`],
+    /// and every record is written with one buffered append that flushes, so the
+    /// append is the whole contract. The root journal keeps the roster and the
+    /// reports, and this file keeps the conversation they describe.
     async fn sync(&self) -> Result<(), JournalError> {
         Ok(())
     }

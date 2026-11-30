@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
+use dx_core::policy::Mode;
 use dx_core::provider::Provider;
 use dx_core::subagent::AgentRegistry;
 use dx_core::task::TaskGraph;
@@ -128,6 +129,8 @@ pub(super) struct ChildInputs<'a> {
     pub(super) context: &'a ToolContext,
     pub(super) prompts: &'a Prompts,
     pub(super) max_output_tokens: u32,
+    /// The mode the session starts in; members follow it turn by turn.
+    pub(super) mode: Mode,
 }
 
 impl ChildInputs<'_> {
@@ -148,9 +151,14 @@ impl ChildInputs<'_> {
             context,
             prompts,
             max_output_tokens,
+            mode,
         } = self;
 
         let agents = AgentRegistry::new(settings.agents.limits);
+
+        // The roster of a resumed session comes back without a loop: a member
+        // runs again only when something wakes it, so no turn is replayed.
+        agents.restore(env.members.clone());
         let identity = journal
             .map(|journal| journal.id().to_string())
             .unwrap_or_else(|| "run".to_owned());
@@ -205,6 +213,10 @@ impl ChildInputs<'_> {
             system_plan: prompts.plan.clone(),
         }));
 
+        // One cell, shared by the runtime that wakes the parent and the state
+        // the driver attaches the wake to.
+        let wake = Arc::new(Mutex::new(None));
+
         let runtime = ChildRuntime {
             provider,
             routing: Some((routing, route_cell)),
@@ -219,6 +231,8 @@ impl ChildInputs<'_> {
             ledger: env.ledger.clone(),
             registry: agents.clone(),
             events: env.events.clone(),
+            mode: Arc::new(RwLock::new(mode)),
+            wake: Arc::clone(&wake),
         };
 
         let state = Arc::new(crate::spawner::SpawnerState {
@@ -230,12 +244,22 @@ impl ChildInputs<'_> {
             events: env.events.clone(),
             roles: settings.agents.roles.clone(),
             wake_on_finish: settings.agents.wake_on_finish,
-            wake: Mutex::new(None),
+            wake,
             task_writer: task_records,
         });
 
+        // The registry decides who runs and when; the launcher turns that into
+        // a member loop with the route the member's profile pins.
+        state
+            .registry
+            .set_launcher(Arc::new(crate::spawner::SpawnerLauncher::new(&state)));
+
         let spawner = Arc::new(crate::spawner::SessionSpawner::new(Arc::clone(&state)));
 
+        // Beside the task tools. These cannot precede the RootView snapshot:
+        // their spawner owns the state built from it. A child never receives
+        // them anyway, because `ALWAYS_EXCLUDED_CHILD_TOOLS` filters the names
+        // out of the snapshot the child factory reads.
         registry.register(dx_tools::agent_tools::SpawnAgentsTool::new(
             spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
         ));
@@ -243,6 +267,15 @@ impl ChildInputs<'_> {
             spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
         ));
         registry.register(dx_tools::agent_tools::AgentStatusTool::new(
+            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+        ));
+        registry.register(dx_tools::agent_tools::AgentSteerTool::new(
+            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+        ));
+        registry.register(dx_tools::agent_tools::AgentRemoveTool::new(
+            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+        ));
+        registry.register(dx_tools::agent_tools::AgentUpdateTool::new(
             spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
         ));
         super::withhold_tools(registry, settings);

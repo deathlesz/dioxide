@@ -267,6 +267,9 @@ impl Bus {
             event.event,
             AgentEvent::AgentSpawned { .. }
                 | AgentEvent::AgentFinished { .. }
+                | AgentEvent::MemberState { .. }
+                | AgentEvent::MemberRemoved { .. }
+                | AgentEvent::MemberModel { .. }
                 | AgentEvent::TaskChanged { .. }
         );
 

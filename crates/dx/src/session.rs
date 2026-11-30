@@ -23,6 +23,7 @@ use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttemp
 use dx_core::message::{Conversation, Message};
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
+use dx_core::subagent::{ChildProfile, ChildStatus, RestoredMember, SpawnRequest};
 use dx_core::swarm::Swarm;
 use dx_core::task::TaskRecord;
 use dx_core::tool::{ToolCall, ToolResult};
@@ -32,7 +33,7 @@ use crate::state::{StatePaths, ensure_private_dir, ensure_private_file, open_pri
 use crate::usage::UsageLedger;
 
 pub(crate) mod journal_read;
-mod load;
+pub(crate) mod load;
 
 pub const JOURNAL_VERSION: u64 = 1;
 
@@ -112,6 +113,9 @@ pub struct LoadedSession {
     pub usage: Vec<UsageRecord>,
     /// Task-graph changes in append order, ready for `TaskGraph::restore`.
     pub tasks: Vec<TaskRecord>,
+    /// The roster the session left behind, in id order. Nothing is running: a
+    /// restored member has no loop until it is woken.
+    pub members: Vec<RestoredMember>,
     /// The latest swarm this session ran, rebuilt from its journal records. A
     /// finished swarm stays here so its board and spend remain readable.
     pub swarm: Option<Swarm>,
@@ -178,22 +182,39 @@ pub enum JournalRecord {
     },
     /// A task was added to the session graph.
     Task(TaskRecord),
-    /// A child agent was started from this session.
-    AgentSpawned {
-        agent: String,
-        role: String,
-        task: Option<String>,
-        isolation: String,
-        worktree: Option<String>,
-        branch: Option<String>,
+    /// A member was added to the roster, exactly as it was asked to work.
+    ///
+    /// The whole request is recorded because a resume has to rebuild a member
+    /// that can run again: its role, prompt, model profile, isolation, and
+    /// worktree are not recoverable from anything else. It is boxed because it
+    /// is several times the size of any other record, and the journal never
+    /// holds many of them at once.
+    MemberAdded {
+        request: Box<SpawnRequest>,
     },
-    /// A child agent stopped.
+    /// A member's lifecycle state changed.
+    MemberState {
+        agent: String,
+        status: ChildStatus,
+    },
+    /// A member's model profile changed for its next turn.
+    MemberModel {
+        agent: String,
+        profile: ChildProfile,
+    },
+    /// A member was removed. Terminal: its journal, worktree, and branch stay.
+    MemberRemoved {
+        agent: String,
+    },
+    /// A member's turn ended.
     AgentFinished {
         agent: String,
         status: String,
         steps: u32,
         elapsed_ms: u64,
         worktree: Option<String>,
+        /// What the member reported, so a resume restores its latest report.
+        summary: String,
     },
     /// A swarm opened. A later record replaces the swarm a session replays.
     SwarmStarted {

@@ -301,6 +301,10 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         &events,
     );
 
+    // A member the restored session left interrupted says so once, after the
+    // transcript it belongs next to is on screen.
+    lifecycle::warn_interrupted_members(&session, &events);
+
     // A child that finishes while the parent is idle wakes the driver, which
     // starts a turn to deliver the notice. The wake is created once and handed
     // to the spawner so a finished child never has to know about the loop.
@@ -595,7 +599,7 @@ async fn handle_command(
     if runtime.report_journal_failure(session, events) {
         match &command {
             TuiCommand::Cancel => {
-                turn::cancel_children(session, events);
+                turn::pause_children(session, events).await;
             }
             TuiCommand::Submit(_)
             | TuiCommand::Steer(_)
@@ -620,6 +624,9 @@ async fn handle_command(
     match command {
         TuiCommand::Quit => {
             runtime.quit = true;
+            // A member working while the parent is idle would outlive the
+            // session: it is paused, and its interruption is journaled.
+            turn::pause_children(session, events).await;
             false
         }
         // A cancel with nothing running is already satisfied. It stays a no-op
@@ -781,6 +788,29 @@ mod tests {
     use crate::session::{LoadedSession, QueuedInput, SessionJournal};
     use dx_tui::bridge::{UiControl, UiEvent};
 
+    /// A member runtime that starts a turn and never runs it.
+    ///
+    /// The turn stays in the member's channel, so the member is working for as
+    /// long as the test needs it to be: that is the state a mode cutover and a
+    /// session switch have to wait for.
+    #[derive(Default)]
+    struct HoldingMembers {
+        handles: std::sync::Mutex<Vec<dx_core::subagent::MemberHandle>>,
+    }
+
+    impl dx_core::subagent::MemberLauncher for HoldingMembers {
+        fn launch(
+            &self,
+            _request: dx_core::subagent::SpawnRequest,
+            handle: dx_core::subagent::MemberHandle,
+        ) {
+            self.handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(handle);
+        }
+    }
+
     /// A publication handle over the given agent stream, with a control channel
     /// no test reads. A test that asserts on control messages uses
     /// [`test_events_with_control`] instead.
@@ -881,6 +911,7 @@ mod tests {
                 ledger: Some(Arc::clone(&ledger)),
                 events: emitter.clone(),
                 tasks: vec![],
+                members: Vec::new(),
             }),
         })
         .await
@@ -1423,6 +1454,7 @@ mod tests {
                 ledger: None,
                 events: dx_core::EventEmitter::channel().0,
                 tasks: Vec::new(),
+                members: Vec::new(),
             }),
         })
         .await
@@ -1559,11 +1591,18 @@ mod tests {
             session.mode = current;
             session.agent.set_mode(current);
             session.agent.request_mode(target);
-            let token = session
+            // A member that is started and never runs keeps its turn in flight,
+            // which is exactly the state a mode cutover has to wait for.
+            session
                 .agents
                 .as_ref()
                 .unwrap()
                 .registry
+                .set_launcher(Arc::new(HoldingMembers::default()));
+
+            let registry = session.agents.as_ref().unwrap().registry.clone();
+
+            registry
                 .register(SpawnRequest {
                     id: AgentId::new("child"),
                     role: "worker".into(),
@@ -1585,9 +1624,10 @@ mod tests {
                     mode: current,
                     session_id: "test".into(),
                     worktree: None,
+                    name: None,
+                    group: None,
                 })
                 .unwrap();
-            token.cancel();
 
             let (mut mcp, snapshot) = pending_mcp();
             let (emitter, mut rx) = EventEmitter::channel();
@@ -2676,6 +2716,7 @@ mod tests {
                 ledger: Some(Arc::clone(&ledger)),
                 events: emitter.clone(),
                 tasks: vec![],
+                members: Vec::new(),
             }),
         })
         .await

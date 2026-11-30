@@ -163,8 +163,8 @@ fn parse_agent(rest: &str) -> Option<NoticeRow> {
     let (attributes, body, trailing) = split_envelope(rest, AGENT_CLOSE)?;
 
     // The envelope closes with one sentence addressed to the model; it is not
-    // part of the child's report.
-    if !trailing.starts_with("\nThe agent above stopped on its own.") {
+    // part of the member's report.
+    if !trailing.starts_with("\nThe agent above ended its turn and is now ") {
         return None;
     }
 
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn a_rendered_agent_notice_parses_back_to_its_report() {
         let notice = AgentNotice {
-            report: report(ChildStatus::Completed),
+            report: report(ChildStatus::Sleeping),
         };
         let row = parse_notice(&notice.render()).expect("a parsed notice");
         let NoticeRow::Agent(row) = row else {
@@ -394,12 +394,12 @@ mod tests {
         };
 
         assert_eq!(row.agent, "a1");
-        assert_eq!(row.status, Some(ChildStatus::Completed));
-        assert_eq!(row.status_text(), "completed");
+        assert_eq!(row.status, Some(ChildStatus::Sleeping));
+        assert_eq!(row.status_text(), "sleeping");
         assert!(row.body.contains("researcher"), "{}", row.body);
         assert!(row.body.contains("found three call sites"), "{}", row.body);
         assert!(
-            !row.body.contains("The agent above stopped"),
+            !row.body.contains("The agent above ended"),
             "the model-facing sentence is not report text: {}",
             row.body
         );
@@ -426,10 +426,10 @@ mod tests {
         // A notice some other build journaled: the envelope is well formed and
         // the status is a single word, but not one this renderer writes.
         let text = concat!(
-            "<agent_notice agent=\"a1\" status=\"working\">\n",
-            "a1 (researcher) working after 1 step in 5 ms\n",
+            "<agent_notice agent=\"a1\" status=\"timed_out\">\n",
+            "a1 (researcher) timed out after 1 step in 5 ms\n",
             "</agent_notice>\n",
-            "The agent above stopped on its own. Nothing it produced was applied to your working tree.",
+            "The agent above ended its turn and is now timed out. Nothing it produced was applied to your working tree. Wake it with agent_steer if it should continue.",
         );
 
         let row = parse_notice(text).expect("a parsed notice");
@@ -439,8 +439,8 @@ mod tests {
 
         assert_eq!(row.agent, "a1");
         assert_eq!(row.status, None);
-        assert_eq!(row.status_text(), "working");
-        assert_eq!(row.body, "a1 (researcher) working after 1 step in 5 ms");
+        assert_eq!(row.status_text(), "timed_out");
+        assert_eq!(row.body, "a1 (researcher) timed out after 1 step in 5 ms");
     }
 
     #[test]

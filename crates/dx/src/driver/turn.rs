@@ -424,7 +424,7 @@ async fn handle_while_running(
             // Latch before cancelling the children: their reports arrive later
             // and must not wake a new turn.
             runtime.cancelled_by_user = true;
-            cancel_children(session, events);
+            pause_children(session, events).await;
         }
         TuiCommand::Steer(text) => session.agent.steer(text),
         TuiCommand::Queue(text) => {
@@ -515,7 +515,7 @@ async fn handle_while_running(
             runtime.quit = true;
             session.agent.steer("");
             cancel.cancel();
-            cancel_children(session, events);
+            pause_children(session, events).await;
             runtime.btw.stop().await;
         }
     }
@@ -590,22 +590,24 @@ pub(super) async fn handle_turn_end(
         .refresh_project_files(&runtime.project_root);
 }
 
-/// Cancel every child the session started, and say how many were stopped.
+/// Pause every member the session started, and say how many were paused.
 ///
-/// A child's work is meaningless once its parent stopped, and leaving one
-/// running means spending money with nobody to read the result.
-pub(super) fn cancel_children(session: &Session, events: &Events) {
+/// A member's turn is meaningless once its parent stopped, and leaving one
+/// running means spending money with nobody to read the result. The members are
+/// kept, not forgotten: their interrupted state is journaled, and they continue
+/// only when something wakes them.
+pub(super) async fn pause_children(session: &Session, events: &Events) {
     let Some(state) = &session.agents else {
         return;
     };
 
-    let cancelled = state.registry.cancel_all();
+    let paused = state.pause_members().await;
 
-    if cancelled > 0 {
+    if paused > 0 {
         events.send(AgentEvent::Warning {
             message: format!(
-                "cancelled {cancelled} child agent{}; their worktrees were kept",
-                if cancelled == 1 { "" } else { "s" }
+                "paused {paused} child agent{}; their worktrees were kept",
+                if paused == 1 { "" } else { "s" }
             ),
         });
     }

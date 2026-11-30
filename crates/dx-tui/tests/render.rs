@@ -2007,7 +2007,7 @@ fn the_session_picker_distinguishes_loading_empty_and_no_match() {
 }
 
 #[test]
-fn a_running_child_agent_draws_one_card_with_its_role_and_isolation() {
+fn a_working_child_agent_draws_one_card_with_its_role_and_isolation() {
     let mut app = state();
 
     app.apply_event(AgentEvent::AgentSpawned {
@@ -2021,7 +2021,7 @@ fn a_running_child_agent_draws_one_card_with_its_role_and_isolation() {
     let screen = draw(&mut app, 100, 24);
 
     assert!(screen.contains("Agent a1 · researcher"), "{screen}");
-    assert!(screen.contains("running"), "{screen}");
+    assert!(screen.contains("working"), "{screen}");
     assert!(screen.contains("worktree"), "{screen}");
     assert!(screen.contains("task-1"), "{screen}");
 }
@@ -2040,7 +2040,7 @@ fn a_finished_child_agent_draws_its_report_and_the_inspect_command() {
     app.apply_event(AgentEvent::AgentFinished {
         agent: "a1".to_owned(),
         role: "implementer".to_owned(),
-        status: ChildStatus::Completed,
+        status: ChildStatus::Sleeping,
         summary: "added the parser and its tests".to_owned(),
         steps: 7,
         task: None,
@@ -2050,7 +2050,7 @@ fn a_finished_child_agent_draws_its_report_and_the_inspect_command() {
     });
 
     let compact = draw(&mut app, 110, 30);
-    assert!(compact.contains("completed"), "{compact}");
+    assert!(compact.contains("sleeping"), "{compact}");
     assert!(compact.contains("/activity"), "{compact}");
     assert!(
         !compact.contains("added the parser and its tests"),
@@ -2097,7 +2097,7 @@ fn the_notice_counts_running_agents() {
 
     let screen = draw(&mut app, 100, 24);
 
-    assert!(screen.contains("1 agent running"), "{screen}");
+    assert!(screen.contains("1 agent working"), "{screen}");
     assert!(!screen.contains("Tasks (2)"), "{screen}");
 }
 
@@ -2115,7 +2115,7 @@ fn the_notice_is_absent_when_no_agent_and_no_process_is_running() {
     app.apply_event(AgentEvent::AgentFinished {
         agent: "a1".to_owned(),
         role: "general".to_owned(),
-        status: ChildStatus::Completed,
+        status: ChildStatus::Sleeping,
         summary: "done".to_owned(),
         steps: 1,
         task: None,
@@ -2126,7 +2126,7 @@ fn the_notice_is_absent_when_no_agent_and_no_process_is_running() {
 
     let screen = draw(&mut app, 100, 24);
 
-    assert!(!screen.contains("agent running"), "{screen}");
+    assert!(!screen.contains("agent working"), "{screen}");
 }
 
 #[test]

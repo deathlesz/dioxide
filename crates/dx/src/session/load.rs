@@ -32,10 +32,12 @@ use dx_core::journal::UsageRecord;
 use dx_core::message::{Conversation, Message, Role};
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
+use dx_core::subagent::{AgentId, ChildStatus, RestoredMember, SpawnRequest};
 use dx_core::swarm::Swarm;
 use dx_core::task::TaskRecord;
 use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
 use dx_core::usage::Decimal;
+use serde::Deserialize;
 
 use super::journal_read;
 use super::{
@@ -58,6 +60,7 @@ pub(super) fn load_from_bytes(
 
     let mut scan = scan_records(bytes)?;
     let project_root = check_project_root(&scan, current_root)?;
+    let members = restore_members(&scan.members);
     let replayed = replay_messages(scan.messages, &mut scan.original_ids);
     check_projection(scan.projection.as_ref(), &replayed.conversation)?;
     let pending = pending_inputs(scan.queue, scan.attachments, &replayed.conversation);
@@ -80,6 +83,7 @@ pub(super) fn load_from_bytes(
         queue_paused: pending.paused,
         attachments: pending.attachments,
         usage: scan.usage,
+        members,
         tasks: scan.tasks,
         swarm: scan.swarm,
         last_message_at: replayed.last_message_at,
@@ -187,8 +191,21 @@ struct JournalScan {
     attachments: Vec<ImageInput>,
     usage: Vec<UsageRecord>,
     tasks: Vec<TaskRecord>,
+    /// The roster the journal rebuilt, keyed by id so the order is stable.
+    members: BTreeMap<AgentId, MemberReplay>,
     swarm: Option<Swarm>,
     records: u64,
+}
+
+/// One member as its records rebuild it.
+///
+/// The request is the member's identity and configuration, so everything else
+/// hangs off it: the status and report are what the journal said last.
+struct MemberReplay {
+    request: SpawnRequest,
+    status: ChildStatus,
+    report: Option<dx_core::subagent::AgentReport>,
+    turns: u64,
 }
 
 impl JournalScan {
@@ -227,6 +244,7 @@ impl JournalScan {
             attachments: Vec::new(),
             usage: Vec::new(),
             tasks: Vec::new(),
+            members: BTreeMap::new(),
             swarm: None,
             records: 1,
         })
@@ -340,10 +358,93 @@ impl JournalScan {
             }
             JournalRecord::ModelAttempt(_) => {}
             JournalRecord::Usage { record } => self.usage.push(record),
-            // Tasks and child agents are rebuilt by the driver from the journal
-            // separately; they never contribute conversation messages.
+            // Tasks are rebuilt by the driver from the journal separately; a
+            // task record never contributes a conversation message.
             JournalRecord::Task(record) => self.tasks.push(record),
-            JournalRecord::AgentSpawned { .. } | JournalRecord::AgentFinished { .. } => {}
+            JournalRecord::MemberAdded { request } => {
+                self.members.insert(
+                    request.id.clone(),
+                    MemberReplay {
+                        request: *request,
+                        status: ChildStatus::Sleeping,
+                        report: None,
+                        turns: 0,
+                    },
+                );
+            }
+            JournalRecord::MemberState { agent, status } => {
+                let id = AgentId::new(agent);
+
+                if let Some(member) = self.members.get_mut(&id)
+                    && !member.status.is_removed()
+                {
+                    member.status = status;
+                }
+            }
+            JournalRecord::MemberModel { agent, profile } => {
+                let id = AgentId::new(agent);
+
+                if let Some(member) = self.members.get_mut(&id) {
+                    member.request.profile = profile;
+                }
+            }
+            JournalRecord::MemberRemoved { agent } => {
+                let id = AgentId::new(agent);
+
+                if let Some(member) = self.members.get_mut(&id) {
+                    member.status = ChildStatus::Removed;
+                }
+            }
+            // One report per turn. It is the last turn's report that a resume
+            // shows, and the number of them is how many turns the member ran.
+            //
+            // The report's status is the state the turn left the member in, and
+            // the runtime writes it before the matching `MemberState` record. A
+            // process that died between the two therefore still restores the
+            // member where its turn ended, instead of calling a finished turn
+            // interrupted. A removed member stays removed.
+            JournalRecord::AgentFinished {
+                agent,
+                status,
+                steps,
+                elapsed_ms,
+                worktree,
+                summary,
+            } => {
+                let id = AgentId::new(agent);
+
+                if let Some(member) = self.members.get_mut(&id) {
+                    // A word this build does not name reads as interrupted: the
+                    // member is described as not finished rather than silently
+                    // relabelled as sleeping.
+                    let finished =
+                        serde_json::from_value::<ChildStatus>(serde_json::Value::String(status))
+                            .unwrap_or(ChildStatus::Paused);
+
+                    member.turns += 1;
+
+                    if !member.status.is_removed() {
+                        member.status = finished;
+                    }
+
+                    member.report = Some(dx_core::subagent::AgentReport {
+                        agent: id.clone(),
+                        role: member.request.role.clone(),
+                        status: finished,
+                        summary,
+                        steps,
+                        usage: dx_core::usage::Usage::default(),
+                        task: member.request.task.clone(),
+                        worktree: worktree.map(|path| dx_core::subagent::Worktree {
+                            path: std::path::PathBuf::from(path),
+                            branch: None,
+                            base_commit: None,
+                            ignored_paths: Vec::new(),
+                        }),
+                        elapsed_ms: u128::from(elapsed_ms),
+                    });
+                }
+            }
             JournalRecord::SwarmStarted {
                 name,
                 task,
@@ -399,10 +500,150 @@ impl JournalScan {
     }
 }
 
+/// The roster a resume restores.
+///
+/// A member whose last recorded status is `working` was running when the
+/// process ended, so its turn died with the process: it becomes `paused` and
+/// nothing is replayed. The registry applies the same rule; doing it here means
+/// the caller is handed a roster it can restore as it stands.
+fn restore_members(members: &BTreeMap<AgentId, MemberReplay>) -> Vec<RestoredMember> {
+    members
+        .values()
+        .map(|member| RestoredMember {
+            request: member.request.clone(),
+            status: match member.status {
+                ChildStatus::Working => ChildStatus::Paused,
+                other => other,
+            },
+            report: member.report.clone(),
+            turns: member.turns,
+        })
+        .collect()
+}
+
 /// A journaled dollar amount. Records are written from parsed amounts, so a
 /// value that does not parse counts as zero, the same way an unknown cost does.
 fn journaled_usd(value: &str) -> Decimal {
     Decimal::parse(value).unwrap_or_else(Decimal::zero)
+}
+
+/// Rebuild a member's conversation from its own journal.
+///
+/// A child journal uses the nested envelope, so its records are decoded here
+/// rather than through [`scan_records`]; the replay and its no-replay rule are
+/// the root journal's. A call with evidence but no unambiguous result becomes
+/// `Indeterminate`, and a call with no evidence becomes `NotExecuted`, so a
+/// member that resumes never silently repeats side-effecting work.
+///
+/// A torn tail is a crash artifact: the child journal appends one complete
+/// record at a time, so a final record that does not decode is dropped. An
+/// earlier record that does not decode is corruption and fails the load rather
+/// than handing the member a conversation with a hole in it.
+pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String> {
+    let accepted = match journal_read::unterminated_record(bytes) {
+        Some((start, tail)) if child_line(tail).is_err() => &bytes[..start],
+        _ => bytes,
+    };
+
+    let mut messages: Vec<RecordedMessage> = Vec::new();
+    let mut original_ids: HashSet<CallId> = HashSet::new();
+
+    for (number, raw) in journal_read::records(accepted) {
+        let line = child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
+
+        match line {
+            ChildLine::Message(message) => {
+                original_ids.extend(message.tool_calls().map(|call| call.id.clone()));
+                original_ids.extend(message.results().map(|result| result.call_id.clone()));
+                messages.push(RecordedMessage {
+                    message,
+                    at: 0,
+                    evidence: BTreeMap::new(),
+                });
+            }
+            ChildLine::Dispatch(call) => {
+                original_ids.insert(call.id.clone());
+
+                if let Some(batch) = messages
+                    .last_mut()
+                    .filter(|entry| entry.message.role == Role::Assistant)
+                {
+                    batch
+                        .evidence
+                        .entry(call.id.clone())
+                        .or_default()
+                        .dispatches
+                        .push(call);
+                }
+            }
+            ChildLine::ToolResult(result) => {
+                original_ids.insert(result.call_id.clone());
+
+                if let Some(batch) = messages
+                    .last_mut()
+                    .filter(|entry| entry.message.role == Role::Assistant)
+                {
+                    batch
+                        .evidence
+                        .entry(result.call_id.clone())
+                        .or_default()
+                        .results
+                        .push(result);
+                }
+            }
+            // Every other record is history for the child's own inspection: it
+            // contributes nothing to the conversation.
+            ChildLine::Other => {}
+        }
+    }
+
+    Ok(replay_messages(messages, &mut original_ids).conversation)
+}
+
+/// One record of a child journal, as far as resuming its conversation needs it.
+enum ChildLine {
+    Message(Message),
+    Dispatch(ToolCall),
+    ToolResult(ToolResult),
+    Other,
+}
+
+/// Decode one nested child-journal line.
+fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        kind: String,
+        record: serde_json::Value,
+    }
+
+    let envelope = serde_json::from_slice::<Envelope>(raw).map_err(|error| error.to_string())?;
+
+    #[derive(Deserialize)]
+    struct MessageRecord {
+        message: Message,
+    }
+
+    #[derive(Deserialize)]
+    struct DispatchRecord {
+        call: ToolCall,
+    }
+
+    #[derive(Deserialize)]
+    struct ResultRecord {
+        result: ToolResult,
+    }
+
+    let decoded = match envelope.kind.as_str() {
+        "message" => serde_json::from_value::<MessageRecord>(envelope.record)
+            .map(|record| ChildLine::Message(record.message)),
+        "dispatch" => serde_json::from_value::<DispatchRecord>(envelope.record)
+            .map(|record| ChildLine::Dispatch(record.call)),
+        "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record)
+            .map(|record| ChildLine::ToolResult(record.result)),
+        _ => return Ok(ChildLine::Other),
+    };
+
+    decoded.map_err(|error| error.to_string())
 }
 
 /// Decode one journal line, refusing a version this build cannot read.
@@ -702,6 +943,7 @@ fn pending_inputs(
 
 #[cfg(test)]
 mod tests {
+    use dx_core::subagent::ChildStatus;
     use dx_core::swarm::SwarmPhase;
     use dx_core::usage::Decimal;
 
@@ -903,5 +1145,217 @@ mod tests {
         let loaded = load_from_bytes(body.as_bytes(), None).expect("an old journal");
 
         assert!(loaded.swarm.is_none());
+    }
+
+    /// One member's roster record, serialized by the writer that produces it so
+    /// a new field on the request cannot make this fixture lie.
+    fn member_added(id: &str, name: Option<&str>) -> String {
+        let request = dx_core::subagent::SpawnRequest {
+            id: dx_core::subagent::AgentId::new(id),
+            name: name.map(str::to_owned),
+            group: None,
+            role: "general".to_owned(),
+            prompt: "count the files".to_owned(),
+            system_prompt: None,
+            task: None,
+            isolation: dx_core::subagent::Isolation::Shared,
+            tools: None,
+            profile: child_profile("vendor/model", None),
+            mode: dx_core::policy::Mode::Coding,
+            session_id: "s1".to_owned(),
+            worktree: None,
+        };
+        let record = crate::session::JournalRecord::MemberAdded {
+            request: Box::new(request),
+        };
+
+        line(&envelope(record))
+    }
+
+    /// A member profile in the shape the roster records carry.
+    fn child_profile(model: &str, route: Option<&str>) -> dx_core::subagent::ChildProfile {
+        dx_core::subagent::ChildProfile {
+            route: route.map(str::to_owned),
+            model: model.to_owned(),
+            context_limit: 128_000,
+            max_output_tokens: Some(8_192),
+            supports_images: None,
+            supports_reasoning: None,
+            reasoning_effort: dx_core::provider::ReasoningEffort::Default,
+            reasoning_profile: dx_core::provider::ReasoningProfile::unknown(),
+        }
+    }
+
+    fn envelope(record: crate::session::JournalRecord) -> String {
+        let mut value = serde_json::to_value(&record).expect("a journal record");
+
+        value["v"] = serde_json::json!(1);
+        value["at"] = serde_json::json!(2);
+
+        value.to_string()
+    }
+
+    fn member_state(id: &str, status: dx_core::subagent::ChildStatus) -> String {
+        line(&envelope(crate::session::JournalRecord::MemberState {
+            agent: id.to_owned(),
+            status,
+        }))
+    }
+
+    fn member_model(id: &str, model: &str, route: Option<&str>) -> String {
+        line(&envelope(crate::session::JournalRecord::MemberModel {
+            agent: id.to_owned(),
+            profile: child_profile(model, route),
+        }))
+    }
+
+    fn agent_finished(id: &str, status: &str, summary: &str) -> String {
+        line(&envelope(crate::session::JournalRecord::AgentFinished {
+            agent: id.to_owned(),
+            status: status.to_owned(),
+            steps: 3,
+            elapsed_ms: 40,
+            worktree: None,
+            summary: summary.to_owned(),
+        }))
+    }
+
+    fn member_removed(id: &str) -> String {
+        line(&envelope(crate::session::JournalRecord::MemberRemoved {
+            agent: id.to_owned(),
+        }))
+    }
+
+    #[test]
+    fn a_resume_restores_the_member_roster_from_its_records() {
+        let body = format!(
+            "{}{}{}{}{}{}{}{}",
+            line(HEADER),
+            member_added("a1", Some("worker-1")),
+            member_state("a1", ChildStatus::Working),
+            agent_finished("a1", "sleeping", "three files"),
+            member_state("a1", ChildStatus::Sleeping),
+            member_added("a2", None),
+            member_state("a2", ChildStatus::Working),
+            member_removed("a2"),
+        );
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a swarm journal");
+
+        assert_eq!(loaded.members.len(), 2, "{:?}", loaded.members);
+
+        let first = &loaded.members[0];
+
+        assert_eq!(first.request.id.as_str(), "a1");
+        assert_eq!(first.request.name.as_deref(), Some("worker-1"));
+        assert_eq!(first.status, ChildStatus::Sleeping);
+        assert_eq!(first.turns, 1, "one AgentFinished is one turn");
+        assert_eq!(
+            first.report.as_ref().map(|report| report.summary.as_str()),
+            Some("three files"),
+            "the last report survives a resume"
+        );
+
+        let second = &loaded.members[1];
+
+        assert_eq!(second.request.id.as_str(), "a2");
+        assert_eq!(second.status, ChildStatus::Removed);
+        assert_eq!(second.turns, 0);
+    }
+
+    #[test]
+    fn a_member_that_was_working_becomes_paused_and_is_never_replayed() {
+        let body = format!(
+            "{}{}{}",
+            line(HEADER),
+            member_added("a1", None),
+            member_state("a1", ChildStatus::Working),
+        );
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a crash journal");
+
+        assert_eq!(
+            loaded.members[0].status,
+            ChildStatus::Paused,
+            "a turn that died with the process is interrupted, not resumed"
+        );
+        assert_eq!(loaded.members[0].turns, 0);
+    }
+
+    #[test]
+    fn a_turn_that_ended_before_its_state_record_still_restores_its_status() {
+        // The runtime writes the report first and the state record second. A
+        // process that died between them must restore the member where its turn
+        // ended, not call the finished turn interrupted.
+        let body = format!(
+            "{}{}{}{}",
+            line(HEADER),
+            member_added("a1", None),
+            member_state("a1", ChildStatus::Working),
+            agent_finished("a1", "sleeping", "three files"),
+        );
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a crash journal");
+
+        assert_eq!(loaded.members[0].status, ChildStatus::Sleeping);
+        assert_eq!(
+            loaded.members[0]
+                .report
+                .as_ref()
+                .map(|report| report.status),
+            Some(ChildStatus::Sleeping),
+            "the report and the state a resume restores agree"
+        );
+    }
+
+    #[test]
+    fn a_removed_member_stays_removed_whatever_its_last_report_says() {
+        let body = format!(
+            "{}{}{}{}{}",
+            line(HEADER),
+            member_added("a1", None),
+            member_removed("a1"),
+            agent_finished("a1", "paused", "interrupted"),
+            member_state("a1", ChildStatus::Paused),
+        );
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a removal journal");
+
+        assert_eq!(loaded.members[0].status, ChildStatus::Removed);
+        assert_eq!(
+            loaded.members[0].turns, 1,
+            "the late report is still a turn"
+        );
+    }
+
+    #[test]
+    fn a_model_change_is_restored_with_the_member() {
+        let body = format!(
+            "{}{}{}{}",
+            line(HEADER),
+            member_added("a1", None),
+            member_state("a1", ChildStatus::Sleeping),
+            member_model("a1", "vendor/other", Some("opencode-go")),
+        );
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a model change journal");
+        let profile = &loaded.members[0].request.profile;
+
+        assert_eq!(profile.model, "vendor/other");
+        assert_eq!(
+            profile.route.as_deref(),
+            Some("opencode-go"),
+            "a resume keeps the route the model change pinned"
+        );
+        assert_eq!(loaded.members[0].status, ChildStatus::Sleeping);
+    }
+
+    #[test]
+    fn a_journal_without_member_records_restores_no_roster() {
+        let body = format!("{}{}", line(HEADER), line(USER));
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an old journal");
+
+        assert!(loaded.members.is_empty());
     }
 }

@@ -59,9 +59,10 @@ pub(super) fn blocked_for_session(
         && session
             .agents
             .as_ref()
-            .is_some_and(|state| state.registry.running() != 0)
+            .is_some_and(|state| state.registry.working() != 0)
     {
-        "wait for the child agents to stop, then retry switching modes"
+        "wait for the working child agents to end their turns (or pause them), then retry \
+         switching modes"
     } else {
         return false;
     };

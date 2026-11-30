@@ -22,10 +22,10 @@ use dx_core::policy::{Mode, Policy};
 use dx_core::provider::Provider;
 use dx_core::subagent::{
     ALWAYS_EXCLUDED_CHILD_TOOLS, AgentId, AgentRegistry, AgentReport, ChildAgent, ChildFactory,
-    ChildStatus, RoleProfile, SpawnError, SpawnRequest, ToolSelection,
+    ChildProfile, ChildStatus, MemberCommand, MemberHandle, RoleProfile, SpawnError, SpawnRequest,
+    ToolSelection,
 };
 use dx_core::tool::{ToolContext, ToolRegistry};
-use tokio_util::sync::CancellationToken;
 
 use crate::child_journal::ChildJournal;
 use crate::config::Settings;
@@ -65,6 +65,15 @@ pub struct ChildRuntime {
     pub registry: AgentRegistry,
     /// Shared with the driver so a finished child can wake an idle parent.
     pub events: EventEmitter,
+    /// The parent's current mode, read at the start of every member turn.
+    ///
+    /// A member outlives the turn that started it, so it cannot inherit a mode
+    /// once: a sleeping coding member woken in plan mode has to run under the
+    /// plan policy, the planning sandbox, and the plan prompt.
+    pub mode: Arc<std::sync::RwLock<Mode>>,
+    /// The driver's idle wake, shared with [`crate::spawner::SpawnerState`] so a
+    /// report can start a turn on a sleeping parent.
+    pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl std::fmt::Debug for ChildRuntime {
@@ -116,6 +125,63 @@ impl ChildRuntime {
             .unwrap_or_else(|poison| poison.into_inner())
             .journal
             .clone()
+    }
+
+    /// The parent's mode now. A member applies it at the start of each turn.
+    pub fn mode(&self) -> Mode {
+        *self
+            .mode
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Point the members at the mode the parent is in now.
+    pub fn set_mode(&self, mode: Mode) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = mode;
+    }
+
+    /// The provider a member runs on: the route its profile pins, or the
+    /// parent's route as it is now.
+    ///
+    /// A member outlives the turn that started it, so the provider is resolved
+    /// again for every turn and every model change instead of being inherited
+    /// once.
+    pub(crate) fn provider_for(&self, route: Option<&str>) -> Result<Arc<dyn Provider>, String> {
+        let Some((routing, cell)) = &self.routing else {
+            return Ok(Arc::clone(&self.provider));
+        };
+
+        match route {
+            Some(id) => {
+                let pinned = crate::providers::Route::from_id(id)
+                    .ok_or_else(|| format!("`{id}` is not a billing route"))?;
+
+                Ok(Arc::new(crate::providers::RouteSelector::new(
+                    Arc::clone(routing),
+                    Arc::new(std::sync::Mutex::new(pinned)),
+                )))
+            }
+            None => Ok(crate::providers::RouteSelector::snapshot(
+                Arc::clone(routing),
+                cell,
+            )),
+        }
+    }
+
+    /// Wake the driver's idle loop, if it attached one.
+    pub fn notify_idle(&self) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     }
 }
 
@@ -195,9 +261,23 @@ impl SessionChildFactory {
     ///
     /// It reuses the parent's mode prompt — so plan-mode rules, the sandbox
     /// description, skills, and project instructions are identical — then states
-    /// the child's own position: which agent it is, and that it stops when its
-    /// work is done rather than waiting for anything.
+    /// the child's own position: which agent it is, and that it reports and ends
+    /// its turn rather than stopping for good.
     fn system_for(&self, request: &SpawnRequest, role: &RoleProfile) -> String {
+        self.system_for_mode(request, role, request.mode)
+    }
+
+    /// The child's system prompt for one mode.
+    ///
+    /// A member follows the parent's mode turn by turn, so both of its prompts
+    /// have to carry the child's own sections: switching modes must not trade
+    /// away the identity that says it is a child agent.
+    pub(crate) fn system_for_mode(
+        &self,
+        request: &SpawnRequest,
+        role: &RoleProfile,
+        mode: Mode,
+    ) -> String {
         let base = {
             let root = self
                 .runtime
@@ -205,7 +285,7 @@ impl SessionChildFactory {
                 .read()
                 .unwrap_or_else(|poison| poison.into_inner());
 
-            match request.mode {
+            match mode {
                 Mode::Coding => root.system_coding.clone(),
                 Mode::Plan => root.system_plan.clone(),
             }
@@ -216,8 +296,8 @@ impl SessionChildFactory {
              started you, and it should be a compact report of what you found or did, not a \
              transcript of your steps. You cannot ask the user questions or start another agent; if \
              something is genuinely ambiguous, state the assumption you made and continue. When \
-             your task is done, stop: do not wait for further instructions, and do not start work \
-             you were not asked to do.\n</subagent>",
+             your task is done, report, then end your turn; you may be woken later with more work. \
+             Do not start work you were not asked to do.\n</subagent>",
             request.id, request.role, self.parent,
         );
         let instructions = role.instructions.trim();
@@ -256,12 +336,21 @@ impl SessionChildFactory {
         system
     }
 
-    fn conversation_for(request: &SpawnRequest) -> Conversation {
-        let mut conversation = Conversation::new();
+    /// The conversation a member continues.
+    ///
+    /// A member's input arrives as turns, so a fresh one starts empty; a member
+    /// that already has a journal continues the conversation that journal
+    /// records, with every unresolved tool call marked indeterminate and none
+    /// replayed.
+    fn conversation_for(&self, request: &SpawnRequest) -> Result<Conversation, SpawnError> {
+        let session_dir = self.runtime.paths.session_dir(&request.session_id);
 
-        conversation.push(dx_core::message::Message::user_text(request.prompt.clone()));
-
-        conversation
+        ChildJournal::load_conversation(&session_dir, request.id.as_str()).map_err(|error| {
+            SpawnError::Refused {
+                agent: request.id.to_string(),
+                message: format!("cannot rebuild the child conversation: {error}"),
+            }
+        })
     }
 }
 
@@ -375,7 +464,7 @@ impl ChildFactory for SessionChildFactory {
 
         agent.set_journal(as_trait);
 
-        let conversation = Self::conversation_for(request);
+        let conversation = self.conversation_for(request)?;
         let usage = journal.usage();
 
         Ok(ChildAgent {
@@ -387,48 +476,72 @@ impl ChildFactory for SessionChildFactory {
     }
 }
 
-/// What running one child produced, ready to publish.
-pub struct ChildOutcome {
-    pub report: AgentReport,
-}
-
-/// Run one child to completion, then publish its report.
+/// Run one member: build the child once, then answer its commands until the
+/// member is removed or its registry is abandoned.
 ///
-/// The child's events are wrapped with [`AgentEvent::AgentEvent`] so a frontend
-/// can attribute them and the root transcript shows one card instead of the
-/// child's whole page. The parent is never interrupted: the report goes onto its
-/// notice queue.
-pub async fn run_child(
+/// The member keeps its conversation, its journal, and its model across turns,
+/// so a turn costs only what the turn does. Its reports go onto the parent's
+/// notice queue one per turn, and the parent is never interrupted by one.
+pub async fn run_member(
     runtime: Arc<ChildRuntime>,
     request: SpawnRequest,
-    cancel: CancellationToken,
-) -> ChildOutcome {
-    let started = std::time::Instant::now();
-    let id = request.id.clone();
-    let role = request.role.clone();
-    let task = request.task.clone();
-    let worktree = request.worktree.clone();
-
+    mut handle: MemberHandle,
+) {
     let factory = SessionChildFactory::new(Arc::clone(&runtime), AgentId::root());
 
     let mut child = match factory.build(&request).await {
         Ok(child) => child,
         Err(SpawnError::Refused { message, .. }) => {
-            return ChildOutcome {
-                report: AgentReport {
-                    agent: id,
-                    role,
-                    status: ChildStatus::Failed,
-                    summary: format!("could not start: {message}"),
-                    steps: 0,
-                    usage: dx_core::usage::Usage::default(),
-                    task,
-                    worktree,
-                    elapsed_ms: started.elapsed().as_millis(),
-                },
+            let report = AgentReport {
+                agent: request.id.clone(),
+                role: request.role.clone(),
+                status: ChildStatus::Failed,
+                summary: format!("could not start: {message}"),
+                steps: 0,
+                usage: dx_core::usage::Usage::default(),
+                task: request.task.clone(),
+                worktree: request.worktree.clone(),
+                elapsed_ms: 0,
             };
+
+            finish_turn(&runtime, &request, report, ChildStatus::Failed).await;
+
+            return;
         }
     };
+
+    // The route the member's profile pins decides which credential pays for its
+    // requests; without a pin it follows the parent's live route.
+    match runtime.provider_for(request.profile.route.as_deref()) {
+        Ok(provider) => child.agent.set_provider(provider),
+        Err(message) => {
+            let report = AgentReport {
+                agent: request.id.clone(),
+                role: request.role.clone(),
+                status: ChildStatus::Failed,
+                summary: format!("could not start: {message}"),
+                steps: 0,
+                usage: dx_core::usage::Usage::default(),
+                task: request.task.clone(),
+                worktree: request.worktree.clone(),
+                elapsed_ms: 0,
+            };
+
+            finish_turn(&runtime, &request, report, ChildStatus::Failed).await;
+
+            return;
+        }
+    }
+
+    // Both mode prompts are pinned here, with the child's own sections in each:
+    // a member woken in another mode keeps its identity, role, and worktree.
+    let role = runtime
+        .roles
+        .get(&request.role)
+        .cloned()
+        .unwrap_or_default();
+    let coding_prompt = factory.system_for_mode(&request, &role, Mode::Coding);
+    let plan_prompt = factory.system_for_mode(&request, &role, Mode::Plan);
 
     // The child's stream is nested under its id, so the parent card stays the
     // only root-level trace of the child.
@@ -436,38 +549,130 @@ pub async fn run_child(
 
     let child_events = NestedEmitter {
         inner: runtime.events.clone(),
-        agent: id.clone(),
+        agent: request.id.clone(),
         registry: runtime.registry.clone(),
         steps: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
     };
 
-    let cancel = cancel.child_token();
-    let outcome = child
-        .agent
-        .run(
-            &mut child.conversation,
-            &child_events.event_emitter(),
-            &cancel,
-        )
-        .await;
+    loop {
+        let command = tokio::select! {
+            // The lifetime ends when the member is removed or the registry is
+            // abandoned. Either way the member is gone: nothing is reported,
+            // because there is nobody left to report about it.
+            _ = handle.lifetime.cancelled() => return,
+            command = handle.commands.recv() => match command {
+                Some(command) => command,
+                None => return,
+            },
+        };
 
-    let steps = match &outcome {
-        Ok(turn) => turn.steps,
-        Err(_) => 0,
-    };
-    // Any finished turn counts as completed: a child that hit its step limit or
-    // presented a plan still did the work it was given and still reported. Only a
-    // failed or cancelled turn is anything else.
-    let (status, failure) = match &outcome {
-        Ok(_) => (ChildStatus::Completed, None),
-        Err(dx_core::AgentError::Cancelled) => (ChildStatus::Cancelled, None),
-        Err(error) => (ChildStatus::Failed, Some(error.to_string())),
-    };
+        match command {
+            MemberCommand::Turn { input, cancel } => {
+                // The member runs under the mode the parent is in now, not the
+                // one it was spawned in: the policy gate, the tool context, and
+                // the system prompt all follow it.
+                child
+                    .agent
+                    .set_system_prompts(coding_prompt.clone(), plan_prompt.clone());
+                child.agent.set_mode(runtime.mode());
+                record_state(&runtime, &request, ChildStatus::Working).await;
 
-    // The final assistant text is the report. A child that failed still reports
-    // what it managed to say, which is usually the most useful part.
-    let summary = child
-        .conversation
+                // The input is recorded before it is run, so a member that is
+                // restored continues from the turn it was given rather than from
+                // an assistant-first fragment. The child journal is
+                // authoritative for the conversation, so a failed write warns
+                // instead of stopping the turn.
+                let message = dx_core::message::Message::user_text(input);
+
+                if let Err(error) = child.journal.record_message(&message).await {
+                    tracing::warn!(
+                        target: "dx::agents",
+                        agent = %request.id,
+                        "cannot journal the turn input: {error}"
+                    );
+                }
+
+                child.conversation.push(message);
+
+                let started = std::time::Instant::now();
+                let outcome = child
+                    .agent
+                    .run(
+                        &mut child.conversation,
+                        &child_events.event_emitter(),
+                        &cancel,
+                    )
+                    .await;
+
+                // A cancelled turn on a removed member is not a report: the
+                // member is gone, so its outcome is unknown and nobody is
+                // waiting for it.
+                if matches!(outcome, Err(dx_core::AgentError::Cancelled))
+                    && handle.lifetime.is_cancelled()
+                {
+                    return;
+                }
+
+                let steps = match &outcome {
+                    Ok(turn) => turn.steps,
+                    Err(_) => 0,
+                };
+                // Any finished turn leaves the member sleeping: it did the work
+                // it was given and can be woken again. An interrupted turn is
+                // paused, and a failed one cannot continue.
+                let (status, failure) = match &outcome {
+                    Ok(_) => (ChildStatus::Sleeping, None),
+                    Err(dx_core::AgentError::Cancelled) => (ChildStatus::Paused, None),
+                    Err(error) => (ChildStatus::Failed, Some(error.to_string())),
+                };
+
+                let report = AgentReport {
+                    agent: request.id.clone(),
+                    role: request.role.clone(),
+                    status,
+                    summary: summary_for(&mut child.conversation, status, failure),
+                    steps,
+                    // What this member has spent in THIS process. A restored
+                    // member starts from zero here: its earlier turns are in the
+                    // child journal's usage records and in the usage ledger,
+                    // which is where per-request attribution lives. A report is
+                    // a summary for the parent, not an accounting record.
+                    usage: usage
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone(),
+                    task: request.task.clone(),
+                    worktree: request.worktree.clone(),
+                    elapsed_ms: started.elapsed().as_millis(),
+                };
+                let failed = status == ChildStatus::Failed;
+
+                finish_turn(&runtime, &request, report, status).await;
+
+                // A failed member cannot continue: its loop ends with the
+                // report it just made.
+                if failed {
+                    return;
+                }
+            }
+            MemberCommand::SetProfile(profile) => {
+                apply_profile(&mut child.agent, &runtime, &request, &profile).await;
+            }
+        }
+    }
+}
+
+/// The report text for one turn: the child's final message, or why there is
+/// none.
+///
+/// A failed member must say why. The parent cannot see the child's transcript,
+/// so an empty summary would leave the failure unexplainable.
+fn summary_for(
+    conversation: &mut Conversation,
+    status: ChildStatus,
+    failure: Option<String>,
+) -> String {
+    let summary = conversation
         .messages()
         .iter()
         .rev()
@@ -475,34 +680,158 @@ pub async fn run_child(
         .map(|message| message.text().trim().to_owned())
         .unwrap_or_default();
 
-    // A failed child must say why. The parent cannot see the child's transcript,
-    // so an empty summary would leave the failure unexplainable.
-    let summary = match (summary.is_empty(), failure) {
+    match (summary.is_empty(), failure) {
         (false, _) => summary,
         (true, Some(error)) => format!("the agent failed: {error}"),
         (true, None) => match status {
-            ChildStatus::Cancelled => "the agent was cancelled before it reported".to_owned(),
+            ChildStatus::Paused => "the agent was interrupted before it reported".to_owned(),
             _ => String::new(),
         },
-    };
+    }
+}
 
-    let usage = usage
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
+/// Emit, journal, and hand on one finished turn, in the order every other
+/// completion path uses.
+///
+/// The member loop calls this after every turn, and the launcher calls it for a
+/// member whose task panicked, so a crashed member still publishes its report,
+/// journals it, and releases its slot exactly like one that failed normally.
+pub(crate) async fn finish_turn(
+    runtime: &ChildRuntime,
+    request: &SpawnRequest,
+    report: AgentReport,
+    status: ChildStatus,
+) {
+    runtime.events.send(AgentEvent::AgentFinished {
+        agent: report.agent.to_string(),
+        role: report.role.clone(),
+        status: report.status,
+        summary: report.summary.clone(),
+        steps: report.steps,
+        task: report.task.as_ref().map(ToString::to_string),
+        worktree: report
+            .worktree
+            .as_ref()
+            .map(|tree| tree.path.display().to_string()),
+        branch: report
+            .worktree
+            .as_ref()
+            .and_then(|tree| tree.branch.clone()),
+        elapsed_ms: u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX),
+    });
 
-    ChildOutcome {
-        report: AgentReport {
-            agent: id,
-            role,
-            status,
-            summary,
-            steps,
-            usage,
-            task,
-            worktree,
-            elapsed_ms: started.elapsed().as_millis(),
-        },
+    // A member abandoned by a session switch must not write into the session
+    // the user moved to, mark its task graph, or wake it. The order is the
+    // existing one: record the turn in the journal it belongs to, then stop.
+    if request.session_id != runtime.session_id() {
+        return;
+    }
+
+    if let Some(journal) = runtime.journal()
+        && let Err(error) = journal
+            .append(crate::session::JournalRecord::AgentFinished {
+                agent: report.agent.to_string(),
+                status: report.status.as_str().to_owned(),
+                steps: report.steps,
+                elapsed_ms: u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX),
+                worktree: report
+                    .worktree
+                    .as_ref()
+                    .map(|tree| tree.path.display().to_string()),
+                summary: report.summary.clone(),
+            })
+            .await
+    {
+        tracing::warn!(
+            target: "dx::agents",
+            agent = %report.agent,
+            "cannot journal the end of the turn: {error}"
+        );
+    }
+
+    // The member's state is its own record: a resume reads the last one to
+    // decide whether the member was interrupted.
+    record_state(runtime, request, status).await;
+
+    // The check above is not atomic with a switch, so the graph update checks
+    // the session again under the graph guard.
+    if let Some(tasks) = runtime.tasks.as_deref() {
+        crate::spawner::finish_task(tasks, &request.session_id, &report);
+    }
+
+    runtime.registry.end_turn(report, &AgentId::root());
+    runtime.notify_idle();
+}
+
+/// Record and announce one state change of a member.
+async fn record_state(runtime: &ChildRuntime, request: &SpawnRequest, status: ChildStatus) {
+    if request.session_id != runtime.session_id() {
+        return;
+    }
+
+    if let Some(journal) = runtime.journal()
+        && let Err(error) = journal
+            .append(crate::session::JournalRecord::MemberState {
+                agent: request.id.to_string(),
+                status,
+            })
+            .await
+    {
+        tracing::warn!(
+            target: "dx::agents",
+            agent = %request.id,
+            "cannot journal the member state: {error}"
+        );
+    }
+
+    runtime.events.send(AgentEvent::MemberState {
+        agent: request.id.to_string(),
+        name: request.name.clone(),
+        status,
+        queued: false,
+    });
+}
+
+/// Apply a model change to a member that is not mid-turn.
+///
+/// The registry only sends this to a member that is sleeping or paused, so the
+/// profile applies to the next turn rather than changing the model a request in
+/// flight already named. The roster record and the announcement were made when
+/// the change was requested, so a restored member without a loop has them too.
+async fn apply_profile(
+    agent: &mut Agent,
+    runtime: &ChildRuntime,
+    request: &SpawnRequest,
+    profile: &ChildProfile,
+) {
+    match runtime.provider_for(profile.route.as_deref()) {
+        Ok(provider) => agent.set_provider(provider),
+        Err(error) => {
+            runtime.events.send(AgentEvent::Warning {
+                message: format!("cannot change the model of {}: {error}", request.id),
+            });
+
+            return;
+        }
+    }
+
+    let max_output_tokens = profile
+        .max_output_tokens
+        .unwrap_or(runtime.max_output_tokens);
+
+    agent.set_model_profile(
+        profile.model.clone(),
+        profile.context_limit,
+        max_output_tokens,
+        profile.supports_images,
+        profile.supports_reasoning,
+    );
+    agent.set_reasoning_effort(profile.reasoning_effort);
+
+    let clamp = agent.set_reasoning_profile(profile.reasoning_profile.clone());
+
+    if let Some(message) = clamp {
+        runtime.events.send(AgentEvent::Warning { message });
     }
 }
 
@@ -552,7 +881,6 @@ pub(crate) mod tests {
 
     use async_trait::async_trait;
     use dx_core::AgentLimits;
-    use dx_core::ProviderError;
     use dx_core::event::EventEmitter;
     use dx_core::policy::{Decision, Mode};
     use dx_core::provider::{
@@ -575,7 +903,7 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl Provider for NoProvider {
-        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, dx_core::ProviderError> {
             Ok(Vec::new())
         }
 
@@ -585,7 +913,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug)]
-    struct Named {
+    pub(crate) struct Named {
         name: &'static str,
         effect: ToolEffect,
     }
@@ -613,7 +941,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn registry(names: &[&'static str]) -> ToolRegistry {
+    pub(crate) fn registry(names: &[&'static str]) -> ToolRegistry {
         let tools = names
             .iter()
             .map(|name| (*name, ToolEffect::ReadOnly))
@@ -622,7 +950,7 @@ pub(crate) mod tests {
         registry_with(&tools)
     }
 
-    fn registry_with(tools: &[(&'static str, ToolEffect)]) -> ToolRegistry {
+    pub(crate) fn registry_with(tools: &[(&'static str, ToolEffect)]) -> ToolRegistry {
         let mut registry = ToolRegistry::new();
 
         for (name, effect) in tools {
@@ -639,7 +967,7 @@ pub(crate) mod tests {
         runtime_at(std::path::Path::new("/state/dx"), tools)
     }
 
-    fn runtime_at(state: &std::path::Path, tools: ToolRegistry) -> Arc<ChildRuntime> {
+    pub(crate) fn runtime_at(state: &std::path::Path, tools: ToolRegistry) -> Arc<ChildRuntime> {
         Arc::new(ChildRuntime {
             provider: Arc::new(NoProvider),
             routing: None,
@@ -671,6 +999,8 @@ pub(crate) mod tests {
             ledger: None,
             registry: dx_core::AgentRegistry::new(dx_core::AgentLimits::default()),
             events: EventEmitter::channel().0,
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -729,7 +1059,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn request(isolation: Isolation, worktree: Option<Worktree>) -> SpawnRequest {
+    pub(crate) fn request(isolation: Isolation, worktree: Option<Worktree>) -> SpawnRequest {
         SpawnRequest {
             id: AgentId::new("a1"),
             role: "general".to_owned(),
@@ -742,7 +1072,14 @@ pub(crate) mod tests {
             mode: Mode::Coding,
             session_id: "session-1".to_owned(),
             worktree,
+            name: None,
+            group: None,
         }
+    }
+
+    /// A tool with a fixed name and effect, for a registry a test builds itself.
+    pub(crate) fn named(name: &'static str, effect: ToolEffect) -> Named {
+        Named { name, effect }
     }
 
     fn worktree() -> Worktree {
@@ -927,7 +1264,13 @@ pub(crate) mod tests {
         assert!(system.contains("started by root"));
         assert!(system.contains("only your final message reaches the agent"));
         assert!(system.contains("You cannot ask the user questions"));
-        assert!(system.contains("When your task is done, stop"));
+        assert!(
+            system.contains(
+                "When your task is done, report, then end your turn; you may be woken later with \
+                 more work."
+            ),
+            "{system}"
+        );
         assert!(system.contains("</subagent>"));
     }
 
@@ -1044,18 +1387,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_childs_prompt_is_its_whole_user_message_even_with_a_system_section() {
-        let mut request = request(Isolation::Shared, None);
-
-        request.system_prompt = Some("Report in one line.".to_owned());
-
-        let conversation = SessionChildFactory::conversation_for(&request);
-
-        assert_eq!(conversation.len(), 1);
-        assert_eq!(conversation.messages()[0].text(), "look at the parser");
-    }
-
-    #[test]
     fn a_shared_child_gets_no_worktree_section() {
         let runtime = runtime(registry(&["read_file"]));
         let factory = factory(runtime);
@@ -1085,15 +1416,6 @@ pub(crate) mod tests {
             first.agent.config().session_id,
             second.agent.config().session_id
         );
-    }
-
-    #[test]
-    fn a_child_starts_from_its_prompt_alone() {
-        let request = request(Isolation::Shared, None);
-        let conversation = SessionChildFactory::conversation_for(&request);
-
-        assert_eq!(conversation.len(), 1);
-        assert_eq!(conversation.messages()[0].text(), "look at the parser");
     }
 
     #[tokio::test]
@@ -1145,7 +1467,6 @@ mod shared_target_tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use dx_core::ProviderError;
     use dx_core::event::EventEmitter;
     use dx_core::policy::Mode;
     use dx_core::provider::{
@@ -1160,7 +1481,7 @@ mod shared_target_tests {
 
     #[async_trait]
     impl Provider for NoProvider {
-        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, dx_core::ProviderError> {
             Ok(Vec::new())
         }
 
@@ -1206,6 +1527,8 @@ mod shared_target_tests {
             ledger: None,
             registry: dx_core::AgentRegistry::new(dx_core::AgentLimits::default()),
             events: EventEmitter::channel().0,
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1231,6 +1554,8 @@ mod shared_target_tests {
             mode: Mode::Coding,
             session_id: "session-1".to_owned(),
             worktree: None,
+            name: None,
+            group: None,
         }
     }
 
@@ -1262,5 +1587,418 @@ mod shared_target_tests {
         let child = factory.build(&request()).await.expect("built");
 
         assert!(child.agent.tool_context().extra_env.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod member_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use dx_core::event::EventEmitter;
+    use dx_core::journal::AgentJournal;
+    use dx_core::message::Message;
+    use dx_core::policy::Mode;
+    use dx_core::provider::{
+        FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
+    };
+    use dx_core::subagent::{
+        AgentId, AgentLimits, AgentRegistry, ChildFactory, ChildStatus, MemberHandle,
+        MemberLauncher, SpawnRequest, ToolSelection,
+    };
+    use dx_core::tool::{ToolCall, ToolContext, ToolEffect, ToolRegistry, ToolStatus};
+
+    use super::tests::{request, runtime_at, test_settings};
+    use super::{ChildJournal, ChildRuntime, RootView, SessionBinding, SessionChildFactory};
+
+    /// A provider that answers each request from a fixed script and records
+    /// what it was asked, so a test can assert on the exact prompt a turn sent.
+    struct ScriptedProvider {
+        turns: std::sync::Mutex<std::collections::VecDeque<Vec<ProviderEvent>>>,
+        requests: Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, dx_core::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, request: ProviderRequest) -> ProviderStream {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(request);
+
+            let step = self
+                .turns
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pop_front()
+                .unwrap_or_default();
+
+            Box::pin(futures_util::stream::iter(step.into_iter().map(Ok)))
+        }
+    }
+
+    /// Runs the real member loop for whatever the registry launches.
+    struct RuntimeLauncher {
+        runtime: Arc<ChildRuntime>,
+    }
+
+    impl MemberLauncher for RuntimeLauncher {
+        fn launch(&self, request: SpawnRequest, handle: MemberHandle) {
+            let runtime = Arc::clone(&self.runtime);
+
+            tokio::spawn(super::run_member(runtime, request, handle));
+        }
+    }
+
+    /// A runtime whose provider answers from `turns`, with the root's events
+    /// left readable so a test can see what the member published.
+    fn scripted_runtime(
+        state: &std::path::Path,
+        tools: &[(&'static str, ToolEffect)],
+        turns: Vec<Vec<ProviderEvent>>,
+    ) -> (
+        Arc<ChildRuntime>,
+        Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    ) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(ScriptedProvider {
+            turns: std::sync::Mutex::new(turns.into()),
+            requests: Arc::clone(&requests),
+        });
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let mut tool_registry = ToolRegistry::new();
+
+        for (name, effect) in tools {
+            tool_registry.register(super::tests::named(name, *effect));
+        }
+
+        let (events, _emitted) = EventEmitter::channel();
+        let runtime = Arc::new(ChildRuntime {
+            provider,
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tool_registry),
+                system_coding: "coding rules".to_owned(),
+                system_plan: "plan rules".to_owned(),
+            })),
+            context: ToolContext::new("/work".into(), "/work".into()),
+            max_output_tokens: 8_192,
+            roles: Arc::new(std::collections::BTreeMap::new()),
+            settings: Arc::new(test_settings()),
+            paths: crate::state::StatePaths {
+                root: state.to_path_buf(),
+                sessions: state.join("sessions"),
+                usage: state.join("usage"),
+            },
+            binding: Arc::new(std::sync::Mutex::new(SessionBinding {
+                id: "session-1".to_owned(),
+                journal: None,
+            })),
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events,
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake: Arc::new(std::sync::Mutex::new(None)),
+        });
+
+        registry.set_launcher(Arc::new(RuntimeLauncher {
+            runtime: Arc::clone(&runtime),
+        }));
+
+        (runtime, requests)
+    }
+
+    fn text_turn(text: &str) -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::TextDelta(text.to_owned()),
+            ProviderEvent::Finished(FinishReason::Stop),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_member_starts_with_an_empty_conversation() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(dir.path(), super::tests::registry(&["read_file"]));
+        let factory = SessionChildFactory::new(runtime, AgentId::root());
+        let mut request = request(dx_core::subagent::Isolation::Shared, None);
+
+        request.system_prompt = Some("Report in one line.".to_owned());
+
+        let child = factory.build(&request).await.expect("built");
+
+        assert!(
+            child.conversation.messages().is_empty(),
+            "a member's input arrives as a turn, so its conversation starts empty: {:?}",
+            child.conversation.messages()
+        );
+    }
+
+    /// Run one member for `turns` turns, returning its own journal directory.
+    async fn member_turns(dir: &std::path::Path, turns: Vec<(&str, &str)>) -> std::path::PathBuf {
+        let script = turns
+            .iter()
+            .map(|(_, reply)| text_turn(reply))
+            .collect::<Vec<_>>();
+        let (runtime, _requests) =
+            scripted_runtime(dir, &[("read_file", ToolEffect::ReadOnly)], script);
+        let id = AgentId::new("a1");
+        let mut request = request(dx_core::subagent::Isolation::Shared, None);
+
+        request.prompt = turns[0].0.to_owned();
+        runtime
+            .registry
+            .register(request)
+            .expect("the member starts");
+
+        wait_until_idle(&runtime, &id).await;
+
+        // Every later turn is a wake, exactly as a steer or a mention would be.
+        for (input, _) in &turns[1..] {
+            runtime
+                .registry
+                .wake(&id, (*input).to_owned())
+                .expect("the member wakes");
+
+            wait_until_idle(&runtime, &id).await;
+        }
+
+        runtime.paths.session_dir("session-1")
+    }
+
+    async fn wait_until_idle(runtime: &Arc<ChildRuntime>, id: &AgentId) {
+        assert!(
+            runtime
+                .registry
+                .wait_for_change(
+                    std::slice::from_ref(id),
+                    Some(std::time::Duration::from_secs(10))
+                )
+                .await,
+            "the member's turn ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_journals_every_turn_input_and_replays_them_in_order() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let session_dir = member_turns(
+            dir.path(),
+            vec![
+                ("count the files", "three files"),
+                ("count the tests", "nine tests"),
+            ],
+        )
+        .await;
+
+        // The journal is the member's own record, so a restore reads exactly
+        // what the member lived — starting with the turn it was given.
+        let conversation =
+            ChildJournal::load_conversation(&session_dir, "a1").expect("the member's journal");
+        let lines = conversation
+            .messages()
+            .iter()
+            .map(|message| (message.role, message.text()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            lines,
+            vec![
+                (dx_core::message::Role::User, "count the files".to_owned()),
+                (dx_core::message::Role::Assistant, "three files".to_owned()),
+                (dx_core::message::Role::User, "count the tests".to_owned()),
+                (dx_core::message::Role::Assistant, "nine tests".to_owned()),
+            ],
+            "every turn's input is journaled before it runs, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_conversation_marks_an_unanswered_call_indeterminate() {
+        let dir = tempfile::tempdir().expect("state dir");
+        // A member that died mid-turn, as the writer records it: the turn's
+        // input, the assistant's calls, one answered result, and one call that
+        // was dispatched and never answered.
+        let session_dir = dir.path().join("sessions/session-1");
+        let journal = ChildJournal::new(&session_dir, "session-1", "a1", None);
+
+        journal.materialize().expect("journal");
+
+        let answered = ToolCall::new("call-1", "read_file", serde_json::json!({ "path": "a" }));
+        let pending = ToolCall::new(
+            "call-2",
+            "bash",
+            serde_json::json!({ "command": "rm -rf b" }),
+        );
+
+        journal
+            .record_message(&Message::user_text("count the files"))
+            .await
+            .expect("message");
+        journal
+            .record_message(&Message::assistant(vec![
+                dx_core::content::Content::ToolCall(answered.clone()),
+                dx_core::content::Content::ToolCall(pending.clone()),
+            ]))
+            .await
+            .expect("assistant");
+        journal.record_dispatch(&answered).await.expect("dispatch");
+        journal
+            .record_tool_result(&dx_core::tool::ToolResult::new(
+                &answered,
+                ToolStatus::Ok,
+                "three files",
+                false,
+            ))
+            .await
+            .expect("result");
+        journal.record_dispatch(&pending).await.expect("dispatch");
+
+        let tools = super::tests::registry(&["read_file", "bash"]);
+        let runtime = runtime_at(dir.path(), tools);
+        let factory = SessionChildFactory::new(runtime, AgentId::root());
+
+        let child = factory
+            .build(&request(dx_core::subagent::Isolation::Shared, None))
+            .await
+            .expect("built");
+
+        assert_eq!(
+            child.conversation.messages()[0].role,
+            dx_core::message::Role::User,
+            "the replayed conversation starts with the turn the member was given"
+        );
+
+        let results = child
+            .conversation
+            .messages()
+            .iter()
+            .flat_map(|message| message.results())
+            .collect::<Vec<_>>();
+
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert_eq!(results[0].status, ToolStatus::Ok);
+        assert!(
+            results[0].content.contains("three files"),
+            "the answered call keeps its result: {results:?}"
+        );
+        assert_eq!(
+            results[1].status,
+            ToolStatus::Indeterminate,
+            "a call that was dispatched and never answered has an unknown outcome, and is never \
+             reported as not executed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_woken_after_a_mode_switch_runs_under_the_plan_policy() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let call = ToolCall::new(
+            "call-1",
+            "write_file",
+            serde_json::json!({ "path": "a.txt", "content": "x" }),
+        );
+        let (runtime, requests) = scripted_runtime(
+            dir.path(),
+            &[
+                ("read_file", ToolEffect::ReadOnly),
+                ("write_file", ToolEffect::Mutating),
+            ],
+            vec![
+                vec![
+                    ProviderEvent::ToolCallComplete(call),
+                    ProviderEvent::Finished(FinishReason::ToolCalls),
+                ],
+                text_turn("done"),
+            ],
+        );
+
+        // The member was spawned while the parent was coding, and is woken after
+        // the parent switched to plan.
+        runtime.set_mode(Mode::Plan);
+
+        let mut request = request(dx_core::subagent::Isolation::Shared, None);
+
+        request.tools = Some(
+            ToolSelection::parse(&["read_file".to_owned(), "write_file".to_owned()])
+                .expect("selection"),
+        );
+        runtime
+            .registry
+            .register(request)
+            .expect("the member starts");
+
+        assert!(
+            runtime
+                .registry
+                .wait_for_change(
+                    &[AgentId::new("a1")],
+                    Some(std::time::Duration::from_secs(10))
+                )
+                .await,
+            "the member's turn ends"
+        );
+
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        let first = requests.first().expect("one request");
+
+        assert!(
+            first.system.starts_with("plan rules"),
+            "the woken member ran under the parent's current mode prompt: {}",
+            first.system
+        );
+        assert!(!first.system.contains("coding rules"));
+
+        // The gate refused the mutating call: plan mode is not only a prompt,
+        // it is the policy the member's tools answer to.
+        let second = requests.get(1).expect("the turn's second request");
+
+        assert_eq!(
+            first.messages.len(),
+            1,
+            "the first request carries the turn input alone"
+        );
+
+        let denials = second
+            .messages
+            .iter()
+            .flat_map(|message| message.results())
+            .filter(|result| result.name == "write_file")
+            .collect::<Vec<_>>();
+
+        assert_eq!(denials.len(), 1, "{:?}", second.messages);
+        assert_eq!(
+            denials[0].status,
+            ToolStatus::Denied,
+            "the member's mutating call was denied under the plan policy: {denials:?}"
+        );
+        assert!(
+            denials[0].content.contains("plan mode"),
+            "the denial says why: {}",
+            denials[0].content
+        );
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("one member");
+
+        assert_eq!(snapshot.status, ChildStatus::Sleeping);
+
+        let report = runtime
+            .registry
+            .report(&AgentId::new("a1"))
+            .expect("a report");
+
+        assert!(
+            report.summary.contains("done") || report.summary.is_empty(),
+            "{}",
+            report.summary
+        );
     }
 }

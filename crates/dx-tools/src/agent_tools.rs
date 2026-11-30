@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use dx_core::provider::ReasoningEffort;
 use dx_core::subagent::{
     AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation, RoleProfile,
-    SpawnRequest, ToolSelection, Worktree,
+    SpawnRequest, ToolSelection, WakeOutcome, Worktree, validate_member_name,
 };
 use dx_core::task::TaskId;
 use dx_core::tool::{
@@ -75,6 +75,31 @@ pub trait AgentSpawner: Send + Sync {
     /// Start one child from an already validated request.
     async fn start(&self, request: SpawnRequest) -> Result<(), String>;
 
+    /// Wake (or buffer for) a member with `message`, and say what happened to it.
+    ///
+    /// Journals nothing itself: the member's own journal records the turn input
+    /// when the turn runs. A wake that has to wait for a concurrency slot is
+    /// announced as `queued` here, because no turn exists to announce it.
+    async fn steer(&self, agent: &AgentId, message: String) -> Result<WakeOutcome, String>;
+
+    /// Remove members permanently.
+    ///
+    /// Their transcripts, worktrees, and branches stay on disk; an in-flight
+    /// turn is cancelled and never replayed.
+    async fn remove(&self, agents: &[AgentId]) -> Result<(), String>;
+
+    /// Change the model a member runs its next turn on.
+    ///
+    /// Validation equals a spawn pin: the route must be authenticated and an
+    /// unsupported effort is refused, never clamped. An omitted field keeps the
+    /// member's current setting.
+    async fn update(
+        &self,
+        agent: &AgentId,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<ChildProfile, String>;
+
     /// Record a task for a child and return its id.
     ///
     /// Separate from the task tools because a spawn creates its task with the
@@ -113,6 +138,17 @@ struct SpawnSpec {
     /// An extra system-prompt section, appended after every inherited part.
     #[serde(default)]
     system_prompt: Option<String>,
+    /// The member's public name, unique among the members that are not removed.
+    ///
+    /// `None` leaves the member addressable only by its id.
+    #[serde(default)]
+    name: Option<String>,
+    /// How many numbered members one entry starts, named `name-1..name-N`.
+    ///
+    /// `None` starts the single member `name` describes. A count requires a
+    /// name, because the members it starts are addressed as a group.
+    #[serde(default)]
+    count: Option<u32>,
     /// How this child's tools combine with the role's effective list. Omitted
     /// keeps the role's list, `[]` starts the child with no tools, a plain list
     /// replaces the role's list, and `+name`/`-name` entries edit it.
@@ -122,6 +158,85 @@ struct SpawnSpec {
 
 fn default_role() -> String {
     "general".to_owned()
+}
+
+/// The most members one `count` may expand to.
+///
+/// A group is a swarm-sized unit of work, not a fleet: eight members is more
+/// than the concurrency cap can run at once, so the rest queue.
+const MAX_GROUP: u32 = 8;
+
+/// What one address in a `spawn_agents` batch names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressKind {
+    Member,
+    Group,
+}
+
+/// One batch entry after `count` expanded it into members.
+struct ExpandedSpec<'a> {
+    spec: &'a SpawnSpec,
+    /// The member's name, when the entry named one (or `count` numbered it).
+    name: Option<String>,
+    /// The group a numbered entry belongs to.
+    group: Option<String>,
+}
+
+/// Read the batch's `name` and `count` into the members it starts.
+///
+/// Every name is validated here, before any side effect: a spawn that would
+/// take a malformed or reserved name must not create a task or a worktree
+/// first.
+fn expand_specs(specs: &[SpawnSpec]) -> Result<Vec<ExpandedSpec<'_>>, ToolError> {
+    let mut expanded = Vec::new();
+
+    for spec in specs {
+        match spec.count {
+            None => {
+                if let Some(name) = &spec.name {
+                    validate_member_name(name).map_err(ToolError::InvalidArguments)?;
+                }
+
+                expanded.push(ExpandedSpec {
+                    spec,
+                    name: spec.name.clone(),
+                    group: None,
+                });
+            }
+            Some(count) => {
+                let Some(name) = spec.name.clone() else {
+                    return Err(ToolError::InvalidArguments(
+                        "a spawn entry needs a `name` to expand `count` into numbered members"
+                            .to_owned(),
+                    ));
+                };
+
+                // The group is an address too (`@worker`), so it follows the
+                // same rules as a member name.
+                validate_member_name(&name).map_err(ToolError::InvalidArguments)?;
+
+                if !(1..=MAX_GROUP).contains(&count) {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "`count` must be between 1 and {MAX_GROUP}; `{count}` was given"
+                    )));
+                }
+
+                for index in 1..=count {
+                    let member = format!("{name}-{index}");
+
+                    validate_member_name(&member).map_err(ToolError::InvalidArguments)?;
+
+                    expanded.push(ExpandedSpec {
+                        spec,
+                        name: Some(member),
+                        group: Some(name.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(expanded)
 }
 
 /// The `role` description, with the built-in roles this build ships.
@@ -159,6 +274,7 @@ fn isolation_for(spec: &SpawnSpec, role: &RoleProfile) -> Result<Isolation, Tool
 /// One child of the batch that started, as the report line describes it.
 struct StartedChild {
     id: AgentId,
+    name: Option<String>,
     task: Option<TaskId>,
     worktree: Option<Worktree>,
     isolation: Isolation,
@@ -166,6 +282,8 @@ struct StartedChild {
     model: String,
     /// The billing route the child is pinned to, when the spec named one.
     route: Option<String>,
+    /// Waiting behind the concurrency cap when the batch returned.
+    queued: bool,
 }
 
 /// Start one or more child agents without waiting for them.
@@ -180,7 +298,11 @@ impl std::fmt::Debug for SpawnAgentsTool {
 }
 
 impl SpawnAgentsTool {
-    pub const MAX_BATCH: usize = 4;
+    /// The most members one call may start, counted after `count` expansion.
+    ///
+    /// A group expands into as many members as it asked for, so the cap is on
+    /// the members a call starts rather than on the entries it lists.
+    pub const MAX_BATCH: usize = 8;
 
     pub fn new(spawner: Arc<dyn AgentSpawner>) -> Self {
         Self { spawner }
@@ -194,10 +316,13 @@ impl Tool for SpawnAgentsTool {
             name: "spawn_agents".to_owned(),
             description: "Start one or more child agents to work in parallel. This returns \
                           immediately with their ids; it does not wait for them. Each child has its \
-                          own context, so verbose work it does never enters your conversation. When \
-                          a child stops, you receive a notice with its report. Use agent_status to \
-                          see what they are doing and agent_wait to block until they finish. \
-                          Use isolation \"worktree\" for a child that writes files, so it cannot \
+                          own context, so verbose work it does never enters your conversation. A \
+                          member runs its first turn now, reports when the turn ends, and then \
+                          sleeps until you steer it; a spawn beyond the concurrency limit waits \
+                          in the queue. Give a member a `name` to address it later by name, or a \
+                          `name` and `count` to start a numbered group. Use agent_status to see \
+                          what they are doing and agent_wait to block until they report. Use \
+                          isolation \"worktree\" for a child that writes files, so it cannot \
                           disturb your working tree; its work stays in its own worktree and branch \
                           and is never merged for you. Use \"shared\" for a child that only reads or \
                           runs tests."
@@ -247,6 +372,16 @@ impl Tool for SpawnAgentsTool {
                                 "system_prompt": {
                                     "type": "string",
                                     "description": "An extra system-prompt section for this child, added after the inherited instructions. The prompt stays its complete first message."
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "description": "A public name for this member, unique among the members that are not removed: 1 to 24 characters, starting with a lowercase letter, then lowercase letters, digits, or `-`. Reserved: all, user, coordinator, dx. With `count`, the members are named name-1..name-N."
+                                },
+                                "count": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": MAX_GROUP,
+                                    "description": "Start this many members named name-1..name-N as one group instead of a single member. Requires `name`."
                                 },
                                 "tools": {
                                     "type": "array",
@@ -300,19 +435,80 @@ impl Tool for SpawnAgentsTool {
             ));
         }
 
-        if args.agents.len() > Self::MAX_BATCH {
+        // `count` turns one entry into a numbered group, and the cap is on the
+        // members a call starts, not on the entries it lists.
+        let expanded = expand_specs(&args.agents)?;
+
+        if expanded.len() > Self::MAX_BATCH {
             return Err(ToolError::InvalidArguments(format!(
                 "spawn_agents accepts at most {} agents at once; {} were given",
                 Self::MAX_BATCH,
-                args.agents.len()
+                expanded.len()
             )));
+        }
+
+        let registry = self.spawner.registry();
+
+        // A name or a group that is taken, or that the same batch takes twice,
+        // is refused before anything is allocated: the second member would start
+        // without the name its caller asked for. A group is an address in the
+        // same space as a member name (`resolve` prefers the name), so both are
+        // checked here or `@group` can be silently shadowed.
+        let mut addresses: std::collections::BTreeMap<String, AddressKind> =
+            std::collections::BTreeMap::new();
+        let mut register = |address: &str, kind: AddressKind| -> Result<(), ToolError> {
+            if let Some(previous) = addresses.insert(address.to_owned(), kind) {
+                let message = match previous == kind {
+                    true => match kind {
+                        AddressKind::Member => format!(
+                            "`{address}` names two members in this batch; every name must be unique"
+                        ),
+                        AddressKind::Group => format!(
+                            "`{address}` names two groups in this batch; every group must be unique"
+                        ),
+                    },
+                    false => format!(
+                        "`{address}` is both a member name and a group name in this batch; an \
+                         address must mean one member or one group"
+                    ),
+                };
+
+                return Err(ToolError::InvalidArguments(message));
+            }
+
+            if registry.resolve(address).is_ok() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`{address}` is already an address in this session (a member or a group); \
+                     choose another name"
+                )));
+            }
+
+            Ok(())
+        };
+
+        // One group per `count` entry: every member it expanded carries the
+        // same group, so it is checked once.
+        for spec in &args.agents {
+            if spec.count.is_some()
+                && let Some(group) = &spec.name
+            {
+                register(group, AddressKind::Group)?;
+            }
+        }
+
+        for entry in &expanded {
+            if let Some(name) = &entry.name {
+                register(name, AddressKind::Member)?;
+            }
         }
 
         // Validate the whole batch before any side effect: a refused spec must
         // not leave a worktree, a task, or a half-started batch behind.
-        let mut prepared = Vec::with_capacity(args.agents.len());
+        let mut prepared = Vec::with_capacity(expanded.len());
 
-        for spec in &args.agents {
+        for entry in &expanded {
+            let spec = entry.spec;
+
             if spec.prompt.trim().is_empty() {
                 return Err(ToolError::InvalidArguments(
                     "every spawned agent needs a prompt".to_owned(),
@@ -374,10 +570,16 @@ impl Tool for SpawnAgentsTool {
                 .clone()
                 .filter(|section| !section.trim().is_empty());
 
-            prepared.push((isolation, task, profile, system_prompt, tools));
+            prepared.push((
+                entry.name.clone(),
+                entry.group.clone(),
+                isolation,
+                task,
+                profile,
+                system_prompt,
+                tools,
+            ));
         }
-
-        let registry = self.spawner.registry();
 
         // Capacity is checked for the whole batch first, so a batch that cannot
         // fit starts nothing instead of half-starting.
@@ -388,9 +590,10 @@ impl Tool for SpawnAgentsTool {
         let mut started: Vec<StartedChild> = Vec::new();
         let mut failure = None;
 
-        for (spec, (isolation, existing_task, profile, system_prompt, tools)) in
-            args.agents.iter().zip(prepared)
+        for (entry, (name, group, isolation, existing_task, profile, system_prompt, tools)) in
+            expanded.iter().zip(prepared)
         {
+            let spec = entry.spec;
             let id = match self.spawner.allocate().await {
                 Ok(id) => id,
                 Err(error) => {
@@ -430,6 +633,8 @@ impl Tool for SpawnAgentsTool {
                 // tool has no view of the session binding.
                 session_id: String::new(),
                 worktree: worktree.clone(),
+                name,
+                group,
             };
 
             if let Err(message) = self.spawner.start(request).await {
@@ -441,14 +646,23 @@ impl Tool for SpawnAgentsTool {
                 break;
             }
 
+            // A spawn beyond the concurrency cap is accepted and queued, so the
+            // line has to say so rather than claim the member is running.
+            let queued = registry
+                .snapshots_of(std::slice::from_ref(&id))
+                .first()
+                .is_some_and(|snapshot| snapshot.queued);
+
             started.push(StartedChild {
                 id,
+                name: entry.name.clone(),
                 task,
                 worktree,
                 isolation,
                 role: spec.role.clone(),
                 model: request_profile.model.clone(),
                 route: request_profile.route.clone(),
+                queued,
             });
         }
 
@@ -463,17 +677,25 @@ impl Tool for SpawnAgentsTool {
             .map(|child| {
                 let StartedChild {
                     id,
+                    name,
                     task,
                     worktree,
                     isolation,
                     role,
                     model,
                     route,
+                    queued,
                 } = child;
-                let mut line = format!(
-                    "{id} started: role {role}, isolation {}, model {model}",
+                let mut line = format!("{id}");
+
+                if let Some(name) = name {
+                    line.push_str(&format!(" @{name}"));
+                }
+
+                line.push_str(&format!(
+                    " started: role {role}, isolation {}, model {model}",
                     isolation.as_str()
-                );
+                ));
 
                 if let Some(route) = route {
                     line.push_str(&format!(" on {route}"));
@@ -502,6 +724,10 @@ impl Tool for SpawnAgentsTool {
                     }
                 }
 
+                if *queued {
+                    line.push_str(", queued");
+                }
+
                 line
             })
             .collect::<Vec<_>>()
@@ -519,8 +745,10 @@ impl Tool for SpawnAgentsTool {
 
         Ok(ToolOutput {
             content: format!(
-                "{lines}{failure}\n\nThey are working now. Keep working, or use agent_wait to \
-                 block until some finish. Their reports arrive as notices when they stop."
+                "{lines}{failure}\n\nMembers run their first turn now; a queued one starts when a \
+                 slot frees. Keep working, or use agent_wait to block until some report. Each \
+                 member reports at the end of every turn and then sleeps; steer it with \
+                 agent_steer to give it more work."
             ),
             truncated: false,
             metadata: Some(json!({ "agents": ids })),
@@ -585,10 +813,84 @@ const NO_CHILDREN: &str = "no child agents in this session";
 ///
 /// `spawn_agents` stays static: it is how the first child comes to exist.
 fn agent_availability(registry: &AgentRegistry) -> Availability {
-    if registry.is_empty() {
-        Availability::Unavailable(NO_CHILDREN.to_owned())
-    } else {
+    if registry.has_members() {
         Availability::Offered
+    } else {
+        Availability::Unavailable(NO_CHILDREN.to_owned())
+    }
+}
+
+/// The members one `agents` list addresses: ids, names, or groups.
+///
+/// Every entry is resolved before anything is done with the list, so a call
+/// that names an unknown member changes nothing.
+fn resolve_all(registry: &AgentRegistry, entries: &[String]) -> Result<Vec<AgentId>, ToolError> {
+    let mut ids = Vec::new();
+
+    for entry in entries {
+        let raw = entry.trim();
+
+        if raw.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "an agent id or name cannot be empty".to_owned(),
+            ));
+        }
+
+        for id in registry.resolve(raw).map_err(ToolError::Failed)? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    Ok(ids)
+}
+
+/// The one member an `agent` field addresses.
+///
+/// A group of more than one member is refused with the members it names: the
+/// caller has to pick one, because a steer or a model change applies to one
+/// member.
+fn resolve_single(registry: &AgentRegistry, raw: &str, verb: &str) -> Result<AgentId, ToolError> {
+    let raw = raw.trim();
+
+    // An exact id is left to the registry's own state checks: a removed or
+    // failed member is refused with the reason that applies to it, not with
+    // "no agent named", which reads like a typo.
+    let exact = AgentId::new(raw);
+
+    if registry.turns(&exact).is_some() {
+        return Ok(exact);
+    }
+
+    let matches = registry.resolve(raw).map_err(ToolError::Failed)?;
+
+    if let [only] = matches.as_slice() {
+        return Ok(only.clone());
+    }
+
+    let names = registry
+        .snapshots_of(&matches)
+        .into_iter()
+        .map(|snapshot| snapshot.name.unwrap_or_else(|| snapshot.id.to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Err(ToolError::Failed(format!(
+        "`{raw}` names {} agents; {verb} them one at a time: {names}",
+        matches.len()
+    )))
+}
+
+/// How one member is named back to the model: `a3`, or `a3 (worker-1)`.
+fn member_label(registry: &AgentRegistry, agent: &AgentId) -> String {
+    match registry
+        .snapshots_of(std::slice::from_ref(agent))
+        .first()
+        .and_then(|snapshot| snapshot.name.clone())
+    {
+        Some(name) => format!("`{agent}` ({name})"),
+        None => format!("`{agent}`"),
     }
 }
 
@@ -620,10 +922,12 @@ impl Tool for AgentWaitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_wait".to_owned(),
-            description: "Wait until child agents stop, then return their reports. Use it when \
-                          your next step depends on what they produced. Waiting for children that \
-                          are already done returns immediately. A timeout returns whatever finished \
-                          plus which agents are still running, so you can go back to your own work."
+            description: "Wait until the members you name report, then return their reports. Use \
+                          it when your next step depends on what they produced. A member that is \
+                          already idle returns its latest report immediately; a working one waits \
+                          for its next end-of-turn report, so the same report is never returned \
+                          twice. A timeout returns whatever arrived plus which members are still \
+                          working, so you can go back to your own work."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -631,11 +935,11 @@ impl Tool for AgentWaitTool {
                     "agents": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Agent ids to wait for. Omit to wait for every child."
+                        "description": "Member ids, names, or groups to wait for. Omit to wait for every member."
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Give up after this many milliseconds and report what is still running. Defaults to 120000; 0 waits indefinitely"
+                        "description": "Give up after this many milliseconds and report what is still working. Defaults to 120000; 0 waits indefinitely"
                     }
                 },
                 "additionalProperties": false
@@ -655,17 +959,19 @@ impl Tool for AgentWaitTool {
         let args: AgentsArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let registry = self.spawner.registry();
-        let wanted = args
-            .agents
-            .iter()
-            .map(|id| AgentId::new(id.trim()))
-            .collect::<Vec<_>>();
 
-        for id in &wanted {
-            if registry.report(id).is_none() && registry.cancel_token(id).is_none() {
-                return Err(ToolError::Failed(format!("unknown agent `{id}`")));
-            }
-        }
+        // Omitted names every member that is still one. A named entry may be an
+        // id, a name, or a group, and a name that resolves to nothing is an
+        // error rather than a silent no-op.
+        let wanted = match args.agents.is_empty() {
+            true => registry
+                .snapshots()
+                .into_iter()
+                .filter(|snapshot| !snapshot.status.is_removed())
+                .map(|snapshot| snapshot.id)
+                .collect::<Vec<_>>(),
+            false => resolve_all(&registry, &args.agents)?,
+        };
 
         let timeout = match args.timeout_ms {
             Some(0) => None,
@@ -673,33 +979,27 @@ impl Tool for AgentWaitTool {
             None => Some(AgentWaitTool::DEFAULT_TIMEOUT),
         };
 
-        let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
+        // A member that owes nothing at call time already has a report to read;
+        // only the ones still working (or queued) have a next report to wait
+        // for.
+        let outstanding = registry.pending(&wanted);
 
-        loop {
-            if registry.still_running(&wanted).is_empty() {
-                break;
-            }
-
-            let remaining = match deadline {
-                Some(deadline) => {
-                    let now = std::time::Instant::now();
-
-                    if now >= deadline {
-                        break;
-                    }
-
-                    Some(deadline - now)
-                }
-                None => None,
-            };
-
-            if !registry.wait_for_change(&wanted, remaining).await {
-                break;
-            }
+        if !outstanding.is_empty() {
+            // The wait either ends when nothing outstanding is pending any more
+            // or when the deadline passes; both leave the next step deciding
+            // what still counts as working.
+            registry.wait_for_change(&outstanding, timeout).await;
         }
 
-        let reports = registry.reports(&wanted);
-        let running = registry.still_running(&wanted);
+        // `wait_for_change` returns when nothing outstanding is pending any
+        // more: every one of them either reported or became terminal.
+        let running = registry.pending(&wanted);
+        let done = wanted
+            .iter()
+            .filter(|id| !running.contains(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let reports = registry.reports(&done);
 
         // The reports below are the model's copy. Drop their notices so the
         // same content cannot also start a paid turn at the next boundary.
@@ -721,7 +1021,7 @@ impl Tool for AgentWaitTool {
 
         if !running.is_empty() {
             sections.push(format!(
-                "still running: {}",
+                "still working: {}",
                 running
                     .iter()
                     .map(AgentId::as_str)
@@ -797,18 +1097,10 @@ impl Tool for AgentStatusTool {
         let args: AgentsArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let registry = self.spawner.registry();
-        let wanted = args
-            .agents
-            .iter()
-            .map(|id| AgentId::new(id.trim()))
-            .collect::<Vec<_>>();
-
-        for id in &wanted {
-            if registry.report(id).is_none() && registry.cancel_token(id).is_none() {
-                return Err(ToolError::Failed(format!("unknown agent `{id}`")));
-            }
-        }
-
+        let wanted = match args.agents.is_empty() {
+            true => Vec::new(),
+            false => resolve_all(&registry, &args.agents)?,
+        };
         let snapshots = registry.snapshots_of(&wanted);
 
         if snapshots.is_empty() {
@@ -820,11 +1112,17 @@ impl Tool for AgentStatusTool {
         let content = snapshots
             .iter()
             .map(|snapshot| {
+                let name = match &snapshot.name {
+                    Some(name) => format!(" @{name}"),
+                    None => String::new(),
+                };
                 let mut line = format!(
-                    "{} {} {} {:.1}s {} step{}{}",
+                    "{}{name} {} {} {} turns {} {:.1}s {} step{}{}",
                     snapshot.id,
-                    snapshot.status.as_str(),
+                    snapshot.status_label(),
                     snapshot.role,
+                    snapshot.model,
+                    snapshot.turns,
                     snapshot.elapsed.as_secs_f64(),
                     snapshot.steps,
                     if snapshot.steps == 1 { "" } else { "s" },
@@ -848,11 +1146,11 @@ impl Tool for AgentStatusTool {
             .collect::<Vec<_>>()
             .join("\n");
 
-        // A finished child's last steps and status are the useful part; the
+        // A finished member's last steps and status are the useful part; the
         // report itself stays available through agent_wait.
         let content = match snapshots
             .iter()
-            .find(|snapshot| snapshot.status == ChildStatus::Completed)
+            .find(|snapshot| snapshot.status == ChildStatus::Sleeping)
         {
             Some(_) => format!("{content}\n\nuse agent_wait to read the finished reports"),
             None => content,
@@ -862,7 +1160,344 @@ impl Tool for AgentStatusTool {
             content,
             truncated: false,
             metadata: Some(json!({
-                "running": registry.running(),
+                "working": registry.working(),
+            })),
+            images: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SteerArgs {
+    agent: String,
+    message: String,
+}
+
+/// Wake a member with a message without waiting for it.
+pub struct AgentSteerTool {
+    spawner: Arc<dyn AgentSpawner>,
+}
+
+impl std::fmt::Debug for AgentSteerTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSteerTool").finish_non_exhaustive()
+    }
+}
+
+impl AgentSteerTool {
+    pub fn new(spawner: Arc<dyn AgentSpawner>) -> Self {
+        Self { spawner }
+    }
+}
+
+#[async_trait]
+impl Tool for AgentSteerTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_steer".to_owned(),
+            description: "Wake a sleeping or paused member with a message and return \
+                          immediately. A working member keeps the message for its next turn. The \
+                          member keeps its conversation; a removed or failed member cannot be \
+                          woken."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Member id or name. A group of more than one member is refused: name the member you mean."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "The next task for this member. It does not see your conversation, so inline everything it needs."
+                    }
+                },
+                "required": ["agent", "message"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Control
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        agent_availability(&self.spawner.registry())
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: SteerArgs = serde_json::from_value(call.arguments.clone())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+
+        if args.message.trim().is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "agent_steer needs a message; a member cannot be woken with nothing to do"
+                    .to_owned(),
+            ));
+        }
+
+        let registry = self.spawner.registry();
+        let agent = resolve_single(&registry, &args.agent, "steer")?;
+        let label = member_label(&registry, &agent);
+        let outcome = self
+            .spawner
+            .steer(&agent, args.message)
+            .await
+            .map_err(ToolError::Failed)?;
+
+        let content = match outcome {
+            WakeOutcome::Started => format!("{label} is working on your message."),
+            WakeOutcome::Queued => {
+                let working = registry.working();
+
+                format!(
+                    "`{agent}` is queued: {working} agent{} {} working (limit {}); it starts \
+                     when a slot frees.",
+                    if working == 1 { "" } else { "s" },
+                    if working == 1 { "is" } else { "are" },
+                    registry.limits().max_concurrent
+                )
+            }
+            WakeOutcome::Buffered => {
+                format!("`{agent}` is working; your message becomes its next turn's input.")
+            }
+        };
+
+        Ok(ToolOutput {
+            content,
+            truncated: false,
+            metadata: Some(json!({ "agent": agent.as_str() })),
+            images: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveArgs {
+    agents: Vec<String>,
+}
+
+/// Remove members permanently without deleting anything they produced.
+pub struct AgentRemoveTool {
+    spawner: Arc<dyn AgentSpawner>,
+}
+
+impl std::fmt::Debug for AgentRemoveTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRemoveTool").finish_non_exhaustive()
+    }
+}
+
+impl AgentRemoveTool {
+    pub fn new(spawner: Arc<dyn AgentSpawner>) -> Self {
+        Self { spawner }
+    }
+}
+
+#[async_trait]
+impl Tool for AgentRemoveTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_remove".to_owned(),
+            description: "Remove members permanently. A turn in flight is cancelled and its \
+                          outcome is never replayed; the member's transcript, worktree, and branch \
+                          stay on disk. Each entry may be an id, a name, or a group."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" },
+                        "description": "Members to remove: ids, names, or groups."
+                    }
+                },
+                "required": ["agents"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Control
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        agent_availability(&self.spawner.registry())
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: RemoveArgs = serde_json::from_value(call.arguments.clone())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+
+        if args.agents.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "agent_remove needs at least one member".to_owned(),
+            ));
+        }
+
+        let registry = self.spawner.registry();
+
+        // Every entry is resolved before anything is removed, so a list with an
+        // unknown member changes nothing.
+        let ids = resolve_all(&registry, &args.agents)?;
+        let snapshots = registry.snapshots_of(&ids);
+
+        self.spawner.remove(&ids).await.map_err(ToolError::Failed)?;
+
+        let listed = snapshots
+            .iter()
+            .map(|snapshot| match &snapshot.name {
+                Some(name) => format!("{} ({name})", snapshot.id),
+                None => snapshot.id.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut content = format!("removed {listed}\nTheir worktrees and branches were kept.");
+
+        for snapshot in &snapshots {
+            if let Some(worktree) = &snapshot.worktree {
+                content.push_str(&format!(
+                    "\n{} worktree {} ({})",
+                    snapshot.id,
+                    worktree.path.display(),
+                    worktree.branch.as_deref().unwrap_or("detached")
+                ));
+            }
+        }
+
+        Ok(ToolOutput {
+            content,
+            truncated: false,
+            metadata: Some(json!({
+                "removed": snapshots.iter().map(|snapshot| snapshot.id.to_string()).collect::<Vec<_>>(),
+            })),
+            images: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateArgs {
+    agent: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Change the model a member runs its next turn on.
+pub struct AgentUpdateTool {
+    spawner: Arc<dyn AgentSpawner>,
+}
+
+impl std::fmt::Debug for AgentUpdateTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentUpdateTool").finish_non_exhaustive()
+    }
+}
+
+impl AgentUpdateTool {
+    pub fn new(spawner: Arc<dyn AgentSpawner>) -> Self {
+        Self { spawner }
+    }
+}
+
+#[async_trait]
+impl Tool for AgentUpdateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_update".to_owned(),
+            description: "Change the model or reasoning level an idle member uses from its next \
+                          turn. The member keeps its conversation. A model pin is validated like a \
+                          spawn pin: the route must be authenticated, and an unsupported reasoning \
+                          level is refused rather than clamped."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Member id or name. Only a sleeping (not queued) or paused member can change its model."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Model pin in route:model-id form, such as openrouter:vendor/model. Omit to keep the member's current model."
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ReasoningEffort::ALL
+                            .iter()
+                            .map(|level| level.label())
+                            .collect::<Vec<_>>(),
+                        "description": "Reasoning level for the member's next turn. Omit to keep its current one; the new model must offer it."
+                    }
+                },
+                "required": ["agent"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Control
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        agent_availability(&self.spawner.registry())
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: UpdateArgs = serde_json::from_value(call.arguments.clone())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        let effort = args
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned);
+
+        if model.is_none() && effort.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "agent_update needs a model, a reasoning effort, or both".to_owned(),
+            ));
+        }
+
+        let registry = self.spawner.registry();
+        // The same resolution as `agent_steer`: an exact id reaches the
+        // registry's own state check, so a removed member reads as removed
+        // rather than as an unknown name.
+        let agent = resolve_single(&registry, &args.agent, "update")?;
+        let label = member_label(&registry, &agent);
+        let profile = self
+            .spawner
+            .update(&agent, model, effort)
+            .await
+            .map_err(ToolError::Failed)?;
+        let model = match &profile.route {
+            Some(route) => format!("{route}:{}", profile.model),
+            None => profile.model.clone(),
+        };
+
+        Ok(ToolOutput {
+            content: format!(
+                "{label} will use `{model}` with reasoning effort `{}` from its next turn; its \
+                 conversation is kept.",
+                profile.reasoning_effort.label()
+            ),
+            truncated: false,
+            metadata: Some(json!({
+                "agent": agent.as_str(),
+                "model": model,
+                "reasoning_effort": profile.reasoning_effort.label(),
             })),
             images: Vec::new(),
         })
@@ -876,18 +1511,39 @@ mod tests {
     use dx_core::provider::{ReasoningEffort, ReasoningProfile};
     use dx_core::subagent::{
         AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
-        RoleProfile, SpawnRequest, Worktree,
+        RoleProfile, SpawnRequest, WakeOutcome, Worktree,
     };
     use dx_core::task::{TaskGraph, TaskId};
-    use dx_core::tool::{SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError};
+    use dx_core::tool::{
+        Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError,
+    };
     use dx_core::usage::Usage;
     use dx_core::worktree::{NoWorktrees, WorktreeError, Worktrees};
     use serde_json::json;
 
     use super::{
-        AgentSpawner, AgentStatusTool, AgentWaitTool, SpawnAgentsTool, SpawnSelection, task_title,
+        AgentRemoveTool, AgentSpawner, AgentStatusTool, AgentSteerTool, AgentUpdateTool,
+        AgentWaitTool, SpawnAgentsTool, SpawnSelection, task_title,
     };
     use crate::task_tools::{NullTaskSink, SharedTasks};
+
+    /// The launcher a registry needs to start a member.
+    ///
+    /// It keeps each handle and runs no loop, so a test drives the registry's
+    /// state machine directly instead of through a member runtime.
+    #[derive(Default)]
+    struct HoldingLauncher {
+        handles: std::sync::Mutex<Vec<dx_core::subagent::MemberHandle>>,
+    }
+
+    impl dx_core::subagent::MemberLauncher for HoldingLauncher {
+        fn launch(&self, _request: SpawnRequest, handle: dx_core::subagent::MemberHandle) {
+            self.handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(handle);
+        }
+    }
 
     struct FakeSpawner {
         registry: AgentRegistry,
@@ -914,8 +1570,16 @@ mod tests {
 
     impl FakeSpawner {
         fn new() -> Arc<Self> {
+            Self::with_limits(AgentLimits::default())
+        }
+
+        fn with_limits(limits: AgentLimits) -> Arc<Self> {
+            let registry = AgentRegistry::new(limits);
+
+            registry.set_launcher(Arc::new(HoldingLauncher::default()));
+
             Arc::new(Self {
-                registry: AgentRegistry::new(AgentLimits::default()),
+                registry,
                 tasks: Arc::new(SharedTasks::new(
                     TaskGraph::new(),
                     "run",
@@ -930,6 +1594,53 @@ mod tests {
                 refused: std::sync::Mutex::new(None),
                 fail_after: std::sync::Mutex::new(None),
             })
+        }
+
+        /// Register `a1` as a named member that is working now.
+        fn start_a_member(&self) -> AgentId {
+            self.start_member(Some("worker-1"))
+        }
+
+        /// Register the next member, optionally named, working now.
+        fn start_member(&self, name: Option<&str>) -> AgentId {
+            let id = self.registry.allocate();
+            let request = SpawnRequest {
+                id: id.clone(),
+                name: name.map(str::to_owned),
+                group: None,
+                role: "general".to_owned(),
+                prompt: "work".to_owned(),
+                system_prompt: None,
+                task: None,
+                isolation: Isolation::Shared,
+                tools: None,
+                profile: inherited_profile(&live_spawn_context().spawn),
+                mode: dx_core::policy::Mode::Coding,
+                session_id: String::new(),
+                worktree: None,
+            };
+
+            self.registry.register(request).expect("a member starts");
+
+            id
+        }
+
+        /// End one member's turn with `summary`.
+        fn finish(&self, id: &AgentId, status: ChildStatus, summary: &str, steps: u32) {
+            self.registry.end_turn(
+                AgentReport {
+                    agent: id.clone(),
+                    role: "general".to_owned(),
+                    status,
+                    summary: summary.to_owned(),
+                    steps,
+                    usage: Usage::default(),
+                    task: None,
+                    worktree: None,
+                    elapsed_ms: 100,
+                },
+                &AgentId::root(),
+            );
         }
 
         fn started(&self) -> Vec<SpawnRequest> {
@@ -972,7 +1683,7 @@ mod tests {
         fn finish_first(&self, status: ChildStatus) {
             let request = self.started().into_iter().next().expect("one started");
 
-            self.registry.finish(
+            self.registry.end_turn(
                 AgentReport {
                     agent: request.id.clone(),
                     role: request.role.clone(),
@@ -1098,6 +1809,44 @@ mod tests {
 
             self.tasks.graph().create(title, []).ok().filter(|_| true)
         }
+
+        async fn steer(&self, agent: &AgentId, message: String) -> Result<WakeOutcome, String> {
+            self.registry.wake(agent, message)
+        }
+
+        async fn remove(&self, agents: &[AgentId]) -> Result<(), String> {
+            self.registry.remove(agents).map(|_| ())
+        }
+
+        async fn update(
+            &self,
+            agent: &AgentId,
+            model: Option<String>,
+            reasoning_effort: Option<String>,
+        ) -> Result<ChildProfile, String> {
+            let mut profile = self
+                .registry
+                .profile(agent)
+                .ok_or_else(|| format!("unknown agent `{agent}`"))?;
+
+            if let Some(raw) = model {
+                let (route, id) = raw
+                    .split_once(':')
+                    .expect("this fake spawner pins in route:model form");
+
+                profile.route = Some(route.to_owned());
+                profile.model = id.to_owned();
+            }
+
+            if let Some(raw) = reasoning_effort {
+                profile.reasoning_effort = ReasoningEffort::parse(&raw)
+                    .ok_or_else(|| format!("`{raw}` is not a reasoning level"))?;
+            }
+
+            self.registry.set_profile(agent, profile.clone())?;
+
+            Ok(profile)
+        }
     }
 
     fn context() -> ToolContext {
@@ -1175,7 +1924,7 @@ mod tests {
             output.content
         );
         assert_eq!(
-            spawner.registry.running(),
+            spawner.registry.working(),
             1,
             "the tool did not wait for the child"
         );
@@ -1199,7 +1948,7 @@ mod tests {
         .await
         .expect("spawned");
 
-        assert_eq!(spawner.registry.running(), 2);
+        assert_eq!(spawner.registry.working(), 2);
 
         let started = spawner.started();
 
@@ -1227,7 +1976,7 @@ mod tests {
             .expect_err("rejected");
 
         assert!(error.to_string().contains("unknown role `wizard`"));
-        assert_eq!(spawner.registry.running(), 0);
+        assert_eq!(spawner.registry.working(), 0);
     }
 
     #[tokio::test]
@@ -1258,7 +2007,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_batch_is_rejected() {
         let spawner = FakeSpawner::new();
-        let agents = (0..5)
+        let agents = (0..9)
             .map(|index| json!({ "prompt": format!("task {index}") }))
             .collect::<Vec<_>>();
 
@@ -1267,7 +2016,7 @@ mod tests {
             .await
             .expect_err("rejected");
 
-        assert!(error.to_string().contains("at most 4 agents"));
+        assert!(error.to_string().contains("at most 8 agents"));
     }
 
     #[tokio::test]
@@ -1296,7 +2045,7 @@ mod tests {
             .expect_err("refused");
 
         assert!(error.to_string().contains("isolation \"shared\""));
-        assert_eq!(spawner.registry.running(), 0, "nothing started");
+        assert_eq!(spawner.registry.working(), 0, "nothing started");
     }
 
     #[derive(Debug)]
@@ -1847,7 +2596,7 @@ mod tests {
             )
             .await
             .expect("spawned");
-        spawner.finish_first(ChildStatus::Completed);
+        spawner.finish_first(ChildStatus::Sleeping);
 
         let output = AgentWaitTool::new(spawner.clone())
             .execute(&call(json!({})), &context())
@@ -1855,7 +2604,7 @@ mod tests {
             .expect("waited");
 
         assert!(
-            output.content.contains("a1 (general) completed"),
+            output.content.contains("a1 (general) sleeping"),
             "{}",
             output.content
         );
@@ -1895,7 +2644,7 @@ mod tests {
 
         assert!(started.elapsed() >= std::time::Duration::from_millis(30));
         assert!(
-            output.content.contains("still running: a1"),
+            output.content.contains("still working: a1"),
             "{}",
             output.content
         );
@@ -1909,7 +2658,7 @@ mod tests {
             .await
             .expect_err("unknown");
 
-        assert!(error.to_string().contains("unknown agent `a9`"));
+        assert!(error.to_string().contains("no agent named `a9`"));
     }
 
     #[tokio::test]
@@ -1943,7 +2692,7 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(
-            output.content.contains("a1 running general"),
+            output.content.contains("a1 working general"),
             "{}",
             output.content
         );
@@ -1960,7 +2709,7 @@ mod tests {
             )
             .await
             .expect("spawned");
-        spawner.finish_first(ChildStatus::Completed);
+        spawner.finish_first(ChildStatus::Sleeping);
 
         let output = AgentStatusTool::new(spawner)
             .execute(&call(json!({})), &context())
@@ -1968,7 +2717,7 @@ mod tests {
             .expect("status");
 
         assert!(
-            output.content.contains("a1 completed general"),
+            output.content.contains("a1 sleeping general"),
             "{}",
             output.content
         );
@@ -1998,7 +2747,21 @@ mod tests {
             AgentWaitTool::new(spawner.clone()).effect(),
             ToolEffect::ReadOnly
         );
-        assert_eq!(AgentStatusTool::new(spawner).effect(), ToolEffect::ReadOnly);
+        assert_eq!(
+            AgentStatusTool::new(spawner.clone()).effect(),
+            ToolEffect::ReadOnly
+        );
+
+        for tool in [
+            Box::new(AgentSteerTool::new(spawner.clone() as Arc<dyn AgentSpawner>))
+                as Box<dyn Tool>,
+            Box::new(AgentRemoveTool::new(
+                spawner.clone() as Arc<dyn AgentSpawner>
+            )),
+            Box::new(AgentUpdateTool::new(spawner as Arc<dyn AgentSpawner>)),
+        ] {
+            assert_eq!(tool.effect(), ToolEffect::Control, "{}", tool.spec().name);
+        }
     }
 
     #[test]
@@ -2048,6 +2811,27 @@ mod tests {
             fn task_for(&self, _title: &str) -> Option<TaskId> {
                 None
             }
+
+            async fn steer(
+                &self,
+                _agent: &AgentId,
+                _message: String,
+            ) -> Result<WakeOutcome, String> {
+                Err("this test spawner starts nothing".to_owned())
+            }
+
+            async fn remove(&self, _agents: &[AgentId]) -> Result<(), String> {
+                Err("this test spawner starts nothing".to_owned())
+            }
+
+            async fn update(
+                &self,
+                _agent: &AgentId,
+                _model: Option<String>,
+                _reasoning_effort: Option<String>,
+            ) -> Result<ChildProfile, String> {
+                Err("this test spawner starts nothing".to_owned())
+            }
         }
 
         let error = SpawnAgentsTool::new(Arc::new(Refusing))
@@ -2058,5 +2842,649 @@ mod tests {
         assert!(matches!(error, ToolError::Failed(_)));
         assert!(error.to_string().contains("could not start a1"));
         assert!(error.to_string().contains("provider is unavailable"));
+    }
+
+    // -----------------------------------------------------------------------
+    // member control: steering, removal, model changes, names and groups
+    // -----------------------------------------------------------------------
+
+    fn member_tools(spawner: &Arc<FakeSpawner>) -> Vec<Box<dyn Tool>> {
+        let spawner = Arc::clone(spawner) as Arc<dyn AgentSpawner>;
+
+        vec![
+            Box::new(AgentSteerTool::new(Arc::clone(&spawner))),
+            Box::new(AgentRemoveTool::new(Arc::clone(&spawner))),
+            Box::new(AgentUpdateTool::new(Arc::clone(&spawner))),
+            Box::new(AgentWaitTool::new(Arc::clone(&spawner))),
+            Box::new(AgentStatusTool::new(spawner)),
+        ]
+    }
+
+    fn tool_named<'a>(tools: &'a [Box<dyn Tool>], name: &str) -> &'a dyn Tool {
+        tools
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|tool| tool.spec().name == name)
+            .unwrap_or_else(|| panic!("no tool named {name}"))
+    }
+
+    async fn run(tool: &dyn Tool, arguments: serde_json::Value) -> Result<String, ToolError> {
+        tool.execute(&ToolCall::new("c", tool.spec().name, arguments), &context())
+            .await
+            .map(|output| output.content)
+    }
+
+    #[tokio::test]
+    async fn the_member_tools_are_offered_only_while_a_member_exists() {
+        let spawner = FakeSpawner::new();
+        let tools = member_tools(&spawner);
+        let caller = AgentId::root();
+
+        for tool in &tools {
+            assert_eq!(
+                tool.availability(&caller),
+                Availability::Unavailable("no child agents in this session".to_owned()),
+                "{} before any member",
+                tool.spec().name
+            );
+        }
+
+        // `spawn_agents` is how the first member comes to exist, so it stays
+        // static whatever the registry holds.
+        assert_eq!(
+            SpawnAgentsTool::new(spawner.clone()).availability(&caller),
+            Availability::Always
+        );
+
+        let id = spawner.start_a_member();
+
+        for tool in &tools {
+            assert_eq!(
+                tool.availability(&caller),
+                Availability::Offered,
+                "{} after a member started",
+                tool.spec().name
+            );
+        }
+
+        spawner.registry().remove(&[id]).expect("removed");
+
+        for tool in &tools {
+            assert_eq!(
+                tool.availability(&caller),
+                Availability::Unavailable("no child agents in this session".to_owned()),
+                "{} after the only member was removed",
+                tool.spec().name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_a_sleeping_member_starts_its_next_turn() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "first", 1);
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "a1", "message": "count the tests" }),
+        )
+        .await
+        .expect("steered");
+
+        assert_eq!(content, "`a1` (worker-1) is working on your message.");
+        assert_eq!(spawner.registry.working(), 1);
+    }
+
+    #[tokio::test]
+    async fn steering_a_working_member_buffers_the_message_for_its_next_turn() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "worker-1", "message": "also count the tests" }),
+        )
+        .await
+        .expect("steered");
+
+        assert_eq!(
+            content,
+            "`a1` is working; your message becomes its next turn's input."
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_while_the_cap_is_full_reports_the_queue() {
+        let spawner = FakeSpawner::with_limits(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 8,
+        });
+
+        spawner.start_a_member();
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "first", 1);
+        spawner.start_member(Some("worker-2"));
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "a1", "message": "count the tests" }),
+        )
+        .await
+        .expect("steered");
+
+        assert_eq!(
+            content,
+            "`a1` is queued: 1 agent is working (limit 1); it starts when a slot frees."
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_requires_a_message_and_one_member() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+
+        let tools = member_tools(&spawner);
+        let steer = tool_named(&tools, "agent_steer");
+        let empty = run(steer, json!({ "agent": "a1", "message": "  " }))
+            .await
+            .expect_err("an empty message is refused");
+
+        assert!(empty.to_string().contains("needs a message"), "{empty}");
+
+        let unknown = run(steer, json!({ "agent": "a9", "message": "go" }))
+            .await
+            .expect_err("an unknown member is refused");
+
+        assert!(unknown.to_string().contains("no agent named `a9`"));
+    }
+
+    #[tokio::test]
+    async fn steering_a_group_names_the_members_to_steer_one_at_a_time() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 2 }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let tools = member_tools(&spawner);
+        let error = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "worker", "message": "go" }),
+        )
+        .await
+        .expect_err("a group is not one member");
+
+        assert_eq!(
+            error.to_string(),
+            "`worker` names 2 agents; steer them one at a time: worker-1, worker-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_member_cannot_be_steered() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+
+        let tools = member_tools(&spawner);
+        run(
+            tool_named(&tools, "agent_remove"),
+            json!({ "agents": ["a1"] }),
+        )
+        .await
+        .expect("removed");
+
+        let error = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "a1", "message": "go" }),
+        )
+        .await
+        .expect_err("a removed member cannot be woken");
+
+        assert_eq!(error.to_string(), "`a1` was removed; it cannot be woken");
+    }
+
+    #[tokio::test]
+    async fn removing_names_each_member_and_keeps_its_worktree() {
+        let mut spawner = FakeSpawner::new();
+
+        Arc::get_mut(&mut spawner).expect("sole owner").worktrees = Arc::new(StaticWorktrees);
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [
+                    { "prompt": "edit it", "isolation": "worktree", "name": "writer" }
+                ] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_remove"),
+            json!({ "agents": ["writer"] }),
+        )
+        .await
+        .expect("removed");
+
+        assert!(content.contains("removed a1 (writer)"), "{content}");
+        assert!(
+            content.contains("Their worktrees and branches were kept."),
+            "{content}"
+        );
+        assert!(
+            content.contains("worktree /state/worktrees/a1 (dx/s1/a1)"),
+            "{content}"
+        );
+        assert_eq!(spawner.registry.working(), 0);
+    }
+
+    #[tokio::test]
+    async fn removing_a_group_removes_every_member_of_it_and_an_empty_list_is_refused() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [
+                    { "prompt": "one", "name": "worker", "count": 2 }
+                ] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let tools = member_tools(&spawner);
+        let remove = tool_named(&tools, "agent_remove");
+        let empty = run(remove, json!({ "agents": [] }))
+            .await
+            .expect_err("an empty list removes nothing");
+
+        assert!(empty.to_string().contains("at least one member"), "{empty}");
+
+        let content = run(remove, json!({ "agents": ["worker"] }))
+            .await
+            .expect("removed");
+
+        assert!(
+            content.contains("removed a1 (worker-1), a2 (worker-2)"),
+            "{content}"
+        );
+        assert!(!spawner.registry.has_members());
+    }
+
+    #[tokio::test]
+    async fn setting_a_model_repins_an_idle_member_and_reports_the_change() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "first", 1);
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_update"),
+            json!({ "agent": "a1", "model": "openrouter:vendor/cheap", "reasoning_effort": "high" }),
+        )
+        .await
+        .expect("model changed");
+
+        assert_eq!(
+            content,
+            "`a1` (worker-1) will use `openrouter:vendor/cheap` with reasoning effort `high` from \
+             its next turn; its conversation is kept."
+        );
+
+        let profile = spawner
+            .registry
+            .profile(&AgentId::new("a1"))
+            .expect("profile");
+
+        assert_eq!(profile.model, "vendor/cheap");
+        assert_eq!(profile.route.as_deref(), Some("openrouter"));
+        assert_eq!(profile.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[tokio::test]
+    async fn setting_a_model_is_refused_while_the_member_works_or_names_nothing() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+
+        let tools = member_tools(&spawner);
+        let set = tool_named(&tools, "agent_update");
+        let working = run(
+            set,
+            json!({ "agent": "a1", "model": "openrouter:vendor/cheap" }),
+        )
+        .await
+        .expect_err("a working member keeps its model");
+
+        assert!(working.to_string().contains("is working"), "{working}");
+
+        let nothing = run(set, json!({ "agent": "a1" }))
+            .await
+            .expect_err("nothing to change");
+
+        assert!(
+            nothing
+                .to_string()
+                .contains("needs a model, a reasoning effort, or both"),
+            "{nothing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_group_expands_to_numbered_members_and_a_taken_name_is_refused() {
+        let spawner = FakeSpawner::new();
+
+        let output = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 2 }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let started = spawner.started();
+
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].name.as_deref(), Some("worker-1"));
+        assert_eq!(started[0].group.as_deref(), Some("worker"));
+        assert_eq!(started[1].name.as_deref(), Some("worker-2"));
+        assert!(
+            output.content.contains("a1 @worker-1 started"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("a2 @worker-2 started"),
+            "{}",
+            output.content
+        );
+
+        let duplicate = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker-2" }] })),
+                &context(),
+            )
+            .await
+            .expect_err("the name is taken");
+
+        assert!(
+            duplicate.to_string().contains("already an address"),
+            "{duplicate}"
+        );
+        assert_eq!(spawner.started().len(), 2, "nothing new started");
+    }
+
+    #[tokio::test]
+    async fn a_single_named_member_has_a_name_and_no_group() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "writer" }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let started = spawner.started();
+
+        assert_eq!(started[0].name.as_deref(), Some("writer"));
+        assert_eq!(started[0].group, None);
+    }
+
+    #[tokio::test]
+    async fn a_count_without_a_name_or_out_of_range_is_refused() {
+        let spawner = FakeSpawner::new();
+        let tool = SpawnAgentsTool::new(spawner.clone());
+
+        for arguments in [
+            json!({ "agents": [{ "prompt": "work", "count": 2 }] }),
+            json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 0 }] }),
+            json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 9 }] }),
+            json!({ "agents": [{ "prompt": "work", "name": "Worker" }] }),
+            json!({ "agents": [{ "prompt": "work", "name": "all" }] }),
+        ] {
+            assert!(
+                tool.execute(&call(arguments.clone()), &context())
+                    .await
+                    .is_err(),
+                "{arguments} is refused"
+            );
+        }
+
+        assert!(spawner.started().is_empty(), "nothing started");
+    }
+
+    #[tokio::test]
+    async fn the_per_call_cap_counts_expanded_members() {
+        let spawner = FakeSpawner::new();
+
+        let error = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [
+                    { "prompt": "one", "name": "worker", "count": 8 },
+                    { "prompt": "two", "name": "extra" }
+                ] })),
+                &context(),
+            )
+            .await
+            .expect_err("nine members exceed the cap");
+
+        assert!(error.to_string().contains("at most 8 agents"), "{error}");
+        assert!(spawner.started().is_empty());
+    }
+
+    /// Spawn one batch through the tool, for tests that only care about the
+    /// requests it produced.
+    async fn spawn_batch(
+        tool: &SpawnAgentsTool,
+        agents: serde_json::Value,
+    ) -> Result<(), ToolError> {
+        tool.execute(&call(json!({ "agents": agents })), &context())
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_group_address_cannot_collide_with_a_member_name() {
+        let one = json!({ "prompt": "one", "name": "worker" });
+        let group = json!({ "prompt": "two", "name": "worker", "count": 2 });
+
+        // A member named `worker` first: a later group of that name would be
+        // shadowed, because `resolve` prefers a name over a group.
+        let spawner = FakeSpawner::new();
+        let tool = SpawnAgentsTool::new(spawner.clone());
+
+        spawn_batch(&tool, json!([one]))
+            .await
+            .expect("the member starts");
+
+        let error = spawn_batch(&tool, json!([group]))
+            .await
+            .expect_err("the group would shadow the member");
+
+        assert!(error.to_string().contains("already an address"), "{error}");
+        assert_eq!(spawner.started().len(), 1, "nothing new started");
+
+        // The other order: the group exists, then a member takes its name.
+        let spawner = FakeSpawner::new();
+        let tool = SpawnAgentsTool::new(spawner.clone());
+
+        spawn_batch(&tool, json!([group]))
+            .await
+            .expect("the group starts");
+
+        let error = spawn_batch(&tool, json!([one]))
+            .await
+            .expect_err("the member name would shadow the group");
+
+        assert!(error.to_string().contains("already an address"), "{error}");
+        assert_eq!(spawner.started().len(), 2, "nothing new started");
+
+        // And inside one batch, both orders, where nothing exists yet: the
+        // addresses collide with each other before any spawn side effect.
+        for agents in [json!([group, one]), json!([one, group])] {
+            let spawner = FakeSpawner::new();
+            let tool = SpawnAgentsTool::new(spawner.clone());
+
+            let error = spawn_batch(&tool, agents)
+                .await
+                .expect_err("the batch takes one address twice");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("both a member name and a group name"),
+                "{error}"
+            );
+            assert!(spawner.started().is_empty(), "nothing started");
+        }
+    }
+
+    #[tokio::test]
+    async fn updating_a_removed_member_by_id_and_a_group_use_the_registry_messages() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 2 }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let tools = member_tools(&spawner);
+        let update = tool_named(&tools, "agent_update");
+        let group = run(
+            update,
+            json!({ "agent": "worker", "model": "openrouter:vendor/cheap" }),
+        )
+        .await
+        .expect_err("a group is more than one member");
+
+        assert_eq!(
+            group.to_string(),
+            "`worker` names 2 agents; update them one at a time: worker-1, worker-2"
+        );
+
+        for id in ["a1", "a2"] {
+            spawner.finish(&AgentId::new(id), ChildStatus::Sleeping, "first", 1);
+        }
+
+        spawner
+            .registry
+            .remove(&[AgentId::new("a1")])
+            .expect("removed");
+
+        let removed = run(
+            update,
+            json!({ "agent": "a1", "model": "openrouter:vendor/cheap" }),
+        )
+        .await
+        .expect_err("a removed member cannot change its model");
+
+        assert_eq!(
+            removed.to_string(),
+            "`a1` was removed; its model cannot be changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_on_a_name_returns_that_members_report() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker" }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "counted", 2);
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_wait"),
+            json!({ "agents": ["worker"] }),
+        )
+        .await
+        .expect("waited");
+
+        assert!(content.contains("counted"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_the_next_report_not_the_one_already_read() {
+        let spawner = FakeSpawner::new();
+
+        spawner.start_a_member();
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "FIRST", 1);
+
+        let tools = member_tools(&spawner);
+        run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "a1", "message": "do it again" }),
+        )
+        .await
+        .expect("steered");
+
+        let wait = run(
+            tool_named(&tools, "agent_wait"),
+            json!({ "agents": ["a1"], "timeout_ms": 2_000 }),
+        );
+        let finish = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "SECOND", 2);
+        };
+
+        let (content, ()) = tokio::join!(wait, finish);
+        let content = content.expect("waited");
+
+        assert!(content.contains("SECOND"), "{content}");
+        assert!(
+            !content.contains("FIRST"),
+            "the old report is not returned: {content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_lists_the_name_model_turns_and_steps() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "work", "name": "worker" }] })),
+                &live_spawn_context(),
+            )
+            .await
+            .expect("spawned");
+        spawner.finish(&AgentId::new("a1"), ChildStatus::Sleeping, "done", 5);
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_status"),
+            json!({ "agents": ["worker"] }),
+        )
+        .await
+        .expect("status");
+
+        assert!(
+            content.starts_with("a1 @worker sleeping general parent/model-a turns 1"),
+            "{content}"
+        );
+        assert!(content.contains("5 steps"), "{content}");
     }
 }

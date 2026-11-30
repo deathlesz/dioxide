@@ -19,6 +19,7 @@ use dx_core::content::ImageInput;
 use dx_core::event::HistoryEntry;
 use dx_core::journal::{AgentJournal, UsageRecord};
 use dx_core::policy::Mode;
+use dx_core::subagent::RestoredMember;
 use dx_tui::bridge::{
     ContextSnapshot, ReasoningSnapshot, ScopedSender, SessionEpoch, SessionSnapshot,
     SessionSummary, UiControl,
@@ -125,6 +126,9 @@ pub(super) struct Adoption {
     pub attachments: Vec<ImageInput>,
     /// Usage the restored journal already recorded.
     pub usage: Vec<UsageRecord>,
+    /// The roster the session left behind. Nothing in it is running: a restored
+    /// member continues only when something wakes it.
+    pub members: Vec<RestoredMember>,
     /// Republish the restored model's reasoning levels. `/new` keeps the model
     /// and its profile, so only a restore asks for this.
     pub reasoning: bool,
@@ -143,15 +147,27 @@ pub(super) struct Publication {
 ///
 /// Returns nothing to forget: the publication is derived here and sent
 /// immediately, so the events and the handles can never disagree.
-pub(super) fn adopt(
+pub(super) async fn adopt(
     runtime: &mut Runtime,
     session: &mut Session,
     adoption: Adoption,
     events: &Events,
 ) {
-    let publication = install(runtime, session, adoption);
+    let publication = install(runtime, session, adoption).await;
 
     publish(runtime, session, publication, events);
+}
+
+/// Warn about every member the session restored as interrupted.
+///
+/// Called after the transcript is published, so the warning is not wiped by the
+/// restored history it belongs next to.
+pub(super) fn warn_interrupted_members(session: &Session, events: &Events) {
+    for label in crate::spawner::interrupted_members(&session.agents) {
+        events.send(dx_core::event::AgentEvent::Warning {
+            message: crate::spawner::interrupted_warning(&label),
+        });
+    }
 }
 
 /// Rebind every session-scoped handle to the adopted session.
@@ -160,7 +176,7 @@ pub(super) fn adopt(
 /// the previous session must not mark the new one's task ids. The queue, the
 /// pending images, and the process notices belong to the session that was
 /// open, so they are replaced rather than merged.
-fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoption) -> Publication {
+async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoption) -> Publication {
     let Adoption {
         id,
         journal,
@@ -171,6 +187,7 @@ fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoption) -> 
         queue_paused,
         attachments,
         usage,
+        members,
         reasoning,
     } = adoption;
 
@@ -180,7 +197,12 @@ fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoption) -> 
     session.agent.set_projection(projection);
     session.agent.set_session_id(id.clone());
     if let Some(state) = &session.agents {
-        state.rebind(Some(Arc::clone(&journal)), &tasks);
+        state
+            .rebind(Some(Arc::clone(&journal)), &tasks, members)
+            .await;
+
+        // Members follow the mode of the session they now belong to.
+        state.runtime.set_mode(session.mode);
     }
 
     session.conversation = conversation;
@@ -274,6 +296,12 @@ pub(super) async fn commit_mode(session: &mut Session, mode: Mode, events: &Even
     let previous = session.mode;
     session.agent.switch_mode(mode);
     session.mode = mode;
+
+    // A member woken after this switch runs under the new mode, so it has to
+    // know about it before the next turn can start.
+    if let Some(state) = &session.agents {
+        state.runtime.set_mode(mode);
+    }
 
     // Announce before recording. The first record of a fresh session
     // materializes the journal — its directories, its owner-only lock, its

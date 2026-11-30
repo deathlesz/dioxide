@@ -287,6 +287,31 @@ pub enum AgentEvent {
         branch: Option<String>,
         elapsed_ms: u64,
     },
+    /// A member's lifecycle state changed.
+    ///
+    /// Display only: the report of the turn that caused the change travels as
+    /// [`AgentEvent::AgentFinished`], and this only says what the member is
+    /// doing now.
+    MemberState {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        status: ChildStatus,
+        /// Waiting for a concurrency slot.
+        #[serde(default)]
+        queued: bool,
+    },
+    /// A member was removed. Its journal, worktree, and branch stay on disk.
+    MemberRemoved {
+        agent: String,
+    },
+    /// A member's model changed for its next turn.
+    MemberModel {
+        agent: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+    },
     /// A completion notice entered the parent's conversation.
     AgentNoticeDelivered {
         agent: String,

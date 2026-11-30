@@ -677,13 +677,7 @@ async fn conditional_tools_are_offered_only_once_their_condition_holds() {
     let first_tools = tool_names(&requests[0]);
     let first_system = system(&requests[0]);
 
-    for name in [
-        "process_wait",
-        "process_output",
-        "process_stop",
-        "agent_wait",
-        "agent_status",
-    ] {
+    for name in ["process_wait", "process_output", "process_stop"] {
         assert!(
             !first_tools.iter().any(|tool| tool == name),
             "the first request must not offer {name}: {first_tools:?}"
@@ -716,6 +710,101 @@ async fn conditional_tools_are_offered_only_once_their_condition_holds() {
         ),
         "{second_system}"
     );
+}
+
+/// The per-member tools appear only once a member exists.
+///
+/// A run with no child never offers them, and a run that spawned one offers all
+/// five on its next request and names them in `<conditional_tools>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_tools_are_offered_only_once_a_member_exists() {
+    const MEMBER_TOOLS: [&str; 5] = [
+        "agent_steer",
+        "agent_remove",
+        "agent_update",
+        "agent_wait",
+        "agent_status",
+    ];
+
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "count the files" }] }),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("CHILD-REPORT")).for_child_agent(),
+        Reply::body(text_stream("delegated")).for_parent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let system = |request: &support::RequestRecord| -> String {
+        request.body["messages"][0]["content"]
+            .as_str()
+            .expect("system content")
+            .to_owned()
+    };
+    let tool_names = |request: &support::RequestRecord| -> Vec<String> {
+        request.body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let parent_requests = server
+        .requests()
+        .into_iter()
+        .filter(|request| !system(request).contains("<subagent"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(parent_requests.len(), 2, "one turn each side of the spawn");
+
+    let first = tool_names(&parent_requests[0]);
+    let first_system = system(&parent_requests[0]);
+
+    for name in MEMBER_TOOLS {
+        assert!(
+            !first.iter().any(|tool| tool == name),
+            "the first request must not offer {name}: {first:?}"
+        );
+        assert!(
+            !first_system.contains(&format!("- `{name}`:")),
+            "nothing conditional is offered, so the section is absent: {first_system}"
+        );
+    }
+
+    let second = tool_names(&parent_requests[1]);
+    let second_system = system(&parent_requests[1]);
+
+    assert!(
+        second_system.contains("<conditional_tools>"),
+        "the spawn changed what is offered: {second_system}"
+    );
+
+    for name in MEMBER_TOOLS {
+        assert!(
+            second.iter().any(|tool| tool == name),
+            "the request after the spawn must offer {name}: {second:?}"
+        );
+        assert!(
+            second_system.contains(&format!("- `{name}`:")),
+            "the section must list {name}: {second_system}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

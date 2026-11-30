@@ -100,6 +100,8 @@ pub(super) async fn new_session(
                     queue_paused: false,
                     attachments: Vec::new(),
                     usage: Vec::new(),
+                    // A fresh session has no roster yet.
+                    members: Vec::new(),
                     // `/new` deliberately keeps the current model and its
                     // profile: only the conversation changes. `/resume` is the
                     // path that restores a different model and must republish
@@ -107,7 +109,10 @@ pub(super) async fn new_session(
                     reasoning: false,
                 },
                 events,
-            );
+            )
+            .await;
+
+            lifecycle::warn_interrupted_members(session, events);
 
             if let Some(seed) = seed {
                 runtime.queue.add(seed, &session.journal, events).await;
@@ -154,10 +159,11 @@ async fn resume_session(
         }
 
         if let Some(state) = &session.agents {
-            if state.registry.running() != 0 {
+            if state.registry.working() != 0 {
                 events.send(AgentEvent::Warning {
                     message:
-                        "wait for child workers to finish or cancel them before retrying /resume"
+                        "wait for the working child agents to end their turns (or pause them), \
+                         then retry /resume"
                             .to_owned(),
                 });
                 return;
@@ -263,12 +269,16 @@ async fn resume_session(
                     queue_paused: loaded.queue_paused,
                     attachments: loaded.attachments,
                     usage: loaded.usage,
+                    members: loaded.members,
                     // The picker's levels belong to the model, and this session
                     // restored a different one.
                     reasoning: true,
                 },
                 events,
-            );
+            )
+            .await;
+
+            lifecycle::warn_interrupted_members(session, events);
         }
         Err(error) => {
             events.send(AgentEvent::Error {

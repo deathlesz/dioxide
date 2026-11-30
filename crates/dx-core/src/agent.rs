@@ -521,10 +521,12 @@ impl Agent {
         &self.config
     }
 
-    /// The tool names the live registry offers, in sorted order.
+    /// The tool names in the live registry, in sorted order.
     ///
-    /// Exposed for tests and diagnostics that have to prove a configured tool
-    /// was withheld rather than merely unused.
+    /// This is the registry's contents, not what the next request offers: a
+    /// conditional tool is present here while its condition is false. Exposed
+    /// for tests and diagnostics that have to prove a configured tool was
+    /// withheld rather than merely unused.
     pub fn tool_names(&self) -> Vec<&str> {
         self.tools.names()
     }

@@ -1,29 +1,34 @@
-//! Subagent identity, limits, registry, and the notice queue.
+//! Member identity, limits, registry, and the notice queue.
 //!
-//! A child agent is an ordinary [`crate::agent::Agent`] with its own model
-//! context, its own conversation, and its own journal. Nothing here changes how
-//! a turn runs; this module only decides who may be spawned, hands out ids,
-//! tracks what is running, and delivers a completion notice to the parent.
+//! A member is an ordinary [`crate::agent::Agent`] with its own model context,
+//! its own conversation, and its own journal, kept alive between turns. Nothing
+//! here changes how one turn runs: this module decides who may be spawned, hands
+//! out ids and names, holds each member's command channel, and queues a wake
+//! until a concurrency slot is free.
 //!
-//! Two properties matter and are deliberately structural rather than
+//! Three properties matter and are deliberately structural rather than
 //! documented-only:
 //!
-//! * **Spawning is non-blocking.** [`AgentRegistry::register`] records a child
+//! * **Spawning is non-blocking.** [`AgentRegistry::register`] records a member
 //!   the moment it starts so the parent's `spawn` tool can return immediately.
-//!   No caller holds a concurrency slot while awaiting a child, so the root's
+//!   No caller holds a concurrency slot while awaiting a member, so the root's
 //!   own work can never be starved by its children.
-//! * **A completion never interrupts.** Notices travel on their own queue, not
-//!   through steering. Steering never cancels an in-flight tool call either;
-//!   it is delivered only after the parent's current step finishes, so a child
-//!   finishing must never disturb that work.
+//! * **A report never interrupts.** Reports travel on their own notice queue,
+//!   not through steering. Steering never cancels an in-flight tool call
+//!   either; it is delivered only after the parent's current step finishes, so
+//!   a member ending a turn must never disturb that work.
+//! * **One lock, then the launcher.** Every state transition happens under the
+//!   registry's single mutex, and the [`MemberLauncher`] is invoked only after
+//!   that lock is dropped, so a runtime's `launch` may call back into the
+//!   registry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::journal::AgentJournal;
@@ -326,10 +331,13 @@ fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// are structurally absent. One list serves both the registry filter that
 /// excludes them and the configuration warning that names them, so a tool can
 /// never be warned about without being excluded, or the other way round.
-pub const ALWAYS_EXCLUDED_CHILD_TOOLS: [&str; 5] = [
+pub const ALWAYS_EXCLUDED_CHILD_TOOLS: [&str; 8] = [
     "spawn_agents",
     "agent_wait",
     "agent_status",
+    "agent_steer",
+    "agent_remove",
+    "agent_update",
     "ask_user_question",
     "present_plan",
 ];
@@ -472,7 +480,7 @@ pub struct RoleProfile {
 /// a task or worktree, journals a spawn, or starts a child, so a selection that
 /// cannot run leaves nothing behind. The values are pinned: switching the
 /// parent's model later never rewrites a child that is already running.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildProfile {
     /// Canonical route id the child's requests are billed to, or `None` when it
     /// inherits the parent's live route.
@@ -500,11 +508,24 @@ pub struct ChildProfile {
 /// snapshots them at launch: switching the parent's mode or model later never
 /// rewrites a child already running, and a child started after a switch gets
 /// the new settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnRequest {
     pub id: AgentId,
     pub role: String,
-    /// The child's complete initial user message.
+    /// The member's public name, unique among the members that are not removed.
+    ///
+    /// `None` for an anonymous spawn: the id (`a3`) is the only way to address
+    /// it. A name never looks like an id, so `@a1` is always one member.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The group a numbered spawn belongs to, addressed through `@group`.
+    ///
+    /// A single named spawn has a name and no group; a spawn with `count = 3`
+    /// produces `worker-1..worker-3`, each with `group = Some("worker")`.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// The member's complete initial user message, and the message of its first
+    /// turn.
     pub prompt: String,
     /// An extra system-prompt section, appended after every inherited part.
     ///
@@ -549,47 +570,109 @@ impl Default for AgentLimits {
     }
 }
 
+/// Names a member may not take, whatever the spawn asked for.
+///
+/// They address something other than a member: a whole roster, the person, the
+/// coordinator, and dx itself. A spawn that asks for one of them is refused
+/// rather than renamed, so `@user` can never reach a worker by accident.
+pub const RESERVED_MEMBER_NAMES: [&str; 4] = ["all", "user", "coordinator", "dx"];
+
+/// Longest member name, in bytes.
+const MEMBER_NAME_BYTES: usize = 24;
+
+/// Read one member name, or say which rule it breaks.
+///
+/// The rule is `[a-z][a-z0-9-]{0,23}`, written out rather than matched with a
+/// regex so the one grammar has no dependency behind it. A name that is spelled
+/// like a child id (`a7`) is refused too: names and ids share one address space,
+/// and `@a7` has to mean exactly one member.
+pub fn validate_member_name(name: &str) -> Result<(), String> {
+    let shape_is_wrong = name.len() > MEMBER_NAME_BYTES
+        || !name.starts_with(|first: char| first.is_ascii_lowercase())
+        || !name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        });
+
+    if shape_is_wrong {
+        return Err(format!(
+            "`{name}` is not a valid member name: use 1 to {MEMBER_NAME_BYTES} characters, \
+             starting with a lowercase letter, then lowercase letters, digits, or `-`"
+        ));
+    }
+
+    if RESERVED_MEMBER_NAMES.contains(&name) {
+        return Err(format!(
+            "`{name}` is reserved and cannot name a member; choose another name"
+        ));
+    }
+
+    if AgentId::new(name).sequence().is_some() {
+        return Err(format!(
+            "`{name}` looks like an agent id; a member name cannot be `a` followed only by digits"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Where a long-lived member is now.
+///
+/// A member sleeps between turns without spending tokens, so a status is about
+/// the member's availability rather than about a single run. `Working` and
+/// `Removed` are the two that change what the registry and the tools allow; the
+/// rest differ in how the member got there, which is what a person reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildStatus {
-    Running,
-    /// The child's turn ended on its own.
-    Completed,
-    /// The child reported an error, or its turn failed.
+    /// Running a turn right now.
+    Working,
+    /// Idle after a turn, and woken by the next mention or steer.
+    Sleeping,
+    /// Interrupted: the member's turn was cancelled, so its outcome is unknown
+    /// and it is never resumed automatically.
+    Paused,
+    /// The member's turn ended in an error it cannot continue from.
     Failed,
-    /// The child was cancelled before it finished.
-    Cancelled,
+    /// Terminal: the member was removed and cannot be woken.
+    Removed,
 }
 
 impl ChildStatus {
+    /// The wire word: the status attribute of an agent notice, the status of a
+    /// journal record, and the word a snapshot shows.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
+            Self::Working => "working",
+            Self::Sleeping => "sleeping",
+            Self::Paused => "paused",
             Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
+            Self::Removed => "removed",
         }
     }
 
-    /// The inverse of [`Self::as_str`]: exactly the word this build writes into
-    /// an agent notice.
+    /// The inverse of [`Self::as_str`].
     ///
-    /// Matching is byte for byte, with no trimming or case folding. The text
-    /// comes from this renderer's own journal entry, so anything else was
-    /// written by a different build: `None` lets the caller keep showing the
-    /// word it found instead of relabelling or dropping the notice.
+    /// The match is byte for byte, with no trimming or case folding: anything
+    /// else was written by a build this one does not know, and `None` lets the
+    /// caller keep showing the word it found instead of relabelling or dropping
+    /// the notice.
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
-            "running" => Some(Self::Running),
-            "completed" => Some(Self::Completed),
+            "working" => Some(Self::Working),
+            "sleeping" => Some(Self::Sleeping),
+            "paused" => Some(Self::Paused),
             "failed" => Some(Self::Failed),
-            "cancelled" => Some(Self::Cancelled),
+            "removed" => Some(Self::Removed),
             _ => None,
         }
     }
 
-    pub fn is_running(self) -> bool {
-        self == Self::Running
+    pub fn is_working(self) -> bool {
+        self == Self::Working
+    }
+
+    pub fn is_removed(self) -> bool {
+        self == Self::Removed
     }
 }
 
@@ -602,7 +685,7 @@ impl ChildStatus {
     /// exhaustive match, so a new variant does not compile until it is placed in
     /// the chain, and the walk then stops building until this table has room
     /// for it.
-    pub(crate) const ALL: [Self; 4] = Self::walk();
+    pub(crate) const ALL: [Self; 5] = Self::walk();
 
     /// The next variant in declaration order, or `None` at the end of the
     /// chain.
@@ -611,17 +694,18 @@ impl ChildStatus {
     /// the chain reaches.
     const fn next(self) -> Option<Self> {
         match self {
-            Self::Running => Some(Self::Completed),
-            Self::Completed => Some(Self::Failed),
-            Self::Failed => Some(Self::Cancelled),
-            Self::Cancelled => None,
+            Self::Working => Some(Self::Sleeping),
+            Self::Sleeping => Some(Self::Paused),
+            Self::Paused => Some(Self::Failed),
+            Self::Failed => Some(Self::Removed),
+            Self::Removed => None,
         }
     }
 
-    const fn walk() -> [Self; 4] {
-        let mut all = [Self::Running; 4];
+    const fn walk() -> [Self; 5] {
+        let mut all = [Self::Working; 5];
         let mut index = 0;
-        let mut cursor = Some(Self::Running);
+        let mut cursor = Some(Self::Working);
 
         while let Some(status) = cursor {
             assert!(
@@ -796,10 +880,12 @@ impl AgentNotice {
 
         format!(
             "<agent_notice agent=\"{}\" status=\"{}\">\n{}\n</agent_notice>\nThe agent above \
-             stopped on its own. Nothing it produced was applied to your working tree.",
+             ended its turn and is now {}. Nothing it produced was applied to your working tree. \
+             Wake it with agent_steer if it should continue.",
             self.report.agent,
             self.report.status.as_str(),
             report.render(),
+            self.report.status.as_str(),
         )
     }
 
@@ -859,27 +945,52 @@ impl NoticeQueue {
     }
 }
 
-/// One running or finished child, as a frontend or a sibling tool sees it.
+/// One member, as a frontend or a sibling tool sees it.
 #[derive(Debug, Clone)]
 pub struct ChildSnapshot {
     pub id: AgentId,
+    /// The member's public name, when the spawn gave it one.
+    pub name: Option<String>,
+    /// The group a numbered spawn belongs to.
+    pub group: Option<String>,
     pub role: String,
     pub task: Option<TaskId>,
     pub isolation: Isolation,
     pub worktree: Option<Worktree>,
     pub status: ChildStatus,
+    /// Waiting for a concurrency slot: `status` is `Sleeping` but the member
+    /// already owes a turn.
+    pub queued: bool,
+    /// The model the member runs on, as pinned when it was spawned or set.
+    pub model: String,
+    /// Turns the member has completed in this session.
+    pub turns: u64,
     pub elapsed: Duration,
-    /// Steps the child has taken so far, from its own turn progress.
+    /// Steps the member has taken so far, from its own turn progress.
     pub steps: u32,
 }
 
 impl ChildSnapshot {
+    /// The status a person reads, which distinguishes a queued turn from an
+    /// idle member.
+    pub fn status_label(&self) -> &'static str {
+        if self.queued && self.status == ChildStatus::Sleeping {
+            "sleeping (queued)"
+        } else {
+            self.status.as_str()
+        }
+    }
+
     /// One display line, stable enough for a status-line notice.
     pub fn line(&self) -> String {
         let elapsed = self.elapsed.as_secs();
+        let name = match &self.name {
+            Some(name) => format!(" ({name})"),
+            None => String::new(),
+        };
 
         format!(
-            "{} {}{} {}s",
+            "{}{name} {}{} {}s",
             self.id,
             self.role,
             if self.worktree.is_some() {
@@ -892,15 +1003,105 @@ impl ChildSnapshot {
     }
 }
 
+/// One command a runtime's member loop acts on.
+#[derive(Debug)]
+pub enum MemberCommand {
+    /// Run one turn with `input` as the user message; `cancel` cancels only
+    /// this turn, so cancelling it leaves the member alive.
+    Turn {
+        input: String,
+        cancel: CancellationToken,
+    },
+    /// Replace the member's model profile before its next turn, which is why
+    /// the registry sends it only while the member is not working.
+    SetProfile(Box<ChildProfile>),
+}
+
+/// What a runtime needs to run one member: its command channel and the token
+/// that ends the loop.
+#[derive(Debug)]
+pub struct MemberHandle {
+    pub agent: AgentId,
+    pub commands: mpsc::UnboundedReceiver<MemberCommand>,
+    /// Cancelled when the member is removed or the registry is abandoned; ends
+    /// the member loop.
+    pub lifetime: CancellationToken,
+}
+
+/// Runs member loops for the registry.
+///
+/// The registry decides who runs and when, and never runs a turn itself. It
+/// calls this, with no lock held, whenever a member needs a live loop: at
+/// register, and when a restored member without one is first woken.
+pub trait MemberLauncher: Send + Sync {
+    fn launch(&self, request: SpawnRequest, handle: MemberHandle);
+}
+
+/// What a wake did with the input it carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// The member is running a turn with this input now.
+    Started,
+    /// The member is waiting for a concurrency slot; this input runs when one
+    /// frees.
+    Queued,
+    /// The member was working, so this input runs after the current turn ends.
+    Buffered,
+}
+
+/// One member rebuilt from a journal at session load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredMember {
+    pub request: SpawnRequest,
+    pub status: ChildStatus,
+    pub report: Option<AgentReport>,
+    pub turns: u64,
+}
+
+/// One member: its request, its live loop, and the work it owes.
 #[derive(Debug)]
 struct ChildEntry {
     request: SpawnRequest,
     status: ChildStatus,
+    /// Waiting for a concurrency slot. Only a `Sleeping` member is queued; the
+    /// flag exists so a person can tell waiting work from an idle member.
+    queued: bool,
+    /// Inputs that arrived while the member was working or queued, in arrival
+    /// order. They run as one turn, joined with a blank line.
+    inbox: Vec<String>,
     started: Instant,
     finished: Option<Instant>,
     steps: u32,
-    cancel: CancellationToken,
+    /// Turns completed in this session.
+    turns: u64,
     report: Option<AgentReport>,
+    /// The live member loop's channel. `None` means no loop is running: a
+    /// restored member, or one that was never launched.
+    commands: Option<mpsc::UnboundedSender<MemberCommand>>,
+    /// Ends the member loop and every turn it started.
+    lifetime: CancellationToken,
+    /// Cancels the turn in flight and nothing else.
+    turn_cancel: Option<CancellationToken>,
+}
+
+/// What [`AgentRegistry::start_turn`] did with one input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStart {
+    Started,
+    Queued,
+    /// The member has no live loop to run the turn on.
+    Unreachable,
+}
+
+/// The installed launcher, in a shape that can be held in [`RegistryInner`]
+/// and printed without a `Debug` bound on the trait object.
+#[derive(Clone)]
+struct LauncherRef(Arc<dyn MemberLauncher>);
+
+impl fmt::Debug for LauncherRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LauncherRef")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -908,9 +1109,12 @@ struct RegistryInner {
     next: u64,
     children: BTreeMap<AgentId, ChildEntry>,
     spawns_this_turn: u32,
+    /// Members waiting for a concurrency slot, in wake order.
+    wake_queue: VecDeque<AgentId>,
+    launcher: Option<LauncherRef>,
 }
 
-/// Session-wide tracking of child agents.
+/// Session-wide tracking of members.
 ///
 /// Cheap to clone: every clone shares one registry. The driver keeps one, the
 /// spawning tool another, and a frontend reads snapshots from the same place.
@@ -919,7 +1123,7 @@ pub struct AgentRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     limits: AgentLimits,
     notices: Arc<Mutex<BTreeMap<AgentId, NoticeQueue>>>,
-    /// Bumped whenever a child finishes so waiters can wake without polling.
+    /// Bumped on every state transition so waiters can wake without polling.
     version_tx: watch::Sender<u64>,
 }
 
@@ -937,6 +1141,25 @@ impl AgentRegistry {
 
     pub fn limits(&self) -> AgentLimits {
         self.limits
+    }
+
+    /// Install the runtime that runs member loops.
+    ///
+    /// Until this is called nothing can be registered, because a member without
+    /// a loop could only sit in the registry pretending to work.
+    pub fn set_launcher(&self, launcher: Arc<dyn MemberLauncher>) {
+        self.lock_inner().launcher = Some(LauncherRef(launcher));
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Wake anyone in `wait_for_change` without polling.
+    fn bump(&self) {
+        self.version_tx.send_modify(|version| *version += 1);
     }
 
     /// The completion queue for one agent, created on first use.
@@ -992,42 +1215,42 @@ impl AgentRegistry {
             .spawns_this_turn
     }
 
-    pub fn running(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    /// How many members are running a turn right now.
+    pub fn working(&self) -> usize {
+        Self::working_count(&self.lock_inner())
+    }
+
+    fn working_count(inner: &RegistryInner) -> usize {
+        inner
             .children
             .values()
-            .filter(|entry| entry.status.is_running())
+            .filter(|entry| entry.status.is_working())
             .count()
     }
 
-    /// Why `additional` more children cannot start given the capacity already
+    /// Whether any member is still a member: at least one is not removed.
+    pub fn has_members(&self) -> bool {
+        self.lock_inner()
+            .children
+            .values()
+            .any(|entry| !entry.status.is_removed())
+    }
+
+    /// Why `additional` more members cannot start given the budget already
     /// visible in `inner`, or `Ok(())` when they can.
     ///
     /// Takes an already-held guard so a caller that must also mutate the
     /// registry can check and act under one lock. Checking and then re-locking
     /// to insert would let two concurrent callers both pass.
+    ///
+    /// The concurrency cap is not checked here: it governs *working* members, so
+    /// a spawn beyond it is accepted and its first turn waits in the wake queue
+    /// instead of refusing the spawn.
     fn capacity_error(
         limits: &AgentLimits,
         inner: &RegistryInner,
         additional: usize,
     ) -> Result<(), String> {
-        let running = inner
-            .children
-            .values()
-            .filter(|entry| entry.status.is_running())
-            .count();
-        let room = limits.max_concurrent.saturating_sub(running);
-
-        if additional > room {
-            return Err(format!(
-                "{} child agent(s) already running; {} of {} slots are free and {} were requested. \
-                 Wait with agent_wait for some to finish",
-                running, room, limits.max_concurrent, additional
-            ));
-        }
-
         let used = inner.spawns_this_turn;
 
         if used + additional as u32 > limits.max_spawns_per_turn {
@@ -1041,170 +1264,725 @@ impl AgentRegistry {
         Ok(())
     }
 
-    /// Why one more child cannot start now, or `Ok(())` when it can.
+    /// Why `additional` more members cannot start now, or `Ok(())` when they can.
     ///
     /// Separate from [`Self::register`] so the tool can refuse a whole batch
-    /// before starting any of it. [`Self::register`] re-checks capacity for its
-    /// own child while holding the registry lock it inserts under, so a caller
-    /// cannot rely on this answer alone to guarantee the next spawn succeeds.
+    /// before starting any of it. [`Self::register`] re-checks the budget for
+    /// its own member while holding the registry lock it inserts under, so a
+    /// caller cannot rely on this answer alone to guarantee the next spawn
+    /// succeeds.
     pub fn check_capacity(&self, additional: usize) -> Result<(), String> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let inner = self.lock_inner();
 
         Self::capacity_error(&self.limits, &inner, additional)
     }
 
-    /// Record a child that is about to run and return its cancel token.
+    /// Why `request` cannot be registered now, or `Ok(())` when it can.
     ///
-    /// The capacity check and the insert share one lock, so concurrent spawns
-    /// can never both pass the check and overshoot a limit.
-    pub fn register(&self, request: SpawnRequest) -> Result<CancellationToken, String> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+    /// Separate from [`Self::register`] so a caller that has to record
+    /// something *before* the member exists — the roster entry in the session
+    /// journal — can refuse first and leave no record behind for a member that
+    /// never started. [`Self::register`] re-checks everything under the lock it
+    /// inserts under, so this answer is a pre-check, not a reservation.
+    pub fn check_registerable(&self, request: &SpawnRequest) -> Result<(), String> {
+        let inner = self.lock_inner();
 
-        Self::capacity_error(&self.limits, &inner, 1)?;
+        Self::registrable_error(&self.limits, &inner, request)
+    }
 
-        let cancel = CancellationToken::new();
+    /// The rules [`Self::register`] refuses on, shared so the pre-check and the
+    /// insert can never disagree about what is acceptable.
+    fn registrable_error(
+        limits: &AgentLimits,
+        inner: &RegistryInner,
+        request: &SpawnRequest,
+    ) -> Result<(), String> {
+        if inner.launcher.is_none() {
+            return Err("no member runtime installed".to_owned());
+        }
+
+        if let Some(name) = request.name.as_deref() {
+            Self::name_error(inner, name)?;
+        }
+
+        Self::capacity_error(limits, inner, 1)
+    }
+
+    /// Record a member and hand its loop to the runtime.
+    ///
+    /// The name check, the budget, and the insert share one lock, so two
+    /// concurrent registrations can neither take one name nor overshoot the
+    /// budget. The first turn is scheduled exactly like a wake: it starts now
+    /// when a slot is free and waits in the wake queue otherwise. The launcher
+    /// is called after that lock is dropped, with the first `Turn` already
+    /// sitting in the member's channel.
+    pub fn register(&self, request: SpawnRequest) -> Result<(), String> {
         let id = request.id.clone();
+        let prompt = request.prompt.clone();
+        let launch_request = request.clone();
 
-        inner.spawns_this_turn += 1;
-        inner.children.insert(
-            id,
-            ChildEntry {
-                request,
-                status: ChildStatus::Running,
-                started: Instant::now(),
-                finished: None,
-                steps: 0,
-                cancel: cancel.clone(),
-                report: None,
-            },
-        );
+        let (launcher, handle) = {
+            let mut inner = self.lock_inner();
+            let launcher = inner
+                .launcher
+                .clone()
+                .ok_or_else(|| "no member runtime installed".to_owned())?;
 
-        Ok(cancel)
+            Self::registrable_error(&self.limits, &inner, &request)?;
+
+            let (commands, receiver) = mpsc::unbounded_channel();
+            let lifetime = CancellationToken::new();
+
+            inner.spawns_this_turn += 1;
+            inner.children.insert(
+                id.clone(),
+                ChildEntry {
+                    request,
+                    status: ChildStatus::Sleeping,
+                    queued: false,
+                    inbox: Vec::new(),
+                    started: Instant::now(),
+                    finished: None,
+                    steps: 0,
+                    turns: 0,
+                    report: None,
+                    commands: Some(commands),
+                    lifetime: lifetime.clone(),
+                    turn_cancel: None,
+                },
+            );
+
+            if Self::start_turn(&self.limits, &mut inner, &id, prompt) == TurnStart::Unreachable {
+                return Err(format!("`{id}` has no live member loop"));
+            }
+
+            (
+                launcher,
+                MemberHandle {
+                    agent: id,
+                    commands: receiver,
+                    lifetime,
+                },
+            )
+        };
+
+        launcher.0.launch(launch_request, handle);
+        self.bump();
+
+        Ok(())
     }
 
-    /// Cancel every child and forget it.
-    ///
-    /// Called when the session changes. The registry is shared for the life of
-    /// the process, so entries left behind would keep publishing status into the
-    /// new session and let a finished child reach its graph.
-    pub fn abandon_all(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+    /// Refuse a name that is malformed, reserved, id-like, or already taken.
+    fn name_error(inner: &RegistryInner, name: &str) -> Result<(), String> {
+        validate_member_name(name)?;
 
-        for entry in inner.children.values() {
-            entry.cancel.cancel();
-        }
-
-        inner.children.clear();
-
-        // The notice queues are shared with the abandoned agents, so draining
-        // and dropping the registry's clones is the only way to prevent a stale
-        // report from being journaled into the next session.
-        let mut notices = self
-            .notices
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-
-        for queue in notices.values() {
-            queue.drain();
-        }
-
-        notices.clear();
-    }
-
-    /// Note how many steps a child has taken, for status display.
-    pub fn set_steps(&self, agent: &AgentId, steps: u32) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-
-        if let Some(entry) = inner.children.get_mut(agent) {
-            entry.steps = steps;
-        }
-    }
-
-    /// The cancel token of one child, for a frontend that stops it directly.
-    pub fn cancel_token(&self, agent: &AgentId) -> Option<CancellationToken> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        let taken = inner
             .children
-            .get(agent)
-            .map(|entry| entry.cancel.clone())
+            .values()
+            .any(|entry| !entry.status.is_removed() && entry.request.name.as_deref() == Some(name));
+
+        if taken {
+            return Err(format!(
+                "a member named `{name}` already exists in this session; names must be unique \
+                 among the members that are not removed"
+            ));
+        }
+
+        Ok(())
     }
 
-    /// Cancel every running child.
+    /// Give a member its next turn, or queue it behind the members already
+    /// working.
     ///
-    /// The token is cancelled immediately; a status stays `Running` until the
-    /// child's own turn observes the cancellation and reports. Returns the
-    /// number of children that were still running.
-    pub fn cancel_all(&self) -> usize {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let mut cancelled = 0;
+    /// The caller owns the state checks: this only decides between running now
+    /// and waiting, and both decisions are made under the caller's lock.
+    fn start_turn(
+        limits: &AgentLimits,
+        inner: &mut RegistryInner,
+        id: &AgentId,
+        input: String,
+    ) -> TurnStart {
+        let full = Self::working_count(inner) >= limits.max_concurrent;
 
-        for entry in inner.children.values() {
-            if entry.status.is_running() && !entry.cancel.is_cancelled() {
-                entry.cancel.cancel();
-                cancelled += 1;
+        let Some(entry) = inner.children.get_mut(id) else {
+            return TurnStart::Unreachable;
+        };
+
+        if full {
+            entry.inbox.push(input);
+            entry.status = ChildStatus::Sleeping;
+
+            if !entry.queued {
+                entry.queued = true;
+                inner.wake_queue.push_back(id.clone());
+            }
+
+            return TurnStart::Queued;
+        }
+
+        let Some(commands) = entry.commands.clone() else {
+            entry.status = ChildStatus::Failed;
+            entry.queued = false;
+            entry.inbox.push(input);
+
+            return TurnStart::Unreachable;
+        };
+
+        let cancel = entry.lifetime.child_token();
+
+        // The receiver is the member loop: it is either already reading, or it
+        // reads as soon as the runtime has launched it. A closed channel means
+        // the loop is gone, so the turn never ran and the member cannot continue;
+        // the input goes back to the inbox instead of being lost.
+        if let Err(error) = commands.send(MemberCommand::Turn {
+            input,
+            cancel: cancel.clone(),
+        }) {
+            if let MemberCommand::Turn { input, .. } = error.0 {
+                entry.inbox.push(input);
+            }
+
+            entry.status = ChildStatus::Failed;
+            entry.queued = false;
+            entry.turn_cancel = None;
+            entry.finished = Some(Instant::now());
+
+            return TurnStart::Unreachable;
+        }
+
+        entry.status = ChildStatus::Working;
+        entry.queued = false;
+        entry.finished = None;
+        entry.turn_cancel = Some(cancel);
+
+        TurnStart::Started
+    }
+
+    /// The member's buffered inputs as one turn's message.
+    fn take_input(entry: &mut ChildEntry) -> Option<String> {
+        if entry.inbox.is_empty() {
+            return None;
+        }
+
+        entry.queued = false;
+
+        Some(std::mem::take(&mut entry.inbox).join("\n\n"))
+    }
+
+    /// Start queued members while slots are free, in wake order.
+    fn drain_wake_queue(limits: &AgentLimits, inner: &mut RegistryInner) {
+        while Self::working_count(inner) < limits.max_concurrent {
+            let Some(id) = inner.wake_queue.pop_front() else {
+                return;
+            };
+
+            let ready = match inner.children.get_mut(&id) {
+                Some(entry) if entry.status == ChildStatus::Sleeping && entry.queued => {
+                    Self::take_input(entry)
+                }
+                _ => None,
+            };
+
+            let Some(input) = ready else {
+                // A member that was paused or removed while it waited is no
+                // longer queued, and its stale place in the queue is dropped.
+                if let Some(entry) = inner.children.get_mut(&id) {
+                    entry.queued = false;
+                }
+
+                continue;
+            };
+
+            if Self::start_turn(limits, inner, &id, input) == TurnStart::Queued {
+                return;
             }
         }
-
-        cancelled
     }
 
-    /// Mark a child finished, publish its report, and notify its parent.
+    /// Start a turn for a member, buffering or queueing the input when it cannot
+    /// run now.
     ///
-    /// Returns the rendered notice text so a caller that also journals the
-    /// parent's conversation can stay in step with what the loop will deliver.
-    pub fn finish(&self, report: AgentReport, parent: &AgentId) -> AgentNotice {
+    /// A member without a live loop (a restored one) gets its loop here, through
+    /// the installed launcher, before the turn is sent.
+    pub fn wake(&self, id: &AgentId, input: String) -> Result<WakeOutcome, String> {
+        let (outcome, launch) = {
+            let mut inner = self.lock_inner();
+
+            let Some(entry) = inner.children.get(id) else {
+                return Err(format!("unknown agent `{id}`"));
+            };
+
+            let (status, queued) = (entry.status, entry.queued);
+
+            match status {
+                ChildStatus::Removed => {
+                    return Err(format!("`{id}` was removed; it cannot be woken"));
+                }
+                ChildStatus::Failed => {
+                    return Err(format!("`{id}` failed; it cannot be woken"));
+                }
+                ChildStatus::Working => {
+                    if let Some(entry) = inner.children.get_mut(id) {
+                        entry.inbox.push(input);
+                    }
+
+                    (WakeOutcome::Buffered, None)
+                }
+                ChildStatus::Sleeping | ChildStatus::Paused if queued => {
+                    if let Some(entry) = inner.children.get_mut(id) {
+                        entry.inbox.push(input);
+                    }
+
+                    (WakeOutcome::Queued, None)
+                }
+                ChildStatus::Sleeping | ChildStatus::Paused => {
+                    let launcher = inner.launcher.clone();
+                    let mut launch = None;
+                    let restored = inner
+                        .children
+                        .get(id)
+                        .is_some_and(|entry| entry.commands.is_none());
+
+                    if restored {
+                        let Some(launcher) = launcher else {
+                            return Err("no member runtime installed".to_owned());
+                        };
+
+                        let (commands, receiver) = mpsc::unbounded_channel();
+                        let lifetime = CancellationToken::new();
+                        let mut request = None;
+
+                        if let Some(entry) = inner.children.get_mut(id) {
+                            entry.commands = Some(commands);
+                            entry.lifetime = lifetime.clone();
+                            request = Some(entry.request.clone());
+                        }
+
+                        if let Some(request) = request {
+                            launch = Some((
+                                launcher,
+                                request,
+                                MemberHandle {
+                                    agent: id.clone(),
+                                    commands: receiver,
+                                    lifetime,
+                                },
+                            ));
+                        }
+                    }
+
+                    match Self::start_turn(&self.limits, &mut inner, id, input) {
+                        TurnStart::Started => (WakeOutcome::Started, launch),
+                        TurnStart::Queued => (WakeOutcome::Queued, launch),
+                        TurnStart::Unreachable => {
+                            return Err(format!("`{id}` has no live member loop"));
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some((launcher, request, handle)) = launch {
+            launcher.0.launch(request, handle);
+        }
+
+        self.bump();
+
+        Ok(outcome)
+    }
+
+    /// Record the end of a member's turn, publish its report, and start whatever
+    /// the member owes next: its own buffered input first, then the wake queue.
+    ///
+    /// `report.status` is the status the runtime chose for the turn that just
+    /// ended — `Sleeping` after a normal turn, `Paused` when it was cancelled,
+    /// `Failed` when the turn could not continue. A member removed while its
+    /// turn was in flight keeps its report readable but queues no notice: the
+    /// outcome of that turn is unknown and must not wake the parent.
+    pub fn end_turn(&self, report: AgentReport, parent: &AgentId) -> AgentNotice {
         let notice = AgentNotice {
             report: report.clone(),
         };
+        let status = report.status;
+        let id = report.agent.clone();
 
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+        let mut inner = self.lock_inner();
 
-            if let Some(entry) = inner.children.get_mut(&report.agent) {
-                if let Some(existing) = &entry.report {
-                    return AgentNotice {
-                        report: existing.clone(),
-                    };
-                }
+        let removed = match inner.children.get(&id) {
+            Some(entry) => entry.status.is_removed(),
+            None => return notice,
+        };
 
-                entry.status = report.status;
-                entry.finished = Some(Instant::now());
-                entry.steps = report.steps;
-                entry.report = Some(report.clone());
+        if removed {
+            // A member removed while its turn was in flight: its report stays
+            // readable but is never queued, and the slot it held is free now.
+            Self::drain_wake_queue(&self.limits, &mut inner);
 
-                // Published and queued under the same guard: an `agent_wait`
-                // that sees the finished report must not be able to drain an
-                // empty notice queue and then be handed the same report again
-                // by the wake turn. Lock order stays inner -> notices.
-                self.notices_for(parent).push(notice.clone());
+            drop(inner);
+            self.bump();
 
-                // Wake anyone in `agent_wait` without polling. An abandoned
-                // child is no longer registered and must not repopulate the
-                // queue or wake the new session.
-                self.version_tx.send_modify(|version| *version += 1);
+            return notice;
+        }
+
+        let Some(entry) = inner.children.get_mut(&id) else {
+            return notice;
+        };
+
+        entry.status = status;
+        entry.queued = false;
+        entry.report = Some(report.clone());
+        entry.steps = report.steps;
+        entry.turns += 1;
+        entry.turn_cancel = None;
+        entry.finished = Some(Instant::now());
+
+        if status == ChildStatus::Paused {
+            // The turn was interrupted, so the input that was queued behind it
+            // was queued against work that will never finish: it is dropped, not
+            // run after the next wake.
+            entry.inbox.clear();
+        }
+
+        // Published and queued under the same guard: an `agent_wait` that sees
+        // the report must not be able to drain an empty notice queue and then be
+        // handed the same report again by a wake turn. Lock order stays
+        // inner -> notices.
+        self.notices_for(parent).push(notice.clone());
+
+        if status == ChildStatus::Sleeping {
+            let buffered = inner.children.get_mut(&id).and_then(Self::take_input);
+
+            if let Some(input) = buffered {
+                let _ = Self::start_turn(&self.limits, &mut inner, &id, input);
             }
         }
 
+        Self::drain_wake_queue(&self.limits, &mut inner);
+
+        drop(inner);
+        self.bump();
+
         notice
+    }
+
+    /// Pause every member: cancel the turn in flight and drop the queued work.
+    ///
+    /// Nothing is replayed. The runtime reports a cancelled turn as `Paused`,
+    /// and the inputs that were waiting are discarded rather than run in a later
+    /// session. Returns the members this changed, in id order.
+    pub fn pause_all(&self) -> Vec<AgentId> {
+        let mut inner = self.lock_inner();
+        let mut paused = Vec::new();
+
+        for entry in inner.children.values_mut() {
+            if entry.status.is_working() {
+                if let Some(cancel) = &entry.turn_cancel {
+                    cancel.cancel();
+                }
+
+                entry.status = ChildStatus::Paused;
+                entry.queued = false;
+                entry.inbox.clear();
+                entry.finished = Some(Instant::now());
+                paused.push(entry.request.id.clone());
+            } else if entry.queued {
+                entry.status = ChildStatus::Paused;
+                entry.queued = false;
+                entry.inbox.clear();
+                paused.push(entry.request.id.clone());
+            }
+        }
+
+        inner.wake_queue.clear();
+
+        drop(inner);
+        self.bump();
+
+        paused
+    }
+
+    /// Remove members permanently.
+    ///
+    /// A removed member is cancelled through its lifetime, so any turn in flight
+    /// ends with an unknown outcome and is never replayed. Nothing on disk is
+    /// touched: its transcript, worktree, and branch stay where they are, and a
+    /// snapshot keeps showing it as `removed`. Every id is validated before any
+    /// of them changes, so a refusal changes nothing.
+    pub fn remove(&self, ids: &[AgentId]) -> Result<Vec<AgentId>, String> {
+        let mut inner = self.lock_inner();
+        let mut targets: Vec<AgentId> = Vec::new();
+
+        for id in ids {
+            let Some(entry) = inner.children.get(id) else {
+                return Err(format!("unknown agent `{id}`"));
+            };
+
+            if entry.status.is_removed() {
+                return Err(format!("`{id}` was already removed"));
+            }
+
+            if !targets.contains(id) {
+                targets.push(id.clone());
+            }
+        }
+
+        for id in &targets {
+            if let Some(entry) = inner.children.get_mut(id) {
+                entry.status = ChildStatus::Removed;
+                entry.queued = false;
+                entry.inbox.clear();
+                entry.turn_cancel = None;
+                entry.finished = Some(Instant::now());
+                entry.lifetime.cancel();
+                entry.commands = None;
+            }
+        }
+
+        inner.wake_queue.retain(|queued| !targets.contains(queued));
+
+        // Every removed member freed a slot, so whoever waited longest starts.
+        Self::drain_wake_queue(&self.limits, &mut inner);
+
+        drop(inner);
+        self.bump();
+
+        Ok(targets)
+    }
+
+    /// Change the model a member runs its next turn on.
+    ///
+    /// Only an idle member may change: a turn already in flight keeps the model
+    /// it started with, and the profile is stored on the request as well so a
+    /// member restored without a loop launches with the new one.
+    pub fn set_profile(&self, id: &AgentId, profile: ChildProfile) -> Result<(), String> {
+        let mut inner = self.lock_inner();
+
+        let Some(entry) = inner.children.get_mut(id) else {
+            return Err(format!("unknown agent `{id}`"));
+        };
+
+        match entry.status {
+            ChildStatus::Sleeping if !entry.queued => {}
+            ChildStatus::Paused => {}
+            ChildStatus::Sleeping => {
+                return Err(format!(
+                    "`{id}` has a queued turn; its model can change once that turn has ended"
+                ));
+            }
+            ChildStatus::Working => {
+                return Err(format!(
+                    "`{id}` is working; its model can change while it is sleeping or paused"
+                ));
+            }
+            ChildStatus::Failed => {
+                return Err(format!("`{id}` failed; its model cannot be changed"));
+            }
+            ChildStatus::Removed => {
+                return Err(format!("`{id}` was removed; its model cannot be changed"));
+            }
+        }
+
+        if let Some(commands) = entry.commands.clone() {
+            let _ = commands.send(MemberCommand::SetProfile(Box::new(profile.clone())));
+        }
+
+        entry.request.profile = profile;
+
+        drop(inner);
+        self.bump();
+
+        Ok(())
+    }
+
+    /// Rebuild the roster from a journal at session load.
+    ///
+    /// Restored members have no live loop: one is created when the member is
+    /// first woken. A member journaled as `Working` becomes `Paused`, because the
+    /// turn it was running died with the process and no turn is ever replayed.
+    pub fn restore(&self, members: Vec<RestoredMember>) {
+        let mut inner = self.lock_inner();
+
+        for member in members {
+            let id = member.request.id.clone();
+
+            if inner.children.contains_key(&id) {
+                continue;
+            }
+
+            if let Some(sequence) = id.sequence() {
+                inner.next = inner.next.max(sequence);
+            }
+
+            let status = match member.status {
+                ChildStatus::Working => ChildStatus::Paused,
+                other => other,
+            };
+
+            inner.children.insert(
+                id,
+                ChildEntry {
+                    steps: member.report.as_ref().map_or(0, |report| report.steps),
+                    request: member.request,
+                    status,
+                    queued: false,
+                    inbox: Vec::new(),
+                    started: Instant::now(),
+                    finished: None,
+                    turns: member.turns,
+                    report: member.report,
+                    commands: None,
+                    lifetime: CancellationToken::new(),
+                    turn_cancel: None,
+                },
+            );
+        }
+
+        drop(inner);
+        self.bump();
+    }
+
+    /// The members an id, a name, or a group addresses, excluding removed ones.
+    ///
+    /// An exact id wins over a name, and a name over a group, so `@a1` always
+    /// means one member.
+    pub fn resolve(&self, id_or_name: &str) -> Result<Vec<AgentId>, String> {
+        let inner = self.lock_inner();
+        let wanted = AgentId::new(id_or_name);
+
+        if let Some(entry) = inner
+            .children
+            .get(&wanted)
+            .filter(|entry| !entry.status.is_removed())
+        {
+            return Ok(vec![entry.request.id.clone()]);
+        }
+
+        let named = inner
+            .children
+            .values()
+            .filter(|entry| !entry.status.is_removed())
+            .filter(|entry| entry.request.name.as_deref() == Some(id_or_name))
+            .map(|entry| entry.request.id.clone())
+            .collect::<Vec<_>>();
+
+        if !named.is_empty() {
+            return Ok(named);
+        }
+
+        let grouped = inner
+            .children
+            .values()
+            .filter(|entry| !entry.status.is_removed())
+            .filter(|entry| entry.request.group.as_deref() == Some(id_or_name))
+            .map(|entry| entry.request.id.clone())
+            .collect::<Vec<_>>();
+
+        if grouped.is_empty() {
+            return Err(format!("no agent named `{id_or_name}`"));
+        }
+
+        Ok(grouped)
+    }
+
+    /// The one member an id, a name, or a group addresses.
+    ///
+    /// A group of more than one member is refused rather than guessed: the
+    /// caller has to name the member it means.
+    pub fn resolve_one(&self, id_or_name: &str) -> Result<AgentId, String> {
+        let mut matches = self.resolve(id_or_name)?;
+
+        if matches.len() > 1 {
+            let names = matches
+                .iter()
+                .map(AgentId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            return Err(format!(
+                "`{id_or_name}` names {} agents ({names}); name one of them",
+                matches.len()
+            ));
+        }
+
+        matches
+            .pop()
+            .ok_or_else(|| format!("no agent named `{id_or_name}`"))
+    }
+
+    /// Turns the member has completed in this session.
+    pub fn turns(&self, id: &AgentId) -> Option<u64> {
+        self.lock_inner().children.get(id).map(|entry| entry.turns)
+    }
+
+    /// The model profile the member runs its next turn on.
+    pub fn profile(&self, id: &AgentId) -> Option<ChildProfile> {
+        self.lock_inner()
+            .children
+            .get(id)
+            .map(|entry| entry.request.profile.clone())
+    }
+
+    /// The members of `ids` (or every member when `ids` is empty) that owe
+    /// something: a turn in flight, a queued turn, or buffered input that a
+    /// future turn will carry.
+    ///
+    /// A `Paused`, `Failed` or `Removed` member owes nothing more — its buffered
+    /// input was dropped with the interrupted turn, or will never run — so it
+    /// does not count: whoever waits for it would wait forever.
+    pub fn pending(&self, ids: &[AgentId]) -> Vec<AgentId> {
+        self.lock_inner()
+            .children
+            .values()
+            .filter(|entry| ids.is_empty() || ids.contains(&entry.request.id))
+            .filter(|entry| match entry.status {
+                ChildStatus::Working => true,
+                ChildStatus::Sleeping => entry.queued || !entry.inbox.is_empty(),
+                ChildStatus::Paused | ChildStatus::Failed | ChildStatus::Removed => false,
+            })
+            .map(|entry| entry.request.id.clone())
+            .collect()
+    }
+
+    /// Cancel the lifetime of every member and forget all of them.
+    ///
+    /// Called when the session changes. The registry is shared for the life of
+    /// the process, so entries left behind would keep publishing status into the
+    /// new session and let a late report reach its graph.
+    pub fn abandon_all(&self) {
+        let mut inner = self.lock_inner();
+
+        for entry in inner.children.values() {
+            entry.lifetime.cancel();
+        }
+
+        inner.children.clear();
+        inner.wake_queue.clear();
+
+        // The notice queues are shared with the abandoned members, so draining
+        // and dropping the registry's clones is the only way to prevent a stale
+        // report from being journaled into the next session.
+        {
+            let mut notices = self
+                .notices
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            for queue in notices.values() {
+                queue.drain();
+            }
+
+            notices.clear();
+        }
+
+        drop(inner);
+        self.bump();
+    }
+
+    /// Note how many steps a member has taken, for status display.
+    pub fn set_steps(&self, agent: &AgentId, steps: u32) {
+        if let Some(entry) = self.lock_inner().children.get_mut(agent) {
+            entry.steps = steps;
+        }
     }
 
     /// Drop the notices whose reports were returned to the model, keeping the
@@ -1228,24 +2006,18 @@ impl AgentRegistry {
         }
     }
 
-    /// The report of a finished child.
+    /// The report of the member's last finished turn.
     pub fn report(&self, agent: &AgentId) -> Option<AgentReport> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.lock_inner()
             .children
             .get(agent)
             .and_then(|entry| entry.report.clone())
     }
 
-    /// Reports for `agents`, or for every finished child when `agents` is empty.
+    /// Reports for `agents`, or for every member that has reported when `agents`
+    /// is empty.
     pub fn reports(&self, agents: &[AgentId]) -> Vec<AgentReport> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-
-        inner
+        self.lock_inner()
             .children
             .values()
             .filter(|entry| {
@@ -1255,33 +2027,12 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Ids that are still running, out of `agents` (or all children when empty).
-    pub fn still_running(&self, agents: &[AgentId]) -> Vec<AgentId> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-
-        inner
-            .children
-            .values()
-            .filter(|entry| {
-                agents.is_empty() || agents.iter().any(|wanted| wanted == &entry.request.id)
-            })
-            .filter(|entry| entry.status.is_running())
-            .map(|entry| entry.request.id.clone())
-            .collect()
-    }
-
     pub fn snapshots(&self) -> Vec<ChildSnapshot> {
         self.snapshots_of(&[])
     }
 
     pub fn snapshots_of(&self, agents: &[AgentId]) -> Vec<ChildSnapshot> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let inner = self.lock_inner();
         let now = Instant::now();
 
         inner
@@ -1292,11 +2043,16 @@ impl AgentRegistry {
             })
             .map(|entry| ChildSnapshot {
                 id: entry.request.id.clone(),
+                name: entry.request.name.clone(),
+                group: entry.request.group.clone(),
                 role: entry.request.role.clone(),
                 task: entry.request.task.clone(),
                 isolation: entry.request.isolation,
                 worktree: entry.request.worktree.clone(),
                 status: entry.status,
+                queued: entry.queued,
+                model: entry.request.profile.model.clone(),
+                turns: entry.turns,
                 elapsed: entry
                     .finished
                     .unwrap_or(now)
@@ -1306,41 +2062,39 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Whether no child has ever been started in this session.
+    /// Whether no member has ever been started in this session.
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .children
-            .is_empty()
+        self.lock_inner().children.is_empty()
     }
 
-    /// A footer summary such as `2 agents running`, or `None` when idle.
+    /// A footer summary such as `2 agents working`, or `None` when idle.
     pub fn summary(&self) -> Option<String> {
-        let running = self.running();
+        let working = self.working();
 
-        if running == 0 {
+        if working == 0 {
             return None;
         }
 
         Some(format!(
-            "{running} agent{} running",
-            if running == 1 { "" } else { "s" }
+            "{working} agent{} working",
+            if working == 1 { "" } else { "s" }
         ))
     }
 
-    /// Wait until one of `agents` finishes, or the timeout elapses.
+    /// Wait until nothing in `agents` is pending, or the timeout elapses.
     ///
-    /// Empty `agents` means any child. Returns `true` when nothing in the wanted
-    /// set is still running. Uses a watch channel rather than `Notify` so a
-    /// finish that lands between the caller's check and its wait is never
-    /// missed; a finish outside the wanted set re-checks and keeps waiting.
+    /// Empty `agents` means any member. Returns `true` when nothing in the
+    /// wanted set is working, queued, or holding buffered input. Uses a watch
+    /// channel rather than `Notify` so a transition that lands between the
+    /// caller's check and its wait is never missed; a transition outside the
+    /// wanted set re-checks and keeps waiting.
     pub async fn wait_for_change(&self, agents: &[AgentId], timeout: Option<Duration>) -> bool {
-        // Subscribe before checking, so a finish that lands between the check and
-        // the wait still marks the receiver as changed instead of being missed.
+        // Subscribe before checking, so a transition that lands between the
+        // check and the wait still marks the receiver as changed instead of
+        // being missed.
         let mut version = self.version_tx.subscribe();
 
-        if self.still_running(agents).is_empty() {
+        if self.pending(agents).is_empty() {
             return true;
         }
 
@@ -1350,7 +2104,7 @@ impl AgentRegistry {
                     return;
                 }
 
-                if self.still_running(agents).is_empty() {
+                if self.pending(agents).is_empty() {
                     return;
                 }
             }
@@ -1403,39 +2157,160 @@ pub trait ChildFactory: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Barrier};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     use super::{
         AGENT_NOTICE_SUMMARY_BYTES, AgentId, AgentLimits, AgentNotice, AgentRegistry, AgentReport,
-        ChildProfile, ChildStatus, Isolation, Mode, NoticeQueue, ReasoningEffort, ReasoningProfile,
-        SpawnRequest, ToolEdit, ToolSelection, Worktree, escape_inline, unescape_inline,
+        ChildProfile, ChildStatus, Isolation, MemberCommand, MemberHandle, MemberLauncher, Mode,
+        NoticeQueue, RESERVED_MEMBER_NAMES, ReasoningEffort, ReasoningProfile, RestoredMember,
+        SpawnRequest, ToolEdit, ToolSelection, WakeOutcome, Worktree, escape_inline,
+        unescape_inline, validate_member_name,
     };
     use crate::task::TaskId;
     use crate::usage::Usage;
 
+    /// The member loop a runtime would run, kept inside the test.
+    ///
+    /// The registry never runs a turn itself: it sends a [`MemberCommand`] and
+    /// waits for the runtime to call `end_turn`. Holding the handles lets a test
+    /// read the commands the registry sent and answer them.
+    #[derive(Clone, Default)]
+    struct FakeLauncher {
+        members: Arc<Mutex<BTreeMap<AgentId, FakeMember>>>,
+    }
+
+    struct FakeMember {
+        request: SpawnRequest,
+        commands: mpsc::UnboundedReceiver<MemberCommand>,
+        lifetime: CancellationToken,
+        launches: u32,
+    }
+
+    impl MemberLauncher for FakeLauncher {
+        fn launch(&self, request: SpawnRequest, handle: MemberHandle) {
+            let mut members = self.members.lock().expect("launcher lock");
+            let launches = members
+                .get(&handle.agent)
+                .map_or(0, |member| member.launches);
+
+            members.insert(
+                handle.agent,
+                FakeMember {
+                    request,
+                    commands: handle.commands,
+                    lifetime: handle.lifetime,
+                    launches: launches + 1,
+                },
+            );
+        }
+    }
+
+    impl FakeLauncher {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        /// How many times the registry asked for a loop for `id`.
+        fn launches(&self, id: &str) -> u32 {
+            self.members
+                .lock()
+                .expect("launcher lock")
+                .get(&AgentId::new(id))
+                .map_or(0, |member| member.launches)
+        }
+
+        fn request(&self, id: &str) -> Option<SpawnRequest> {
+            self.members
+                .lock()
+                .expect("launcher lock")
+                .get(&AgentId::new(id))
+                .map(|member| member.request.clone())
+        }
+
+        fn lifetime(&self, id: &str) -> CancellationToken {
+            self.members
+                .lock()
+                .expect("launcher lock")
+                .get(&AgentId::new(id))
+                .expect("a launched member")
+                .lifetime
+                .clone()
+        }
+
+        /// The next command the registry sent this member, if any.
+        fn next(&self, id: &str) -> Option<MemberCommand> {
+            self.members
+                .lock()
+                .expect("launcher lock")
+                .get_mut(&AgentId::new(id))?
+                .commands
+                .try_recv()
+                .ok()
+        }
+
+        /// The next turn and the token that cancels only that turn.
+        fn turn(&self, id: &str) -> (String, CancellationToken) {
+            match self.next(id) {
+                Some(MemberCommand::Turn { input, cancel }) => (input, cancel),
+                other => panic!("{id} was not sent a turn: {other:?}"),
+            }
+        }
+    }
+
+    fn profile(model: &str) -> ChildProfile {
+        ChildProfile {
+            route: None,
+            model: model.to_owned(),
+            context_limit: 128_000,
+            max_output_tokens: Some(8_192),
+            supports_images: None,
+            supports_reasoning: None,
+            reasoning_effort: ReasoningEffort::Default,
+            reasoning_profile: ReasoningProfile::unknown(),
+        }
+    }
+
     fn request(id: &str) -> SpawnRequest {
+        request_with(id, "look around")
+    }
+
+    fn request_with(id: &str, prompt: &str) -> SpawnRequest {
         SpawnRequest {
             id: AgentId::new(id),
             role: "researcher".to_owned(),
-            prompt: "look around".to_owned(),
+            prompt: prompt.to_owned(),
             system_prompt: None,
             task: Some(TaskId::new("task-1")),
             isolation: Isolation::Shared,
             tools: None,
-            profile: ChildProfile {
-                route: None,
-                model: "test/model".to_owned(),
-                context_limit: 128_000,
-                max_output_tokens: Some(8_192),
-                supports_images: None,
-                supports_reasoning: None,
-                reasoning_effort: ReasoningEffort::Default,
-                reasoning_profile: ReasoningProfile::unknown(),
-            },
+            profile: profile("test/model"),
             mode: Mode::Coding,
             session_id: "session-1".to_owned(),
             worktree: None,
+            name: None,
+            group: None,
         }
+    }
+
+    fn named(id: &str, name: &str, group: Option<&str>) -> SpawnRequest {
+        SpawnRequest {
+            name: Some(name.to_owned()),
+            group: group.map(str::to_owned),
+            ..request(id)
+        }
+    }
+
+    fn registry_with(limits: AgentLimits) -> (AgentRegistry, FakeLauncher) {
+        let registry = AgentRegistry::new(limits);
+        let launcher = FakeLauncher::new();
+
+        registry.set_launcher(Arc::new(launcher.clone()));
+
+        (registry, launcher)
     }
 
     fn report(id: &str, status: ChildStatus) -> AgentReport {
@@ -1596,24 +2471,128 @@ mod tests {
         assert_eq!(
             removal.resolve(&eligible, &eligible),
             eligible,
-            "removing a name the child never had changes nothing"
+            "removing a name a child never had changes nothing"
         );
     }
 
     #[test]
-    fn registering_a_child_records_it_as_running() {
-        let registry = AgentRegistry::new(AgentLimits::default());
+    fn member_names_are_validated_against_the_rules() {
+        for name in ["worker", "a", "z9-x", "worker-1", "verifier-12"] {
+            assert_eq!(validate_member_name(name), Ok(()), "{name}");
+        }
+
+        // The longest legal name is 24 characters: a letter and 23 more.
+        assert_eq!(validate_member_name(&"x".repeat(24)), Ok(()));
+
+        let too_long = "x".repeat(25);
+
+        for (name, fragment) in [
+            (too_long.as_str(), "1 to 24"),
+            ("Worker", "1 to 24"),
+            ("1worker", "1 to 24"),
+            ("with space", "1 to 24"),
+            ("a_b", "1 to 24"),
+            ("-leading", "1 to 24"),
+            ("", "1 to 24"),
+        ] {
+            let error = validate_member_name(name).expect_err("refused");
+
+            assert!(error.contains(fragment), "{name}: {error}");
+        }
+
+        for name in RESERVED_MEMBER_NAMES {
+            let error = validate_member_name(name).expect_err("reserved");
+
+            assert!(error.contains("reserved"), "{name}: {error}");
+        }
+
+        // A name that is spelled like a child id would make `@a7` ambiguous.
+        for name in ["a1", "a12"] {
+            let error = validate_member_name(name).expect_err("an id");
+
+            assert!(error.contains("agent id"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_status_word_parses_back_to_its_status_and_nothing_else_does() {
+        for status in ChildStatus::ALL {
+            assert_eq!(ChildStatus::parse(status.as_str()), Some(status));
+
+            let written = serde_json::to_string(&status).expect("serialized");
+
+            assert_eq!(written, format!("\"{}\"", status.as_str()));
+        }
+
+        for word in ["", "Working", "running", "completed", "cancelled", "queued"] {
+            assert_eq!(ChildStatus::parse(word), None, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_spawn_request_round_trips_through_json() {
+        let mut request = request("a1");
+
+        request.name = Some("worker-1".to_owned());
+        request.group = Some("worker".to_owned());
+        request.system_prompt = Some("be brief".to_owned());
+        request.tools = Some(ToolSelection::Edit(vec![ToolEdit {
+            tool: "bash".to_owned(),
+            add: true,
+        }]));
+        request.worktree = Some(Worktree {
+            path: "/state/dx/worktrees/s1/a1".into(),
+            branch: Some("dx/s1/a1".to_owned()),
+            base_commit: Some("abc1234".to_owned()),
+            ignored_paths: vec!["target".to_owned()],
+        });
+        request.profile.reasoning_effort = ReasoningEffort::High;
+        request.profile.route = Some("openrouter".to_owned());
+        request.mode = Mode::Plan;
+
+        let json = serde_json::to_string(&request).expect("serialized");
+        let back: SpawnRequest = serde_json::from_str(&json).expect("deserialized");
+
+        assert_eq!(back, request);
+
+        // A journal line written before names existed still loads.
+        let mut value = serde_json::to_value(&request).expect("to a value");
+
+        for key in ["name", "group"] {
+            value
+                .as_object_mut()
+                .expect("an object")
+                .remove(key)
+                .expect("the key was written");
+        }
+
+        let older: SpawnRequest = serde_json::from_value(value).expect("deserialized");
+
+        assert_eq!(older.name, None);
+        assert_eq!(older.group, None);
+    }
+
+    #[test]
+    fn registering_a_member_starts_its_first_turn() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
 
         registry.register(request("a1")).expect("registered");
 
-        assert_eq!(registry.running(), 1);
-        assert_eq!(registry.summary().as_deref(), Some("1 agent running"));
+        assert_eq!(registry.working(), 1);
+        assert_eq!(registry.summary().as_deref(), Some("1 agent working"));
+        assert_eq!(launcher.launches("a1"), 1);
+        assert_eq!(launcher.turn("a1").0, "look around");
 
         let snapshots = registry.snapshots();
 
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].status, ChildStatus::Running);
+        assert_eq!(snapshots[0].status, ChildStatus::Working);
+        assert_eq!(snapshots[0].status_label(), "working");
+        assert!(!snapshots[0].queued);
         assert_eq!(snapshots[0].role, "researcher");
+        assert_eq!(snapshots[0].model, "test/model");
+        assert_eq!(snapshots[0].turns, 0);
+        assert_eq!(snapshots[0].name, None);
         assert_eq!(
             snapshots[0].task.as_ref().map(TaskId::as_str),
             Some("task-1")
@@ -1621,28 +2600,44 @@ mod tests {
     }
 
     #[test]
-    fn the_concurrency_limit_refuses_a_batch_that_does_not_fit() {
-        let registry = AgentRegistry::new(AgentLimits {
-            max_concurrent: 2,
-            ..AgentLimits::default()
-        });
+    fn a_member_cannot_be_registered_without_a_runtime() {
+        let registry = AgentRegistry::new(AgentLimits::default());
 
-        registry.register(request("a1")).expect("first");
+        let error = registry.register(request("a1")).expect_err("no runtime");
 
-        assert!(registry.check_capacity(1).is_ok());
+        assert!(error.contains("no member runtime installed"), "{error}");
+        assert!(registry.is_empty());
+    }
 
-        let error = registry.check_capacity(2).expect_err("no room");
+    #[test]
+    fn a_registered_name_is_taken_until_its_member_is_removed() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
 
-        assert!(
-            error.contains("1 child agent(s) already running"),
-            "{error}"
-        );
-        assert!(error.contains("1 of 2 slots are free"), "{error}");
+        let bad = registry
+            .register(named("a1", "Worker", None))
+            .expect_err("not a lowercase name");
+
+        assert!(bad.contains("1 to 24"), "{bad}");
+
+        registry
+            .register(named("a1", "worker", Some("worker")))
+            .expect("named");
+
+        let duplicate = registry
+            .register(named("a2", "worker", Some("worker")))
+            .expect_err("a duplicate name");
+
+        assert!(duplicate.contains("already exists"), "{duplicate}");
+
+        registry.remove(&[AgentId::new("a1")]).expect("removed");
+        registry
+            .register(named("a2", "worker", Some("worker")))
+            .expect("the name is free again");
     }
 
     #[test]
     fn the_per_turn_budget_refuses_more_spawns_and_resets_at_the_next_turn() {
-        let registry = AgentRegistry::new(AgentLimits {
+        let (registry, _launcher) = registry_with(AgentLimits {
             max_spawns_per_turn: 2,
             max_concurrent: 8,
         });
@@ -1659,6 +2654,869 @@ mod tests {
 
         assert_eq!(registry.spawns_this_turn(), 0);
         assert!(registry.check_capacity(1).is_ok());
+    }
+
+    #[test]
+    fn a_spawn_beyond_the_concurrency_cap_waits_instead_of_refusing() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+
+        // The cap governs working members, so the second spawn is accepted and
+        // its first turn waits.
+        assert!(
+            registry.check_capacity(1).is_ok(),
+            "the concurrency cap still refuses a spawn"
+        );
+        assert_eq!(registry.working(), 1);
+        assert!(launcher.next("a2").is_none());
+
+        let snapshots = registry.snapshots();
+
+        assert_eq!(snapshots[1].status, ChildStatus::Sleeping);
+        assert!(snapshots[1].queued);
+        assert_eq!(snapshots[1].status_label(), "sleeping (queued)");
+    }
+
+    #[test]
+    fn a_wake_beyond_the_concurrency_cap_waits_for_a_slot() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 2,
+            max_spawns_per_turn: 16,
+        });
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+        registry.register(request_with("a3", "third")).expect("a3");
+
+        assert_eq!(launcher.turn("a1").0, "first");
+        assert_eq!(launcher.turn("a2").0, "second");
+        assert!(
+            launcher.next("a3").is_none(),
+            "the third member has no slot yet"
+        );
+        assert_eq!(registry.snapshots()[2].status_label(), "sleeping (queued)");
+        assert_eq!(registry.working(), 2);
+
+        // The slot a1 frees goes to the member that has waited longest.
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert_eq!(launcher.turn("a3").0, "third");
+        assert_eq!(registry.working(), 2);
+
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(launcher.next("a3").is_none(), "a3 is the only one left");
+        assert_eq!(registry.working(), 1);
+    }
+
+    #[test]
+    fn queued_wakes_start_in_the_order_they_arrived() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let parent = AgentId::root();
+
+        for id in ["a1", "a2", "a3", "a4"] {
+            registry.register(request_with(id, "first")).expect(id);
+        }
+
+        assert_eq!(launcher.turn("a1").0, "first");
+
+        // Park the whole roster, then wake three members while the fourth holds
+        // the only slot.
+        registry.pause_all();
+
+        for id in ["a1", "a2", "a3", "a4"] {
+            registry.end_turn(report(id, ChildStatus::Paused), &parent);
+        }
+
+        let wake = |id: &str, input: &str| registry.wake(&AgentId::new(id), input.to_owned());
+
+        assert_eq!(wake("a4", "hold the slot"), Ok(WakeOutcome::Started));
+        assert_eq!(wake("a3", "third"), Ok(WakeOutcome::Queued));
+        assert_eq!(wake("a2", "second"), Ok(WakeOutcome::Queued));
+        assert_eq!(wake("a1", "first"), Ok(WakeOutcome::Queued));
+
+        assert_eq!(launcher.turn("a4").0, "hold the slot");
+
+        registry.end_turn(report("a4", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(launcher.turn("a3").0, "third");
+
+        registry.end_turn(report("a3", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(launcher.turn("a2").0, "second");
+
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(launcher.turn("a1").0, "first");
+    }
+
+    #[test]
+    fn a_wake_while_working_is_buffered_and_runs_as_the_next_turn() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry
+            .register(request_with("a1", "look around"))
+            .expect("registered");
+
+        assert_eq!(launcher.turn("a1").0, "look around");
+
+        assert_eq!(
+            registry.wake(&id, "and look here".to_owned()),
+            Ok(WakeOutcome::Buffered)
+        );
+        assert_eq!(
+            registry.wake(&id, "also here".to_owned()),
+            Ok(WakeOutcome::Buffered)
+        );
+        assert!(
+            launcher.next("a1").is_none(),
+            "a buffered input does not interrupt the turn"
+        );
+        assert_eq!(
+            registry.pending(std::slice::from_ref(&id)),
+            vec![id.clone()]
+        );
+
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert_eq!(launcher.turn("a1").0, "and look here\n\nalso here");
+        assert_eq!(registry.working(), 1);
+        assert_eq!(registry.pending(&[id]), vec![AgentId::new("a1")]);
+    }
+
+    #[test]
+    fn removed_and_failed_members_cannot_be_woken() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+        registry.end_turn(report("a1", ChildStatus::Failed), &AgentId::root());
+        registry.remove(&[AgentId::new("a2")]).expect("removed");
+
+        let failed = registry
+            .wake(&AgentId::new("a1"), "again".to_owned())
+            .expect_err("failed");
+
+        assert!(failed.contains("failed"), "{failed}");
+
+        let removed = registry
+            .wake(&AgentId::new("a2"), "again".to_owned())
+            .expect_err("removed");
+
+        assert!(removed.contains("removed"), "{removed}");
+
+        let unknown = registry
+            .wake(&AgentId::new("a9"), "hello".to_owned())
+            .expect_err("unknown");
+
+        assert!(unknown.contains("unknown agent"), "{unknown}");
+    }
+
+    #[test]
+    fn removing_is_permanent_and_validates_every_id_first() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+
+        let error = registry
+            .remove(&[AgentId::new("a1"), AgentId::new("a9")])
+            .expect_err("unknown id");
+
+        assert!(error.contains("unknown agent"), "{error}");
+        assert_eq!(
+            registry.snapshots()[0].status,
+            ChildStatus::Working,
+            "a refused removal changed something"
+        );
+        assert!(!launcher.lifetime("a1").is_cancelled());
+
+        assert_eq!(
+            registry.remove(&[AgentId::new("a1")]).expect("removed"),
+            vec![AgentId::new("a1")]
+        );
+
+        let snapshots = registry.snapshots();
+
+        assert_eq!(snapshots[0].status, ChildStatus::Removed);
+        assert_eq!(snapshots[0].status_label(), "removed");
+        assert!(launcher.lifetime("a1").is_cancelled());
+        assert!(registry.notices_for(&AgentId::root()).is_empty());
+
+        let again = registry
+            .remove(&[AgentId::new("a1")])
+            .expect_err("removal is permanent");
+
+        assert!(again.contains("already removed"), "{again}");
+        assert!(registry.has_members(), "a2 is still a member");
+    }
+
+    #[test]
+    fn pausing_all_cancels_the_turn_and_drops_the_queue() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let parent = AgentId::root();
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+
+        let (_, cancel) = launcher.turn("a1");
+        assert!(!cancel.is_cancelled());
+
+        assert_eq!(
+            registry.pause_all(),
+            vec![AgentId::new("a1"), AgentId::new("a2")]
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "the in-flight turn was not cancelled"
+        );
+
+        let snapshots = registry.snapshots();
+
+        assert_eq!(snapshots[0].status, ChildStatus::Paused);
+        assert_eq!(snapshots[1].status, ChildStatus::Paused);
+        assert!(!snapshots[1].queued);
+        assert_eq!(registry.working(), 0);
+        assert!(registry.pause_all().is_empty(), "nothing is left to pause");
+
+        // The waiting input is dropped, not run on a later turn.
+        registry.end_turn(report("a1", ChildStatus::Paused), &parent);
+        registry.end_turn(report("a2", ChildStatus::Paused), &parent);
+
+        assert!(
+            launcher.next("a1").is_none(),
+            "a paused turn was rescheduled instead of dropped"
+        );
+
+        // The next wake carries the new input alone: "second" was discarded.
+        assert_eq!(
+            registry.wake(&AgentId::new("a2"), "new".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.turn("a2").0, "new");
+    }
+
+    #[test]
+    fn removing_a_member_hands_its_slot_to_the_member_waiting_longest() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 2,
+            max_spawns_per_turn: 16,
+        });
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+        registry.register(request_with("a3", "third")).expect("a3");
+
+        assert_eq!(launcher.turn("a1").0, "first");
+        assert_eq!(launcher.turn("a2").0, "second");
+        assert!(launcher.next("a3").is_none(), "a3 waits for a slot");
+        assert_eq!(registry.working(), 2);
+
+        registry.remove(&[AgentId::new("a1")]).expect("removed");
+
+        // The removed member's slot goes to the member that has waited longest,
+        // so the roster is back to two working members and nothing is stranded.
+        assert_eq!(
+            launcher.turn("a3").0,
+            "third",
+            "the slot the removal freed was never handed on"
+        );
+        assert_eq!(registry.working(), 2);
+        assert!(
+            registry
+                .wake(&AgentId::new("a1"), "again".to_owned())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_paused_turn_drops_its_buffered_input() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(launcher.turn("a1").0, "look around");
+        assert_eq!(
+            registry.wake(&id, "later".to_owned()),
+            Ok(WakeOutcome::Buffered)
+        );
+        assert_eq!(
+            registry.pending(std::slice::from_ref(&id)),
+            vec![id.clone()]
+        );
+
+        registry.end_turn(report("a1", ChildStatus::Paused), &AgentId::root());
+
+        // Input queued against a turn that was interrupted never runs, so the
+        // member must not look pending either.
+        assert!(
+            registry.pending(std::slice::from_ref(&id)).is_empty(),
+            "a paused member still looks pending"
+        );
+        assert!(
+            launcher.next("a1").is_none(),
+            "a paused turn was rescheduled instead of dropped"
+        );
+
+        // The next wake starts from the new input alone.
+        assert_eq!(
+            registry.wake(&id, "new".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.turn("a1").0, "new");
+    }
+
+    /// A runtime that drops the handle behaves like a loop that exited at once.
+    #[derive(Clone, Default)]
+    struct DroppingLauncher {
+        launches: Arc<Mutex<u32>>,
+    }
+
+    impl MemberLauncher for DroppingLauncher {
+        fn launch(&self, _request: SpawnRequest, _handle: MemberHandle) {
+            *self.launches.lock().expect("launcher lock") += 1;
+        }
+    }
+
+    #[test]
+    fn a_member_whose_loop_is_gone_fails_instead_of_swallowing_its_turn() {
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let launcher = DroppingLauncher::default();
+
+        registry.set_launcher(Arc::new(launcher.clone()));
+
+        // The runtime drops the handle, so nothing ever reads the first turn.
+        registry.register(request("a1")).expect("registered");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        let error = registry
+            .wake(&AgentId::new("a1"), "again".to_owned())
+            .expect_err("the loop is gone");
+
+        assert!(error.contains("no live member loop"), "{error}");
+
+        let snapshots = registry.snapshots();
+
+        assert_eq!(snapshots[0].status, ChildStatus::Failed);
+        assert!(!snapshots[0].queued);
+        assert!(
+            registry.pending(&[]).is_empty(),
+            "a member that cannot run still looks pending"
+        );
+        assert!(
+            registry
+                .wake(&AgentId::new("a1"), "again".to_owned())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_restored_working_member_is_paused_and_launches_once_when_woken() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+
+        registry.restore(vec![
+            RestoredMember {
+                request: request("a1"),
+                status: ChildStatus::Working,
+                report: Some(report("a1", ChildStatus::Paused)),
+                turns: 2,
+            },
+            RestoredMember {
+                request: named("a2", "worker", None),
+                status: ChildStatus::Sleeping,
+                report: None,
+                turns: 0,
+            },
+        ]);
+
+        let snapshots = registry.snapshots();
+
+        assert_eq!(
+            snapshots[0].status,
+            ChildStatus::Paused,
+            "a restored working member was not interrupted"
+        );
+        assert_eq!(snapshots[1].status, ChildStatus::Sleeping);
+        assert_eq!(registry.turns(&AgentId::new("a1")), Some(2));
+        assert_eq!(launcher.launches("a1"), 0, "restoring ran a turn");
+        assert_eq!(registry.working(), 0);
+        assert_eq!(registry.allocate().as_str(), "a3");
+
+        // The first wake gives the restored member its live loop, once.
+        assert_eq!(
+            registry.wake(&AgentId::new("a1"), "continue".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.launches("a1"), 1);
+        assert_eq!(launcher.turn("a1").0, "continue");
+        assert_eq!(
+            registry.wake(&AgentId::new("a1"), "later".to_owned()),
+            Ok(WakeOutcome::Buffered)
+        );
+        assert_eq!(
+            launcher.launches("a1"),
+            1,
+            "a live member is not relaunched"
+        );
+        assert_eq!(
+            launcher.request("a1").expect("launched request").prompt,
+            "look around",
+            "the loop is launched with the stored request"
+        );
+    }
+
+    #[test]
+    fn the_model_of_a_member_changes_only_while_it_is_idle() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("a1");
+        registry.register(request("a2")).expect("a2");
+
+        assert_eq!(launcher.turn("a1").0, "look around");
+
+        let working = registry
+            .set_profile(&id, profile("other/model"))
+            .expect_err("working");
+
+        assert!(working.contains("working"), "{working}");
+
+        let queued = registry
+            .set_profile(&AgentId::new("a2"), profile("other/model"))
+            .expect_err("queued");
+
+        assert!(queued.contains("queued"), "{queued}");
+
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        // a2 took the slot, so a1 is the idle one.
+        registry
+            .set_profile(&id, profile("other/model"))
+            .expect("sleeping");
+
+        assert_eq!(
+            registry.profile(&id).expect("a profile").model,
+            "other/model"
+        );
+        assert!(matches!(
+            launcher.next("a1"),
+            Some(MemberCommand::SetProfile(_))
+        ));
+    }
+
+    #[test]
+    fn a_member_resolves_by_id_name_or_group() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("a1");
+        registry
+            .register(named("a2", "worker-1", Some("worker")))
+            .expect("a2");
+        registry
+            .register(named("a3", "worker-2", Some("worker")))
+            .expect("a3");
+        registry.register(request("a4")).expect("a4");
+
+        let a1 = AgentId::new("a1");
+        let a2 = AgentId::new("a2");
+        let a3 = AgentId::new("a3");
+
+        assert_eq!(registry.resolve("a1"), Ok(vec![a1.clone()]));
+        assert_eq!(registry.resolve("worker-1"), Ok(vec![a2.clone()]));
+        assert_eq!(registry.resolve("worker"), Ok(vec![a2.clone(), a3.clone()]));
+        assert_eq!(registry.resolve_one("worker-2"), Ok(a3.clone()));
+
+        let group = registry
+            .resolve_one("worker")
+            .expect_err("a group of two names two members");
+
+        assert!(group.contains("2 agents"), "{group}");
+        assert!(group.contains("a2, a3"), "{group}");
+
+        registry.remove(&[a2]).expect("removed");
+
+        assert_eq!(registry.resolve("worker"), Ok(vec![a3.clone()]));
+        assert!(
+            registry.resolve("worker-1").is_err(),
+            "removed members are gone"
+        );
+        assert!(registry.resolve("a2").is_err());
+
+        registry.remove(&[a3]).expect("removed");
+
+        assert!(registry.resolve("worker").is_err(), "an empty group");
+        assert!(registry.resolve("nobody").is_err());
+    }
+
+    #[test]
+    fn every_turn_queues_one_notice_for_the_parent() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+
+        let notice = registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(notice.report.status, ChildStatus::Sleeping);
+        assert_eq!(notice.report.agent, id);
+        assert_eq!(registry.notices_for(&parent).drain().len(), 1);
+        assert_eq!(registry.turns(&id), Some(1));
+
+        // A member removed while its turn was in flight reports nothing: the
+        // outcome of that turn is unknown and must not wake the parent.
+        registry.remove(std::slice::from_ref(&id)).expect("removed");
+
+        let late = registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(late.report.agent, id);
+        assert!(
+            registry.notices_for(&parent).is_empty(),
+            "a removed member's late report was queued"
+        );
+        assert_eq!(
+            registry.turns(&id),
+            Some(1),
+            "a removed member took another turn"
+        );
+    }
+
+    #[test]
+    fn consuming_a_returned_report_keeps_only_the_unread_notices() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+
+        registry.consume_notices(&parent, &[AgentId::new("a1")]);
+
+        let queued = registry.notices_for(&parent).drain();
+
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].report.agent, AgentId::new("a2"));
+    }
+
+    #[test]
+    fn a_terminal_member_never_looks_pending_again() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+
+        // Input that arrived mid-turn is still buffered when the turn fails.
+        assert_eq!(
+            registry.wake(&id, "later".to_owned()),
+            Ok(WakeOutcome::Buffered)
+        );
+        registry.end_turn(report("a1", ChildStatus::Failed), &AgentId::root());
+
+        assert!(
+            registry.pending(std::slice::from_ref(&id)).is_empty(),
+            "a failed member would keep a waiter waiting forever"
+        );
+
+        // A member that is merely idle between turns is not pending either.
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(registry.pending(std::slice::from_ref(&id)).is_empty());
+    }
+
+    #[test]
+    fn reports_and_pending_ids_can_be_filtered() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        let a2 = AgentId::new("a2");
+
+        assert_eq!(registry.pending(&[]), vec![a2.clone()]);
+        assert!(registry.pending(&[AgentId::new("a1")]).is_empty());
+        assert_eq!(registry.reports(&[AgentId::new("a1")]).len(), 1);
+        assert_eq!(registry.reports(&[]).len(), 1);
+    }
+
+    #[test]
+    fn steps_are_recorded_for_status_display() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+        registry.set_steps(&AgentId::new("a1"), 7);
+
+        assert_eq!(registry.snapshots()[0].steps, 7);
+
+        registry.set_steps(&AgentId::new("nope"), 3);
+    }
+
+    #[test]
+    fn a_status_word_parses_back_to_the_variant_that_wrote_it() {
+        for status in ChildStatus::ALL {
+            assert_eq!(ChildStatus::parse(status.as_str()), Some(status));
+        }
+
+        // Anything else is a word from another build, not an approximate match.
+        for text in ["", "Working", " working", "timed_out"] {
+            assert_eq!(ChildStatus::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_notice_renders_a_marker_a_frontend_can_find() {
+        let notice = AgentNotice {
+            report: AgentReport {
+                worktree: Some(Worktree {
+                    path: "/state/dx/worktrees/s1/a1".into(),
+                    branch: Some("dx/s1/a1".to_owned()),
+                    base_commit: Some("abc1234".to_owned()),
+                    ignored_paths: Vec::new(),
+                }),
+                ..report("a1", ChildStatus::Sleeping)
+            },
+        };
+
+        let text = notice.render();
+
+        assert!(text.starts_with("<agent_notice agent=\"a1\" status=\"sleeping\">"));
+        assert!(text.contains("worktree: /state/dx/worktrees/s1/a1"));
+        assert!(text.contains("on branch dx/s1/a1"));
+        assert!(text.contains("inspect: git -C /state/dx/worktrees/s1/a1 diff"));
+        assert!(
+            !text.contains("diff abc1234"),
+            "the branch is named separately; inspect does not invent a revision"
+        );
+        assert!(text.contains("usage: 120 in / 30 out"), "{text}");
+        assert!(text.contains("found three call sites"));
+        assert!(
+            text.ends_with(
+                "</agent_notice>\nThe agent above ended its turn and is now sleeping. Nothing it \
+                 produced was applied to your working tree. Wake it with agent_steer if it should \
+                 continue."
+            ),
+            "{text}"
+        );
+
+        assert_eq!(AgentNotice::parse(&text), Some(AgentId::new("a1")));
+        assert!(AgentNotice::parse("just some text").is_none());
+    }
+
+    #[test]
+    fn a_notice_queue_shares_state_between_clones() {
+        let queue = NoticeQueue::new();
+        let clone = queue.clone();
+
+        assert!(queue.is_empty());
+
+        clone.push(AgentNotice {
+            report: report("a1", ChildStatus::Sleeping),
+        });
+
+        assert!(!queue.is_empty());
+        assert_eq!(queue.drain().len(), 1);
+        assert!(queue.is_empty(), "draining empties the queue");
+    }
+
+    #[tokio::test]
+    async fn waiting_on_an_empty_registry_returns_at_once() {
+        let registry = AgentRegistry::new(AgentLimits::default());
+
+        assert!(registry.wait_for_change(&[], None).await);
+    }
+
+    /// A session switch cancels the members it abandons and forgets them, so
+    /// none of them can publish into the next session.
+    #[test]
+    fn abandoning_a_session_cancels_and_forgets_every_member() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+        registry.register(request("a2")).expect("registered");
+
+        let first = launcher.lifetime("a1");
+        let second = launcher.lifetime("a2");
+
+        assert_eq!(registry.pending(&[]).len(), 2);
+
+        registry.abandon_all();
+
+        assert!(
+            first.is_cancelled(),
+            "the abandoned member kept its lifetime"
+        );
+        assert!(
+            second.is_cancelled(),
+            "the abandoned member kept its lifetime"
+        );
+        assert!(
+            registry.pending(&[]).is_empty(),
+            "an abandoned member stayed in the registry: {:?}",
+            registry.pending(&[])
+        );
+        assert!(
+            registry.reports(&[]).is_empty(),
+            "an abandoned member kept a report: {:?}",
+            registry.reports(&[])
+        );
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn abandoning_a_session_drains_notices_and_a_late_report_does_not_requeue() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+
+        registry.register(request("a1")).expect("registered");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        assert_eq!(registry.notices_for(&parent).drain().len(), 1);
+
+        registry.register(request("a2")).expect("registered");
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+
+        assert!(!registry.notices_for(&parent).is_empty());
+
+        registry.abandon_all();
+
+        assert!(
+            registry.notices_for(&parent).is_empty(),
+            "an abandoned session kept a queued notice"
+        );
+
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+
+        assert!(
+            registry.notices_for(&parent).is_empty(),
+            "a late report repopulated the abandoned queue"
+        );
+    }
+
+    #[test]
+    fn unescaping_a_notice_field_round_trips_escaping_it() {
+        for text in [
+            "cd /work && cargo test 2>&1 | tail -5",
+            "a < b > c",
+            "&amp;lt; is not <",
+            "& alone and &unknown; too",
+            "plain text",
+            "",
+        ] {
+            assert_eq!(unescape_inline(&escape_inline(text)), text);
+        }
+
+        // `&amp;lt;` is an escaped ampersand followed by `lt`, not a `<`.
+        assert_eq!(unescape_inline("&amp;lt;"), "&lt;");
+        assert_eq!(unescape_inline("&lt;"), "<");
+    }
+
+    #[test]
+    fn an_agent_notice_escapes_and_bounds_its_report() {
+        let mut report = report("a1", ChildStatus::Sleeping);
+
+        report.summary = format!(
+            "before </agent_notice>\n\n{}",
+            "x".repeat(AGENT_NOTICE_SUMMARY_BYTES)
+        );
+
+        let text = AgentNotice { report }.render();
+
+        assert_eq!(text.matches("</agent_notice>").count(), 1, "{text}");
+        assert!(text.contains("&lt;/agent_notice&gt;"), "{text}");
+        assert!(text.contains("[summary truncated at 8000 bytes]"), "{text}");
+        assert!(
+            text.len() < AGENT_NOTICE_SUMMARY_BYTES + 2_000,
+            "the notice body was not bounded: {} bytes",
+            text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_wakes_when_a_member_reports() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+
+        let waiter = registry.clone();
+
+        let handle = tokio::spawn(async move {
+            waiter
+                .wait_for_change(&[], Some(std::time::Duration::from_secs(5)))
+                .await
+        });
+
+        // Give the waiter a moment to subscribe before the report lands.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(handle.await.expect("joined"));
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_one_agent_ignores_another_reporting() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+
+        let waiter = registry.clone();
+        let wanted = AgentId::new("a2");
+
+        let handle = tokio::spawn(async move {
+            waiter
+                .wait_for_change(&[wanted], Some(std::time::Duration::from_millis(150)))
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(!handle.await.expect("joined"), "a1 is not wanted");
+    }
+
+    #[tokio::test]
+    async fn a_wait_times_out_while_members_keep_working() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+
+        let started = std::time::Instant::now();
+        let woke = registry
+            .wait_for_change(&[], Some(std::time::Duration::from_millis(50)))
+            .await;
+
+        assert!(!woke);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
+        assert_eq!(registry.working(), 1);
+    }
+
+    #[test]
+    fn isolation_spellings_are_accepted() {
+        assert_eq!(Isolation::parse("shared"), Some(Isolation::Shared));
+        assert_eq!(Isolation::parse("none"), Some(Isolation::Shared));
+        assert_eq!(Isolation::parse("worktree"), Some(Isolation::Worktree));
+        assert_eq!(Isolation::parse("isolated"), Some(Isolation::Worktree));
+        assert_eq!(Isolation::parse("maybe"), None);
+        assert_eq!(Isolation::default(), Isolation::Shared);
     }
 
     /// Threads racing on one registry, each asking to register a distinct id.
@@ -1693,34 +3551,12 @@ mod tests {
     /// many fresh registries.
     const RACE_ROUNDS: usize = 50;
 
-    /// Registering checks capacity and inserts under one lock. A burst of
-    /// concurrent spawns therefore cannot talk itself past the limit.
-    #[test]
-    fn concurrent_registrations_cannot_overshoot_the_concurrency_limit() {
-        for round in 0..RACE_ROUNDS {
-            let registry = AgentRegistry::new(AgentLimits {
-                max_concurrent: 1,
-                max_spawns_per_turn: 64,
-            });
-
-            let accepted = register_concurrently(&registry, 16);
-
-            assert_eq!(
-                accepted, 1,
-                "round {round}: {accepted} of 16 concurrent spawns were accepted into one slot"
-            );
-            assert_eq!(
-                registry.running(),
-                1,
-                "round {round}: the registry tracks more running children than the limit"
-            );
-        }
-    }
-
+    /// Registering checks the budget and inserts under one lock, so a burst of
+    /// concurrent spawns cannot talk itself past the per-turn limit.
     #[test]
     fn concurrent_registrations_cannot_overshoot_the_per_turn_budget() {
         for round in 0..RACE_ROUNDS {
-            let registry = AgentRegistry::new(AgentLimits {
+            let (registry, _launcher) = registry_with(AgentLimits {
                 max_concurrent: 64,
                 max_spawns_per_turn: 1,
             });
@@ -1739,362 +3575,57 @@ mod tests {
         }
     }
 
+    /// The concurrency cap governs working members rather than spawns, and the
+    /// working count is decided under the same lock that inserts, so a burst of
+    /// concurrent spawns still starts exactly as many as the cap allows.
     #[test]
-    fn finishing_twice_queues_one_notice_and_keeps_the_first_report() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-        let parent = AgentId::root();
+    fn concurrent_registrations_never_start_more_than_the_concurrency_limit() {
+        for round in 0..RACE_ROUNDS {
+            let (registry, _launcher) = registry_with(AgentLimits {
+                max_concurrent: 1,
+                max_spawns_per_turn: 64,
+            });
 
-        registry.register(request("a1")).expect("registered");
+            let accepted = register_concurrently(&registry, 16);
 
-        let first = registry.finish(report("a1", ChildStatus::Completed), &parent);
-        let second = registry.finish(report("a1", ChildStatus::Cancelled), &parent);
-
-        assert_eq!(second.report.status, ChildStatus::Completed);
-        assert_eq!(second.report, first.report);
-        assert_eq!(registry.notices_for(&parent).drain().len(), 1);
-        assert_eq!(
-            registry.report(&AgentId::new("a1")).expect("report").status,
-            ChildStatus::Completed
-        );
-    }
-
-    #[test]
-    fn finishing_publishes_a_report_and_a_notice_to_the_parent() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-        let parent = AgentId::root();
-
-        registry.register(request("a1")).expect("registered");
-
-        let notice = registry.finish(report("a1", ChildStatus::Completed), &parent);
-
-        assert_eq!(registry.running(), 0);
-        assert!(!registry.is_empty(), "the entry is kept for its report");
-
-        let published = registry.report(&AgentId::new("a1")).expect("report");
-
-        assert_eq!(published.status, ChildStatus::Completed);
-        assert_eq!(published.steps, 4);
-        assert!(notice.report.summary.contains("three call sites"));
-
-        let queued = registry.notices_for(&parent).drain();
-
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].report.agent, AgentId::new("a1"));
-    }
-
-    #[test]
-    fn consuming_a_returned_report_keeps_only_the_unread_notices() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-        let parent = AgentId::root();
-
-        registry.register(request("a1")).expect("first");
-        registry.register(request("a2")).expect("second");
-        registry.finish(report("a1", ChildStatus::Completed), &parent);
-        registry.finish(report("a2", ChildStatus::Completed), &parent);
-
-        registry.consume_notices(&parent, &[AgentId::new("a1")]);
-
-        let queued = registry.notices_for(&parent).drain();
-
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].report.agent, AgentId::new("a2"));
-    }
-
-    #[test]
-    fn reports_and_running_ids_can_be_filtered() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("first");
-        registry.register(request("a2")).expect("second");
-        registry.finish(report("a1", ChildStatus::Completed), &AgentId::root());
-
-        let a2 = AgentId::new("a2");
-
-        assert_eq!(registry.still_running(&[]), vec![a2.clone()]);
-        assert!(registry.still_running(&[AgentId::new("a1")]).is_empty());
-
-        let only_a1 = registry.reports(&[AgentId::new("a1")]);
-
-        assert_eq!(only_a1.len(), 1);
-        assert_eq!(registry.reports(&[]).len(), 1);
-    }
-
-    #[test]
-    fn cancelling_all_stops_every_running_child_once() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("first");
-        registry.register(request("a2")).expect("second");
-        registry.finish(report("a1", ChildStatus::Completed), &AgentId::root());
-
-        let token = registry.cancel_token(&AgentId::new("a2")).expect("token");
-
-        assert!(!token.is_cancelled());
-        assert_eq!(registry.cancel_all(), 1, "only the running child counts");
-        assert!(token.is_cancelled());
-        assert_eq!(registry.cancel_all(), 0, "a second call is a no-op");
-    }
-
-    #[test]
-    fn steps_are_recorded_for_status_display() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("registered");
-        registry.set_steps(&AgentId::new("a1"), 7);
-
-        assert_eq!(registry.snapshots()[0].steps, 7);
-
-        registry.set_steps(&AgentId::new("nope"), 3);
-    }
-
-    #[test]
-    fn a_status_word_parses_back_to_the_variant_that_wrote_it() {
-        for status in ChildStatus::ALL {
-            assert_eq!(ChildStatus::parse(status.as_str()), Some(status));
+            assert_eq!(
+                accepted, 16,
+                "round {round}: a spawn is refused by the concurrency cap again"
+            );
+            assert_eq!(
+                registry.working(),
+                1,
+                "round {round}: {} members work in one slot",
+                registry.working()
+            );
         }
-
-        // Anything else is a word from another build, not an approximate match.
-        for text in ["", "Completed", " completed", "timed_out"] {
-            assert_eq!(ChildStatus::parse(text), None, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn a_notice_renders_a_marker_a_frontend_can_find() {
-        let notice = AgentNotice {
-            report: AgentReport {
-                worktree: Some(Worktree {
-                    path: "/state/dx/worktrees/s1/a1".into(),
-                    branch: Some("dx/s1/a1".to_owned()),
-                    base_commit: Some("abc1234".to_owned()),
-                    ignored_paths: Vec::new(),
-                }),
-                ..report("a1", ChildStatus::Completed)
-            },
-        };
-
-        let text = notice.render();
-
-        assert!(text.starts_with("<agent_notice agent=\"a1\" status=\"completed\">"));
-        assert!(text.contains("worktree: /state/dx/worktrees/s1/a1"));
-        assert!(text.contains("on branch dx/s1/a1"));
-        assert!(text.contains("inspect: git -C /state/dx/worktrees/s1/a1 diff"));
-        assert!(
-            !text.contains("diff abc1234"),
-            "the branch is named separately; inspect does not invent a revision"
-        );
-        assert!(text.contains("usage: 120 in / 30 out"), "{text}");
-        assert!(text.contains("found three call sites"));
-        assert!(
-            text.contains("nothing it produced was applied")
-                || text.contains("Nothing it produced was applied")
-        );
-        assert!(text.ends_with("</agent_notice>") || text.contains("</agent_notice>"));
-
-        assert_eq!(AgentNotice::parse(&text), Some(AgentId::new("a1")));
-        assert!(AgentNotice::parse("just some text").is_none());
-    }
-
-    #[test]
-    fn a_notice_queue_shares_state_between_clones() {
-        let queue = NoticeQueue::new();
-        let clone = queue.clone();
-
-        assert!(queue.is_empty());
-
-        clone.push(AgentNotice {
-            report: report("a1", ChildStatus::Completed),
-        });
-
-        assert!(!queue.is_empty());
-        assert_eq!(queue.drain().len(), 1);
-        assert!(queue.is_empty(), "draining empties the queue");
-    }
-
-    #[tokio::test]
-    async fn waiting_on_an_empty_registry_returns_at_once() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        assert!(registry.wait_for_change(&[], None).await);
-    }
-
-    /// A session switch cancels the children it abandons and forgets them, so
-    /// none of them can publish into the next session.
-    #[test]
-    fn abandoning_a_session_cancels_and_forgets_every_child() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-        let first = registry.register(request("a1")).expect("registered");
-        let second = registry.register(request("a2")).expect("registered");
-
-        assert_eq!(registry.still_running(&[]).len(), 2);
-
-        registry.abandon_all();
-
-        assert!(first.is_cancelled(), "the abandoned child kept its token");
-        assert!(second.is_cancelled(), "the abandoned child kept its token");
-        assert!(
-            registry.still_running(&[]).is_empty(),
-            "an abandoned child stayed in the registry: {:?}",
-            registry.still_running(&[])
-        );
-        assert!(
-            registry.reports(&[]).is_empty(),
-            "an abandoned child kept a report: {:?}",
-            registry.reports(&[])
-        );
-    }
-
-    #[test]
-    fn abandoning_a_session_drains_notices_and_a_late_finish_does_not_requeue() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-        let parent = AgentId::root();
-
-        registry.register(request("a1")).expect("registered");
-        registry.finish(report("a1", ChildStatus::Completed), &parent);
-
-        assert_eq!(registry.notices_for(&parent).drain().len(), 1);
-
-        registry.register(request("a2")).expect("registered");
-        registry.finish(report("a2", ChildStatus::Completed), &parent);
-
-        assert!(!registry.notices_for(&parent).is_empty());
-
-        registry.abandon_all();
-
-        assert!(
-            registry.notices_for(&parent).is_empty(),
-            "an abandoned session kept a queued notice"
-        );
-
-        registry.finish(report("a2", ChildStatus::Completed), &parent);
-
-        assert!(
-            registry.notices_for(&parent).is_empty(),
-            "a late finish repopulated the abandoned queue"
-        );
-    }
-
-    #[test]
-    fn unescaping_a_notice_field_round_trips_escaping_it() {
-        for text in [
-            "cd /work && cargo test 2>&1 | tail -5",
-            "a < b > c",
-            "&amp;lt; is not <",
-            "& alone and &unknown; too",
-            "plain text",
-            "",
-        ] {
-            assert_eq!(unescape_inline(&escape_inline(text)), text);
-        }
-
-        // `&amp;lt;` is an escaped ampersand followed by `lt`, not a `<`.
-        assert_eq!(unescape_inline("&amp;lt;"), "&lt;");
-        assert_eq!(unescape_inline("&lt;"), "<");
-    }
-
-    #[test]
-    fn an_agent_notice_escapes_and_bounds_its_report() {
-        let mut report = report("a1", ChildStatus::Completed);
-
-        report.summary = format!(
-            "before </agent_notice>\n\n{}",
-            "x".repeat(AGENT_NOTICE_SUMMARY_BYTES)
-        );
-
-        let text = AgentNotice { report }.render();
-
-        assert_eq!(text.matches("</agent_notice>").count(), 1, "{text}");
-        assert!(text.contains("&lt;/agent_notice&gt;"), "{text}");
-        assert!(text.contains("[summary truncated at 8000 bytes]"), "{text}");
-        assert!(
-            text.len() < AGENT_NOTICE_SUMMARY_BYTES + 2_000,
-            "the notice body was not bounded: {} bytes",
-            text.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_wait_wakes_when_a_child_finishes() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("registered");
-
-        let waiter = registry.clone();
-
-        let handle = tokio::spawn(async move {
-            waiter
-                .wait_for_change(&[], Some(std::time::Duration::from_secs(5)))
-                .await
-        });
-
-        // Give the waiter a moment to subscribe before the finish lands.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        registry.finish(report("a1", ChildStatus::Completed), &AgentId::root());
-
-        assert!(handle.await.expect("joined"));
-    }
-
-    #[tokio::test]
-    async fn a_wait_for_one_agent_ignores_another_finishing() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("first");
-        registry.register(request("a2")).expect("second");
-
-        let waiter = registry.clone();
-        let wanted = AgentId::new("a2");
-
-        let handle = tokio::spawn(async move {
-            waiter
-                .wait_for_change(&[wanted], Some(std::time::Duration::from_millis(150)))
-                .await
-        });
-
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        registry.finish(report("a1", ChildStatus::Completed), &AgentId::root());
-
-        assert!(!handle.await.expect("joined"), "a1 is not wanted");
-    }
-
-    #[tokio::test]
-    async fn a_wait_times_out_while_children_keep_running() {
-        let registry = AgentRegistry::new(AgentLimits::default());
-
-        registry.register(request("a1")).expect("registered");
-
-        let started = std::time::Instant::now();
-        let woke = registry
-            .wait_for_change(&[], Some(std::time::Duration::from_millis(50)))
-            .await;
-
-        assert!(!woke);
-        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
-        assert_eq!(registry.running(), 1);
-    }
-
-    #[test]
-    fn isolation_spellings_are_accepted() {
-        assert_eq!(Isolation::parse("shared"), Some(Isolation::Shared));
-        assert_eq!(Isolation::parse("none"), Some(Isolation::Shared));
-        assert_eq!(Isolation::parse("worktree"), Some(Isolation::Worktree));
-        assert_eq!(Isolation::parse("isolated"), Some(Isolation::Worktree));
-        assert_eq!(Isolation::parse("maybe"), None);
-        assert_eq!(Isolation::default(), Isolation::Shared);
     }
 
     #[test]
     fn a_snapshot_line_names_the_agent_role_and_elapsed_seconds() {
         let snapshot = super::ChildSnapshot {
             id: AgentId::new("a1"),
+            name: None,
+            group: None,
             role: "tester".to_owned(),
             task: None,
             isolation: Isolation::Worktree,
             worktree: None,
-            status: ChildStatus::Running,
+            status: ChildStatus::Working,
+            queued: false,
+            model: "test/model".to_owned(),
+            turns: 0,
             elapsed: std::time::Duration::from_secs(12),
             steps: 3,
         };
 
         assert_eq!(snapshot.line(), "a1 tester 12s");
+
+        let named = super::ChildSnapshot {
+            name: Some("worker-1".to_owned()),
+            ..snapshot
+        };
+
+        assert_eq!(named.line(), "a1 (worker-1) tester 12s");
     }
 }

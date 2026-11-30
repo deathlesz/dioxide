@@ -62,7 +62,7 @@ impl AppState {
         self.agents.views.push(crate::bridge::AgentView {
             id: agent.clone(),
             role: role.clone(),
-            status: ChildStatus::Running,
+            status: ChildStatus::Working,
             elapsed_ms: 0,
             steps: 0,
             task: task.clone(),
@@ -73,7 +73,7 @@ impl AppState {
         self.transcript.entries.push(Entry::Agent {
             id: agent,
             role,
-            status: ChildStatus::Running,
+            status: ChildStatus::Working,
             isolation,
             task,
             worktree,
@@ -158,6 +158,31 @@ impl AppState {
         if let dx_core::event::AgentEvent::ToolCallStarted { tool, .. } = event {
             self.set_status(format!("{agent} running {}", friendly_tool_name(&tool)));
         }
+    }
+
+    /// A member's state changed. The row is the whole display for now: the
+    /// agent drawer owns the detail a later screen adds.
+    pub(super) fn member_state(&mut self, agent: String, status: ChildStatus, queued: bool) {
+        let label = match queued {
+            true => "sleeping (queued)".to_owned(),
+            false => status.as_str().to_owned(),
+        };
+
+        if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
+            view.status = status;
+        }
+
+        self.set_status(format!("{agent} {label}"));
+    }
+
+    /// A member was removed. Its row stays so the removal is visible; the
+    /// journal, worktree, and branch are untouched.
+    pub(super) fn member_removed(&mut self, agent: String) {
+        if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
+            view.status = ChildStatus::Removed;
+        }
+
+        self.set_status(format!("{agent} removed"));
     }
 
     /// One task graph row changed: upsert by id.

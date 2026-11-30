@@ -205,14 +205,19 @@ async fn a_child_agent_runs_and_its_report_reaches_the_parent() {
 
     let spawned = events_of(&events, "agent_spawned");
 
-    assert_eq!(spawned.len(), 1, "one child was announced");
+    assert_eq!(
+        spawned.len(),
+        1,
+        "one child was announced; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(spawned[0]["event"]["agent"], json!("a1"));
     assert_eq!(spawned[0]["event"]["isolation"], json!("shared"));
 
     let finished = events_of(&events, "agent_finished");
 
     assert_eq!(finished.len(), 1, "the child's report was published");
-    assert_eq!(finished[0]["event"]["status"], json!("completed"));
+    assert_eq!(finished[0]["event"]["status"], json!("sleeping"));
     assert!(
         finished[0]["event"]["summary"]
             .as_str()
@@ -233,7 +238,7 @@ async fn a_child_agent_runs_and_its_report_reaches_the_parent() {
         "the child's report reached the parent's context: {context}"
     );
     assert!(
-        context.contains("a1 (general) completed"),
+        context.contains("a1 (general) sleeping"),
         "the report names the agent and its status: {context}"
     );
 }
@@ -290,8 +295,11 @@ async fn a_child_has_its_own_context_and_is_told_it_is_a_child() {
         "the child knows its output is summarised: {child_prompt}"
     );
     assert!(
-        child_prompt.contains("When your task is done, stop"),
-        "the child knows to stop: {child_prompt}"
+        child_prompt.contains(
+            "When your task is done, report, then end your turn; you may be woken later with more \
+             work."
+        ),
+        "the child knows it reports and may be woken: {child_prompt}"
     );
 
     // The child's conversation starts from its prompt, not the parent's history.
@@ -339,6 +347,16 @@ fn selection_models() -> String {
                 "architecture": { "input_modalities": ["text"] },
                 "supported_parameters": ["reasoning"],
                 "reasoning": { "supported_efforts": ["low", "high"] },
+                "pricing": { "prompt": "0", "completion": "0" }
+            },
+            {
+                "id": "vendor/narrow",
+                "name": "Narrow Model",
+                "context_length": 16000,
+                "top_provider": { "max_completion_tokens": 2000 },
+                "architecture": { "input_modalities": ["text"] },
+                "supported_parameters": ["reasoning"],
+                "reasoning": { "supported_efforts": ["low"] },
                 "pricing": { "prompt": "0", "completion": "0" }
             }
         ]
@@ -765,11 +783,16 @@ async fn an_unknown_role_is_refused_with_a_useful_message() {
     );
 }
 
+/// A member beyond the concurrency cap waits for a slot instead of being refused.
+///
+/// The concurrency cap governs *working* members, so a spawn that would exceed it
+/// is queued and shows as `sleeping (queued)`; only the per-turn spawn budget
+/// refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_concurrency_limit_refuses_a_second_batch() {
+async fn the_concurrency_limit_queues_a_second_batch() {
     let config =
         "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n";
-    // The child is held open so it is still running when the parent asks for a
+    // The child is held open so it is still working when the parent asks for a
     // second one. Without the gate the child finishes in microseconds and the
     // slot really is free, which is not the case being tested.
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -792,10 +815,16 @@ async fn the_concurrency_limit_refuses_a_second_batch() {
             5,
         ))
         .for_parent(),
-        Reply::sse(chunked(text_stream("the child finished"), 4))
+        Reply::sse(chunked(text_stream("the first child finished"), 4))
             .for_child_agent()
             .with_gate(std::sync::Arc::clone(&gate)),
+        Reply::sse(chunked(
+            tool_stream("call-status", "agent_status", &json!({})),
+            5,
+        ))
+        .for_parent(),
         Reply::sse(chunked(text_stream("all done"), 4)).for_parent(),
+        Reply::sse(chunked(text_stream("the queued child finished"), 4)).for_child_agent(),
     ])
     .await;
 
@@ -813,7 +842,7 @@ async fn the_concurrency_limit_refuses_a_second_batch() {
         .spawn()
         .expect("run dx");
 
-    // Wait for the parent's request after the refused spawn: that is proof the
+    // Wait for the parent's request after the second spawn: that is proof the
     // second spawn was decided while the gated child still held the slot. A
     // sleep here made the test race the scheduler.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -832,7 +861,7 @@ async fn the_concurrency_limit_refuses_a_second_batch() {
     {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the parent never reached the refused spawn: {} requests",
+            "the parent never reached the second spawn: {} requests",
             server.requests().len()
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -850,19 +879,31 @@ async fn the_concurrency_limit_refuses_a_second_batch() {
 
     let events = json_lines(&output.stdout);
     let results = events_of(&events, "tool_result");
-    let refused = results
+    let second = results
         .iter()
         .find(|result| result["event"]["call_id"] == json!("call-second"))
         .expect("the second spawn has a result");
 
-    assert_eq!(refused["event"]["status"], json!("error"));
+    assert_eq!(
+        second["event"]["status"],
+        json!("ok"),
+        "the second batch is accepted and queued, not refused: {:?}",
+        second["event"]["content"]
+    );
+
+    let status = results
+        .iter()
+        .find(|result| result["event"]["call_id"] == json!("call-status"))
+        .expect("agent_status ran");
+    let content = status["event"]["content"].as_str().expect("content");
+
     assert!(
-        refused["event"]["content"]
-            .as_str()
-            .expect("content")
-            .contains("slots are free"),
-        "{:?}",
-        refused["event"]["content"]
+        content.contains("a2 sleeping (queued)"),
+        "the queued member says so: {content}"
+    );
+    assert!(
+        content.contains("a1 working"),
+        "the first member still holds the slot: {content}"
     );
 }
 
@@ -1004,7 +1045,7 @@ async fn an_isolated_child_works_in_a_worktree_without_touching_the_parent() {
 
     let finished = events_of(&events, "agent_finished");
 
-    assert_eq!(finished[0]["event"]["status"], json!("completed"));
+    assert_eq!(finished[0]["event"]["status"], json!("sleeping"));
     assert!(
         finished[0]["event"]["branch"]
             .as_str()
@@ -1721,6 +1762,9 @@ async fn a_child_cannot_use_delegation_or_user_interaction_tools() {
         "spawn_agents",
         "agent_wait",
         "agent_status",
+        "agent_steer",
+        "agent_remove",
+        "agent_update",
         "ask_user_question",
         "present_plan",
     ] {
@@ -2301,5 +2345,840 @@ async fn a_role_that_names_a_task_tool_receives_it() {
             .iter()
             .any(|tool| tool["function"]["name"] == json!("task_list")),
         "the role named task_list but the child did not receive it: {tools:?}"
+    );
+}
+
+/// A member that was still working when its session ended is paused, recorded,
+/// and never replayed.
+///
+/// The provider reply of the child is gated, so the child cannot finish before
+/// the root turn does. The headless end then pauses it: the record lands in the
+/// journal the member belonged to, and the resumed run makes no request for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_member_resumes_paused_and_is_never_replayed() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "run the long job" }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("CHILD-NEVER-REPORTED"), 4))
+            .with_gate(std::sync::Arc::clone(&gate))
+            .for_child_agent(),
+        Reply::sse(chunked(text_stream("started, and I am not waiting"), 4))
+            .with_delay(std::time::Duration::from_millis(300))
+            .for_parent(),
+    ])
+    .await;
+
+    let mut project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "start the job", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The child did start a request; the gate is what keeps it from reporting.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))),
+        "the child never sent a request: {:?}",
+        server.requests().len()
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events_of(&events, "warning")
+            .iter()
+            .any(|event| event["event"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("paused 1 child agent")),
+        "{:?}",
+        events_of(&events, "warning")
+    );
+
+    let id = session_id(&project);
+    let journal_path = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let journal = std::fs::read_to_string(&journal_path).expect("root journal");
+
+    assert!(
+        journal.contains(r#""kind":"member_added""#),
+        "the roster does not record the member: {journal}"
+    );
+    assert!(
+        journal.contains(r#""kind":"member_state""#) && journal.contains(r#""status":"paused""#),
+        "the interruption is not recorded: {journal}"
+    );
+
+    let before = journal.clone();
+
+    // A fresh process resumes the session. Nothing may run on the member's
+    // behalf: no request is made for it, and the pause is still the last word.
+    let resumed_server = FakeServer::start(vec![Reply::sse(chunked(
+        text_stream("resumed without the member"),
+        4,
+    ))])
+    .await;
+
+    project.base_url = resumed_server.base_url();
+
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "carry on", "--format", "json"])
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let child_requests = resumed_server
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))
+        })
+        .count();
+
+    assert_eq!(
+        child_requests, 0,
+        "the interrupted member's turn was replayed on resume"
+    );
+
+    let resumed = json_lines(&output.stdout);
+
+    assert!(
+        events_of(&resumed, "warning")
+            .iter()
+            .any(|event| event["event"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("was interrupted; the outcome of its last turn is unknown")),
+        "{:?}",
+        events_of(&resumed, "warning")
+    );
+
+    let after = std::fs::read_to_string(&journal_path).expect("root journal");
+    let resumed_records = &after[before.len()..];
+
+    assert!(
+        !resumed_records.contains(r#""kind":"member_state""#),
+        "a restored member was started without being woken: {resumed_records}"
+    );
+    assert!(
+        !resumed_records.contains(r#""kind":"agent_finished""#),
+        "a restored member reported a turn it never ran: {resumed_records}"
+    );
+}
+
+/// A member that finished its turn sleeps, reports once, and can be woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_member_sleeps_and_reports_once() {
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "count the files" }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("TURN-ONE-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(
+            tool_stream("call-wait", "agent_wait", &json!({})),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream("call-status", "agent_status", &json!({})),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("the child counted the files"), 5)),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let states = events_of(&events, "member_state")
+        .iter()
+        .filter_map(|event| event["event"]["status"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        states,
+        ["working", "sleeping"],
+        "one turn takes the member from working to sleeping"
+    );
+
+    let finished = events_of(&events, "agent_finished");
+
+    assert_eq!(finished.len(), 1, "one turn, one report");
+    assert_eq!(finished[0]["event"]["status"], json!("sleeping"));
+    assert_eq!(finished[0]["event"]["summary"], json!("TURN-ONE-REPORT"));
+
+    // agent_status shows the new state word rather than the old one.
+    let status = events_of(&events, "tool_result")
+        .into_iter()
+        .find(|event| event["event"]["call_id"] == json!("call-status"))
+        .expect("agent_status ran");
+
+    assert!(
+        status["event"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("a1 sleeping general"),
+        "{}",
+        status["event"]["content"]
+    );
+
+    // The report reaches the parent exactly once: through agent_wait's answer,
+    // and not a second time as a notice.
+    let last = server
+        .requests()
+        .into_iter()
+        .last()
+        .expect("a final request");
+    let context = last.body["messages"].to_string();
+
+    assert_eq!(
+        context.matches("TURN-ONE-REPORT").count(),
+        1,
+        "the report was delivered more than once: {context}"
+    );
+}
+
+/// The `tool_result` event for one scripted call.
+fn tool_result<'a>(events: &'a [Value], call_id: &str) -> &'a Value {
+    events
+        .iter()
+        .find(|event| {
+            event["event"]["type"] == json!("tool_result")
+                && event["event"]["call_id"] == json!(call_id)
+        })
+        .unwrap_or_else(|| panic!("no tool_result for {call_id}"))
+}
+
+/// The recorded request of a child's second turn: two user messages.
+fn second_turn(requests: &[support::RequestRecord]) -> &support::RequestRecord {
+    requests
+        .iter()
+        .filter(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))
+        })
+        .find(|request| user_texts(request).len() == 2)
+        .expect("the member's second turn")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steering_a_sleeping_member_runs_another_turn_with_its_history() {
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "count the files" }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("TURN-ONE-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(
+            tool_stream("call-wait-one", "agent_wait", &json!({})),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream(
+                "call-steer",
+                "agent_steer",
+                &json!({ "agent": "a1", "message": "now count the tests" }),
+            ),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream("call-wait-two", "agent_wait", &json!({})),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("TURN-TWO-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(text_stream("the member did both"), 5)).for_parent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let finishes = events_of(&events, "agent_finished")
+        .iter()
+        .filter_map(|event| event["event"]["summary"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        finishes,
+        ["TURN-ONE-REPORT", "TURN-TWO-REPORT"],
+        "the steer ran a second turn"
+    );
+
+    let steered = tool_result(&events, "call-steer");
+
+    assert_eq!(steered["event"]["status"], json!("ok"));
+    assert!(
+        steered["event"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("`a1` is working on your message."),
+        "{:?}",
+        steered["event"]["content"]
+    );
+
+    // The second wait returns the second report, not the one it already saw.
+    let second = tool_result(&events, "call-wait-two")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(second.contains("TURN-TWO-REPORT"), "{second}");
+    assert!(
+        !second.contains("TURN-ONE-REPORT"),
+        "agent_wait returned the report it had already read: {second}"
+    );
+
+    // The member kept its conversation: the first turn's input and reply are
+    // still in the second request, with the steer message last.
+    let requests = server.requests();
+    let second = second_turn(&requests);
+    let messages = second.body["messages"].as_array().expect("messages");
+
+    assert_eq!(
+        user_texts(second),
+        ["count the files", "now count the tests"]
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == json!("assistant")
+                && message["content"] == json!("TURN-ONE-REPORT")),
+        "the member remembered its first turn: {messages:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steering_a_removed_member_is_refused_and_it_makes_no_further_requests() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "count the files" }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("ONLY-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(
+            tool_stream("call-wait", "agent_wait", &json!({ "agents": ["a1"] })),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream("call-remove", "agent_remove", &json!({ "agents": ["a1"] })),
+            6,
+        ))
+        .for_parent(),
+        // A second member keeps the per-member tools offered, so the steer
+        // below reaches the registry instead of being denied as unavailable.
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn-two",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "other work" }] }),
+            ),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("SECOND-REPORT"), 4))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&gate)),
+        Reply::sse(chunked(
+            tool_stream(
+                "call-steer",
+                "agent_steer",
+                &json!({ "agent": "a1", "message": "more work" }),
+            ),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("the member is gone"), 5)).for_parent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let removed = tool_result(&events, "call-remove")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(removed.contains("removed a1"), "{removed}");
+    assert!(
+        removed.contains("Their worktrees and branches were kept."),
+        "{removed}"
+    );
+
+    let refused = tool_result(&events, "call-steer");
+
+    assert_eq!(refused["event"]["status"], json!("error"));
+    assert!(
+        refused["event"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("`a1` was removed; it cannot be woken"),
+        "{:?}",
+        refused["event"]["content"]
+    );
+
+    let first_prompt_requests = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.body["messages"][1]["content"] == json!("count the files"))
+        .count();
+
+    assert_eq!(
+        first_prompt_requests, 1,
+        "a removed member makes no further requests"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setting_a_model_keeps_the_conversation_and_switches_the_next_request() {
+    let server = FakeServer::start_with_models(
+        vec![
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-spawn",
+                    "spawn_agents",
+                    &json!({ "agents": [{ "prompt": "count the files" }] }),
+                ),
+                5,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(text_stream("TURN-ONE-REPORT"), 4)).for_child_agent(),
+            Reply::sse(chunked(
+                tool_stream("call-wait-one", "agent_wait", &json!({})),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-model",
+                    "agent_update",
+                    &json!({ "agent": "a1", "model": "openrouter:vendor/child" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-steer",
+                    "agent_steer",
+                    &json!({ "agent": "a1", "message": "count the tests" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream("call-wait-two", "agent_wait", &json!({})),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(text_stream("TURN-TWO-REPORT"), 4)).for_child_agent(),
+            Reply::sse(chunked(text_stream("the member changed model"), 5)).for_parent(),
+        ],
+        &selection_models(),
+    )
+    .await;
+
+    let project = Project::with_config(
+        &server,
+        "[provider]\nmodel = \"openrouter:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let content = tool_result(&events, "call-model")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(
+        content.contains(
+            "will use `openrouter:vendor/child` with reasoning effort `high` from its next turn; \
+             its conversation is kept."
+        ),
+        "{content}"
+    );
+
+    let requests = server.requests();
+    let child = |request: &&support::RequestRecord| {
+        request.body["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|prompt| prompt.contains("<subagent"))
+    };
+    let second = requests
+        .iter()
+        .filter(child)
+        .find(|request| user_texts(request).len() == 2)
+        .expect("the member's second turn");
+
+    assert_eq!(second.body["model"], json!("vendor/child"));
+    assert_eq!(second.body["reasoning"], json!({ "effort": "high" }));
+    assert_eq!(user_texts(second), ["count the files", "count the tests"]);
+    assert!(
+        second.body["messages"]
+            .to_string()
+            .contains("TURN-ONE-REPORT"),
+        "the member kept its conversation: {}",
+        second.body["messages"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_change_refuses_an_unauthenticated_route_an_unsupported_effort_and_working_member()
+{
+    let child_gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start_with_models(
+        vec![
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-spawn",
+                    "spawn_agents",
+                    &json!({ "agents": [{ "prompt": "count the files" }] }),
+                ),
+                5,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(text_stream("LATE-REPORT"), 4))
+                .for_child_agent()
+                .with_gate(std::sync::Arc::clone(&child_gate)),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-route",
+                    "agent_update",
+                    &json!({ "agent": "a1", "model": "opencode-go:vendor/child" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-effort",
+                    "agent_update",
+                    &json!({ "agent": "a1", "reasoning_effort": "minimal" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-narrow",
+                    "agent_update",
+                    &json!({ "agent": "a1", "model": "openrouter:vendor/narrow" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(
+                tool_stream(
+                    "call-working",
+                    "agent_update",
+                    &json!({ "agent": "a1", "model": "openrouter:vendor/child" }),
+                ),
+                6,
+            ))
+            .for_parent(),
+            Reply::sse(chunked(text_stream("the model was refused"), 5)).for_parent(),
+        ],
+        &selection_models(),
+    )
+    .await;
+
+    let project = Project::with_config(
+        &server,
+        "[provider]\nmodel = \"openrouter:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    // (call, a fragment of the refusal)
+    let cases = [
+        (
+            "call-route",
+            "needs a credential for opencode-go; run /login opencode-go first",
+        ),
+        ("call-effort", "does not offer reasoning effort `minimal`"),
+        (
+            "call-narrow",
+            "does not offer reasoning effort `high`; it offers default, low (inherited from the \
+             member's current setting; name a reasoning_effort this model offers)",
+        ),
+        (
+            "call-working",
+            "is working; its model can change while it is sleeping or paused",
+        ),
+    ];
+
+    for (call, fragment) in cases {
+        let result = tool_result(&events, call);
+
+        assert_eq!(result["event"]["status"], json!("error"), "{call}");
+        assert!(
+            result["event"]["content"]
+                .as_str()
+                .expect("content")
+                .contains(fragment),
+            "{call}: {:?}",
+            result["event"]["content"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_group_spawns_numbered_members_that_queue_and_are_removed_together() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 2 }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("FIRST-REPORT"), 4))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&gate)),
+        Reply::sse(chunked(text_stream("SECOND-REPORT"), 4))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&gate)),
+        Reply::sse(chunked(
+            tool_stream("call-status", "agent_status", &json!({})),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream(
+                "call-remove",
+                "agent_remove",
+                &json!({ "agents": ["worker"] }),
+            ),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("the group is gone"), 5)).for_parent(),
+    ])
+    .await;
+
+    let project = Project::with_config(
+        &server,
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let spawned = tool_result(&events, "call-spawn")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(spawned.contains("a1 @worker-1 started"), "{spawned}");
+    assert!(
+        spawned.contains("a2 @worker-2 started") && spawned.contains(", queued"),
+        "the member beyond the cap says it is queued: {spawned}"
+    );
+
+    let status = tool_result(&events, "call-status")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(
+        status.contains("a2 @worker-2 sleeping (queued) general"),
+        "{status}"
+    );
+
+    let removed = tool_result(&events, "call-remove")["event"]["content"]
+        .as_str()
+        .expect("content")
+        .to_owned();
+
+    assert!(
+        removed.contains("removed a1 (worker-1), a2 (worker-2)"),
+        "{removed}"
+    );
+
+    let removals = events_of(&events, "member_removed");
+
+    assert_eq!(removals.len(), 2, "the whole group was removed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_member_name_is_refused_before_anything_starts() {
+    let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-spawn",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "work", "name": "worker", "count": 2 }] }),
+            ),
+            5,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("FIRST-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(text_stream("SECOND-REPORT"), 4)).for_child_agent(),
+        Reply::sse(chunked(
+            tool_stream(
+                "call-duplicate",
+                "spawn_agents",
+                &json!({ "agents": [{ "prompt": "more work", "name": "worker-1" }] }),
+            ),
+            6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("the name was refused"), 5)).for_parent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "delegate this", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let refused = tool_result(&events, "call-duplicate");
+
+    assert_eq!(refused["event"]["status"], json!("error"));
+    assert!(
+        refused["event"]["content"]
+            .as_str()
+            .expect("content")
+            .contains("`worker-1` is already an address in this session"),
+        "{:?}",
+        refused["event"]["content"]
+    );
+    assert_eq!(
+        events_of(&events, "agent_spawned").len(),
+        2,
+        "a refused spawn starts nothing"
     );
 }
