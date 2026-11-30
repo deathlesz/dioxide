@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use crate::agent::TurnFinishReason;
 use crate::content::ImageInput;
 use crate::subagent::ChildStatus;
+use crate::swarm::SwarmPhase;
 use crate::task::TaskState;
 use crate::tool::ToolStatus;
 
@@ -418,6 +419,27 @@ pub enum AgentEvent {
         spent_usd: String,
         exhausted: bool,
     },
+    /// A headless run ended, written once and last.
+    ///
+    /// Only a run that opened a swarm writes it: a plain `dx run` is unchanged,
+    /// so a consumer reads the reason here instead of inferring it from the exit
+    /// code, and the swarm's figures travel with it.
+    RunFinished {
+        /// `done`, `quiescent`, `budget_exhausted`, `input_required`,
+        /// `interrupted`, or `failed`.
+        stop_reason: String,
+        swarm: SwarmSummary,
+    },
+}
+
+/// Where a headless run's swarm stood when the run ended, as published on
+/// [`AgentEvent::RunFinished`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSummary {
+    pub name: String,
+    pub phase: SwarmPhase,
+    pub budget_usd: String,
+    pub spent_usd: String,
 }
 
 /// An event with the position it holds in its run's stream.

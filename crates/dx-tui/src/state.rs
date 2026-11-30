@@ -883,6 +883,10 @@ impl AppState {
                 spent_usd,
                 ..
             } => self.swarm_budget(name, budget_usd, spent_usd),
+            // Written once, last, by a headless run: the interface has no run to
+            // end, and the drawer it draws from the events above already says
+            // how the swarm finished.
+            AgentEvent::RunFinished { .. } => {}
         }
     }
 

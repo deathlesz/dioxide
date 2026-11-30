@@ -70,8 +70,18 @@ impl Project {
         std::fs::read_to_string(self.path(relative)).expect("read file")
     }
 
+    fn state(&self) -> std::path::PathBuf {
+        self.home.path().join("state/dx")
+    }
+
     fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("dx").expect("dx binary");
+        Command::from_std(self.raw_command())
+    }
+
+    /// The same environment, as a plain process command: a test that must
+    /// interrupt or gate the run itself spawns it without `assert_cmd`.
+    fn raw_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dx"));
 
         if self.trusted {
             command.arg("--trust-project");
@@ -3882,5 +3892,870 @@ async fn skills_install_and_update_round_trip_from_a_local_repository() {
         std::fs::read_to_string(installed.join("SKILL.md"))
             .expect("skill")
             .contains("Second description.")
+    );
+}
+
+/// A tool call whose response also reports usage.
+///
+/// The budget is metered when a response arrives, so a step that both spends past
+/// the budget and asks for a tool is what leaves the member a step boundary to be
+/// stopped at.
+fn tool_stream_with_usage(call_id: &str, name: &str, arguments: &Value, cost: &str) -> Vec<u8> {
+    let call = json!({
+        "id": "gen-child",
+        "choices": [{ "index": 0, "delta": { "tool_calls": [{
+            "index": 0,
+            "id": call_id,
+            "function": { "name": name, "arguments": arguments.to_string() }
+        }] } }]
+    });
+    let finish = json!({
+        "id": "gen-child",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "total_cost": cost.parse::<f64>().unwrap_or_default(),
+            "generation_id": "gen-child"
+        }
+    });
+
+    format!(
+        "{}{}{}",
+        support::sse_frame(&call.to_string()),
+        support::sse_frame(&finish.to_string()),
+        support::sse_frame("[DONE]")
+    )
+    .into_bytes()
+}
+
+/// Wait until the run has created its journal, and return its path.
+fn wait_for_journal(project: &Project) -> std::path::PathBuf {
+    let sessions = project.state().join("sessions");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        if let Ok(entries) = std::fs::read_dir(&sessions) {
+            let paths = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path().join("journal.jsonl"))
+                .collect::<Vec<_>>();
+
+            if let Some(path) = paths.into_iter().find(|path| path.exists()) {
+                return path;
+            }
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never created a journal"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether a request came from a child agent rather than the root.
+fn is_child_request(request: &support::RequestRecord) -> bool {
+    request.body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|prompt| prompt.contains("<subagent"))
+}
+
+/// Wait until a member's request has reached the server.
+fn wait_for_child_request(server: &FakeServer) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        if server.requests().iter().any(is_child_request) {
+            return;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member never sent a request"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the journal records the named member.
+fn wait_for_member(journal: &std::path::Path, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        let text = std::fs::read_to_string(journal).unwrap_or_default();
+
+        if text.contains(r#""kind":"member_added""#) && text.contains(name) {
+            return;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member `{name}` was never recorded: {text}"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the board holds every one of `texts`, and return the journal.
+///
+/// A coordinator that is woken by a post asks the model next, so a test that
+/// wants both members to have posted before the coordinator acts has to wait for
+/// the board itself rather than for a request count.
+fn wait_for_board_texts(journal: &std::path::Path, texts: &[&str]) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        let journal = std::fs::read_to_string(journal).unwrap_or_default();
+
+        if texts.iter().all(|text| journal.contains(text)) {
+            return journal;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the board never carried {texts:?}: {journal}"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The root journal's records of one kind, oldest first.
+fn journal_records(journal: &std::path::Path, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(journal)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["kind"] == kind)
+        .collect()
+}
+
+/// The members' last published state, by agent id.
+fn last_member_states(events: &[Value]) -> std::collections::BTreeMap<String, String> {
+    let mut states = std::collections::BTreeMap::new();
+
+    for event in events {
+        let event = &event["event"];
+
+        match event["type"].as_str() {
+            Some("member_state") => {
+                states.insert(
+                    event["agent"].as_str().expect("agent").to_owned(),
+                    event["status"].as_str().expect("status").to_owned(),
+                );
+            }
+            Some("member_removed") => {
+                states.insert(
+                    event["agent"].as_str().expect("agent").to_owned(),
+                    "removed".to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    states
+}
+
+/// Two members, one gated coordinator turn, and a swarm the coordinator marks done.
+///
+/// The coordinator's wake turn is held at the server gate until both members have
+/// posted, and the members' next turn is held too, so both are still working when
+/// the run ends: the run pauses them, it does not retire the swarm. Finishing a
+/// swarm is `/swarm finish`, which is the user's to type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_headless_swarm_runs_until_the_coordinator_marks_it_done() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Never released: the members stay mid-turn, which is what the run's own
+    // pause has to catch.
+    let members = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [
+                { "name": "writer", "prompt": "write the lexer", "brief": "own the lexer", "isolation": "shared" },
+                { "name": "checker", "prompt": "check the lexer", "brief": "check the lexer", "isolation": "shared" },
+            ]}),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("both members are working")).for_parent(),
+        Reply::body(tool_stream(
+            "call-done",
+            "board_post",
+            &json!({ "to": ["user"], "text": "everything landed", "done": true }),
+        ))
+        .for_parent()
+        .with_gate(std::sync::Arc::clone(&gate)),
+        Reply::body(text_stream("the swarm is done")).for_parent(),
+        // One posting turn and one gated second turn per member, in the order the
+        // queue hands them out: whichever member asks first gets the first post.
+        Reply::body(tool_stream(
+            "call-writer",
+            "board_post",
+            &json!({ "to": ["coordinator"], "text": "the lexer is done\nand it parses" }),
+        ))
+        .for_child_agent(),
+        Reply::body(tool_stream(
+            "call-checker",
+            "board_post",
+            &json!({ "to": ["coordinator"], "text": "the lexer checks out" }),
+        ))
+        .for_child_agent(),
+        Reply::body(text_stream("reported"))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&members)),
+        Reply::body(text_stream("reported"))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&members)),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let running = project
+        .raw_command()
+        .args([
+            "run",
+            "/swarm start --budget 2 audit the parser",
+            "--format",
+            "json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the swarm");
+
+    // The coordinator's wake turn is gated, so the board is read while both
+    // members are running: the brief post plus one post per member.
+    let session_journal = wait_for_journal(&project);
+
+    wait_for_board_texts(
+        &session_journal,
+        &["the lexer is done", "the lexer checks out"],
+    );
+    gate.notify_one();
+
+    let output = running.wait_with_output().expect("the swarm run finishes");
+
+    assert!(
+        output.status.success(),
+        "status: {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let types = event_types(&events);
+    let positions = |kind: &str| types.iter().position(|event| *event == kind);
+
+    let started = positions("swarm_started").expect("the swarm started");
+    let posted = positions("board_posted").expect("the board carried posts");
+    let done = positions("swarm_done").expect("the coordinator marked it done");
+    let last = types.last().copied().expect("one event at least");
+
+    assert!(started < posted, "{types:?}");
+    assert!(posted < done, "{types:?}");
+    assert_eq!(last, "run_finished", "{types:?}");
+    assert!(
+        !types.contains(&"swarm_finished"),
+        "a headless run does not finish the user's swarm: {types:?}"
+    );
+
+    let swarm_started = &events[started]["event"];
+
+    assert_eq!(swarm_started["name"], "audit-the-parser");
+    assert_eq!(
+        swarm_started["budget_usd"], "2",
+        "the prompt's --budget is the swarm's budget"
+    );
+
+    let texts = events
+        .iter()
+        .filter(|event| event["event"]["type"] == "board_posted")
+        .map(|event| {
+            event["event"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "the lexer is done\nand it parses"),
+        "a board post keeps its newline inside one JSON object: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "the lexer checks out"),
+        "{texts:?}"
+    );
+
+    let members = events
+        .iter()
+        .filter(|event| event["event"]["type"] == "agent_spawned")
+        .filter_map(|event| event["event"]["agent"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+
+    assert_eq!(members.len(), 2, "two members were spawned: {members:?}");
+
+    let states = last_member_states(&events);
+
+    for member in &members {
+        assert_eq!(
+            states.get(member).map(String::as_str),
+            Some("paused"),
+            "the run pauses a working member instead of retiring it: {states:?}"
+        );
+    }
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"]["type"] == "member_removed"),
+        "nothing is removed by a headless run: {:?}",
+        event_types(&events)
+    );
+
+    let run_finished = &events.last().expect("the completion event")["event"];
+
+    assert_eq!(run_finished["stop_reason"], "done");
+    assert_eq!(run_finished["swarm"]["name"], "audit-the-parser");
+    assert_eq!(
+        run_finished["swarm"]["phase"], "done",
+        "the swarm stays done, awaiting the user's /swarm finish"
+    );
+    assert_eq!(run_finished["swarm"]["budget_usd"], "2");
+
+    let journal = std::fs::read_to_string(&session_journal).expect("the root journal");
+
+    assert!(
+        !journal.contains(r#""kind":"swarm_finished""#),
+        "only /swarm finish journals SwarmFinished: {journal}"
+    );
+    assert!(
+        journal.contains(r#""kind":"swarm_done""#),
+        "the coordinator's done is recorded: {journal}"
+    );
+}
+
+/// A quiet swarm ends the run once the watchdog has chased it.
+///
+/// The member reports without posting, so nothing is working and nothing is
+/// unread: the watchdog posts once, the coordinator answers without marking the
+/// swarm done, and the run ends by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_swarm_ends_the_run_after_the_watchdog_has_its_say() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [
+                { "name": "writer", "prompt": "look at the lexer", "brief": "own the lexer", "isolation": "shared" },
+            ]}),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("the member is working")).for_parent(),
+        // The watchdog's post wakes the coordinator, whose answer does not mark
+        // the swarm done: nothing is left to do, so the run ends.
+        Reply::body(text_stream("I read the note and I have nothing to add")).for_parent(),
+        Reply::body(text_stream("still nothing to add")).for_parent(),
+        Reply::body(text_stream("nothing to report yet")).for_child_agent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .timeout(Duration::from_secs(60))
+        .args(["run", "/swarm audit the parser", "--format", "json"])
+        .output()
+        .expect("the swarm run finishes");
+
+    assert!(
+        output.status.success(),
+        "status: {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let types = event_types(&events);
+
+    assert!(
+        events.iter().any(|event| event["event"]["type"] == "board_posted"
+            && event["event"]["from"] == "dx"),
+        "the watchdog chased the quiet swarm: {types:?}"
+    );
+
+    // The opening turn is two requests (the spawn, then its answer); the third is
+    // the coordinator's turn after the chase. Without that turn the run would
+    // have taken the watchdog's grace and ended without ever telling the
+    // coordinator anything, which is exactly what must not pass as a chase.
+    let parent_requests = server
+        .requests()
+        .iter()
+        .filter(|request| !is_child_request(request))
+        .count();
+
+    assert_eq!(
+        parent_requests,
+        3,
+        "the chase woken the coordinator for one turn: {:?}",
+        server.requests().len()
+    );
+
+    let run_finished = &events.last().expect("the completion event")["event"];
+
+    assert_eq!(run_finished["type"], "run_finished", "{types:?}");
+    assert_eq!(run_finished["stop_reason"], "quiescent");
+    assert_eq!(
+        run_finished["swarm"]["phase"], "live",
+        "a quiet swarm is still live for the user"
+    );
+}
+
+/// An exhausted budget ends the run instead of spending more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exhausted_budget_ends_the_run_with_its_own_exit_code() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [
+                { "name": "writer", "prompt": "write the lexer", "brief": "own the lexer", "isolation": "shared" },
+            ]}),
+        ))
+        .for_parent(),
+        // The coordinator's second step costs nothing, so the member's own
+        // request is what spends the budget.
+        Reply::body(text_stream_with_usage(
+            "the member is working",
+            10,
+            5,
+            "0",
+            "gen-parent",
+        ))
+        .for_parent(),
+        // The priced step asks for a tool, so the member's turn has a step
+        // boundary left to stop at: the budget pauses it instead of letting it
+        // report as if it had finished.
+        Reply::body(tool_stream_with_usage(
+            "call-read",
+            "read_file",
+            &json!({ "path": "notes.txt" }),
+            "0.02",
+        ))
+        .for_child_agent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    project.write("notes.txt", "the lexer notes\n");
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[swarm]\nbudget_usd = \"0.01\"\n",
+    );
+
+    let output = project
+        .command()
+        .timeout(Duration::from_secs(60))
+        .args(["run", "/swarm audit the parser", "--format", "json"])
+        .output()
+        .expect("the exhausted run ends");
+
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "an exhausted budget has its own code; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"]["type"] == "swarm_budget"
+                && event["event"]["exhausted"] == true),
+        "{:?}",
+        event_types(&events)
+    );
+
+    let run_finished = &events.last().expect("the completion event")["event"];
+
+    assert_eq!(run_finished["type"], "run_finished");
+    assert_eq!(run_finished["stop_reason"], "budget_exhausted");
+
+    // The member spent the budget with its only turn and was never asked again.
+    let child_requests = server
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))
+        })
+        .count();
+
+    assert_eq!(child_requests, 1, "no member request follows exhaustion");
+
+    let paused = last_member_states(&events)
+        .into_values()
+        .collect::<Vec<_>>();
+
+    assert_eq!(paused, vec!["paused".to_owned()], "{paused:?}");
+}
+
+/// A `/swarm` a headless run cannot act on is a usage error before any work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_commands_the_interface_owns_are_refused_in_headless() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+    let project = Project::new(&server);
+
+    for prompt in [
+        "/swarm board",
+        "/swarm status",
+        "/swarm finish",
+        "/swarm budget 3",
+        "/swarm",
+        "/swarm start",
+    ] {
+        let output = project
+            .command()
+            .args(["run", prompt, "--format", "json"])
+            .output()
+            .expect("the refused run");
+
+        assert_eq!(output.status.code(), Some(2), "{prompt:?} is a usage error");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            stderr.contains("/swarm [--budget <usd>] <task>"),
+            "{prompt:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{prompt:?} wrote output");
+    }
+
+    assert!(
+        server.requests().is_empty(),
+        "a refused command never reaches the model: {:?}",
+        server.requests().len()
+    );
+    assert!(
+        !project.state().join("sessions").exists(),
+        "a refused command leaves no session behind"
+    );
+}
+
+/// A run without a swarm is the one turn it always was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_headless_run_carries_no_swarm_completion_event() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("hello"))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "say hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let types = event_types(&events);
+
+    assert!(
+        !types.iter().any(|kind| kind.starts_with("swarm")
+            || kind.starts_with("board_")
+            || *kind == "run_finished"
+            || kind.starts_with("member_")),
+        "{types:?}"
+    );
+}
+
+/// SIGINT mid-swarm pauses the members, journals it, and exits 130.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_swarm_run_pauses_its_members_and_is_never_replayed() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [
+                { "name": "writer", "prompt": "write the lexer", "brief": "own the lexer", "isolation": "shared" },
+            ]}),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("the member is working")).for_parent(),
+        // The member's turn never finishes, so the interruption has something to
+        // interrupt and the run has something to leave paused.
+        Reply::body(text_stream("CHILD-NEVER-REPORTED"))
+            .for_child_agent()
+            .with_gate(std::sync::Arc::clone(&gate)),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let running = project
+        .raw_command()
+        .args(["run", "/swarm audit the parser", "--format", "json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the swarm");
+
+    // The member's request is in flight once the journal records it as added.
+    let session_journal = wait_for_journal(&project);
+
+    wait_for_member(&session_journal, "writer");
+    wait_for_child_request(&server);
+
+    let interrupted = std::process::Command::new(bash_on_path())
+        .args(["-c", &format!("kill -INT {}", running.id())])
+        .status()
+        .expect("send SIGINT");
+
+    assert!(interrupted.success(), "SIGINT was not delivered");
+
+    let output = running
+        .wait_with_output()
+        .expect("the interrupted run ends");
+
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+
+    assert_eq!(
+        events.last().expect("the completion event")["event"]["stop_reason"],
+        "interrupted",
+        "{:?}",
+        event_types(&events)
+    );
+
+    let member = events
+        .iter()
+        .find(|event| event["event"]["type"] == "agent_spawned")
+        .and_then(|event| event["event"]["agent"].as_str())
+        .expect("the member started")
+        .to_owned();
+    let paused = journal_records(&session_journal, "member_state")
+        .into_iter()
+        .filter(|record| record["status"] == "paused")
+        .filter_map(|record| record["agent"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+
+    assert!(
+        paused.contains(&member),
+        "the interruption of @{member} is recorded as a pause: {paused:?}"
+    );
+
+    let id = session_id(&project);
+    let before = std::fs::read_to_string(&session_journal).expect("the root journal");
+
+    // A fresh process resumes the session. Nothing may run on the member's
+    // behalf, and the pause is still the last word.
+    let resumed_server =
+        FakeServer::start(vec![Reply::body(text_stream("resumed without the member"))]).await;
+    let mut project = project;
+
+    project.base_url = resumed_server.base_url();
+
+    let output = project
+        .command()
+        .timeout(Duration::from_secs(60))
+        .args(["run", "--resume", &id, "carry on", "--format", "json"])
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let child_requests = resumed_server
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))
+        })
+        .count();
+
+    assert_eq!(
+        child_requests, 0,
+        "the interrupted member's turn was replayed on resume"
+    );
+
+    let after = std::fs::read_to_string(&session_journal).expect("the root journal");
+    let resumed_records = &after[before.len()..];
+
+    assert!(
+        !resumed_records.contains(r#""kind":"member_state""#),
+        "a restored member was started without being woken: {resumed_records}"
+    );
+    assert!(
+        !resumed_records.contains(r#""kind":"agent_finished""#),
+        "a restored member reported a turn it never ran: {resumed_records}"
+    );
+}
+
+/// A session without the member runtime cannot run a swarm, and says so before it
+/// creates anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swarm_with_child_agents_disabled_is_a_usage_error() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+    let project = Project::new(&server);
+
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nenabled = false\n",
+    );
+
+    let output = project
+        .command()
+        .args(["run", "/swarm audit the parser", "--format", "json"])
+        .output()
+        .expect("the refused swarm");
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a swarm needs the member runtime: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("child agents are disabled"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        server.requests().is_empty(),
+        "a refused swarm never reaches the model"
+    );
+    assert!(
+        !project.state().join("sessions").exists(),
+        "a refused swarm leaves no session behind"
+    );
+}
+
+/// Text mode ends with one line saying how the run stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_budget_prints_one_final_line_in_text_mode() {
+    let server = FakeServer::start(vec![Reply::body(text_stream_with_usage(
+        "the coordinator is thinking",
+        1_000_000,
+        1_000_000,
+        "0.02",
+        "gen-1",
+    ))])
+    .await;
+
+    let project = Project::new(&server);
+
+    project.write(
+        ".dx/config.toml",
+        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[swarm]\nbudget_usd = \"0.01\"\n",
+    );
+
+    let output = project
+        .command()
+        .timeout(Duration::from_secs(60))
+        .args(["run", "/swarm audit the parser"])
+        .output()
+        .expect("the exhausted run ends");
+
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.lines().last().is_some_and(|line| line.starts_with(
+            "[stopped: budget_exhausted · swarm audit-the-parser live · $0.02 of $0.01]"
+        )),
+        "the last line says why the run stopped: {stdout}"
+    );
+}
+
+/// A member's new model is published by a headless run as it happens.
+///
+/// The coordinator waits for the member, changes its model, and then has nothing
+/// left to do: the run streams the member's model change before it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_model_change_is_streamed_by_a_headless_swarm() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [
+                { "name": "writer", "prompt": "write the lexer", "brief": "own the lexer", "isolation": "shared" },
+            ]}),
+        ))
+        .for_parent(),
+        Reply::body(tool_stream(
+            "call-wait",
+            "agent_wait",
+            &json!({ "agents": ["writer"], "timeout_ms": 60_000 }),
+        ))
+        .for_parent(),
+        Reply::body(tool_stream(
+            "call-update",
+            "agent_update",
+            &json!({ "agent": "writer", "model": "openrouter:vendor/test-model" }),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("the writer runs on the pinned model")).for_parent(),
+        Reply::body(text_stream("nothing else to do")).for_parent(),
+        Reply::body(text_stream("the lexer is written")).for_child_agent(),
+    ])
+    .await;
+
+    let project = Project::new(&server);
+    let output = project
+        .command()
+        .timeout(Duration::from_secs(60))
+        .args(["run", "/swarm audit the parser", "--format", "json"])
+        .output()
+        .expect("the swarm run finishes");
+
+    assert!(
+        output.status.success(),
+        "status: {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let events = json_lines(&output.stdout);
+    let model = events
+        .iter()
+        .find(|event| event["event"]["type"] == "member_model")
+        .unwrap_or_else(|| panic!("no member model change: {:?}", event_types(&events)));
+
+    // The profile keeps the catalog id; the route it belongs to is chosen with it.
+    assert_eq!(model["event"]["model"], "vendor/test-model");
+    assert!(
+        model["event"]["agent"].as_str().is_some(),
+        "the change names the member: {model}"
     );
 }

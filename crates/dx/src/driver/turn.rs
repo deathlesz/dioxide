@@ -725,7 +725,7 @@ pub(super) async fn deliver_queued_notices(
 
     let mut delivered = false;
 
-    if let Some(state) = &session.agents {
+    if let Some(state) = session.agents.clone() {
         let notices = state
             .registry
             .notices_for(&dx_core::AgentId::root())
@@ -751,38 +751,12 @@ pub(super) async fn deliver_queued_notices(
             delivered = true;
         }
 
-        // Board posts addressed to the coordinator arrive the same way, one
-        // notice per turn, and the read cursor moves only once the turn that
-        // shows them exists.
-        let board = state.swarm.drain_notices();
-        let mut read = 0;
-
-        for notice in board {
-            if let Err(error) = session
-                .agent
-                .deliver_notice(
-                    Notice::Board {
-                        swarm: notice.swarm,
-                        text: notice.text,
-                    },
-                    &mut session.conversation,
-                    events.agent(),
-                )
-                .await
-            {
-                events.send(AgentEvent::Error {
-                    message: format!("could not deliver a board post: {error}"),
-                });
-
-                return Err(());
-            }
-
-            read = read.max(notice.upto);
-            delivered = true;
-        }
-
-        if read > 0 {
-            state.swarm.mark_coordinator_read(read).await;
+        // Board posts addressed to the coordinator arrive the same way. A
+        // shared helper delivers them for this loop and for a headless run.
+        match super::swarm::deliver_board_notices(session, events.agent()).await {
+            Ok(0) => {}
+            Ok(_) => delivered = true,
+            Err(()) => return Err(()),
         }
     }
 

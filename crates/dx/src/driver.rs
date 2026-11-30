@@ -38,6 +38,12 @@ mod session;
 mod swarm;
 mod turn;
 
+/// Handing the coordinator its unread posts, shared with a headless swarm run.
+pub(crate) use swarm::deliver_board_notices;
+/// `/swarm`'s start, shared with a headless run so both frontends open a swarm
+/// with the same hub call, the same name, and the same instructions.
+pub(crate) use swarm::open_swarm;
+
 use auth::Auth;
 use btw::SideQuestions;
 use events::Events;

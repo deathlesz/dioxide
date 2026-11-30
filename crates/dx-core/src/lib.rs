@@ -49,7 +49,9 @@ pub use context::{
 };
 pub use continuation::Continuation;
 pub use error::{AgentError, ProviderError};
-pub use event::{AgentEvent, EventEmitter, InputKind, ProcessState, SequencedEvent, UsageKind};
+pub use event::{
+    AgentEvent, EventEmitter, InputKind, ProcessState, SequencedEvent, SwarmSummary, UsageKind,
+};
 pub use ids::{CallId, GenerationId};
 pub use journal::{
     AgentJournal, CompactionRecord, JournalError, ModelAttempt, NullJournal, UsageRecord,

@@ -21,6 +21,17 @@ pub enum SwarmPhase {
     Finished,
 }
 
+impl SwarmPhase {
+    /// The word this phase is printed and serialized as.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Done => "done",
+            Self::Finished => "finished",
+        }
+    }
+}
+
 /// What recording one request's cost did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpendOutcome {

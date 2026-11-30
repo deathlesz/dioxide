@@ -59,6 +59,7 @@ mod session;
 mod skills;
 mod spawner;
 mod state;
+mod swarm_headless;
 mod swarm_hub;
 mod system_prompt;
 mod text;
@@ -787,18 +788,23 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
 /// A headless run's inputs, resolved before any session exists.
 struct HeadlessInputs {
     prompt: String,
+    /// The swarm the prompt opens, when it is a `/swarm` command. Resolved here
+    /// so a refused command leaves no session behind.
+    swarm: Option<crate::swarm_headless::SwarmStart>,
     settings: Settings,
     instructions: crate::instructions::Instructions,
     ledger: Arc<UsageLedger>,
     skill_messages: Vec<Message>,
 }
 
-/// A headless run between its built session and its one turn.
+/// A headless run between its built session and its turns.
 struct HeadlessRun {
     session: Session,
     journal: Arc<SessionJournal>,
     max_image_encoded_bytes: usize,
     prompt: String,
+    /// The swarm this run opened, which is what makes it more than one turn.
+    swarm: Option<crate::swarm_headless::SwarmStart>,
     skill_messages: Vec<Message>,
     format: OutputFormat,
     emitter: EventEmitter,
@@ -809,10 +815,14 @@ struct HeadlessRun {
     catalog_deadline: tokio::time::Instant,
 }
 
-/// What the one headless turn produced.
+/// What the run produced.
 struct HeadlessTurn {
+    /// The outcome of the last turn that ran.
     outcome: Result<TurnOutcome, AgentError>,
     write_error: Option<i32>,
+    /// Why a swarm run stopped. `None` for a plain run, whose last turn's own
+    /// outcome is the whole story.
+    stop: Option<crate::swarm_headless::SwarmStop>,
 }
 
 async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
@@ -835,7 +845,7 @@ async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
 
-    headless_exit_code(turn.outcome, turn.write_error)
+    headless_exit_code(turn.outcome, turn.write_error, turn.stop)
 }
 
 /// Resolve the settings, instructions, skills, and prompt a headless run needs.
@@ -848,6 +858,18 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
 
         exit::USAGE
     })?;
+
+    // Before anything is created: a `/swarm` command a headless run cannot act
+    // on must leave no journal behind.
+    let swarm = match crate::swarm_headless::parse_prompt(&prompt) {
+        crate::swarm_headless::SwarmPrompt::Prompt => None,
+        crate::swarm_headless::SwarmPrompt::Start(start) => Some(start),
+        crate::swarm_headless::SwarmPrompt::Refused(message) => {
+            eprintln!("dx: {message}");
+
+            return Err(exit::USAGE);
+        }
+    };
 
     let overrides = CliOverrides {
         model: args.model.clone(),
@@ -867,6 +889,14 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
     }
 
     apply_auth(&mut settings, paths)?;
+
+    // A swarm is the member runtime. Deciding that here, with the resolved
+    // settings in hand, keeps a refused `/swarm` from leaving a session behind.
+    if swarm.is_some() && !settings.agents.enabled {
+        eprintln!("dx: this session cannot run a swarm: child agents are disabled");
+
+        return Err(exit::USAGE);
+    }
 
     let ledger = ledger(paths);
 
@@ -900,6 +930,7 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
 
     Ok(HeadlessInputs {
         prompt,
+        swarm,
         settings,
         instructions,
         ledger,
@@ -916,11 +947,19 @@ async fn headless_session(
 ) -> Result<HeadlessRun, i32> {
     let HeadlessInputs {
         prompt,
+        swarm,
         mut settings,
         instructions,
         ledger,
         skill_messages,
     } = inputs;
+
+    // A headless run has nobody typing, so a board post that addresses the
+    // coordinator is the only thing that can wake it: a swarm run is woken on
+    // every such post whatever the configuration says.
+    if swarm.is_some() {
+        settings.agents.wake_on_finish = true;
+    }
 
     if cli.resume.is_none()
         && let Err(error) = settings.require_model()
@@ -1037,6 +1076,7 @@ async fn headless_session(
         journal,
         max_image_encoded_bytes: settings.max_image_encoded_bytes,
         prompt,
+        swarm,
         skill_messages,
         format: args.format,
         emitter,
@@ -1047,11 +1087,30 @@ async fn headless_session(
 }
 
 /// Record the attachments, the requested skills, and the prompt, in that order.
+///
+/// A `/swarm` prompt is recorded as the instructions it starts the coordinator
+/// with, not as the command the user typed: the swarm opens here, exactly as
+/// `/swarm` opens it in the terminal interface, and the conversation the model
+/// reads is the one a resume restores.
 async fn record_headless_prompt(
     args: &RunArgs,
     paths: &StatePaths,
     run: &mut HeadlessRun,
 ) -> Result<(), i32> {
+    // The swarm opens before anything is recorded: a refusal (a swarm already
+    // live, a task that yields no name) must leave no attachment, skill message,
+    // or prompt behind in a session the run then abandons.
+    let swarm_prompt = match run.swarm.clone() {
+        Some(start) => Some(open_headless_swarm(run, &start).await.map_err(
+            |(code, message)| {
+                eprintln!("dx: {message}");
+
+                code
+            },
+        )?),
+        None => None,
+    };
+
     let mut images = Vec::new();
 
     for path in &args.attach {
@@ -1088,7 +1147,10 @@ async fn record_headless_prompt(
         run.session.conversation.push(message);
     }
 
-    let message = Message::user_with_images(Some(std::mem::take(&mut run.prompt)), images);
+    let message = match swarm_prompt {
+        Some(prompt) => Message::user_with_images(Some(prompt), images),
+        None => Message::user_with_images(Some(std::mem::take(&mut run.prompt)), images),
+    };
 
     if let Err(error) = run
         .journal
@@ -1108,11 +1170,35 @@ async fn record_headless_prompt(
     Ok(())
 }
 
-/// Run the one turn a headless run takes, streaming every event to stdout.
+/// Open the run's swarm and return the coordinator's opening message.
 ///
-/// Output is flushed and managed processes are shut down before this returns, so
-/// the caller only maps the result to an exit code. Writing runs on its own
-/// thread, so neither a slow nor a stalled stdout keeps the loop from handling
+/// The body of `/swarm` is the driver's, so a headless run starts exactly the
+/// swarm the terminal interface starts; only the way the message is submitted
+/// differs.
+async fn open_headless_swarm(
+    run: &HeadlessRun,
+    start: &crate::swarm_headless::SwarmStart,
+) -> Result<String, (i32, String)> {
+    let Some(agents) = run.session.agents.as_ref() else {
+        return Err((
+            exit::USAGE,
+            "this session cannot run a swarm: child agents are disabled".to_owned(),
+        ));
+    };
+
+    match crate::driver::open_swarm(&agents.swarm, &start.task, start.budget_usd.as_deref()).await {
+        Ok((_name, prompt)) => Ok(prompt),
+        Err(error) => Err((exit::USAGE, error)),
+    }
+}
+
+/// Run a headless run's turns, streaming every event to stdout.
+///
+/// A plain run is one turn. A run that opened a swarm keeps taking coordinator
+/// turns until the swarm is finished, and reports why it stopped. Output is
+/// flushed and managed processes are shut down before this returns, so the
+/// caller only maps the result to an exit code. Writing runs on its own thread,
+/// so neither a slow nor a stalled stdout keeps the loop from handling
 /// cancellation.
 async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     let HeadlessRun {
@@ -1122,17 +1208,11 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
         format,
         warm_refresh,
         catalog_deadline,
+        swarm,
         ..
     } = run;
 
-    let Session {
-        agent,
-        conversation,
-        processes,
-        agents,
-        ..
-    } = &mut *session;
-
+    let swarm_run = swarm.is_some();
     let cancel = CancellationToken::new();
     let mut write_error: Option<i32> = None;
 
@@ -1149,7 +1229,7 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     // output queue when stdout is stalled, and the token is what releases both.
     let interrupts = {
         let cancel = cancel.clone();
-        let agents = agents.clone();
+        let agents = session.agents.clone();
         let emitter = emitter.clone();
 
         tokio::spawn(async move {
@@ -1160,40 +1240,84 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
         })
     };
 
-    let turn = agent.run(conversation, emitter, &cancel);
+    let (outcome, stop) = match swarm_run {
+        // The coordinator's first turn, and then every turn a notice earns it.
+        true => {
+            let (outcome, stop) = crate::swarm_headless::SwarmRun::new(
+                session,
+                emitter,
+                &output,
+                events,
+                &cancel,
+                &mut write_error,
+            )
+            .run()
+            .await;
 
-    tokio::pin!(turn);
+            (outcome, Some(stop))
+        }
+        false => {
+            let mut watchdog = crate::swarm_headless::WatchdogClock::default();
+            let outcome = drive_turn(
+                session,
+                emitter,
+                &output,
+                events,
+                &cancel,
+                &mut write_error,
+                &mut watchdog,
+            )
+            .await;
 
-    let outcome = loop {
-        tokio::select! {
-            result = &mut turn => break result,
-            Some(event) = events.recv() => {
-                match output.send(event, &cancel).await {
-                    SendOutcome::Queued => {}
-                    // Cancellation always wins over a stalled writer; the event
-                    // it released is dropped with the run.
-                    SendOutcome::Cancelled => {}
-                    // The writer stopped. Its error is reported by `shutdown`.
-                    SendOutcome::Closed => {
-                        write_error = Some(exit::FAILURE);
-                        cancel.cancel();
-                    }
-                }
-            }
+            (outcome, None)
         }
     };
 
     interrupts.abort();
 
-    // A headless run is one turn. Members that outlive it have nobody to read
-    // their reports, so they are paused rather than left spending money.
-    pause_headless_children(agents, emitter).await;
+    // Members that outlive the run have nobody to read their reports, so they
+    // are paused rather than left spending money.
+    pause_headless_children(&session.agents, emitter).await;
+
+    let mut tail_stalled = false;
 
     match output.drain_tail(events).await {
         Drain::Queued => {}
         Drain::Closed => write_error = Some(exit::FAILURE),
         Drain::Stalled => {
             eprintln!("dx: warning: output stopped draining; the end of this run was not written");
+            tail_stalled = true;
+            write_error = Some(exit::FAILURE);
+        }
+    }
+
+    // A swarm run ends by saying so, and it says so last: everything the run
+    // produced is written first, and anything published after it stopped belongs
+    // to the journals rather than to this stream. A stalled reader gets no last
+    // line at all, because waiting for one is how a stopped reader would keep the
+    // process alive.
+    if !tail_stalled
+        && let Some(stop) = stop
+        && let Some(view) = session
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.swarm.view())
+    {
+        let finished = SequencedEvent {
+            seq: emitter.next_seq(),
+            event: dx_core::event::AgentEvent::RunFinished {
+                stop_reason: stop.reason().to_owned(),
+                swarm: dx_core::event::SwarmSummary {
+                    name: view.name,
+                    phase: view.phase,
+                    budget_usd: view.budget_usd,
+                    spent_usd: view.spent_usd,
+                },
+            },
+        };
+
+        if !output.send_last(finished).await {
+            eprintln!("dx: warning: the output writer did not take the end of this run");
             write_error = Some(exit::FAILURE);
         }
     }
@@ -1209,14 +1333,67 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
         ),
     }
 
-    processes.shutdown().await;
+    session.processes.shutdown().await;
 
     settle_warm_catalog(warm_refresh.take(), *catalog_deadline).await;
 
     Ok(HeadlessTurn {
         outcome,
         write_error,
+        stop,
     })
+}
+
+/// Run one root turn, streaming its events, until it ends.
+///
+/// One path serves the opening turn and every swarm wake turn, so cancellation
+/// and a stalled writer behave identically in all of them.
+async fn drive_turn(
+    session: &mut Session,
+    emitter: &EventEmitter,
+    output: &OutputWriter,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<SequencedEvent>,
+    cancel: &CancellationToken,
+    write_error: &mut Option<i32>,
+    watchdog: &mut crate::swarm_headless::WatchdogClock,
+) -> Result<TurnOutcome, AgentError> {
+    let turn = session
+        .agent
+        .run(&mut session.conversation, emitter, cancel);
+
+    tokio::pin!(turn);
+
+    loop {
+        tokio::select! {
+            result = &mut turn => return result,
+            Some(event) = events.recv() => {
+                forward_event(output, cancel, write_error, watchdog, event).await;
+            }
+        }
+    }
+}
+
+/// Write one event, and let the swarm's run read the board it publishes.
+async fn forward_event(
+    output: &OutputWriter,
+    cancel: &CancellationToken,
+    write_error: &mut Option<i32>,
+    watchdog: &mut crate::swarm_headless::WatchdogClock,
+    event: SequencedEvent,
+) {
+    watchdog.observe(&event.event);
+
+    match output.send(event, cancel).await {
+        SendOutcome::Queued => {}
+        // Cancellation always wins over a stalled writer; the event it released
+        // is dropped with the run.
+        SendOutcome::Cancelled => {}
+        // The writer stopped. Its error is reported by `shutdown`.
+        SendOutcome::Closed => {
+            *write_error = Some(exit::FAILURE);
+            cancel.cancel();
+        }
+    }
 }
 
 /// Let a background catalog refresh settle, reporting it as a warning.
@@ -1241,13 +1418,29 @@ async fn settle_warm_catalog(
     }
 }
 
-/// The process exit code for a finished headless turn.
+/// The process exit code for a finished headless run.
 ///
-/// A write failure wins over the turn's own outcome: output the consumer did not
-/// receive is a failed run even if the model finished.
-fn headless_exit_code(outcome: Result<TurnOutcome, AgentError>, write_error: Option<i32>) -> i32 {
+/// A write failure wins over the run's own outcome: output the consumer did not
+/// receive is a failed run even if the model finished. A swarm run's stop is
+/// what decides the rest, because how its last coordinator turn ended is not why
+/// the run ended.
+fn headless_exit_code(
+    outcome: Result<TurnOutcome, AgentError>,
+    write_error: Option<i32>,
+    stop: Option<crate::swarm_headless::SwarmStop>,
+) -> i32 {
     if let Some(code) = write_error {
         return code;
+    }
+
+    if let Some(stop) = stop {
+        if stop == crate::swarm_headless::SwarmStop::Failed
+            && let Err(error) = &outcome
+        {
+            eprintln!("dx: {error}");
+        }
+
+        return stop.exit_code();
     }
 
     match outcome {
@@ -1272,11 +1465,12 @@ fn report_catalog_result(result: Result<Option<String>, String>) {
     }
 }
 
-/// Pause any member that outlived a headless turn, and say how many.
+/// Pause any member that outlived a headless run, and say how many.
 ///
-/// A headless run is one turn, so nothing it started may keep working after it.
-/// The members are paused rather than forgotten: the interruption is journaled,
-/// and a later `dx resume` restores them without replaying a turn.
+/// A headless run ends when it is done, and nothing it started may keep working
+/// after it. The members are paused rather than forgotten or retired: the
+/// interruption is journaled, a later `dx resume` restores them without replaying
+/// a turn, and finishing a swarm stays the user's own command.
 async fn pause_headless_children(
     agents: &Option<Arc<crate::spawner::SpawnerState>>,
     events: &dx_core::event::EventEmitter,
@@ -1290,7 +1484,7 @@ async fn pause_headless_children(
     if paused > 0 {
         events.send(dx_core::event::AgentEvent::Warning {
             message: format!(
-                "paused {paused} child agent{} when the headless turn ended; their worktrees \
+                "paused {paused} child agent{} when the headless run ended; their worktrees \
                  were kept",
                 if paused == 1 { "" } else { "s" }
             ),
@@ -2964,40 +3158,92 @@ mod tests {
         }
 
         #[test]
-        fn a_finished_headless_turn_maps_to_its_documented_exit_code() {
+        fn a_finished_headless_run_maps_to_its_documented_exit_code() {
+            use crate::swarm_headless::SwarmStop;
+
             let cases = [
-                (Ok(turn(TurnFinish::Stop)), None, exit::SUCCESS),
-                (Ok(turn(TurnFinish::Length)), None, exit::SUCCESS),
-                (Ok(turn(TurnFinish::MaxSteps)), None, exit::SUCCESS),
+                (Ok(turn(TurnFinish::Stop)), None, None, exit::SUCCESS),
+                (Ok(turn(TurnFinish::Length)), None, None, exit::SUCCESS),
+                (Ok(turn(TurnFinish::MaxSteps)), None, None, exit::SUCCESS),
                 (
                     Ok(turn(TurnFinish::InputRequired)),
                     None,
+                    None,
                     exit::INPUT_REQUIRED,
                 ),
-                (Err(AgentError::Cancelled), None, exit::INTERRUPTED),
-                (Err(AgentError::EventSinkClosed), None, exit::FAILURE),
+                (Err(AgentError::Cancelled), None, None, exit::INTERRUPTED),
+                (Err(AgentError::EventSinkClosed), None, None, exit::FAILURE),
                 (
                     Err(AgentError::Journal("disk full".to_owned())),
+                    None,
                     None,
                     exit::FAILURE,
                 ),
                 (
                     Ok(turn(TurnFinish::Stop)),
                     Some(exit::FAILURE),
+                    None,
                     exit::FAILURE,
                 ),
                 (
                     Ok(turn(TurnFinish::InputRequired)),
                     Some(exit::FAILURE),
+                    None,
+                    exit::FAILURE,
+                ),
+                // A swarm run's stop decides, whatever its last turn did.
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::Done),
+                    exit::SUCCESS,
+                ),
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::Quiescent),
+                    exit::SUCCESS,
+                ),
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::BudgetExhausted),
+                    exit::BUDGET_EXHAUSTED,
+                ),
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::InputRequired),
+                    exit::INPUT_REQUIRED,
+                ),
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::Interrupted),
+                    exit::INTERRUPTED,
+                ),
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    None,
+                    Some(SwarmStop::Failed),
+                    exit::FAILURE,
+                ),
+                // A write failure still wins over the swarm's own reason.
+                (
+                    Ok(turn(TurnFinish::Stop)),
+                    Some(exit::FAILURE),
+                    Some(SwarmStop::BudgetExhausted),
                     exit::FAILURE,
                 ),
             ];
 
-            for (outcome, write_error, expected) in cases {
-                let described = format!("outcome {outcome:?} with write_error {write_error:?}");
+            for (outcome, write_error, stop, expected) in cases {
+                let described = format!(
+                    "outcome {outcome:?} with write_error {write_error:?} and stop {stop:?}"
+                );
 
                 assert_eq!(
-                    headless_exit_code(outcome, write_error),
+                    headless_exit_code(outcome, write_error, stop),
                     expected,
                     "{described}"
                 );

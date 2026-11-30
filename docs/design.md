@@ -126,7 +126,9 @@ Sections, blank-line separated, volatile last: preamble (tool list and editing r
 
 `dx run` writes streamed text or versioned JSONL (public agent events only) to stdout, diagnostics elsewhere. An unanswered question exits nonzero with `input_required`. Headless runs never wait for approval.
 
-- **Swarms.** A headless run accepts `/swarm` and continues until the coordinator posts `done: true`, or until every member is sleeping with nothing queued and the coordinator is idle; dx then pauses all members and exits 0. Budget exhaustion exits nonzero with `budget_exhausted` in the JSONL completion event. Member lifecycle, board posts, and swarm lifecycle are public agent events and appear in JSONL; text mode renders them as one bracketed line each (`[board #3 coordinator → verifier, all: first line]`, `[swarm auth-fix started, budget $5]`, `[swarm auth-fix finished, spent $1.20, integration dx/s1/swarm-auth-fix]`).
+A prompt that is `/swarm [--budget <usd>] <task>` (or its `start` alias) opens a swarm and the run keeps taking coordinator turns: it ends when the coordinator posts `done: true`, when the swarm is quiet after the watchdog's one chase, when the budget is exhausted (exit 4), on an unanswered question (exit 3), or when it is interrupted (exit 130). Members it leaves working are paused, never retired: finishing a swarm stays the user's `/swarm finish`, so a resume finds a swarm it can still steer, answer, and finish. Its last JSONL line is `run_finished`, carrying `stop_reason` and the swarm's name, phase, budget and spend. Every other `/swarm` subcommand is a usage error (exit 2). A plain prompt still takes exactly one turn and writes no swarm event.
+
+- **Swarm events.** Member lifecycle, board posts, and swarm lifecycle are public agent events and appear in JSONL; text mode renders them as one bracketed line each (`[board #3 coordinator → verifier, all: first line]`, `[swarm auth-fix started, budget $5]`, `[swarm auth-fix finished, spent $1.20, integration dx/s1/swarm-auth-fix]`).
 
 ---
 

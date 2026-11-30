@@ -131,6 +131,20 @@ impl OutputWriter {
         }
     }
 
+    /// Queue the run's last event, and say whether the reader got it.
+    ///
+    /// Unlike [`Self::send`], cancellation does not win here: this is the one
+    /// event a run writes after it has stopped, and a reader that never sees it
+    /// cannot tell an interrupted run from a stalled one. The wait is bounded all
+    /// the same — a reader that stopped reading must not keep the process alive —
+    /// so `false` means the last line was not written.
+    pub async fn send_last(&self, event: SequencedEvent) -> bool {
+        matches!(
+            tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, self.events.send(event)).await,
+            Ok(Ok(()))
+        )
+    }
+
     /// Queue what the turn left in `events`.
     ///
     /// A reader that does not drain costs at most `WRITER_SHUTDOWN_TIMEOUT` in
@@ -476,6 +490,19 @@ impl<W: Write> Renderer<W> {
                     terminal_safe_line(spent_usd)
                 )?;
             }
+            dx_core::event::AgentEvent::RunFinished { stop_reason, swarm } => {
+                self.close_text()?;
+
+                writeln!(
+                    self.out,
+                    "[stopped: {} · swarm {} {} · ${} of ${}]",
+                    terminal_safe_line(stop_reason),
+                    terminal_safe_line(&swarm.name),
+                    terminal_safe_line(swarm.phase.as_str()),
+                    terminal_safe_line(&swarm.spent_usd),
+                    terminal_safe_line(&swarm.budget_usd)
+                )?;
+            }
             _ => {}
         }
 
@@ -591,6 +618,67 @@ mod writer_tests {
         }
     }
 
+    /// A run's last line says how it ended, and it is one line in both formats.
+    #[test]
+    fn the_completion_event_is_one_line_in_each_format() {
+        let finished = SequencedEvent {
+            seq: 7,
+            event: AgentEvent::RunFinished {
+                stop_reason: "budget_exhausted".to_owned(),
+                swarm: dx_core::event::SwarmSummary {
+                    name: "audit".to_owned(),
+                    phase: dx_core::swarm::SwarmPhase::Live,
+                    budget_usd: "0.01".to_owned(),
+                    spent_usd: "0.02".to_owned(),
+                },
+            },
+        };
+
+        let text = {
+            let mut written = Vec::new();
+
+            {
+                let mut renderer = Renderer::with_writer(OutputFormat::Text, &mut written);
+
+                renderer
+                    .write(&finished)
+                    .expect("render the completion event");
+                renderer.finish().expect("finish a buffer");
+            }
+
+            String::from_utf8(written).expect("the renderer writes utf-8")
+        };
+
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("stopped: budget_exhausted"), "{text}");
+        assert!(text.contains("swarm audit live"), "{text}");
+        assert!(text.contains("$0.02 of $0.01"), "{text}");
+
+        let json = {
+            let mut written = Vec::new();
+
+            {
+                let mut renderer = Renderer::with_writer(OutputFormat::Json, &mut written);
+
+                renderer
+                    .write(&finished)
+                    .expect("render the completion event");
+                renderer.finish().expect("finish a buffer");
+            }
+
+            String::from_utf8(written).expect("the renderer writes utf-8")
+        };
+
+        assert_eq!(json.lines().count(), 1, "{json}");
+
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("one JSON object");
+
+        assert_eq!(parsed["event"]["stop_reason"], "budget_exhausted");
+        assert_eq!(parsed["event"]["swarm"]["name"], "audit");
+        assert_eq!(parsed["event"]["swarm"]["phase"], "live");
+        assert_eq!(parsed["event"]["swarm"]["spent_usd"], "0.02");
+    }
+
     #[tokio::test]
     async fn a_healthy_writer_prints_the_same_bytes_in_the_same_order() {
         for format in [OutputFormat::Text, OutputFormat::Json] {
@@ -674,6 +762,56 @@ mod writer_tests {
         interrupt.await.expect("the interrupting task finishes");
 
         // Shutdown gives up on the stalled writer instead of waiting forever.
+        let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
+            .await
+            .expect("shutdown is bounded");
+
+        assert!(matches!(stop, WriterStop::Abandoned), "{stop:?}");
+
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_bounds_the_last_event() {
+        let (gate, blocked) = std::sync::mpsc::channel::<()>();
+        let (started, watching) = tokio::sync::oneshot::channel();
+        let output = OutputWriter::spawn(
+            OutputFormat::Json,
+            Stalled {
+                started: Some(started),
+                gate: blocked,
+            },
+        )
+        .expect("a writer thread");
+        let cancel = CancellationToken::new();
+
+        assert_eq!(output.send(event(1), &cancel).await, SendOutcome::Queued);
+        watching.await.expect("the writer reaches its first flush");
+
+        // The writer holds one event and the queue holds the rest, so nothing
+        // more fits until the writer makes progress.
+        for seq in 2..=OUTPUT_QUEUE_DEPTH as u64 + 1 {
+            assert_eq!(output.send(event(seq), &cancel).await, SendOutcome::Queued);
+        }
+
+        let (queued, mut tail) = mpsc::unbounded_channel();
+
+        queued.send(event(1_000)).expect("a tail event");
+
+        let drain = tokio::time::timeout(Duration::from_secs(10), output.drain_tail(&mut tail))
+            .await
+            .expect("the tail drain is bounded");
+
+        assert!(matches!(drain, Drain::Stalled), "{drain:?}");
+
+        // The completion event is the last thing a swarm run writes, and a
+        // reader that stopped reading must not keep the process alive either.
+        let last = tokio::time::timeout(Duration::from_secs(10), output.send_last(event(1_001)))
+            .await
+            .expect("the last event is bounded like every other write");
+
+        assert!(!last, "a stalled writer does not take the last event");
+
         let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
             .await
             .expect("shutdown is bounded");

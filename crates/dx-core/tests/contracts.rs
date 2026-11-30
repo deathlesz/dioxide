@@ -444,6 +444,33 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
             },
             r#"{"type":"swarm_budget","name":"auth-fix","budget_usd":"5","spent_usd":"5.10","exhausted":true}"#,
         ),
+        (
+            // The last line a swarm run writes: the reason, and the swarm it
+            // stopped in.
+            AgentEvent::RunFinished {
+                stop_reason: "budget_exhausted".to_owned(),
+                swarm: dx_core::event::SwarmSummary {
+                    name: "audit".to_owned(),
+                    phase: dx_core::swarm::SwarmPhase::Live,
+                    budget_usd: "0.01".to_owned(),
+                    spent_usd: "0.02".to_owned(),
+                },
+            },
+            r#"{"type":"run_finished","stop_reason":"budget_exhausted","swarm":{"name":"audit","phase":"live","budget_usd":"0.01","spent_usd":"0.02"}}"#,
+        ),
+        (
+            // A done swarm keeps its phase until the user finishes it.
+            AgentEvent::RunFinished {
+                stop_reason: "done".to_owned(),
+                swarm: dx_core::event::SwarmSummary {
+                    name: "audit".to_owned(),
+                    phase: dx_core::swarm::SwarmPhase::Done,
+                    budget_usd: "5".to_owned(),
+                    spent_usd: "1.20".to_owned(),
+                },
+            },
+            r#"{"type":"run_finished","stop_reason":"done","swarm":{"name":"audit","phase":"done","budget_usd":"5","spent_usd":"1.20"}}"#,
+        ),
     ];
 
     for (event, expected) in cases {
@@ -479,6 +506,20 @@ fn turn_finish_labels_match_the_serialized_turn_finished_reason() {
         assert_eq!(
             serde_json::to_value(reason).expect("reason serializes"),
             json!(finish.label())
+        );
+    }
+}
+
+/// Every `SwarmPhase::as_str()` must equal its serialized spelling, so a renamed
+/// or added phase cannot reach the text renderer without the schema noticing.
+#[test]
+fn swarm_phase_labels_match_the_serialized_phase() {
+    use dx_core::swarm::SwarmPhase;
+
+    for phase in [SwarmPhase::Live, SwarmPhase::Done, SwarmPhase::Finished] {
+        assert_eq!(
+            serde_json::to_value(phase).expect("phase serializes"),
+            json!(phase.as_str())
         );
     }
 }

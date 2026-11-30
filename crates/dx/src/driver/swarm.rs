@@ -8,7 +8,8 @@
 //! ask for.
 
 use dx_core::board::{ALL, USER};
-use dx_core::event::AgentEvent;
+use dx_core::event::{AgentEvent, EventEmitter};
+use dx_core::notice::Notice;
 use dx_core::subagent::{AgentId, AgentRegistry, WakeOutcome};
 use dx_core::swarm::parse_usd;
 use dx_tui::bridge::{SwarmCommand, TuiCommand, UiControl};
@@ -135,6 +136,58 @@ pub(crate) async fn open_swarm(
         name.clone(),
         coordinator_prompt(&name, task, &budget.render()),
     ))
+}
+
+/// Hand the coordinator every board post it has not read.
+///
+/// One path serves both frontends: the driver's idle wake and a headless swarm
+/// run deliver the same notice the same way, so a post is journaled, announced,
+/// injected into the conversation, and marked read exactly once wherever it is
+/// delivered. Returns how many notices were delivered; a failed injection is
+/// reported and never retried.
+pub(crate) async fn deliver_board_notices(
+    session: &mut Session,
+    events: &EventEmitter,
+) -> Result<usize, ()> {
+    let Some(state) = &session.agents else {
+        return Ok(0);
+    };
+
+    // Board posts addressed to the coordinator arrive one notice per turn, and
+    // the read cursor moves only once the turn that shows them exists.
+    let board = state.swarm.drain_notices();
+    let mut delivered = 0;
+    let mut read = 0;
+
+    for notice in board {
+        if let Err(error) = session
+            .agent
+            .deliver_notice(
+                Notice::Board {
+                    swarm: notice.swarm,
+                    text: notice.text,
+                },
+                &mut session.conversation,
+                events,
+            )
+            .await
+        {
+            events.send(AgentEvent::Error {
+                message: format!("could not deliver a board post: {error}"),
+            });
+
+            return Err(());
+        }
+
+        read = read.max(notice.upto);
+        delivered += 1;
+    }
+
+    if read > 0 {
+        state.swarm.mark_coordinator_read(read).await;
+    }
+
+    Ok(delivered)
 }
 
 /// `/swarm budget <usd>`: raise the swarm's budget mid-run.
