@@ -64,6 +64,17 @@ pub trait SwarmBoard: Send + Sync {
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post>;
 }
 
+/// Where `board_read` reports the posts it handed its caller.
+///
+/// A board read cannot tell who is reading it, so the tool passes the caller and
+/// the ids it was shown. The runtime that owns the board moves that reader's
+/// cursor from them, which is what keeps a wake from buying a turn for posts the
+/// reader has already read itself.
+#[async_trait]
+pub trait BoardReads: Send + Sync {
+    async fn record_read(&self, reader: &AgentId, seen: &[u64]);
+}
+
 /// Whether the board is offered to `caller` right now.
 fn availability(board: &dyn SwarmBoard, caller: &AgentId) -> Availability {
     match board.active_name() {
@@ -184,6 +195,8 @@ impl Tool for BoardPostTool {
 /// Read posts off the swarm board, in full.
 pub struct BoardReadTool {
     board: Arc<dyn SwarmBoard>,
+    /// Where the caller's cursor is moved once it has seen what this returned.
+    reads: Option<Arc<dyn BoardReads>>,
 }
 
 impl std::fmt::Debug for BoardReadTool {
@@ -194,7 +207,15 @@ impl std::fmt::Debug for BoardReadTool {
 
 impl BoardReadTool {
     pub fn new(board: Arc<dyn SwarmBoard>) -> Self {
-        Self { board }
+        Self { board, reads: None }
+    }
+
+    /// Report every read to `reads`, so the reader's board cursor follows what it
+    /// has actually seen.
+    pub fn with_reads(mut self, reads: Arc<dyn BoardReads>) -> Self {
+        self.reads = Some(reads);
+
+        self
     }
 }
 
@@ -250,7 +271,7 @@ impl Tool for BoardReadTool {
         availability(self.board.as_ref(), caller)
     }
 
-    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: ReadArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
 
@@ -265,6 +286,14 @@ impl Tool for BoardReadTool {
         let posts = self
             .board
             .read(args.since, args.from.as_deref(), Some(limit));
+
+        if let Some(reads) = &self.reads {
+            let seen: Vec<u64> = posts.iter().map(|post| post.id).collect();
+
+            if !seen.is_empty() {
+                reads.record_read(&ctx.agent, &seen).await;
+            }
+        }
 
         if posts.is_empty() {
             return Ok(ToolOutput::text("the board has no matching posts"));
@@ -564,6 +593,81 @@ mod tests {
         assert_eq!(
             output.content,
             "posted #1 to @all. The swarm is done, awaiting /swarm finish."
+        );
+    }
+
+    /// What `board_read` handed the caller, so the runtime can move the reader's
+    /// cursor: a page it never saw must not be marked read.
+    #[derive(Default)]
+    struct ReportedReads {
+        reads: std::sync::Mutex<Vec<(String, Vec<u64>)>>,
+    }
+
+    #[async_trait]
+    impl BoardReads for ReportedReads {
+        async fn record_read(&self, reader: &AgentId, seen: &[u64]) {
+            self.reads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push((reader.to_string(), seen.to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_reports_the_posts_it_showed_its_caller() {
+        let board = Arc::new(FakeBoard::active());
+        let reads = Arc::new(ReportedReads::default());
+        let post = tool("board_post", Arc::clone(&board));
+
+        for (call, text) in [(1, "one"), (2, "two")] {
+            post.execute(
+                &ToolCall::new(
+                    format!("call-{call}"),
+                    "board_post",
+                    json!({ "to": ["all"], "text": text }),
+                ),
+                &context("root"),
+            )
+            .await
+            .expect("posted");
+        }
+
+        let read = BoardReadTool::new(Arc::clone(&board) as Arc<dyn SwarmBoard>)
+            .with_reads(Arc::clone(&reads) as Arc<dyn BoardReads>);
+
+        read.execute(
+            &ToolCall::new("call-3", "board_read", json!({ "since": 1 })),
+            &context("a1"),
+        )
+        .await
+        .expect("read");
+
+        assert_eq!(
+            reads
+                .reads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            vec![("a1".to_owned(), vec![2])],
+            "only the post this read returned is reported"
+        );
+
+        // A read that matches nothing reports nothing: there is no post to move
+        // a cursor past.
+        read.execute(
+            &ToolCall::new("call-4", "board_read", json!({ "since": 9 })),
+            &context("a1"),
+        )
+        .await
+        .expect("read");
+
+        assert_eq!(
+            reads
+                .reads
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len(),
+            1
         );
     }
 

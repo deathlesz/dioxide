@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -337,6 +337,11 @@ pub struct Agent {
     config: AgentConfig,
     context: ToolContext,
     turns: AtomicU64,
+    /// Model steps taken by the turn in flight or by the one that just ended.
+    ///
+    /// An interrupted turn reports no [`TurnOutcome`], so this is the only place
+    /// a runtime can read how much work the cancel cut off.
+    steps: AtomicU32,
     compactions: AtomicU64,
     journal: Arc<dyn AgentJournal>,
     compactor: Option<Arc<dyn ContextCompactor>>,
@@ -444,6 +449,7 @@ impl Agent {
             config,
             context,
             turns: AtomicU64::new(0),
+            steps: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             journal: Arc::new(NullJournal),
             compactor: None,
@@ -469,6 +475,15 @@ impl Agent {
             .soft_stop
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = stop;
+    }
+
+    /// The model steps the turn in flight — or the turn that just ended — ran.
+    ///
+    /// Read after a turn ended in error: an outcome only exists for a turn that
+    /// finished, and the step count is what tells a reader how much work the
+    /// interruption cut off.
+    pub fn steps_taken(&self) -> u32 {
+        self.steps.load(Ordering::Relaxed)
     }
 
     /// Whether the turn was asked to stop before its next step.
@@ -938,6 +953,8 @@ impl Agent {
 
         let turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
 
+        self.steps.store(0, Ordering::Relaxed);
+
         events.send(AgentEvent::TurnStarted { turn });
 
         let outcome = self.run_inner(conversation, events, cancel, turn).await;
@@ -1051,6 +1068,8 @@ impl Agent {
             self.check_image_support(&messages, events)?;
 
             step += 1;
+
+            self.steps.store(step, Ordering::Relaxed);
 
             let request_id = format!("{}-{}-{}", self.config.request_namespace, turn, step);
             let attempt = ModelAttempt {

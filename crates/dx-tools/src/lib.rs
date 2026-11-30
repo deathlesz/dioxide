@@ -34,7 +34,7 @@ pub use attachments::{
     AttachmentStore, ImageContainer, NoAttachments, Sniff, SniffedImage, caption,
     check_raw_size_fits, encoded_limit_message, encoded_size, image_magic, sniff, sniff_image,
 };
-pub use board_tools::{BoardPostTool, BoardReadTool, Posted, SwarmBoard};
+pub use board_tools::{BoardPostTool, BoardReadTool, BoardReads, Posted, SwarmBoard};
 pub use edit::EditFileTool;
 pub use patch::ApplyPatchTool;
 pub use plan::PresentPlanTool;

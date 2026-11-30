@@ -636,6 +636,7 @@ pub async fn run_member(
                 input,
                 cancel,
                 soft_stop,
+                board_upto,
             } => {
                 // A turn that starts after the budget is spent would outspend
                 // it before its first step boundary, so the member pauses here
@@ -687,6 +688,15 @@ pub async fn run_member(
 
                 child.conversation.push(message);
 
+                // The turn now carries every post a board wake brought, so the
+                // member has read them: this is the only place a member's read
+                // cursor moves for a delivered notice. A notice buffered behind
+                // a turn that is interrupted stays unread, and the next wake
+                // carries it again.
+                if let Some(upto) = board_upto {
+                    runtime.swarm.mark_member_read(&request.id, upto).await;
+                }
+
                 // The budget's stop is armed for this turn only: it ends the turn
                 // at its next step boundary, after the tool it is running.
                 child.agent.set_soft_stop(Some(soft_stop));
@@ -712,9 +722,11 @@ pub async fn run_member(
                     return;
                 }
 
+                // An interrupted turn still took real steps: the report must not
+                // tell the parent the member did nothing.
                 let steps = match &outcome {
                     Ok(turn) => turn.steps,
-                    Err(_) => 0,
+                    Err(_) => child.agent.steps_taken(),
                 };
                 // Any finished turn leaves the member sleeping: it did the work
                 // it was given and can be woken again. An interrupted turn is
@@ -734,7 +746,7 @@ pub async fn run_member(
                     agent: request.id.clone(),
                     role: request.role.clone(),
                     status,
-                    summary: summary_for(&mut child.conversation, status, failure),
+                    summary: summary_for(&mut child.conversation, status, failure, steps),
                     steps,
                     // What this member has spent in THIS process. A restored
                     // member starts from zero here: its earlier turns are in the
@@ -770,11 +782,15 @@ pub async fn run_member(
 /// none.
 ///
 /// A failed member must say why. The parent cannot see the child's transcript,
-/// so an empty summary would leave the failure unexplainable.
+/// so an empty summary would leave the failure unexplainable. An interrupted
+/// turn is reported as interrupted: the last assistant text of a cancelled turn
+/// is a preamble such as "Now the tests:", and quoting it alone reads as a
+/// finished member that did nothing.
 fn summary_for(
     conversation: &mut Conversation,
     status: ChildStatus,
     failure: Option<String>,
+    steps: u32,
 ) -> String {
     let summary = conversation
         .messages()
@@ -783,6 +799,20 @@ fn summary_for(
         .find(|message| message.role == dx_core::message::Role::Assistant)
         .map(|message| message.text().trim().to_owned())
         .unwrap_or_default();
+
+    if status == ChildStatus::Paused && failure.is_none() {
+        let steps = if steps == 1 {
+            "1 step".to_owned()
+        } else {
+            format!("{steps} steps")
+        };
+
+        return if summary.is_empty() {
+            format!("interrupted mid-turn after {steps}")
+        } else {
+            format!("interrupted mid-turn after {steps}; last said: {summary}")
+        };
+    }
 
     match (summary.is_empty(), failure) {
         (false, _) => summary,
@@ -1845,7 +1875,10 @@ mod member_tests {
         AgentId, AgentLimits, AgentRegistry, ChildFactory, ChildStatus, Isolation, MemberHandle,
         MemberLauncher, SpawnRequest, ToolSelection,
     };
-    use dx_core::tool::{ToolCall, ToolContext, ToolEffect, ToolRegistry, ToolStatus};
+    use dx_core::tool::{
+        Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+        ToolStatus,
+    };
 
     use super::tests::{request, runtime_at, test_settings};
     use super::{ChildJournal, ChildRuntime, RootView, SessionBinding, SessionChildFactory};
@@ -1885,6 +1918,39 @@ mod member_tests {
         runtime: Arc<ChildRuntime>,
     }
 
+    /// A tool that holds its call open until the test releases it, so a turn can
+    /// be interrupted at a step the test chose.
+    struct HeldTool {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for HeldTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "hold".to_owned(),
+                description: "holds the turn open".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            self.started.notify_one();
+            self.release.notified().await;
+
+            Ok(ToolOutput::text("held"))
+        }
+    }
+
     impl MemberLauncher for RuntimeLauncher {
         fn launch(&self, request: SpawnRequest, handle: MemberHandle) {
             let runtime = Arc::clone(&self.runtime);
@@ -1903,17 +1969,30 @@ mod member_tests {
         Arc<ChildRuntime>,
         Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
     ) {
+        let mut tool_registry = ToolRegistry::new();
+
+        for (name, effect) in tools {
+            tool_registry.register(super::tests::named(name, *effect));
+        }
+
+        scripted_runtime_with(state, tool_registry, turns)
+    }
+
+    /// The same runtime, with the tools a test needs in it.
+    fn scripted_runtime_with(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        turns: Vec<Vec<ProviderEvent>>,
+    ) -> (
+        Arc<ChildRuntime>,
+        Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    ) {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider {
             turns: std::sync::Mutex::new(turns.into()),
             requests: Arc::clone(&requests),
         });
         let registry = AgentRegistry::new(AgentLimits::default());
-        let mut tool_registry = ToolRegistry::new();
-
-        for (name, effect) in tools {
-            tool_registry.register(super::tests::named(name, *effect));
-        }
 
         let (events, _emitted) = EventEmitter::channel();
         let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
@@ -1986,6 +2065,150 @@ mod member_tests {
             "a member's input arrives as a turn, so its conversation starts empty: {:?}",
             child.conversation.messages()
         );
+    }
+
+    /// A member paused mid-turn reports the work it did and says it was
+    /// interrupted. A cancelled turn has no outcome, so without this a member
+    /// that ran 60 steps reports "steps 0" and the truncated preamble it last
+    /// said.
+    #[tokio::test]
+    async fn an_interrupted_turn_reports_its_steps_and_says_it_was_interrupted() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut tools = ToolRegistry::new();
+
+        tools.register(HeldTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+
+        let call = ToolCall::new("call-1", "hold", serde_json::json!({}));
+        let (runtime, _requests) = scripted_runtime_with(
+            dir.path(),
+            tools,
+            vec![
+                vec![
+                    ProviderEvent::TextDelta("Now the tests:".to_owned()),
+                    ProviderEvent::ToolCallComplete(call),
+                    ProviderEvent::Finished(FinishReason::ToolCalls),
+                ],
+                text_turn("a turn that must never run"),
+            ],
+        );
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(dx_core::subagent::Isolation::Shared, None))
+            .expect("the member starts");
+
+        // The turn is inside the tool of its first step: one step was taken, and
+        // a tool is never killed mid-run.
+        started.notified().await;
+        assert_eq!(
+            runtime.registry.pause(std::slice::from_ref(&id)).len(),
+            1,
+            "the member was working"
+        );
+        release.notify_one();
+
+        // The pause already made the member non-pending, so the report is what
+        // says the interrupted turn actually finished.
+        let report = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(report) = runtime.registry.report(&id) {
+                    return report;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the interrupted turn reports");
+
+        assert_eq!(
+            report.status,
+            ChildStatus::Paused,
+            "an interrupted turn is unknown, and is never replayed"
+        );
+        assert_eq!(report.steps, 1, "the step the turn took is reported");
+        assert_eq!(
+            report.summary,
+            "interrupted mid-turn after 1 step; last said: Now the tests:"
+        );
+    }
+
+    /// A member's read cursor follows what a turn was actually given: a post
+    /// delivered into a running turn is handed over when the turn starts, and the
+    /// next notice carries only what is newer.
+    #[tokio::test]
+    async fn a_member_marks_the_board_posts_a_turn_starts_with() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, requests) = scripted_runtime(
+            dir.path(),
+            &[("read_file", ToolEffect::ReadOnly)],
+            vec![
+                text_turn("first turn"),
+                text_turn("second turn"),
+                text_turn("third turn"),
+            ],
+        );
+        let swarm = runtime
+            .swarm
+            .start(
+                "fix the auth flow",
+                dx_core::usage::Decimal::parse("5").expect("a budget"),
+            )
+            .await
+            .expect("started");
+        let id = AgentId::new("a1");
+        let mut request = request(dx_core::subagent::Isolation::Shared, None);
+
+        request.swarm = Some(swarm);
+        runtime
+            .registry
+            .register(request)
+            .expect("the member starts");
+        wait_until_idle(&runtime, &id).await;
+
+        for text in ["read the parser first", "then the lexer"] {
+            runtime
+                .swarm
+                .post(
+                    dx_core::board::COORDINATOR,
+                    vec!["a1".to_owned()],
+                    text.to_owned(),
+                    false,
+                )
+                .await
+                .expect("posted");
+            wait_until_idle(&runtime, &id).await;
+        }
+
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        let notices: Vec<String> = requests
+            .iter()
+            .filter_map(|request| {
+                let last = request.messages.last()?;
+                let text = last.text();
+
+                text.contains("<board_notice").then_some(text)
+            })
+            .collect();
+
+        assert_eq!(notices.len(), 2, "one notice per post: {notices:?}");
+        assert!(
+            notices[0].contains("read the parser first"),
+            "{}",
+            notices[0]
+        );
+        assert!(
+            !notices[1].contains("read the parser first"),
+            "the post the member was handed is read: {}",
+            notices[1]
+        );
+        assert!(notices[1].contains("then the lexer"), "{}", notices[1]);
     }
 
     /// Run one member for `turns` turns, returning its own journal directory.

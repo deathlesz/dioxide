@@ -3265,9 +3265,12 @@ mod member_tests {
         tools.register(dx_tools::board_tools::BoardPostTool::new(
             Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
         ));
-        tools.register(dx_tools::board_tools::BoardReadTool::new(
-            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
-        ));
+        tools.register(
+            dx_tools::board_tools::BoardReadTool::new(
+                Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>
+            )
+            .with_reads(Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::BoardReads>),
+        );
 
         let roles: std::collections::BTreeMap<String, dx_core::subagent::RoleProfile> =
             dx_core::BUILTIN_ROLES
@@ -3538,9 +3541,12 @@ mod member_tests {
         tools.register(dx_tools::board_tools::BoardPostTool::new(
             Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
         ));
-        tools.register(dx_tools::board_tools::BoardReadTool::new(
-            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
-        ));
+        tools.register(
+            dx_tools::board_tools::BoardReadTool::new(
+                Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>
+            )
+            .with_reads(Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::BoardReads>),
+        );
         tools.register(dx_tools::swarm_land::SwarmLandTool::new(Arc::new(
             crate::landing::SessionLanding::new(
                 registry.clone(),

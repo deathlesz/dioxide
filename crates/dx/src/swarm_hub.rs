@@ -492,7 +492,7 @@ impl SwarmHub {
         // delivered: a wake here would burn a whole extra turn.
         if let Ok(ids) = self.registry.resolve(&target) {
             for id in ids {
-                self.mark_read(id.as_str(), posted.post.id).await;
+                self.mark_member_read(&id, posted.post.id).await;
             }
         }
 
@@ -528,18 +528,25 @@ impl SwarmHub {
                 return;
             };
 
+            let before = swarm.spent();
             let outcome = swarm.record_spend(cost);
+            let spent = swarm.spent();
 
             (
                 swarm.name().to_owned(),
                 outcome,
                 swarm.budget(),
-                swarm.spent(),
+                spent,
+                spent != before,
             )
         };
-        let (name, outcome, budget, spent) = recorded;
+        let (name, outcome, budget, spent, changed) = recorded;
 
-        if cost.is_some() {
+        // A record per request is a record per request too many: a request whose
+        // cost is zero, or that the provider does not report a cost for, leaves
+        // the total where it was, and every record rebuilds the whole board in
+        // every frontend. Only a spend that moved is worth either.
+        if cost.is_some() && changed {
             self.append(JournalRecord::SwarmSpend {
                 name: name.clone(),
                 spent_usd: spent.render(),
@@ -549,7 +556,7 @@ impl SwarmHub {
 
         match outcome {
             SpendOutcome::Ok => {
-                if cost.is_some() {
+                if changed {
                     self.events.send(AgentEvent::SwarmBudget {
                         name,
                         budget_usd: budget.render(),
@@ -793,13 +800,70 @@ impl SwarmHub {
         self.mark_read(COORDINATOR, upto).await;
     }
 
+    /// Move one member's read cursor past the posts a turn is starting with.
+    ///
+    /// The member loop calls this when a turn begins with a board notice, so the
+    /// cursor records what the member was actually handed rather than what was
+    /// queued for it.
+    pub async fn mark_member_read(&self, agent: &AgentId, upto: u64) {
+        self.mark_read(agent.as_str(), upto).await;
+        self.registry.board_seen(agent, upto);
+    }
+
+    /// Move a reader's cursor past the posts `board_read` showed it.
+    ///
+    /// The cursor moves only across the contiguous run of posts above it: a read
+    /// narrowed by `from`, paged past a gap with `since`, or cut off by `limit`
+    /// shows part of the board, and marking the rest read would skip posts the
+    /// reader never saw.
+    pub async fn record_board_read(&self, reader: &AgentId, seen: &[u64]) {
+        let upto = {
+            let guard = self.lock_swarm();
+            let Some(swarm) = guard.as_ref() else {
+                return;
+            };
+
+            let key = if reader.is_root() {
+                COORDINATOR
+            } else {
+                reader.as_str()
+            };
+            let cursor = swarm.board().last_read(key);
+            let highest = seen.iter().copied().max().unwrap_or(cursor);
+            let mut upto = cursor;
+
+            while upto < highest && seen.contains(&(upto + 1)) {
+                upto += 1;
+            }
+
+            if upto == cursor {
+                return;
+            }
+
+            upto
+        };
+
+        if reader.is_root() {
+            self.mark_coordinator_read(upto).await;
+        } else {
+            self.mark_member_read(reader, upto).await;
+        }
+    }
+
     /// Move one reader's read cursor and journal it.
+    ///
+    /// A cursor never moves backwards and re-reading what it already covers is
+    /// not a new record, so the journal holds one record per real move.
     async fn mark_read(&self, reader: &str, upto: u64) {
         let name = {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard.as_mut() else {
                 return;
             };
+
+            if swarm.board().last_read(reader) >= upto {
+                return;
+            }
 
             swarm.board_mut().mark_read(reader, upto);
             swarm.name().to_owned()
@@ -916,10 +980,11 @@ impl SwarmHub {
                     continue;
                 };
 
-                match self.registry.wake(&member.id, notice) {
-                    Ok(_) => {
-                        self.mark_read(member.id.as_str(), upto).await;
-                    }
+                // The cursor moves when a turn starts with the notice, not here:
+                // a post buffered behind a working turn that is then interrupted
+                // has not been read, and the next wake must carry it again.
+                match self.registry.wake_board(&member.id, notice, upto) {
+                    Ok(_) => {}
                     Err(error) => errors.push(error),
                 }
             }
@@ -1077,6 +1142,13 @@ impl dx_tools::board_tools::SwarmBoard for SwarmHub {
 
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
         SwarmHub::read(self, since, from, limit)
+    }
+}
+
+#[async_trait]
+impl dx_tools::board_tools::BoardReads for SwarmHub {
+    async fn record_read(&self, reader: &AgentId, seen: &[u64]) {
+        SwarmHub::record_board_read(self, reader, seen).await;
     }
 }
 
@@ -1347,20 +1419,28 @@ mod tests {
     }
 
     /// Runs every turn to completion, recording what each member was given.
+    ///
+    /// It marks the board posts of a wake read when the turn starts, the way the
+    /// member loop does, so these tests see the same read cursor as a live swarm.
     #[derive(Clone)]
     struct RunningMembers {
         registry: AgentRegistry,
+        hub: std::sync::Weak<SwarmHub>,
         turns: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     impl MemberLauncher for RunningMembers {
         fn launch(&self, request: SpawnRequest, mut handle: MemberHandle) {
             let registry = self.registry.clone();
+            let hub = self.hub.clone();
             let turns = Arc::clone(&self.turns);
 
             tokio::spawn(async move {
                 while let Some(command) = handle.commands.recv().await {
-                    let MemberCommand::Turn { input, .. } = command else {
+                    let MemberCommand::Turn {
+                        input, board_upto, ..
+                    } = command
+                    else {
                         continue;
                     };
 
@@ -1368,6 +1448,11 @@ mod tests {
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .push((request.id.to_string(), input));
+
+                    if let (Some(upto), Some(hub)) = (board_upto, hub.upgrade()) {
+                        hub.mark_member_read(&request.id, upto).await;
+                    }
+
                     registry.end_turn(
                         report(request.id.as_str(), ChildStatus::Sleeping),
                         &AgentId::root(),
@@ -1438,22 +1523,16 @@ mod tests {
             Self::build(Launcher::Running, true)
         }
 
+        fn holding_with_journal() -> Self {
+            Self::build(Launcher::Holding, true)
+        }
+
         fn build(launcher: Launcher, with_journal: bool) -> Self {
             let registry = AgentRegistry::new(AgentLimits::default());
             let (emitter, events) = EventEmitter::channel();
             let wake = Arc::new(tokio::sync::Notify::new());
             let turns = Arc::new(Mutex::new(Vec::new()));
             let held = Arc::new(Mutex::new(Vec::new()));
-
-            match launcher {
-                Launcher::Running => registry.set_launcher(Arc::new(RunningMembers {
-                    registry: registry.clone(),
-                    turns: Arc::clone(&turns),
-                })),
-                Launcher::Holding => registry.set_launcher(Arc::new(HoldingMembers {
-                    turns: Arc::clone(&held),
-                })),
-            }
 
             let journal = if with_journal {
                 let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1490,6 +1569,19 @@ mod tests {
                 true,
                 dollars("5"),
             ));
+
+            match launcher {
+                // The hub is built first: a member loop that marks its read
+                // cursor needs the hub the registry belongs to.
+                Launcher::Running => registry.set_launcher(Arc::new(RunningMembers {
+                    registry: registry.clone(),
+                    hub: Arc::downgrade(&hub),
+                    turns: Arc::clone(&turns),
+                })),
+                Launcher::Holding => registry.set_launcher(Arc::new(HoldingMembers {
+                    turns: Arc::clone(&held),
+                })),
+            }
 
             Self {
                 hub,
@@ -1578,6 +1670,34 @@ mod tests {
                 .filter(|(id, input)| id == agent && input.contains("<board_notice"))
                 .map(|(_, input)| input)
                 .collect()
+        }
+
+        /// The newest input a member was given by a launcher that keeps every
+        /// turn in flight.
+        fn last_held(&self, agent: &str) -> String {
+            self.held
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .iter()
+                .rev()
+                .find(|turn| turn.agent == agent)
+                .map(|turn| turn.input.clone())
+                .expect("a turn in flight")
+        }
+
+        fn held_count(&self) -> usize {
+            self.held
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len()
+        }
+
+        /// How many records of one kind the journal holds.
+        fn journaled(&self, kind: &str) -> usize {
+            self.journal_kinds()
+                .iter()
+                .filter(|recorded| *recorded == kind)
+                .count()
         }
 
         fn posts(&self) -> Vec<dx_core::board::Post> {
@@ -1735,6 +1855,232 @@ mod tests {
             "the brief was marked read: {}",
             woken[0]
         );
+    }
+
+    /// A post that arrives while a member is working only waits in its inbox, so
+    /// a pause that drops the inbox leaves it unread: the next wake has to carry
+    /// it again. The read cursor moves when a turn starts with the post, not when
+    /// the post is delivered.
+    #[tokio::test]
+    async fn a_pause_keeps_the_posts_that_were_buffered_behind_the_turn() {
+        let fixture = Fixture::holding_with_journal();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.held(1).await;
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "read the parser first".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        assert_eq!(
+            fixture.journaled("board_read"),
+            0,
+            "a post buffered behind a working turn has not been handed to the member: {:?}",
+            fixture.journal_kinds()
+        );
+
+        let paused = fixture.registry.pause(&[AgentId::new("a1")]);
+
+        assert_eq!(paused.len(), 1, "the member was working");
+
+        // The pause dropped the buffered notice. The next post wakes the member,
+        // and it is woken with every post it has not read.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "then the lexer".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.held(2).await;
+
+        let woken = fixture.last_held("a1");
+
+        assert!(
+            woken.contains("read the parser first"),
+            "a post the member never saw survives the pause: {woken}"
+        );
+        assert!(woken.contains("then the lexer"), "{woken}");
+    }
+
+    /// A post the member read off the board during its turn must not buy another
+    /// turn when the turn ends: the buffered wake is dropped instead.
+    #[tokio::test]
+    async fn a_post_the_member_already_read_does_not_start_another_turn() {
+        let fixture = Fixture::holding_with_journal();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.held(1).await;
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "status?".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let all: Vec<u64> = fixture.posts().iter().map(|post| post.id).collect();
+
+        fixture
+            .hub
+            .record_board_read(&AgentId::new("a1"), &all)
+            .await;
+
+        assert_eq!(
+            fixture.journaled("board_read"),
+            1,
+            "reading the board moves the member's cursor: {:?}",
+            fixture.journal_kinds()
+        );
+
+        fixture
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert_eq!(
+            fixture.held_count(),
+            1,
+            "a post the member already read does not buy a turn"
+        );
+    }
+
+    /// A read that skips posts must not mark them read, or the member would never
+    /// be woken with them.
+    #[tokio::test]
+    async fn a_paged_read_leaves_the_posts_it_skipped_unread() {
+        let fixture = Fixture::holding();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.held(1).await;
+
+        for text in ["one", "two", "three"] {
+            fixture
+                .hub
+                .post(
+                    COORDINATOR,
+                    vec!["worker-1".to_owned()],
+                    text.to_owned(),
+                    false,
+                )
+                .await
+                .expect("posted");
+        }
+
+        let newest = fixture.posts().last().expect("a post").id;
+
+        fixture
+            .hub
+            .record_board_read(&AgentId::new("a1"), &[newest])
+            .await;
+
+        // The member read only the newest post, so the three before its cursor
+        // stay unread and start the next turn.
+        fixture
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        fixture.held(2).await;
+
+        let woken = fixture.last_held("a1");
+
+        assert!(
+            woken.contains("one") && woken.contains("two") && woken.contains("three"),
+            "a read that skipped posts leaves them unread: {woken}"
+        );
+    }
+
+    /// Steering is not a board wake, so it always starts the next turn.
+    #[tokio::test]
+    async fn steering_text_still_starts_the_next_turn() {
+        let fixture = Fixture::holding();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.held(1).await;
+
+        fixture
+            .registry
+            .wake(&AgentId::new("a1"), "start with the tests".to_owned())
+            .expect("buffered");
+        fixture
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        fixture.held(2).await;
+
+        assert!(
+            fixture.last_held("a1").contains("start with the tests"),
+            "{}",
+            fixture.last_held("a1")
+        );
+    }
+
+    /// Every request appends a spend record and rebuilds the board in every
+    /// frontend. Only a change of the spend is worth both.
+    #[tokio::test]
+    async fn a_spend_that_does_not_change_is_neither_journaled_nor_announced() {
+        let mut fixture = Fixture::running_with_journal();
+
+        fixture.start().await;
+
+        for _ in 0..3 {
+            fixture
+                .hub
+                .record_spend(&AgentId::root(), Some(dollars("0")))
+                .await;
+        }
+
+        assert_eq!(
+            fixture.journaled("swarm_spend"),
+            0,
+            "an unchanged spend is not recorded: {:?}",
+            fixture.journal_kinds()
+        );
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::SwarmBudget { .. })),
+            "an unchanged spend is not announced"
+        );
+
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1.20")))
+            .await;
+
+        assert_eq!(
+            fixture.journaled("swarm_spend"),
+            1,
+            "a real spend is recorded"
+        );
+
+        let budgets: Vec<String> = fixture
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::SwarmBudget { spent_usd, .. } => Some(spent_usd),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(budgets, vec![dollars("1.20").render()]);
+        assert_eq!(fixture.spent(), Some(dollars("1.20")));
     }
 
     #[tokio::test]

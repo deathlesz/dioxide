@@ -227,9 +227,12 @@ impl ChildInputs<'_> {
         registry.register(dx_tools::board_tools::BoardPostTool::new(
             Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
         ));
-        registry.register(dx_tools::board_tools::BoardReadTool::new(
-            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
-        ));
+        registry.register(
+            dx_tools::board_tools::BoardReadTool::new(
+                Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>
+            )
+            .with_reads(Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::BoardReads>),
+        );
 
         // A member's way of putting finished work on the swarm's integration
         // branch. It is offered to a member with a worktree and to nobody else,

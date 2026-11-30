@@ -1042,6 +1042,11 @@ pub enum MemberCommand {
         input: String,
         cancel: CancellationToken,
         soft_stop: CancellationToken,
+        /// The newest board post this input carries, when it is a board wake.
+        ///
+        /// The runtime journals the member's read cursor with it, so a post
+        /// counts as read only once a turn actually starts with it.
+        board_upto: Option<u64>,
     },
     /// Replace the member's model profile before its next turn, which is why
     /// the registry sends it only while the member is not working.
@@ -1089,6 +1094,26 @@ pub struct RestoredMember {
     pub turns: u64,
 }
 
+/// One input waiting for a member's next turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BufferedInput {
+    text: String,
+    /// The newest board post the text carries, when the input is a board wake.
+    /// A turn that ends drops a wake the member has already read instead of
+    /// buying another turn with it; steer text carries no mark and is never
+    /// dropped.
+    board_upto: Option<u64>,
+}
+
+impl BufferedInput {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            board_upto: None,
+        }
+    }
+}
+
 /// One member: its request, its live loop, and the work it owes.
 #[derive(Debug)]
 struct ChildEntry {
@@ -1099,7 +1124,10 @@ struct ChildEntry {
     queued: bool,
     /// Inputs that arrived while the member was working or queued, in arrival
     /// order. They run as one turn, joined with a blank line.
-    inbox: Vec<String>,
+    inbox: Vec<BufferedInput>,
+    /// The newest board post this member has seen: carried by the turn input it
+    /// was given, or handed to it by its own `board_read`.
+    board_seen: u64,
     started: Instant,
     finished: Option<Instant>,
     steps: u32,
@@ -1375,6 +1403,7 @@ impl AgentRegistry {
                     status: ChildStatus::Sleeping,
                     queued: false,
                     inbox: Vec::new(),
+                    board_seen: 0,
                     started: Instant::now(),
                     finished: None,
                     steps: 0,
@@ -1387,7 +1416,9 @@ impl AgentRegistry {
                 },
             );
 
-            if Self::start_turn(&self.limits, &mut inner, &id, prompt) == TurnStart::Unreachable {
+            if Self::start_turn(&self.limits, &mut inner, &id, BufferedInput::text(prompt))
+                == TurnStart::Unreachable
+            {
                 return Err(format!("`{id}` has no live member loop"));
             }
 
@@ -1435,7 +1466,7 @@ impl AgentRegistry {
         limits: &AgentLimits,
         inner: &mut RegistryInner,
         id: &AgentId,
-        input: String,
+        input: BufferedInput,
     ) -> TurnStart {
         let full = Self::working_count(inner) >= limits.max_concurrent;
 
@@ -1465,18 +1496,23 @@ impl AgentRegistry {
 
         let cancel = entry.lifetime.child_token();
         let soft_stop = CancellationToken::new();
+        let board_upto = input.board_upto;
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
         // the loop is gone, so the turn never ran and the member cannot continue;
         // the input goes back to the inbox instead of being lost.
         if let Err(error) = commands.send(MemberCommand::Turn {
-            input,
+            input: input.text,
             cancel: cancel.clone(),
             soft_stop: soft_stop.clone(),
+            board_upto,
         }) {
             if let MemberCommand::Turn { input, .. } = error.0 {
-                entry.inbox.push(input);
+                entry.inbox.push(BufferedInput {
+                    text: input,
+                    board_upto,
+                });
             }
 
             entry.status = ChildStatus::Failed;
@@ -1498,14 +1534,39 @@ impl AgentRegistry {
     }
 
     /// The member's buffered inputs as one turn's message.
-    fn take_input(entry: &mut ChildEntry) -> Option<String> {
+    ///
+    /// A board wake the member has already seen is dropped here rather than run
+    /// as another turn: the turn it just finished started with those posts, or it
+    /// read them off the board itself. Steer text and posts it has not seen are
+    /// kept, in the order they arrived.
+    fn take_input(entry: &mut ChildEntry) -> Option<BufferedInput> {
         if entry.inbox.is_empty() {
             return None;
         }
 
         entry.queued = false;
 
-        Some(std::mem::take(&mut entry.inbox).join("\n\n"))
+        let seen = entry.board_seen;
+        let mut upto = None;
+        let mut texts = Vec::new();
+
+        for item in std::mem::take(&mut entry.inbox) {
+            if item.board_upto.is_some_and(|id| id <= seen) {
+                continue;
+            }
+
+            upto = upto.max(item.board_upto);
+            texts.push(item.text);
+        }
+
+        if texts.is_empty() {
+            return None;
+        }
+
+        Some(BufferedInput {
+            text: texts.join("\n\n"),
+            board_upto: upto,
+        })
     }
 
     /// Start queued members while slots are free, in wake order.
@@ -1544,6 +1605,44 @@ impl AgentRegistry {
     /// A member without a live loop (a restored one) gets its loop here, through
     /// the installed launcher, before the turn is sent.
     pub fn wake(&self, id: &AgentId, input: String) -> Result<WakeOutcome, String> {
+        self.wake_with(id, BufferedInput::text(input))
+    }
+
+    /// Wake a member with a board notice that carries the posts up to `upto`.
+    ///
+    /// The notice is queued like any other input, and the mark rides along so the
+    /// runtime advances the member's read cursor when a turn actually starts with
+    /// it: a post buffered behind a turn that is then interrupted stays unread.
+    ///
+    /// A wake whose posts the member has already seen (a turn that started with
+    /// them, or its own `board_read`) is dropped when the turn it was buffered
+    /// behind ends, instead of buying one more turn.
+    pub fn wake_board(
+        &self,
+        id: &AgentId,
+        input: String,
+        upto: u64,
+    ) -> Result<WakeOutcome, String> {
+        self.wake_with(
+            id,
+            BufferedInput {
+                text: input,
+                board_upto: Some(upto),
+            },
+        )
+    }
+
+    /// Record that a member has seen the board up to `upto`, which is how a
+    /// `board_read` tells the registry what it handed the member.
+    pub fn board_seen(&self, id: &AgentId, upto: u64) {
+        let mut inner = self.lock_inner();
+
+        if let Some(entry) = inner.children.get_mut(id) {
+            entry.board_seen = entry.board_seen.max(upto);
+        }
+    }
+
+    fn wake_with(&self, id: &AgentId, input: BufferedInput) -> Result<WakeOutcome, String> {
         let (outcome, launch) = {
             let mut inner = self.lock_inner();
 
@@ -1917,6 +2016,10 @@ impl AgentRegistry {
                     status,
                     queued: false,
                     inbox: Vec::new(),
+                    // A restored member's cursor is the board's own, rebuilt from
+                    // the journaled `board_read` records; nothing is buffered, so
+                    // there is no unread wake to protect.
+                    board_seen: 0,
                     started: Instant::now(),
                     finished: None,
                     turns: member.turns,
@@ -2367,12 +2470,30 @@ mod tests {
         /// The next turn, its cancel token, and the token that ends it at its
         /// next step boundary.
         fn turn_with_stop(&self, id: &str) -> (String, CancellationToken, CancellationToken) {
+            let (input, cancel, soft_stop, _) = self.turn_with_marks(id);
+
+            (input, cancel, soft_stop)
+        }
+
+        /// The next turn and the board posts it carries, or `None` for input that
+        /// is not a board wake.
+        fn turn_board_upto(&self, id: &str) -> Option<u64> {
+            let (_, _, _, board_upto) = self.turn_with_marks(id);
+
+            board_upto
+        }
+
+        fn turn_with_marks(
+            &self,
+            id: &str,
+        ) -> (String, CancellationToken, CancellationToken, Option<u64>) {
             match self.next(id) {
                 Some(MemberCommand::Turn {
                     input,
                     cancel,
                     soft_stop,
-                }) => (input, cancel, soft_stop),
+                    board_upto,
+                }) => (input, cancel, soft_stop, board_upto),
                 other => panic!("{id} was not sent a turn: {other:?}"),
             }
         }
@@ -3368,6 +3489,107 @@ mod tests {
             Some(1),
             "a removed member took another turn"
         );
+    }
+
+    #[test]
+    fn a_board_wake_the_member_has_seen_does_not_start_another_turn() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(
+            launcher.turn_board_upto("a1"),
+            None,
+            "the prompt is no wake"
+        );
+
+        // The member is working, so the post waits in its inbox.
+        assert_eq!(
+            registry.wake_board(&id, "<board_notice>#8</board_notice>".to_owned(), 8),
+            Ok(WakeOutcome::Buffered)
+        );
+        registry.board_seen(&id, 8);
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        assert!(
+            launcher.next("a1").is_none(),
+            "a post the member already read bought another turn"
+        );
+        assert_eq!(
+            registry.pending(std::slice::from_ref(&id)),
+            Vec::<AgentId>::new(),
+            "a dropped wake leaves nothing pending"
+        );
+    }
+
+    #[test]
+    fn unseen_posts_and_steering_still_start_the_next_turn() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(
+            launcher.turn("a1").0,
+            "look around",
+            "the first turn is the prompt"
+        );
+        registry
+            .wake_board(&id, "first post".to_owned(), 8)
+            .expect("buffered");
+        registry
+            .wake(&id, "steer: use the lexer".to_owned())
+            .expect("buffered");
+        registry
+            .wake_board(&id, "newer post".to_owned(), 9)
+            .expect("buffered");
+        registry.board_seen(&id, 8);
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        let (input, _, _, upto) = launcher.turn_with_marks("a1");
+
+        assert!(
+            !input.contains("first post"),
+            "an already-read post was run again: {input}"
+        );
+        assert!(input.contains("steer: use the lexer"), "{input}");
+        assert!(input.contains("newer post"), "{input}");
+        assert_eq!(
+            upto,
+            Some(9),
+            "the turn carries the newest post it was given"
+        );
+    }
+
+    #[test]
+    fn a_pause_leaves_the_buffered_posts_unread() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(
+            launcher.turn("a1").0,
+            "look around",
+            "the first turn is the prompt"
+        );
+        registry
+            .wake_board(&id, "the parser first".to_owned(), 3)
+            .expect("buffered");
+
+        assert_eq!(registry.pause(std::slice::from_ref(&id)).len(), 1);
+
+        // The notice was dropped with the turn, so it must be wakeable again: a
+        // post buffered behind an interrupted turn has not been handed over.
+        assert_eq!(
+            registry.wake_board(&id, "the lexer next".to_owned(), 4),
+            Ok(WakeOutcome::Started)
+        );
+
+        let (input, _, _, upto) = launcher.turn_with_marks("a1");
+
+        assert_eq!(upto, Some(4));
+        assert!(input.contains("the lexer next"), "{input}");
     }
 
     #[test]
