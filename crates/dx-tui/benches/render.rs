@@ -5,14 +5,28 @@
 //! Together they cover the paths where a small change turns into visible
 //! latency — re-rendering a whole message per delta, re-wrapping a growing body,
 //! scanning a hot completion list, and laying out a large composer.
+//!
+//! A second group covers a running swarm on a long transcript: one structural
+//! event followed by a frame, a burst of nested member events drained the way
+//! the run loop drains them, and a frame with the board drawer open.
 
 use divan::{Bencher, black_box};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
+use dx_core::event::AgentEvent;
+use dx_core::subagent::ChildStatus;
+use dx_core::swarm::SwarmPhase;
+use dx_core::tool::ToolStatus;
+use dx_tui::bridge::AgentView;
 use dx_tui::commands::suggestions;
 use dx_tui::markdown::{StreamingRenderer, render};
-use dx_tui::state::{AppState, Entry, Header, ToolPreview};
+use dx_tui::notify::{Attention, RecordingNotifier};
+use dx_tui::state::{AppState, Entry, Header, PostView, SwarmView, ToolPreview};
 use dx_tui::theme::Theme;
 use dx_tui::ui::{TranscriptLayout, WrapCache, composer_lines, wrap_ranges};
+use dx_tui::{Board, open_board};
+use tokio::sync::mpsc;
 
 fn main() {
     divan::main();
@@ -440,5 +454,284 @@ fn toggle_expanded_20k_before(bencher: Bencher) {
 
             layout.sync(&view, WIDTH);
             black_box(layout.total_lines())
+        });
+}
+
+/// Height of the swarmed terminal, tall enough for the transcript and a drawer.
+const SWARM_HEIGHT: u16 = 40;
+
+/// Members of the bench swarm: ids, names, and statuses.
+const MEMBERS: [(&str, &str, ChildStatus); 4] = [
+    ("a2", "planner", ChildStatus::Working),
+    ("a3", "verifier", ChildStatus::Working),
+    ("a4", "scribe", ChildStatus::Sleeping),
+    ("a5", "runner", ChildStatus::Paused),
+];
+
+/// A root transcript shaped like a real swarm session: markdown replies and
+/// multi-KB tool bodies, about 150 entries in all.
+fn root_entries() -> Vec<Entry> {
+    let reply = document(2 * 1024);
+    let output = body(2 * 1024);
+
+    (0..150)
+        .map(|index| match index % 15 {
+            3 | 9 | 14 => Entry::User(
+                format!("prompt {index}: fix the failing case and explain what you changed"),
+                dx_core::policy::Mode::Coding,
+            ),
+            _ if index % 2 == 0 => Entry::Tool {
+                call_id: format!("call-{index}"),
+                name: "bash".to_owned(),
+                status: "ok".to_owned(),
+                content: output.clone(),
+                truncated: false,
+                title: format!("cargo test -p dx-core {index}"),
+                preview: ToolPreview::default(),
+                duration: None,
+                placement: Default::default(),
+                images: Vec::new(),
+            },
+            _ => Entry::Assistant(reply.clone()),
+        })
+        .collect()
+}
+
+/// One board post, long enough that its detail pane is markdown of its own.
+fn bench_post(id: u64) -> PostView {
+    PostView {
+        id,
+        from: MEMBERS[(id as usize) % MEMBERS.len()].1.to_owned(),
+        to: vec!["coordinator".to_owned()],
+        text: format!("## report {id}\n\n{}", document(160).replace('\n', " ")),
+        at_ms: 1_796_000_000_000 + id * 1_000,
+        done: false,
+    }
+}
+
+fn bench_agent(index: usize) -> AgentView {
+    let (id, name, status) = MEMBERS[index];
+
+    AgentView {
+        id: id.to_owned(),
+        name: Some(name.to_owned()),
+        group: None,
+        role: "worker".to_owned(),
+        model: "vendor/model".to_owned(),
+        turns: u64::try_from(index).unwrap_or(0),
+        queued: false,
+        status,
+        elapsed_ms: 13 * 60 * 1_000,
+        steps: 12,
+        task: Some(format!("task {id}")),
+        swarm: true,
+        worktree: None,
+        branch: None,
+        report: None,
+    }
+}
+
+/// A session with a long transcript and a live swarm of four members and forty
+/// posts: the state a swarm draws frames from.
+fn swarm_state() -> AppState {
+    let mut state = AppState::new(Header {
+        model: "vendor/model".to_owned(),
+        mode: dx_core::policy::Mode::Coding,
+        session_id: "bench".to_owned(),
+        project_root: std::path::PathBuf::from("/work/project"),
+        launch_dir: std::path::PathBuf::from("/work/project"),
+        version: "0.1.0".to_owned(),
+        branch: None,
+    });
+
+    state.transcript.entries = root_entries();
+    state.agents.views = (0..MEMBERS.len()).map(bench_agent).collect();
+    state.swarm = Some(SwarmView {
+        name: "auth-fix".to_owned(),
+        phase: SwarmPhase::Live,
+        budget_usd: "5.00".to_owned(),
+        spent_usd: "1.20".to_owned(),
+        posts: (1..=40).map(bench_post).collect(),
+        integration_branch: None,
+    });
+    state.busy = true;
+    state
+}
+
+/// A terminal and the layout state that draws it, laid out once so a bench
+/// measures the change and the frame rather than the first full layout.
+fn swarm_frame() -> (Terminal<TestBackend>, AppState, TranscriptLayout) {
+    let backend = TestBackend::new(WIDTH as u16, SWARM_HEIGHT);
+    let terminal = Terminal::new(backend).expect("test terminal");
+    let mut state = swarm_state();
+    let mut layout = TranscriptLayout::default();
+
+    layout.sync(&state.view(), WIDTH);
+
+    (terminal, state, layout)
+}
+
+fn draw_frame(
+    terminal: &mut Terminal<TestBackend>,
+    state: &mut AppState,
+    layout: &mut TranscriptLayout,
+) {
+    terminal
+        .draw(|frame| dx_tui::render(frame, state, layout))
+        .expect("draw succeeds");
+
+    black_box(terminal.backend().buffer().area);
+}
+
+/// One member's structural event (a report card getting its report, a post to
+/// the user, or a state change) followed by one frame, on a long transcript.
+#[divan::bench(args = ["report", "post", "state"], sample_count = 20, sample_size = 1)]
+fn swarm_structural_event_frame(bencher: Bencher, kind: &str) {
+    bencher
+        .with_inputs(swarm_frame)
+        .bench_local_values(|(mut terminal, mut state, mut layout)| {
+            let event = match kind {
+                "report" => AgentEvent::AgentFinished {
+                    agent: "a2".to_owned(),
+                    role: "worker".to_owned(),
+                    status: ChildStatus::Sleeping,
+                    summary: document(1_024),
+                    steps: 13,
+                    task: None,
+                    worktree: None,
+                    branch: None,
+                    elapsed_ms: 780_000,
+                },
+                "post" => AgentEvent::BoardPosted {
+                    swarm: "auth-fix".to_owned(),
+                    id: 41,
+                    at_ms: 1_796_000_060_000,
+                    from: "planner".to_owned(),
+                    to: vec!["user".to_owned()],
+                    text: document(512),
+                    done: false,
+                },
+                _ => AgentEvent::MemberState {
+                    agent: "a3".to_owned(),
+                    name: Some("verifier".to_owned()),
+                    status: ChildStatus::Sleeping,
+                    queued: false,
+                },
+            };
+
+            state.apply_event(event);
+            draw_frame(&mut terminal, &mut state, &mut layout);
+        });
+}
+
+/// Five hundred nested member events (text deltas, tool starts, progress, and
+/// results) drained the way the run loop drains them, then one frame.
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn swarm_nested_burst_frame(bencher: Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (terminal, state, layout) = swarm_frame();
+            let (tx, rx) = mpsc::unbounded_channel();
+
+            for index in 0..500 {
+                let agent = MEMBERS[index % MEMBERS.len()].0.to_owned();
+                let event = match index % 10 {
+                    7 => AgentEvent::ToolCallStarted {
+                        call_id: format!("call-{index}"),
+                        tool: "bash".to_owned(),
+                        arguments: serde_json::json!({"command": "cargo test"}),
+                    },
+                    8 => AgentEvent::ToolProgress {
+                        call_id: format!("call-{index}"),
+                        chunk: "running 41 tests\n".repeat(4),
+                        truncated: false,
+                    },
+                    9 => AgentEvent::ToolResult {
+                        call_id: format!("call-{}", index - 2),
+                        tool: "bash".to_owned(),
+                        status: ToolStatus::Ok,
+                        content: "ok\n".repeat(40),
+                        truncated: false,
+                        process_id: None,
+                        images: Vec::new(),
+                    },
+                    _ => AgentEvent::TextDelta {
+                        text: "streamed member prose again and again ".to_owned(),
+                    },
+                };
+
+                let _ = tx.send(
+                    AgentEvent::AgentEvent {
+                        agent,
+                        event: Box::new(event),
+                    }
+                    .into(),
+                );
+            }
+
+            (terminal, state, layout, rx, tx)
+        })
+        .bench_local_values(|(mut terminal, mut state, mut layout, mut rx, _tx)| {
+            let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
+
+            black_box(dx_tui::run::bench_drain_events(
+                &mut rx,
+                &mut state,
+                &mut attention,
+            ));
+
+            draw_frame(&mut terminal, &mut state, &mut layout);
+        });
+}
+
+/// One frame of the same session with no event and no drawer: the cost every
+/// scenario above adds to.
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn swarm_plain_frame(bencher: Bencher) {
+    bencher
+        .with_inputs(swarm_frame)
+        .bench_local_values(|(mut terminal, mut state, mut layout)| {
+            draw_frame(&mut terminal, &mut state, &mut layout);
+        });
+}
+
+/// One frame with the board drawer open over the long transcript.
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn swarm_board_frame(bencher: Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (mut terminal, mut state, mut layout) = swarm_frame();
+
+            open_board(&mut state);
+            draw_frame(&mut terminal, &mut state, &mut layout);
+
+            (terminal, state, layout)
+        })
+        .bench_local_values(|(mut terminal, mut state, mut layout)| {
+            draw_frame(&mut terminal, &mut state, &mut layout);
+        });
+}
+
+/// Opening and closing the board drawer, one frame each way.
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn swarm_board_toggle(bencher: Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (mut terminal, mut state, mut layout) = swarm_frame();
+            let (commands, _rx) = mpsc::unbounded_channel();
+
+            draw_frame(&mut terminal, &mut state, &mut layout);
+
+            (terminal, state, layout, commands)
+        })
+        .bench_local_values(|(mut terminal, mut state, mut layout, commands)| {
+            open_board(&mut state);
+            draw_frame(&mut terminal, &mut state, &mut layout);
+            Board::key(
+                &mut state,
+                ratatui::crossterm::event::KeyCode::Char('q'),
+                &commands,
+            );
+            draw_frame(&mut terminal, &mut state, &mut layout);
         });
 }

@@ -338,6 +338,8 @@ pub struct TranscriptLayout {
     content_width: usize,
     entries_generation: u64,
     entries_len: usize,
+    /// Revision of the in-place entry changes already rebuilt.
+    entries_dirty: u64,
     show_reasoning: bool,
     expanded: bool,
     theme: Theme,
@@ -394,6 +396,7 @@ impl Default for TranscriptLayout {
             content_width: 0,
             entries_generation: 0,
             entries_len: 0,
+            entries_dirty: 0,
             show_reasoning: false,
             expanded: false,
             theme: Theme::fixed(),
@@ -478,6 +481,7 @@ impl TranscriptLayout {
             self.live_segments.clear();
             self.entries_len = 0;
             self.entries_generation = generation;
+            self.entries_dirty = view.transcript.dirty_generation;
             self.show_reasoning = view.show_reasoning;
             self.expanded = view.transcript.expanded;
             self.theme = view.theme;
@@ -497,6 +501,20 @@ impl TranscriptLayout {
         }
 
         self.entries_len = view.transcript.entries.len();
+
+        // An entry rewritten in place (a member card taking its report) is laid
+        // out again on its own; nothing else in the transcript changed.
+        if self.entries_dirty != view.transcript.dirty_generation {
+            self.entries_dirty = view.transcript.dirty_generation;
+
+            for index in view.transcript.dirty_entries.iter().copied() {
+                let Some(entry) = view.transcript.entries.get(index) else {
+                    continue;
+                };
+
+                self.rebuild_entry(entry, index);
+            }
+        }
 
         // A display-only toggle changes how a subset of entries render. Rebuild
         // only that subset; the line index is rebuilt once at the end of the
@@ -614,56 +632,48 @@ impl TranscriptLayout {
     /// its placements in one pass: rebuilding it without them would store a
     /// layout whose lines no longer match the row offsets the renderer paints.
     fn rebuild_entries(&mut self, entries: &[Entry], rebuild: impl Fn(&Entry) -> bool) {
-        let mut rebuilt = Vec::new();
-
         for (index, entry) in entries.iter().enumerate() {
-            if !rebuild(entry) {
-                continue;
-            }
-
-            let Some(layout) = self.entries.get_mut(index) else {
-                continue;
-            };
-
-            let (built, placements) = build_entry_with_images(
-                entry,
-                self.content_width,
-                &self.theme,
-                self.show_reasoning,
-                self.expanded,
-                &mut self.previews,
-            );
-
-            *layout = built;
-            rebuilt.push((index, placements));
-            self.entries_revision = self.entries_revision.wrapping_add(1);
-
-            #[cfg(test)]
-            {
-                self.entry_builds += 1;
+            if rebuild(entry) {
+                self.rebuild_entry(entry, index);
             }
         }
+    }
 
-        if rebuilt.is_empty() {
+    /// Lay one committed entry out again, with whatever image rows it carries.
+    fn rebuild_entry(&mut self, entry: &Entry, index: usize) {
+        let Some(layout) = self.entries.get_mut(index) else {
             return;
-        }
+        };
 
-        let indices = rebuilt.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        let (built, placements) = build_entry_with_images(
+            entry,
+            self.content_width,
+            &self.theme,
+            self.show_reasoning,
+            self.expanded,
+            &mut self.previews,
+        );
+
+        *layout = built;
+        self.entries_revision = self.entries_revision.wrapping_add(1);
+
+        #[cfg(test)]
+        {
+            self.entry_builds += 1;
+        }
 
         // Stale placements would paint over line numbers the rebuild moved.
         self.image_placements
-            .retain(|placement| !indices.contains(&placement.entry));
+            .retain(|placement| placement.entry != index);
 
-        for (index, placements) in rebuilt {
-            for (offset, key, columns, rows) in placements {
-                self.image_placements.push(ImagePlacement {
-                    entry: index,
-                    offset,
-                    columns,
-                    rows,
-                    key,
-                });
-            }
+        for (offset, key, columns, rows) in placements {
+            self.image_placements.push(ImagePlacement {
+                entry: index,
+                offset,
+                columns,
+                rows,
+                key,
+            });
         }
     }
 
@@ -1258,6 +1268,16 @@ impl TranscriptLayout {
     /// Total lines produced by the previous sync, before new content arrived.
     pub fn previous_total(&self) -> usize {
         self.previous_total
+    }
+
+    /// Committed entries laid out so far.
+    ///
+    /// Tests read this to pin the performance contract: appending an entry and
+    /// rewriting one card each re-render that entry alone, never the whole
+    /// transcript.
+    #[cfg(test)]
+    pub(crate) fn entry_builds(&self) -> usize {
+        self.entry_builds
     }
 
     /// Remember the line count of this render for the next scroll anchor.
@@ -2574,8 +2594,11 @@ mod tests {
         images_layout, visible_ranges, wrap_ranges,
     };
     use crate::state::ToolPreview;
-    use crate::state::{AppState, BusyTurn, CardPlacement, Entry, Header};
+    use crate::state::{AppState, BusyTurn, CardPlacement, Entry, Header, PostView, SwarmView};
     use crate::ui::attachment_tray_lines;
+    use dx_core::event::AgentEvent;
+    use dx_core::subagent::ChildStatus;
+    use dx_core::tool::ToolStatus;
 
     fn ranges(text: &str, width: usize) -> Vec<&str> {
         wrap_ranges(text, width)
@@ -3594,6 +3617,176 @@ mod tests {
             .into_iter()
             .map(|(line, _)| line.to_string())
             .collect()
+    }
+
+    /// A session with a live swarm and one member card, as the driver publishes
+    /// it while a swarm runs.
+    fn swarm_session() -> AppState {
+        let mut state = state(vec![
+            Entry::User(
+                "fix the failing test".to_owned(),
+                dx_core::policy::Mode::Coding,
+            ),
+            Entry::Agent {
+                id: "a2".to_owned(),
+                role: "worker".to_owned(),
+                status: ChildStatus::Working,
+                isolation: "shared".to_owned(),
+                task: None,
+                worktree: None,
+                branch: None,
+                prompt: String::new(),
+                report: None,
+            },
+            tool("one\ntwo\nthree", "ok"),
+            Entry::Assistant("the fix is in".to_owned()),
+        ]);
+
+        state.agents.views.push(crate::bridge::AgentView {
+            id: "a2".to_owned(),
+            name: Some("planner".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status: ChildStatus::Working,
+            elapsed_ms: 12_000,
+            steps: 3,
+            task: None,
+            swarm: true,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+        state.swarm = Some(SwarmView {
+            name: "auth-fix".to_owned(),
+            phase: dx_core::swarm::SwarmPhase::Live,
+            budget_usd: "5.00".to_owned(),
+            spent_usd: "1.20".to_owned(),
+            posts: vec![post(1, &["all"], "kickoff")],
+            integration_branch: None,
+        });
+
+        state
+    }
+
+    fn post(id: u64, to: &[&str], text: &str) -> PostView {
+        PostView {
+            id,
+            from: "coordinator".to_owned(),
+            to: to.iter().map(|address| (*address).to_owned()).collect(),
+            text: text.to_owned(),
+            at_ms: 1_796_000_000_000,
+            done: false,
+        }
+    }
+
+    #[test]
+    fn an_appended_entry_lays_out_only_that_entry() {
+        let mut state = swarm_session();
+        let mut layout = TranscriptLayout::default();
+
+        layout.sync_root(&mut state, 40);
+
+        let appended = |state: &mut AppState, layout: &mut TranscriptLayout, what: &str| {
+            let before = layout.entry_builds();
+            let entries = state.transcript.entries.len();
+
+            layout.sync_root(state, 40);
+
+            assert_eq!(
+                layout.entry_builds(),
+                before + 1,
+                "{what} laid out the whole transcript"
+            );
+            assert_eq!(layout.entries.len(), entries, "{what} lost an entry");
+        };
+
+        state.push_info("note");
+        appended(&mut state, &mut layout, "an info line");
+
+        state.apply_event(crate::bridge::UiControl::MemberMessage {
+            target: "a2".to_owned(),
+            text: "hello".to_owned(),
+        });
+        appended(&mut state, &mut layout, "a message card");
+
+        state.apply_event(AgentEvent::AgentSpawned {
+            agent: "a3".to_owned(),
+            role: "worker".to_owned(),
+            task: None,
+            isolation: "shared".to_owned(),
+            worktree: None,
+        });
+        appended(&mut state, &mut layout, "a spawn card");
+
+        state.apply_event(AgentEvent::BoardPosted {
+            swarm: "auth-fix".to_owned(),
+            id: 2,
+            at_ms: 1_796_000_001_000,
+            from: "planner".to_owned(),
+            to: vec!["user".to_owned()],
+            text: "the schema is migrated".to_owned(),
+            done: false,
+        });
+        appended(&mut state, &mut layout, "a post to the user");
+
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-steer".to_owned(),
+            tool: "agent_steer".to_owned(),
+            status: ToolStatus::Ok,
+            content: String::new(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+        appended(&mut state, &mut layout, "a steer card");
+    }
+
+    #[test]
+    fn a_finished_member_lays_out_only_its_card() {
+        let mut state = swarm_session();
+        let mut layout = TranscriptLayout::default();
+
+        layout.sync_root(&mut state, 80);
+
+        let builds = layout.entry_builds();
+        let before = plain(&layout);
+
+        state.apply_event(AgentEvent::AgentFinished {
+            agent: "a2".to_owned(),
+            role: "worker".to_owned(),
+            status: ChildStatus::Sleeping,
+            summary: "the schema is migrated".to_owned(),
+            steps: 4,
+            task: None,
+            worktree: None,
+            branch: None,
+            elapsed_ms: 780_000,
+        });
+
+        layout.sync_root(&mut state, 80);
+
+        assert_eq!(
+            layout.entry_builds(),
+            builds + 1,
+            "the report re-laid out the whole transcript"
+        );
+        assert_eq!(layout.entries.len(), state.transcript.entries.len());
+
+        let after = plain(&layout);
+
+        assert!(
+            before.iter().any(|line| line.contains("working")),
+            "the card started out working: {before:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|line| line.contains("Agent a2 · worker · sleeping · /activity")),
+            "the card did not take its report: {after:?}"
+        );
     }
 
     #[test]

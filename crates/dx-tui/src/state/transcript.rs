@@ -68,6 +68,13 @@ pub struct Transcript {
     /// Revision of the complete entry list. Appending is detected by length;
     /// replacing history increments this counter.
     pub(crate) generation: u64,
+    /// Entries rewritten in place since the layout last rebuilt them. Rebuilding
+    /// the whole transcript would re-render every markdown block and tool body
+    /// for one card that changed.
+    pub(crate) dirty_entries: std::collections::BTreeSet<usize>,
+    /// Revision of [`Self::dirty_entries`], so a layout can tell it has already
+    /// rebuilt them.
+    pub(crate) dirty_generation: u64,
     /// Lines between the bottom of the transcript and the viewport.
     pub scroll: usize,
     pub(crate) detached_at_tail: bool,
@@ -137,8 +144,17 @@ impl AppState {
     /// Append one informational line and scroll to it.
     pub fn push_info(&mut self, text: impl Into<String>) {
         self.transcript.entries.push(Entry::Info(text.into()));
-        self.transcript.generation = self.transcript.generation.wrapping_add(1);
         self.jump_to_latest();
+    }
+
+    /// Mark one committed entry rewritten in place.
+    ///
+    /// The layout rebuilds that entry alone: an append is already detected by
+    /// length, and bumping the whole-transcript revision instead would lay out
+    /// every markdown block and tool body again.
+    pub(crate) fn touch_entry(&mut self, index: usize) {
+        self.transcript.dirty_entries.insert(index);
+        self.transcript.dirty_generation = self.transcript.dirty_generation.wrapping_add(1);
     }
 
     /// Show or hide full tool output in the transcript on screen.

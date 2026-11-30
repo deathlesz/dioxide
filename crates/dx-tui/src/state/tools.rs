@@ -277,7 +277,6 @@ impl AppState {
             self.transcript
                 .entries
                 .push(Entry::MemberCard { heading, body });
-            self.transcript.generation = self.transcript.generation.wrapping_add(1);
 
             return;
         }

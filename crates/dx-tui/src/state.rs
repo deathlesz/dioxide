@@ -1008,14 +1008,12 @@ impl AppState {
                     heading: format!("→ @{target}"),
                     body: text,
                 });
-                self.transcript.generation = self.transcript.generation.wrapping_add(1);
             }
             UiControl::SwarmCard { name, task } => {
                 self.transcript.entries.push(Entry::MemberCard {
                     heading: format!("▸ swarm {name}"),
                     body: task,
                 });
-                self.transcript.generation = self.transcript.generation.wrapping_add(1);
             }
             UiControl::SwarmSnapshot {
                 name,
@@ -1151,6 +1149,7 @@ impl AppState {
         self.close_btw();
         self.adopt_restored_prompts(&entries);
         self.transcript.generation = self.transcript.generation.wrapping_add(1);
+        self.transcript.dirty_entries.clear();
         self.jump_to_latest();
         let restored = entries.len();
         self.transcript.entries = entries_from_history(entries, self.header.mode);

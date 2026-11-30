@@ -60,7 +60,7 @@ impl Activity {
                     id: a.name.as_deref().unwrap_or(&a.id),
                     status: a.status_label(),
                     running: a.status.is_working(),
-                    elapsed_ms: a.elapsed_ms,
+                    elapsed_ms: state.agent_elapsed(a).as_millis(),
                     description: a
                         .task
                         .as_ref()

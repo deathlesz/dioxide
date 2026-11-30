@@ -22,7 +22,10 @@ mod keys;
 mod modals;
 mod mouse;
 
-use self::attention::{absorb_event, drain_events};
+use self::attention::{absorb_one, drain_events};
+
+#[doc(hidden)]
+pub use self::attention::drain_events as bench_drain_events;
 use self::commands::apply_skill_snapshot;
 use self::copy::finish_copy;
 use self::keys::handle_key;
@@ -235,8 +238,10 @@ async fn run_interface<S: Screen>(
         }
 
         if !bridge.event_rx.is_empty() {
-            urgent |= drain_events(&mut bridge.event_rx, &mut state, &mut attention);
-            dirty = true;
+            let drained = drain_events(&mut bridge.event_rx, &mut state, &mut attention);
+
+            urgent |= drained.urgent;
+            dirty |= drained.applied;
         }
 
         while let Ok(question) = bridge.question_rx.try_recv() {
@@ -400,8 +405,10 @@ async fn run_interface<S: Screen>(
             event = bridge.event_rx.recv(), if events_open => {
                 match event {
                     Some(event) => {
-                        urgent |= absorb_event(&mut state, &mut attention, event);
-                        dirty = true;
+                        let drained = absorb_one(&mut state, &mut attention, event);
+
+                        urgent |= drained.urgent;
+                        dirty |= drained.applied;
                     }
                     None => {
                         // The driver is the only sender, so the dashboard can

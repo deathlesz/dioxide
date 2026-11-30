@@ -127,8 +127,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // The panel slot above the composer shares the composer's horizontal
     // bounds, so the whole column reads as one inset block.
     let panel_width = composer_bounds.width;
-    let menu = if state.board.open && !menu_open {
-        Some(board_panel(state, panel_width, panel_max))
+    // The board drawer sits under the composer instead, so the transcript above
+    // it stays readable while the swarm is steered; every other panel keeps the
+    // slot above the composer. A third of the screen is its share: the
+    // transcript is where the swarm's work is read.
+    let drawer_max = panel_max.min((area.height as usize / 3).max(4));
+    let drawer =
+        (state.board.open && !menu_open).then(|| board_panel(state, panel_width, drawer_max));
+    let menu = if drawer.is_some() {
+        None
     } else if state.activity.open && !menu_open {
         Some(activity_panel(state, panel_width, panel_max.min(14)))
     } else if let Some(progress) = &state.overlays.question {
@@ -150,7 +157,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         })
     };
     let panel_height = menu.as_ref().map(MenuPanel::height).unwrap_or(0);
-    let mut rows = [0; 10];
+    let drawer_height = drawer.as_ref().map(MenuPanel::height).unwrap_or(0);
+    let mut rows = [0; 11];
     let mut remaining = area.height - bottom_padding;
     let mut allocate = |index, requested: u16| {
         let count = requested.min(remaining);
@@ -164,7 +172,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         (8, input_height)
     };
     allocate(active.0, 1);
-    allocate(9, footer_height);
+    allocate(10, footer_height);
     allocate(0, 1);
     allocate(1, banner_height);
     allocate(active.0, active.1.saturating_sub(1));
@@ -174,6 +182,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     allocate(3, notice_height);
     allocate(5, attachment_height);
     allocate(4, follow_up_height);
+    // Last, so a short terminal clips the drawer before it clips the composer,
+    // the footer, or a notice.
+    allocate(9, drawer_height);
     rows[0] += remaining;
 
     // Keep the spinner as the last transcript row, with a blank page row
@@ -181,7 +192,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let busy_spacing = busy_spacing.min(rows[0].saturating_sub(1));
     rows[0] -= busy_spacing;
     let mut y = area.y;
-    let chunks = std::array::from_fn::<_, 10, _>(|index| {
+    let chunks = std::array::from_fn::<_, 11, _>(|index| {
         let height = rows[index];
         let section = Rect { y, height, ..area };
         y += height;
@@ -264,7 +275,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
 
     render_completions(frame, chunks[7], state);
     render_composer(frame, composer_row(chunks[8]), state, &composer);
-    render_footer(frame, composer_row(chunks[9]), state);
+
+    if let Some(drawer) = &drawer {
+        render_menu_panel(frame, composer_row(chunks[9]), &state.theme, drawer);
+    }
+
+    render_footer(frame, composer_row(chunks[10]), state);
 
     let area = screen;
     if !menu_open && let Some(selected) = state.catalog.picker {
@@ -464,9 +480,11 @@ fn swarm_status_rows(state: &AppState, width: usize) -> Vec<Line<'static>> {
             .current
             .get(&agent.id)
             .map_or("thinking", String::as_str);
+        let steps = state.agent_steps(agent);
         let row = format!(
-            "@{name} · {} · {tool}",
-            crate::state::format_elapsed(agent.elapsed_ms)
+            "@{name} · {} · {steps} step{} · {tool}",
+            crate::state::format_elapsed(state.agent_elapsed(agent).as_millis()),
+            if steps == 1 { "" } else { "s" }
         );
 
         rows.push(Line::styled(
@@ -2520,7 +2538,19 @@ fn cursor_offset(input: &str, inner_width: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{composer_layout, composer_lines, composer_rows, cursor_offset, cursor_offset_at};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use dx_core::policy::Mode;
+    use dx_core::subagent::ChildStatus;
+    use dx_core::swarm::SwarmPhase;
+
+    use super::{
+        composer_layout, composer_lines, composer_rows, cursor_offset, cursor_offset_at,
+        swarm_status_rows,
+    };
+    use crate::bridge::AgentView;
+    use crate::state::{AppState, Header, SwarmView};
 
     #[test]
     fn composer_wrapping_is_linear_and_agrees_with_the_cursor_row() {
@@ -2575,5 +2605,102 @@ mod tests {
         assert_eq!(cursor_offset("a\nb", 10), (1, 1));
         assert_eq!(cursor_offset("測a\n次", 3), (1, 2));
         assert_eq!(composer_lines("測試a", 3), ["測", "試a"]);
+    }
+
+    fn state() -> AppState {
+        let mut state = AppState::new(Header {
+            model: "vendor/model".to_owned(),
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: PathBuf::from("/work/project"),
+            launch_dir: PathBuf::from("/work/project"),
+            version: "0.1.0".to_owned(),
+            branch: None,
+        });
+
+        state.swarm = Some(SwarmView {
+            name: "auth-fix".to_owned(),
+            phase: SwarmPhase::Live,
+            budget_usd: "5.00".to_owned(),
+            spent_usd: "1.20".to_owned(),
+            posts: Vec::new(),
+            integration_branch: None,
+        });
+
+        state
+    }
+
+    fn member(id: &str, name: &str, status: ChildStatus, elapsed_ms: u128) -> AgentView {
+        AgentView {
+            id: id.to_owned(),
+            name: Some(name.to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status,
+            elapsed_ms,
+            steps: 2,
+            task: None,
+            swarm: true,
+            worktree: None,
+            branch: None,
+            report: None,
+        }
+    }
+
+    #[test]
+    fn the_status_rows_keep_a_working_members_clock_running() {
+        let mut state = state();
+
+        state.agents.views = vec![
+            member("a2", "planner", ChildStatus::Working, 780_000),
+            member("a4", "scribe", ChildStatus::Sleeping, 780_000),
+        ];
+        state.agents.published_at = Instant::now() - Duration::from_secs(120);
+
+        let rows = swarm_status_rows(&state, 80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+
+        // Only a working member gets a row; its clock counts from the publish.
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("@planner · 15m00s"), "{}", rows[1]);
+        assert!(!rows[1].contains("scribe"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn a_status_row_names_the_tool_and_steps_a_member_has_now() {
+        let mut state = state();
+
+        state.agents.views = vec![member("a2", "planner", ChildStatus::Working, 0)];
+
+        for step in 1..=2 {
+            state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+                agent: "a2".to_owned(),
+                event: Box::new(dx_core::event::AgentEvent::ModelStarted {
+                    model: "vendor/model".to_owned(),
+                    step,
+                }),
+            });
+        }
+
+        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+            agent: "a2".to_owned(),
+            event: Box::new(dx_core::event::AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "cargo test" }),
+            }),
+        });
+
+        let rows = swarm_status_rows(&state, 80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+
+        assert!(rows[1].contains("· 0.0s · 2 steps · Bash"), "{}", rows[1]);
     }
 }

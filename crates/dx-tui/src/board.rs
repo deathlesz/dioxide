@@ -219,7 +219,7 @@ impl Board {
                 },
                 status: agent.status_label().to_owned(),
                 process: false,
-                elapsed_ms: Some(agent.elapsed_ms),
+                elapsed_ms: Some(state.agent_elapsed(agent).as_millis()),
                 model: agent.model.clone(),
                 post: swarm.and_then(|swarm| swarm.latest_post_of(&key)),
                 description: agent.task.clone().unwrap_or_else(|| agent.role.clone()),

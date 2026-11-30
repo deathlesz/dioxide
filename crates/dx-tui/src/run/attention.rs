@@ -22,35 +22,142 @@ const MAX_EVENTS_PER_FRAME: usize = 512;
 /// still applied in order.
 const EVENT_BACKLOG_HIGH_WATER: usize = 4_096;
 
+/// What one drain of the driver bus did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct Drained {
+    /// A structural event arrived, so the frame is drawn at once.
+    pub urgent: bool,
+    /// Something changed on screen. A burst of display detail nothing renders
+    /// leaves this false, so the frame is not scheduled for it.
+    pub applied: bool,
+}
+
 /// A run of consecutive deltas waiting to be absorbed as one event.
 enum PendingDelta {
     Text(String),
     Reasoning(String),
+    /// One member's streamed text; the member view is the only reader.
+    Member {
+        agent: String,
+        text: String,
+    },
+    /// One member's streamed reasoning.
+    MemberReasoning {
+        agent: String,
+        text: String,
+    },
 }
 
 impl PendingDelta {
+    /// Start a run with this event, if it is a delta the screen renders.
+    fn start(event: &UiEvent) -> Option<Self> {
+        match event {
+            UiEvent::Agent(AgentEvent::TextDelta { text }) => Some(Self::Text(text.clone())),
+            UiEvent::Agent(AgentEvent::ReasoningDelta { text }) => {
+                Some(Self::Reasoning(text.clone()))
+            }
+            UiEvent::Agent(AgentEvent::AgentEvent { agent, event }) => match **event {
+                AgentEvent::TextDelta { ref text } => Some(Self::Member {
+                    agent: agent.clone(),
+                    text: text.clone(),
+                }),
+                AgentEvent::ReasoningDelta { ref text } => Some(Self::MemberReasoning {
+                    agent: agent.clone(),
+                    text: text.clone(),
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Join this event onto the run, if it continues the same stream.
+    fn join(&mut self, event: &UiEvent) -> bool {
+        match (self, event) {
+            (Self::Text(buffer), UiEvent::Agent(AgentEvent::TextDelta { text })) => {
+                buffer.push_str(text);
+            }
+            (Self::Reasoning(buffer), UiEvent::Agent(AgentEvent::ReasoningDelta { text })) => {
+                buffer.push_str(text);
+            }
+            (
+                Self::Member { agent, text },
+                UiEvent::Agent(AgentEvent::AgentEvent { agent: next, event }),
+            ) if agent == next => match **event {
+                AgentEvent::TextDelta { text: ref next } => text.push_str(next),
+                _ => return false,
+            },
+            (
+                Self::MemberReasoning { agent, text },
+                UiEvent::Agent(AgentEvent::AgentEvent { agent: next, event }),
+            ) if agent == next => match **event {
+                AgentEvent::ReasoningDelta { text: ref next } => text.push_str(next),
+                _ => return false,
+            },
+            _ => return false,
+        }
+
+        true
+    }
+
     fn into_event(self) -> UiEvent {
         let event = match self {
             Self::Text(text) => AgentEvent::TextDelta { text },
             Self::Reasoning(text) => AgentEvent::ReasoningDelta { text },
+            Self::Member { agent, text } => AgentEvent::AgentEvent {
+                agent,
+                event: Box::new(AgentEvent::TextDelta { text }),
+            },
+            Self::MemberReasoning { agent, text } => AgentEvent::AgentEvent {
+                agent,
+                event: Box::new(AgentEvent::ReasoningDelta { text }),
+            },
         };
 
         event.into()
     }
 }
 
+/// Whether an event is display detail for a member that is not on screen.
+///
+/// Every member's stream arrives here, token by token. Only the member view
+/// renders a member's text and reasoning, so one for another member would buy a
+/// status line and a frame for text nothing draws. Structural events — tool
+/// starts and results, state changes, reports, posts — are never dropped.
+fn unread_member_detail(state: &AppState, event: &UiEvent) -> bool {
+    let UiEvent::Agent(AgentEvent::AgentEvent { agent, event }) = event else {
+        return false;
+    };
+
+    if !matches!(
+        **event,
+        AgentEvent::TextDelta { .. }
+            | AgentEvent::ReasoningDelta { .. }
+            | AgentEvent::ToolProgress { .. }
+    ) {
+        return false;
+    }
+
+    state
+        .member
+        .as_ref()
+        .is_none_or(|member| member.agent != *agent)
+}
+
 /// Absorb up to [`MAX_EVENTS_PER_FRAME`] queued messages from the driver.
 ///
-/// Returns whether any absorbed event is urgent. A backlog above
-/// [`EVENT_BACKLOG_HIGH_WATER`] joins consecutive deltas and drops display-only
-/// tool progress, but always applies structured events in order.
-pub(super) fn drain_events(
+/// A backlog above [`EVENT_BACKLOG_HIGH_WATER`] also drops display-only tool
+/// progress, but structured events are always applied in order. Deltas of one
+/// stream always coalesce, so a member's tokens cost one apply per frame.
+#[doc(hidden)]
+pub fn drain_events(
     receiver: &mut mpsc::UnboundedReceiver<UiEvent>,
     state: &mut AppState,
     attention: &mut Attention,
-) -> bool {
+) -> Drained {
     let backlogged = receiver.len() >= EVENT_BACKLOG_HIGH_WATER;
-    let mut urgent = false;
+    let mut drained = Drained::default();
     let mut pending: Option<PendingDelta> = None;
 
     for _ in 0..MAX_EVENTS_PER_FRAME {
@@ -62,51 +169,53 @@ pub(super) fn drain_events(
             continue;
         }
 
-        if !backlogged {
-            urgent |= absorb_event(state, attention, event);
-
+        if unread_member_detail(state, &event) {
             continue;
         }
 
-        let joined = match (&mut pending, &event) {
-            (Some(PendingDelta::Text(buffer)), UiEvent::Agent(AgentEvent::TextDelta { text })) => {
-                buffer.push_str(text);
-                true
-            }
-            (
-                Some(PendingDelta::Reasoning(buffer)),
-                UiEvent::Agent(AgentEvent::ReasoningDelta { text }),
-            ) => {
-                buffer.push_str(text);
-                true
-            }
-            _ => false,
-        };
-
-        if joined {
+        if pending.as_mut().is_some_and(|run| run.join(&event)) {
             continue;
         }
 
-        if let Some(buffer) = pending.take() {
-            urgent |= absorb_event(state, attention, buffer.into_event());
+        if let Some(run) = pending.take() {
+            drained.urgent |= absorb_event(state, attention, run.into_event());
+            drained.applied = true;
         }
 
-        match event {
-            UiEvent::Agent(AgentEvent::TextDelta { text }) => {
-                pending = Some(PendingDelta::Text(text));
+        match PendingDelta::start(&event) {
+            Some(run) => pending = Some(run),
+            None => {
+                drained.urgent |= absorb_event(state, attention, event);
+                drained.applied = true;
             }
-            UiEvent::Agent(AgentEvent::ReasoningDelta { text }) => {
-                pending = Some(PendingDelta::Reasoning(text));
-            }
-            other => urgent |= absorb_event(state, attention, other),
         }
     }
 
-    if let Some(buffer) = pending {
-        urgent |= absorb_event(state, attention, buffer.into_event());
+    if let Some(run) = pending {
+        drained.urgent |= absorb_event(state, attention, run.into_event());
+        drained.applied = true;
     }
 
-    urgent
+    drained
+}
+
+/// Apply one event from the bus, unless no view renders it.
+///
+/// The run loop's direct receive path uses this so a member's delta for a
+/// member that is not on screen costs no frame there either.
+pub(super) fn absorb_one(
+    state: &mut AppState,
+    attention: &mut Attention,
+    event: UiEvent,
+) -> Drained {
+    if unread_member_detail(state, &event) {
+        return Drained::default();
+    }
+
+    Drained {
+        urgent: absorb_event(state, attention, event),
+        applied: true,
+    }
 }
 
 /// Apply one event and raise the notifications it implies.
@@ -344,11 +453,89 @@ mod tests {
             .unwrap();
         }
 
-        let urgent = drain_events(&mut rx, &mut state, &mut attention);
+        let drained = drain_events(&mut rx, &mut state, &mut attention);
 
-        assert!(!urgent);
+        assert!(!drained.urgent);
+        assert!(drained.applied);
         assert_eq!(rx.len(), 10, "the drain must stop at its budget");
         assert_eq!(state.streams.text, "x".repeat(MAX_EVENTS_PER_FRAME));
+    }
+
+    /// A member's streamed text, as the driver forwards a child's token.
+    fn member_delta(agent: &str, text: &str) -> UiEvent {
+        UiEvent::from(AgentEvent::AgentEvent {
+            agent: agent.to_owned(),
+            event: Box::new(AgentEvent::TextDelta {
+                text: text.to_owned(),
+            }),
+        })
+    }
+
+    #[test]
+    fn member_tokens_for_a_member_that_is_not_on_screen_apply_nothing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
+        let mut state = state();
+
+        for _ in 0..MAX_EVENTS_PER_FRAME {
+            tx.send(member_delta("a2", "token ")).unwrap();
+        }
+
+        let drained = drain_events(&mut rx, &mut state, &mut attention);
+
+        assert!(rx.is_empty(), "the burst was not drained");
+        assert!(!drained.applied, "a frame was scheduled for unread text");
+        assert!(!drained.urgent);
+        assert!(state.transcript.entries.is_empty());
+        assert!(state.member.is_none());
+    }
+
+    #[test]
+    fn the_viewed_members_tokens_arrive_joined_and_structural_events_still_apply() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
+        let mut state = state();
+
+        state.apply_event(AgentEvent::AgentSpawned {
+            agent: "a2".to_owned(),
+            role: "worker".to_owned(),
+            task: None,
+            isolation: "shared".to_owned(),
+            worktree: None,
+        });
+        let view = state.agents.views[0].clone();
+
+        state.open_member(&view);
+
+        // One frame's worth of messages: a structural event among the tokens.
+        tx.send(UiEvent::from(AgentEvent::AgentEvent {
+            agent: "a2".to_owned(),
+            event: Box::new(AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "cargo test" }),
+            }),
+        }))
+        .unwrap();
+
+        for _ in 1..MAX_EVENTS_PER_FRAME {
+            tx.send(member_delta("a2", "token ")).unwrap();
+        }
+
+        let drained = drain_events(&mut rx, &mut state, &mut attention);
+
+        assert!(drained.applied);
+        assert!(rx.is_empty(), "the burst was not drained");
+        assert_eq!(
+            state.member.as_ref().expect("a member view").streams.text,
+            "token ".repeat(MAX_EVENTS_PER_FRAME - 1),
+            "the tokens did not all arrive"
+        );
+        assert_eq!(
+            state.agents.current.get("a2").map(String::as_str),
+            Some("Bash"),
+            "a structural event was dropped with the tokens"
+        );
     }
 
     #[test]

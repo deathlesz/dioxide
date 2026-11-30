@@ -226,7 +226,6 @@ impl AppState {
                 heading: format!("#{} · {}", post.id, post.route()),
                 body: post.text.clone(),
             });
-            self.transcript.generation = self.transcript.generation.wrapping_add(1);
         }
 
         // A post can mark the swarm done before its own event arrives.

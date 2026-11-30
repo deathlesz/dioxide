@@ -3098,6 +3098,82 @@ fn the_board_drawer_shows_its_header_roster_and_feed() {
 }
 
 #[test]
+fn the_board_drawer_sits_under_the_composer_above_the_footer() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+    dx_tui::open_board(&mut app);
+
+    let screen = draw(&mut app, 110, 30);
+    let rows = screen.lines().collect::<Vec<_>>();
+    let composer = rows
+        .iter()
+        .position(|row| row.contains("Coding ·"))
+        .expect("composer identity row");
+    let drawer = rows
+        .iter()
+        .position(|row| row.contains("swarm audit · live"))
+        .expect("drawer header row");
+    let footer = rows
+        .iter()
+        .position(|row| row.contains("? commands"))
+        .expect("footer row");
+
+    assert!(
+        composer < drawer,
+        "the drawer is not under the composer: {screen}"
+    );
+    assert!(
+        drawer < footer,
+        "the drawer is not above the footer: {screen}"
+    );
+}
+
+#[test]
+fn a_short_terminal_clips_the_drawer_before_the_composer_and_footer() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+    dx_tui::open_board(&mut app);
+
+    let screen = draw(&mut app, 100, 11);
+
+    assert!(
+        screen.contains("Coding ·"),
+        "the composer was clipped: {screen}"
+    );
+    assert!(
+        screen.contains("? commands"),
+        "the footer was clipped: {screen}"
+    );
+    assert!(
+        !screen.contains("swarm audit · live"),
+        "the drawer took a row from the composer or the footer: {screen}"
+    );
+}
+
+#[test]
+fn the_drawer_takes_a_third_of_the_screen_and_leaves_the_transcript_readable() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+    dx_tui::open_board(&mut app);
+
+    let screen = draw(&mut app, 100, 24);
+
+    assert!(screen.contains("swarm audit · live"), "{screen}");
+    assert!(screen.contains("? commands"), "{screen}");
+    assert!(
+        app.transcript.area.height >= 6,
+        "the drawer starved the transcript: {} rows",
+        app.transcript.area.height
+    );
+}
+
+#[test]
 fn a_member_view_replaces_the_transcript_behind_a_banner() {
     let mut app = state();
 
