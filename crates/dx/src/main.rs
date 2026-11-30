@@ -1243,16 +1243,23 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     let (outcome, stop) = match swarm_run {
         // The coordinator's first turn, and then every turn a notice earns it.
         true => {
-            let (outcome, stop) = crate::swarm_headless::SwarmRun::new(
+            let run = match crate::swarm_headless::SwarmRun::new(
                 session,
                 emitter,
                 &output,
                 events,
                 &cancel,
                 &mut write_error,
-            )
-            .run()
-            .await;
+            ) {
+                Ok(run) => run,
+                Err(error) => {
+                    interrupts.abort();
+                    eprintln!("dx: {error}");
+
+                    return Err(exit::FAILURE);
+                }
+            };
+            let (outcome, stop) = run.run().await;
 
             (outcome, Some(stop))
         }

@@ -209,8 +209,6 @@ impl Board {
                             .as_ref()
                             .is_some_and(|group| swarm.mentions(group))
                 });
-            let queued = agent.queued && agent.status == ChildStatus::Sleeping;
-
             rows.push(RosterRow {
                 key: key.clone(),
                 agent: Some(agent.id.clone()),
@@ -219,11 +217,7 @@ impl Board {
                 } else {
                     Group::Subagent
                 },
-                status: if queued {
-                    "sleeping (queued)".to_owned()
-                } else {
-                    agent.status.as_str().to_owned()
-                },
+                status: agent.status_label().to_owned(),
                 process: false,
                 elapsed_ms: Some(agent.elapsed_ms),
                 model: agent.model.clone(),

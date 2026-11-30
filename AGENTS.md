@@ -37,7 +37,8 @@ Rust edition 2024, resolver 3.
 | Crate | Contents |
 | --- | --- |
 | `dx-core` | Conversation model, `Provider`/`Tool` traits, `Policy`, `AgentEvent`, agent loop, context budgeting, journal and usage records, question/sandbox interfaces, task graph (`task`), child-agent identity/limits/registry/notices (`subagent`), and worktree interface (`worktree`). |
-| `dx-openai` | OpenAI-compatible transport shared across providers, with Chat Completions support for OpenRouter and Go: SSE decoder, fragmented tool-call assembly, HTTP/TLS client, prompt serialization, usage and error mapping, `test_support` loopback server. |
+| `dx-http` | HTTP/TLS client builders, `HttpStream`, capped body reads, the SSE decoder, and the `test_support` loopback server. |
+| `dx-openai` | OpenAI-compatible transport shared across providers, with Chat Completions support for OpenRouter and Go: stream assembly over `dx-http`, shared route plumbing, prompt serialization, usage and error mapping. |
 | `dx-chatgpt` | First-party OpenAI Responses API for ChatGPT subscribers and account-specific model discovery. |
 | `dx-google` | Google Gemini `generateContent` adapter: paginated catalog, provisional exact-ID capability table, thinking controls, and signed-turn continuation replay. |
 | `dx-openrouter` | OpenRouter catalog, attribution headers, and `reasoning` request shape. |

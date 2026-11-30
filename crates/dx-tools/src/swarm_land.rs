@@ -166,7 +166,7 @@ pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
     }
 
     let mut text = format!(
-        "landed {commit} on {branch}: {} file(s) changed, +{} -{}",
+        "landed {commit} on {branch}: {} file(s) changed, +{} -{}.",
         landing.files_changed, landing.insertions, landing.deletions
     );
 
@@ -183,15 +183,15 @@ pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
 fn render_refusal(error: &LandError) -> String {
     match error {
         LandError::Nothing => "nothing to land: your worktree holds no commit the integration \
-                               branch lacks"
+                               branch lacks."
             .to_owned(),
         LandError::IntegrationDirty { paths } => format!(
             "land refused: the integration worktree has uncommitted changes ({paths}). Someone \
              edits it directly; land again once it is clean, or post to the board about it."
         ),
         LandError::Conflict { files } => format!(
-            "conflicting files: {files}\nyour branch is unchanged; rebase/merge main work \
-             yourself, then call swarm_land again"
+            "conflicting files: {files}.\nyour branch is unchanged; rebase/merge main work \
+             yourself, then call swarm_land again."
         ),
         // `Failed` is an error, not a rendered outcome.
         LandError::Failed(message) => message.clone(),

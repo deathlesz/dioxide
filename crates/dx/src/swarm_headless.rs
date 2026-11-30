@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dx_core::agent::TurnOutcome;
-use dx_core::board::{COORDINATOR, DX};
+use dx_core::board::DX;
 use dx_core::error::AgentError;
 use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
 use dx_core::swarm::SwarmPhase;
@@ -148,7 +148,7 @@ impl WatchdogClock {
 
         if from == DX {
             self.fired = true;
-        } else if from != COORDINATOR {
+        } else if dx_core::swarm::re_arms_watchdog(from) {
             self.fired = false;
         }
     }
@@ -207,13 +207,15 @@ impl<'a> SwarmRun<'a> {
         events: &'a mut mpsc::UnboundedReceiver<SequencedEvent>,
         cancel: &'a CancellationToken,
         write_error: &'a mut Option<i32>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         // A run only gets here after `open_headless_swarm` started a swarm, which
-        // it cannot do without the member runtime.
+        // it cannot do without the member runtime. That is an invariant of the
+        // composition root rather than of this type, so it is reported, not
+        // asserted: a contradiction here must not take the process down.
         let state = session
             .agents
             .clone()
-            .expect("a headless swarm run opened its swarm with the member runtime");
+            .ok_or_else(|| "a headless swarm run needs the member runtime".to_owned())?;
 
         // The hub wakes the run when a post addresses the coordinator, exactly as
         // it wakes the idle driver in the terminal interface.
@@ -221,7 +223,7 @@ impl<'a> SwarmRun<'a> {
 
         state.set_idle_wake(Arc::clone(&wake));
 
-        Self {
+        Ok(Self {
             session,
             state,
             emitter,
@@ -231,7 +233,7 @@ impl<'a> SwarmRun<'a> {
             write_error,
             watchdog: WatchdogClock::default(),
             wake,
-        }
+        })
     }
 
     /// Take coordinator turns until the swarm is over.

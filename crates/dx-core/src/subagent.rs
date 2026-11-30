@@ -2086,12 +2086,24 @@ impl AgentRegistry {
         let queue = self.notices_for(parent);
         let notices = queue.drain();
         let mut kept = Vec::new();
+        let mut dropped: Vec<AgentId> = Vec::new();
 
-        for notice in notices {
-            if !returned.contains(&notice.report.agent) {
-                kept.push(notice);
+        // Walk backwards so the notice each returned report came from is the
+        // newest one for its agent. An older report the caller never saw is not
+        // the one it was handed, so it stays queued and is delivered once.
+        for notice in notices.into_iter().rev() {
+            let agent = notice.report.agent.clone();
+
+            if returned.contains(&agent) && !dropped.contains(&agent) {
+                dropped.push(agent);
+
+                continue;
             }
+
+            kept.push(notice);
         }
+
+        kept.reverse();
 
         for notice in kept {
             queue.push(notice);
@@ -3374,6 +3386,40 @@ mod tests {
 
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].report.agent, AgentId::new("a2"));
+    }
+
+    /// A member that reported twice while the parent was busy queues two
+    /// notices. `agent_wait` returns the newest report and consumes exactly that
+    /// notice: the older report was never handed over, so it is still delivered.
+    #[test]
+    fn consuming_a_returned_report_keeps_an_older_report_it_did_not_return() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+
+        let mut first = report("a1", ChildStatus::Sleeping);
+
+        first.summary = "the first report".to_owned();
+
+        registry.end_turn(first, &parent);
+        registry.wake(&id, "one more".to_owned()).expect("woken");
+
+        let mut second = report("a1", ChildStatus::Sleeping);
+
+        second.summary = "the second report".to_owned();
+
+        registry.end_turn(second, &parent);
+        registry.consume_notices(&parent, &[id]);
+
+        let queued = registry.notices_for(&parent).drain();
+
+        assert_eq!(queued.len(), 1, "{}", queued.len());
+        assert_eq!(
+            queued[0].report.summary, "the first report",
+            "the report the caller never saw is still queued"
+        );
     }
 
     #[test]

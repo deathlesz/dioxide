@@ -745,10 +745,7 @@ fn resolve_agents(
 }
 
 /// Validate and flatten the `[swarm]` section.
-fn resolve_swarm(
-    section: SwarmSection,
-    _warnings: &mut Vec<String>,
-) -> Result<SwarmSettings, ConfigError> {
+fn resolve_swarm(section: SwarmSection) -> Result<SwarmSettings, ConfigError> {
     let budget = match section.budget_usd.as_deref().map(str::trim) {
         None | Some("") => default_swarm_budget(),
         Some(raw) => dx_core::swarm::parse_usd(raw)
@@ -1449,7 +1446,7 @@ pub fn resolve(
 
     let skill_roots = skill_roots(paths, &project_root, &merged.skills.paths);
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
-    let swarm = resolve_swarm(merged.swarm, &mut warnings)?;
+    let swarm = resolve_swarm(merged.swarm)?;
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;

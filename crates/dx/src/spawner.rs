@@ -323,8 +323,17 @@ impl SpawnerState {
 
         self.swarm.finish().await?;
 
-        if let Err(error) = self.remove_members(&members).await {
-            tracing::warn!(target: "dx::swarm", "cannot remove the swarm's members: {error}");
+        match self.remove_members(&members).await {
+            Ok(removed) => {
+                tracing::debug!(
+                    target: "dx::swarm",
+                    "finished the swarm with {} member(s) retired",
+                    removed.len()
+                );
+            }
+            Err(error) => {
+                tracing::warn!(target: "dx::swarm", "cannot remove the swarm's members: {error}");
+            }
         }
 
         Some(summary)
@@ -337,9 +346,28 @@ impl SpawnerState {
     /// woken, so nothing spends money on work nobody will land. Removal keeps
     /// everything on disk — the journal, the worktree, the branch, and the last
     /// report — because nothing is deleted by removal or finish.
-    async fn remove_members(&self, ids: &[AgentId]) -> Result<(), String> {
+    ///
+    /// A member that already left the roster is skipped rather than refusing the
+    /// batch: the coordinator may remove one while `/swarm finish` runs, and the
+    /// rest still have to stop. Returns the ids this call removed.
+    async fn remove_members(&self, ids: &[AgentId]) -> Result<Vec<AgentId>, String> {
         let snapshots = self.registry.snapshots_of(ids);
-        let removed = self.registry.remove(ids)?;
+        let live = ids
+            .iter()
+            .filter(|id| {
+                snapshots
+                    .iter()
+                    .find(|snapshot| &snapshot.id == *id)
+                    .is_none_or(|snapshot| snapshot.status != ChildStatus::Removed)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+
+        if live.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let removed = self.registry.remove(&live)?;
 
         for id in &removed {
             let snapshot = snapshots.iter().find(|snapshot| &snapshot.id == id);
@@ -367,7 +395,7 @@ impl SpawnerState {
             }
         }
 
-        Ok(())
+        Ok(removed)
     }
 
     /// Cancel a task whose work stopped without finishing.
@@ -950,7 +978,7 @@ impl AgentSpawner for SessionSpawner {
     }
 
     async fn remove(&self, agents: &[AgentId]) -> Result<(), String> {
-        self.state.remove_members(agents).await
+        self.state.remove_members(agents).await.map(|_removed| ())
     }
 
     async fn update(
@@ -2794,6 +2822,47 @@ mod member_tests {
         );
     }
 
+    /// `/swarm finish` reads the roster and then removes it, so the coordinator
+    /// can take a member out in between. One id that already left must not veto
+    /// the batch: the members still working are exactly the ones the user asked
+    /// to stop paying for.
+    #[tokio::test]
+    async fn removing_a_batch_skips_the_members_that_already_left() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_paths, journal) = pending_journal(dir.path());
+        let (state, _launcher) = spawner(dir.path(), Arc::clone(&journal));
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+
+        state.registry.register(request("a1")).expect("a1 starts");
+        state.registry.register(request("a2")).expect("a2 starts");
+
+        spawner
+            .remove(&[AgentId::new("a2")])
+            .await
+            .expect("the coordinator removes one member");
+
+        let removed = state
+            .remove_members(&[AgentId::new("a1"), AgentId::new("a2")])
+            .await
+            .expect("the rest of the roster is retired");
+
+        assert_eq!(removed, vec![AgentId::new("a1")]);
+        assert_eq!(
+            state.registry.working(),
+            0,
+            "no member is left working behind a finished swarm"
+        );
+        assert!(
+            state
+                .registry
+                .snapshots()
+                .iter()
+                .all(|snapshot| snapshot.status == ChildStatus::Removed),
+            "{:?}",
+            state.registry.snapshots()
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_spawn_leaves_no_roster_entry() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -3959,11 +4028,10 @@ mod member_tests {
             "steering a removed member has to be refused"
         );
 
-        // Its transcript and work are still on disk, so the user still sees what
-        // it did.
-        assert!(
-            worktree.path.exists(),
-            "removal keeps the member's transcript"
+        assert_eq!(
+            state.registry.working(),
+            0,
+            "no member is left working behind a finished swarm"
         );
 
         // Nothing on disk was removed.

@@ -182,15 +182,21 @@ impl AppState {
     /// A member's state changed. The row is the whole display for now: the
     /// agent drawer owns the detail a later screen adds.
     pub(super) fn member_state(&mut self, agent: String, status: ChildStatus, queued: bool) {
-        let label = match queued {
-            true => "sleeping (queued)".to_owned(),
-            false => status.as_str().to_owned(),
-        };
+        // The view owns the label ("sleeping (queued)"), so the status line and
+        // the row it describes cannot disagree.
+        let label = {
+            let view = self.agents.views.iter_mut().find(|view| view.id == agent);
 
-        if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
-            view.status = status;
-            view.queued = queued;
-        }
+            match view {
+                Some(view) => {
+                    view.status = status;
+                    view.queued = queued;
+
+                    view.status_label().to_owned()
+                }
+                None => status.as_str().to_owned(),
+            }
+        };
 
         if !status.is_working() {
             self.agents.current.remove(&agent);

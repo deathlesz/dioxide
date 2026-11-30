@@ -7,6 +7,7 @@
 //! reports a refusal as a warning rather than doing something the user did not
 //! ask for.
 
+use async_trait::async_trait;
 use dx_core::board::{ALL, USER};
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::notice::Notice;
@@ -19,6 +20,7 @@ use super::events::Events;
 use super::{Discovery, Runtime, lifecycle, turn};
 use crate::compose::Session;
 use crate::spawner::SpawnerState;
+use crate::swarm_hub::BoardNotice;
 
 /// The most of a task the opening message's headline and the transcript card
 /// quote.
@@ -154,37 +156,79 @@ pub(crate) async fn deliver_board_notices(
     };
 
     // Board posts addressed to the coordinator arrive one notice per turn, and
-    // the read cursor moves only once the turn that shows them exists.
+    // the read cursor moves with each delivery rather than after the batch: a
+    // notice that reached the conversation is never injected twice, and one that
+    // failed stays on the board for the next attempt.
     let board = state.swarm.drain_notices();
-    let mut delivered = 0;
-    let mut read = 0;
+    let mut delivery = SessionDelivery {
+        agent: &session.agent,
+        conversation: &mut session.conversation,
+        events,
+        swarm: std::sync::Arc::clone(&state.swarm),
+    };
 
-    for notice in board {
-        if let Err(error) = session
-            .agent
+    match deliver_in_order(board, &mut delivery).await {
+        Ok(delivered) => Ok(delivered),
+        Err(error) => {
+            events.send(AgentEvent::Error {
+                message: format!("could not deliver a board post: {error}"),
+            });
+
+            Err(())
+        }
+    }
+}
+
+/// Delivering one board notice, and the read cursor that goes with it.
+///
+/// The cursor belongs to the delivery, not to the batch: whatever reached the
+/// conversation before a failure is marked read, so a later attempt cannot
+/// inject it again, while the notice that failed stays unread.
+#[async_trait]
+trait BoardDelivery: Send {
+    async fn deliver(&mut self, notice: BoardNotice) -> Result<(), String>;
+}
+
+/// The session's own delivery: the notice becomes a user-role message and the
+/// coordinator's board cursor moves past it.
+struct SessionDelivery<'a> {
+    agent: &'a dx_core::agent::Agent,
+    conversation: &'a mut dx_core::message::Conversation,
+    events: &'a EventEmitter,
+    swarm: std::sync::Arc<crate::swarm_hub::SwarmHub>,
+}
+
+#[async_trait]
+impl BoardDelivery for SessionDelivery<'_> {
+    async fn deliver(&mut self, notice: BoardNotice) -> Result<(), String> {
+        self.agent
             .deliver_notice(
                 Notice::Board {
                     swarm: notice.swarm,
                     text: notice.text,
                 },
-                &mut session.conversation,
-                events,
+                self.conversation,
+                self.events,
             )
             .await
-        {
-            events.send(AgentEvent::Error {
-                message: format!("could not deliver a board post: {error}"),
-            });
+            .map_err(|error| error.to_string())?;
 
-            return Err(());
-        }
+        self.swarm.mark_coordinator_read(notice.upto).await;
 
-        read = read.max(notice.upto);
-        delivered += 1;
+        Ok(())
     }
+}
 
-    if read > 0 {
-        state.swarm.mark_coordinator_read(read).await;
+/// Deliver board notices in order, each one marked read as it lands.
+async fn deliver_in_order(
+    notices: Vec<BoardNotice>,
+    delivery: &mut dyn BoardDelivery,
+) -> Result<usize, String> {
+    let mut delivered = 0;
+
+    for notice in notices {
+        delivery.deliver(notice).await?;
+        delivered += 1;
     }
 
     Ok(delivered)
@@ -421,6 +465,7 @@ integration branch and merges it by hand.\n\
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use async_trait::async_trait;
     use dx_core::subagent::{AgentId, AgentRegistry, SpawnRequest};
     use dx_tui::bridge::UiControl;
 
@@ -638,6 +683,60 @@ mod tests {
             task: None,
             worktree: None,
             elapsed_ms: 1,
+        }
+    }
+
+    /// A notice that reached the conversation is marked read as it lands, so a
+    /// failure on a later one cannot re-inject the earlier posts on the next
+    /// attempt. The failed notice itself stays unread.
+    #[tokio::test]
+    async fn a_notice_that_reached_the_conversation_is_never_delivered_twice() {
+        let notices = (1..=3)
+            .map(|upto| crate::swarm_hub::BoardNotice {
+                swarm: "audit".to_owned(),
+                text: format!("post #{upto}"),
+                upto,
+            })
+            .collect::<Vec<_>>();
+        let mut delivery = FailingDelivery {
+            fail_at: 2,
+            delivered: Vec::new(),
+            marked: Vec::new(),
+        };
+
+        let result = super::deliver_in_order(notices, &mut delivery).await;
+
+        assert!(result.is_err(), "the failure is reported to the caller");
+        assert_eq!(
+            delivery.delivered,
+            vec![1],
+            "only the first notice reached the conversation"
+        );
+        assert_eq!(
+            delivery.marked,
+            vec![1],
+            "the delivered notice is marked read, and the failed one is not"
+        );
+    }
+
+    /// A delivery that fails on one notice and records what it did.
+    struct FailingDelivery {
+        fail_at: u64,
+        delivered: Vec<u64>,
+        marked: Vec<u64>,
+    }
+
+    #[async_trait]
+    impl super::BoardDelivery for FailingDelivery {
+        async fn deliver(&mut self, notice: crate::swarm_hub::BoardNotice) -> Result<(), String> {
+            if notice.upto == self.fail_at {
+                return Err("the journal stopped accepting input".to_owned());
+            }
+
+            self.delivered.push(notice.upto);
+            self.marked.push(notice.upto);
+
+            Ok(())
         }
     }
 

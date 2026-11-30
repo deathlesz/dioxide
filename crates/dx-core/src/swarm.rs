@@ -198,11 +198,19 @@ impl Swarm {
 
     /// Restore a replayed spend total.
     ///
+    /// The total only ever moves forward: two members whose requests land at the
+    /// same moment record their totals out of order, so a replay can see a
+    /// smaller total after a larger one. Taking the larger keeps the budget
+    /// honest instead of handing the resumed swarm phantom headroom.
+    ///
     /// A resumed swarm that was already over budget counts as reported, so the
     /// exhaustion notice is not posted twice for one budget.
     pub fn restore_spent(&mut self, spent: Decimal) {
-        self.spent = spent;
-        self.exhausted_reported = spent >= self.budget;
+        if spent > self.spent {
+            self.spent = spent;
+        }
+
+        self.exhausted_reported = self.spent >= self.budget;
     }
 }
 
@@ -236,6 +244,15 @@ impl Watchdog {
     pub fn rearm(&mut self) {
         self.armed = true;
     }
+}
+
+/// Whether a board post by `from` re-arms the watchdog.
+///
+/// Only a member's post does: it says the swarm moved. The coordinator writes
+/// constantly, and a `@dx` post is the watchdog's own chase, so neither can
+/// re-arm it. The hub and a headless run time their stops from this one rule.
+pub fn re_arms_watchdog(from: &str) -> bool {
+    from != crate::board::COORDINATOR && from != crate::board::DX
 }
 
 /// The body of the watchdog's post from `@dx`.
@@ -417,6 +434,41 @@ mod tests {
         assert_eq!(swarm.record_spend(Some(usd("1"))), SpendOutcome::Ok);
     }
 
+    /// Two requests finishing together record their totals in whatever order the
+    /// journal writer sees them, so a replay can read a smaller total last. The
+    /// larger one wins: a swarm never resumes with money it already spent.
+    #[test]
+    fn a_replayed_spend_only_ever_moves_forward() {
+        let mut restored = swarm();
+
+        restored.restore_spent(usd("1.50"));
+        restored.restore_spent(usd("1.00"));
+
+        assert_eq!(
+            restored.spent(),
+            usd("1.50"),
+            "the out-of-order record did not rewind the spend"
+        );
+
+        restored.restore_spent(usd("2.00"));
+        assert_eq!(restored.spent(), usd("2"));
+
+        // Exhaustion follows the total the swarm holds, not the record read last.
+        let mut exhausted = swarm();
+        exhausted.restore_spent(usd("5"));
+        exhausted.restore_spent(usd("1"));
+
+        assert!(
+            exhausted.is_exhausted(),
+            "a resumed swarm stays over the budget it spent"
+        );
+        assert_eq!(
+            exhausted.record_spend(Some(usd("1"))),
+            SpendOutcome::Ok,
+            "the exhaustion notice is not repeated for the same budget"
+        );
+    }
+
     #[test]
     fn the_watchdog_fires_once_per_quiet_period() {
         let mut watchdog = Watchdog::default();
@@ -433,6 +485,18 @@ mod tests {
 
         watchdog.rearm();
         assert!(watchdog.check(true, false), "a member post re-arms it");
+    }
+
+    /// The hub's watchdog and a headless run's clock read the same rule: a post
+    /// that moves the swarm — a member's, or the user's own message to one —
+    /// re-arms it, while the coordinator's writing and `@dx`'s chase do not.
+    #[test]
+    fn a_members_or_the_users_post_re_arms_the_watchdog() {
+        assert!(re_arms_watchdog("worker-1"));
+        assert!(re_arms_watchdog("a3"));
+        assert!(re_arms_watchdog("user"));
+        assert!(!re_arms_watchdog("coordinator"));
+        assert!(!re_arms_watchdog("dx"));
     }
 
     #[test]

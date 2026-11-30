@@ -23,7 +23,7 @@ use dx_core::subagent::{
     AgentId, AgentRegistry, ChildSnapshot, ChildStatus, SpawnRequest, Worktree,
     validate_member_name,
 };
-use dx_core::swarm::{SpendOutcome, Swarm, SwarmPhase, watchdog_text};
+use dx_core::swarm::{SpendOutcome, Swarm, SwarmPhase, re_arms_watchdog, watchdog_text};
 use dx_core::usage::Decimal;
 use tokio_util::sync::CancellationToken;
 
@@ -476,13 +476,12 @@ impl SwarmHub {
             return Ok(());
         }
 
-        let Some(target) = request
+        // An unnamed member is addressed by the id it was spawned with, so this
+        // is always a real address.
+        let target = request
             .name
             .clone()
-            .or_else(|| Some(request.id.to_string()))
-        else {
-            return Ok(());
-        };
+            .unwrap_or_else(|| request.id.to_string());
 
         let brief = brief_for(request);
         let posted = self
@@ -724,9 +723,11 @@ impl SwarmHub {
 
     /// Take over the swarm a resumed session left behind.
     ///
-    /// A finished swarm comes back as history: it is present, and inactive.
+    /// A finished swarm comes back as history: it is present, and inactive. A
+    /// live one comes back watching, with the posts its coordinator never read
+    /// queued again for the next delivery.
     pub fn restore(&self, swarm: Option<Swarm>) {
-        {
+        let unread = {
             let mut guard = self.lock_swarm();
 
             if let Some(swarm) = guard.as_mut() {
@@ -735,15 +736,31 @@ impl SwarmHub {
             }
 
             *guard = swarm;
-        }
+
+            // A post the coordinator never read when the session ended is still
+            // on the board, and the board's own cursor says so. It is queued
+            // again for a live swarm, so a resume delivers what a crash between
+            // the post and the notice would otherwise lose.
+            guard
+                .as_ref()
+                .filter(|swarm| swarm.is_active())
+                .filter(|swarm| {
+                    !swarm
+                        .board()
+                        .unread_for(COORDINATOR, &[COORDINATOR])
+                        .is_empty()
+                })
+                .map(|swarm| swarm.name().to_owned())
+        };
 
         // Notices belong to the session that queued them: delivering one into
         // the session switched to would put another swarm's post in its
-        // conversation and journal a cursor for a swarm that is gone.
+        // conversation and journal a cursor for a swarm that is gone. The one
+        // exception is what the restored session's own board still holds unread.
         *self
             .notices
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+            .unwrap_or_else(|poison| poison.into_inner()) = unread;
 
         self.root_from
             .store(self.root_seen.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -857,7 +874,7 @@ impl SwarmHub {
             let post = swarm.board_mut().post(from, to, text, done, now_ms());
 
             // Only a member's post re-arms the watchdog: it says the swarm moved.
-            if from != COORDINATOR && from != DX {
+            if re_arms_watchdog(from) {
                 swarm.watchdog_mut().rearm();
             }
 
@@ -978,7 +995,11 @@ impl SwarmHub {
             .collect()
     }
 
-    /// Fire the watchdog once if the swarm is quiet, live, and not done.
+    /// Fire the watchdog once if the swarm is quiet, live, not done, and still
+    /// has money.
+    ///
+    /// A chased coordinator is a paid turn, so an exhausted swarm is never
+    /// chased: its exhaustion notice has already said what to do about it.
     async fn watchdog_step(&self) -> bool {
         let roster = self.roster();
 
@@ -994,7 +1015,7 @@ impl SwarmHub {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard
                 .as_mut()
-                .filter(|swarm| swarm.phase() == SwarmPhase::Live)
+                .filter(|swarm| swarm.phase() == SwarmPhase::Live && !swarm.is_exhausted())
             else {
                 return false;
             };
@@ -1227,7 +1248,7 @@ pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
                     .iter()
                     .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued);
 
-                if (ids.is_empty() || quiet) && !ids.is_empty() {
+                if !ids.is_empty() && quiet {
                     hub.watchdog_step().await;
                 }
 
@@ -2339,6 +2360,46 @@ mod tests {
         );
     }
 
+    /// A chase is a paid coordinator turn, so a swarm that has spent its budget
+    /// is never chased: the exhaustion notice has already said what to do.
+    #[tokio::test]
+    async fn the_watchdog_never_chases_a_swarm_that_spent_its_budget() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        // The coordinator spends the whole budget on its own turns.
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("5")))
+            .await;
+        assert!(fixture.hub.is_exhausted());
+
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "a quiet swarm with no money left is not chased"
+        );
+        assert!(
+            !fixture
+                .posts()
+                .iter()
+                .any(|post| post.from == DX && post.text.contains("quiet but not done")),
+            "no chase was posted to the coordinator"
+        );
+
+        // A raise gives it money again, so the chase comes back.
+        fixture
+            .hub
+            .raise_budget(dollars("9"))
+            .await
+            .expect("a raise");
+
+        assert!(fixture.hub.watchdog_step().await, "the chase resumes");
+    }
+
     /// Finishing reports the branch the user reviews, and a finished swarm is
     /// history: it can no longer be started over.
     #[tokio::test]
@@ -2402,6 +2463,70 @@ mod tests {
         assert_eq!(fresh.hub.active_name().as_deref(), Some(swarm.as_str()));
         assert_eq!(fresh.spent(), Some(dollars("1")));
         assert_eq!(fresh.hub.read(None, None, None).len(), 1);
+    }
+
+    /// A post the coordinator never read when the session ended is still on the
+    /// board. A resume queues it again, so a crash between the post and the
+    /// notice loses nothing; a swarm whose coordinator read everything, or one
+    /// that is finished, queues nothing.
+    #[tokio::test]
+    async fn restoring_a_live_swarm_queues_the_notice_its_coordinator_never_read() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+        fixture
+            .hub
+            .post(
+                "worker-1",
+                vec![COORDINATOR.to_owned()],
+                "the parser is done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let restored = fixture.hub.lock_swarm().clone();
+        let fresh = Fixture::running();
+
+        fresh.hub.restore(restored);
+
+        let notices = fresh.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "the unread post is queued again");
+        assert!(
+            notices[0].text.contains("the parser is done"),
+            "{}",
+            notices[0].text
+        );
+        assert_eq!(notices[0].upto, 1, "the cursor is the post's own id");
+
+        // Once the coordinator has read it, a restore has nothing to queue.
+        let read = fixture.hub.lock_swarm().clone();
+        let after = Fixture::running();
+
+        after.hub.restore(read);
+        after.hub.mark_coordinator_read(2).await;
+
+        let mut read_back = after.hub.lock_swarm().clone();
+        let again = Fixture::running();
+
+        again.hub.restore(read_back.take());
+        assert!(
+            again.hub.drain_notices().is_empty(),
+            "a read post is not queued again"
+        );
+
+        // A finished swarm is history: it delivers nothing.
+        let finished = fixture.hub.lock_swarm().clone();
+        let mut finished = finished.expect("the swarm");
+        let history = Fixture::running();
+
+        finished.finish();
+        history.hub.restore(Some(finished));
+        assert!(history.hub.drain_notices().is_empty());
     }
 
     #[test]
@@ -2563,9 +2688,21 @@ mod tests {
             fixture.hub.active_name().as_deref(),
             Some(other_name.as_str())
         );
+
+        // The restored swarm queues its own unread post and nothing from the
+        // session left behind.
+        let notices = fixture.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "the restored swarm's own post is queued");
         assert!(
-            fixture.hub.drain_notices().is_empty(),
-            "the restored swarm starts with no notice from the session left behind"
+            notices[0].text.contains("for the other session"),
+            "{}",
+            notices[0].text
+        );
+        assert!(
+            !notices[0].text.contains("for the old session"),
+            "a notice queued before the switch must not reach the new session: {}",
+            notices[0].text
         );
     }
 

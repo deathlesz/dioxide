@@ -145,12 +145,8 @@ impl Tool for BoardPostTool {
         let args: PostArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
 
-        if args.to.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "a board post needs at least one recipient".to_owned(),
-            ));
-        }
-
+        // The recipient rule is the board's: `resolve_recipients` refuses an
+        // empty list, and the runtime's refusal is what the model reads.
         if args.text.trim().is_empty() {
             return Err(ToolError::InvalidArguments(
                 "a board post needs text".to_owned(),
@@ -171,10 +167,10 @@ impl Tool for BoardPostTool {
             .map(|name| format!("@{name}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut content = format!("posted #{} to {recipients}", posted.post.id);
+        let mut content = format!("posted #{} to {recipients}.", posted.post.id);
 
         if posted.post.done {
-            content.push_str("; the swarm is done, awaiting /swarm finish");
+            content.push_str(" The swarm is done, awaiting /swarm finish.");
         }
 
         for error in posted.errors {
@@ -370,6 +366,11 @@ mod tests {
                 return Err(refusal);
             }
 
+            if to.is_empty() {
+                // The board's own rule, not a second copy of it.
+                dx_core::board::resolve_recipients(&to, from, &[])?;
+            }
+
             let mut posts = self
                 .posts
                 .lock()
@@ -486,7 +487,7 @@ mod tests {
 
         assert_eq!(
             output.content,
-            "posted #1 to @coordinator\nnot delivered: `a3` was removed; it cannot be woken"
+            "posted #1 to @coordinator.\nnot delivered: `a3` was removed; it cannot be woken"
         );
 
         let posts = board
@@ -496,6 +497,32 @@ mod tests {
 
         assert_eq!(posts[0].from, "a1", "a member's post carries its own id");
         assert_eq!(posts[0].text, "half done");
+    }
+
+    /// The recipient rule belongs to the board, so the tool surfaces the board's
+    /// own refusal instead of phrasing one of its own.
+    #[tokio::test]
+    async fn a_post_with_no_recipient_surfaces_the_boards_refusal() {
+        let board = Arc::new(FakeBoard::active());
+        let tool = tool("board_post", board);
+
+        let error = tool
+            .execute(
+                &ToolCall::new(
+                    "call-1",
+                    "board_post",
+                    json!({ "to": [], "text": "nobody in particular" }),
+                ),
+                &context("root"),
+            )
+            .await
+            .expect_err("refused");
+
+        assert!(
+            matches!(&error, ToolError::Failed(message)
+                if message == "a post needs at least one recipient"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -536,7 +563,7 @@ mod tests {
 
         assert_eq!(
             output.content,
-            "posted #1 to @all; the swarm is done, awaiting /swarm finish"
+            "posted #1 to @all. The swarm is done, awaiting /swarm finish."
         );
     }
 

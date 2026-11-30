@@ -1129,6 +1129,32 @@ mod tests {
         assert_eq!(loaded.conversation.messages().len(), 0);
     }
 
+    /// Two requests that finish together record their spend totals in whatever
+    /// order the journal writer sees them, so a replay must not let the smaller
+    /// total win: that would resume the swarm with headroom it already spent.
+    #[test]
+    fn out_of_order_spend_records_leave_the_larger_total() {
+        let larger = r#"{"v":1,"at":15,"kind":"swarm_spend","name":"auth-fix","spent_usd":"1.50"}"#;
+        let smaller =
+            r#"{"v":1,"at":16,"kind":"swarm_spend","name":"auth-fix","spent_usd":"1.00"}"#;
+        let body = [
+            line(HEADER),
+            line(SWARM_STARTED),
+            line(larger),
+            line(smaller),
+        ]
+        .concat();
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an accepted journal");
+        let swarm = loaded.swarm.expect("the swarm replays");
+
+        assert_eq!(
+            swarm.spent(),
+            Decimal::parse("1.5").expect("a spend"),
+            "the record written second was the smaller total"
+        );
+    }
+
     /// A session runs one swarm at a time, so a later start replaces the one
     /// before it instead of merging two boards.
     #[test]

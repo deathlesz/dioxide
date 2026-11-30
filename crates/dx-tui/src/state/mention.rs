@@ -79,17 +79,32 @@ pub fn route_prompt(input: &str, members: &[AgentView], swarm_live: bool) -> Pro
     }
 }
 
-/// Whether `token` has the shape of a member address: a leading letter, then
-/// letters, digits, or dashes.
+/// The longest member address, in bytes: `validate_member_name`'s 24-character
+/// cap, which a name and a group share.
+const ADDRESS_BYTES: usize = 24;
+
+/// Whether `token` has the shape of a member address: a leading lowercase
+/// letter, then lowercase letters, digits, or dashes, at most 24 bytes.
+///
+/// This is deliberately the shape `validate_member_name` accepts, so a token it
+/// cannot produce is never intercepted: `@TODO fix this`, `@Makefile`, and
+/// `@src/main.rs` stay ordinary prompts even while members exist. An id (`a7`)
+/// fits the same shape, which is how an unnamed member is addressed.
 fn is_member_shaped(token: &str) -> bool {
+    if token.len() > ADDRESS_BYTES {
+        return false;
+    }
+
     let mut characters = token.chars();
 
     match characters.next() {
-        Some(first) if first.is_ascii_alphabetic() => {}
+        Some(first) if first.is_ascii_lowercase() => {}
         _ => return false,
     }
 
-    characters.all(|character| character.is_ascii_alphanumeric() || character == '-')
+    characters.all(|character| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    })
 }
 
 #[cfg(test)]
@@ -173,16 +188,36 @@ mod tests {
         );
     }
 
+    /// Only a token a member could actually be named is intercepted. A prompt
+    /// that merely starts with an `@` word — a file mention, a TODO, a filename —
+    /// stays the user's own, even while agents exist.
     #[test]
-    fn a_file_mention_keeps_its_meaning_whatever_the_roster_holds() {
+    fn a_token_that_cannot_name_a_member_stays_an_ordinary_prompt() {
         for input in [
             "@src/main.rs read this",
             "@docs/design.md",
             "@v1.2 review it",
             "@/tmp/x",
+            "@TODO finish the parser",
+            "@Makefile",
+            "@UPPER-CASE name",
+            "@this-name-is-longer-than-twenty-four-bytes read it",
         ] {
             assert_eq!(route(input, true), PromptRoute::Prompt, "{input}");
         }
+
+        // The cap and the shape are one rule: a name at the limit is an address,
+        // one byte past it is prose.
+        let longest = format!("a{}", "b".repeat(23));
+
+        assert_eq!(longest.len(), 24);
+        assert_eq!(
+            route_prompt(&format!("@{longest} check the loader"), &roster(), false),
+            PromptRoute::Unknown {
+                token: longest.clone()
+            },
+            "a name-shaped token at the limit is an address that misses"
+        );
     }
 
     #[test]
