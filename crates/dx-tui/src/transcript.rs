@@ -48,6 +48,10 @@ pub(crate) fn render_transcript(
     };
 
     layout.sync(view, area.width as usize);
+    // Every entry the layout was told about is now rebuilt, so the work set is
+    // retired here: left to grow, the next rewrite would lay out every card any
+    // rewrite ever touched.
+    view.transcript.dirty_entries.clear();
 
     let total = layout.total_lines();
     let max_scroll = total.saturating_sub(height);
@@ -3638,27 +3642,40 @@ mod tests {
                 prompt: String::new(),
                 report: None,
             },
+            Entry::Agent {
+                id: "a3".to_owned(),
+                role: "verifier".to_owned(),
+                status: ChildStatus::Working,
+                isolation: "shared".to_owned(),
+                task: None,
+                worktree: None,
+                branch: None,
+                prompt: String::new(),
+                report: None,
+            },
             tool("one\ntwo\nthree", "ok"),
             Entry::Assistant("the fix is in".to_owned()),
         ]);
 
-        state.agents.views.push(crate::bridge::AgentView {
-            id: "a2".to_owned(),
-            name: Some("planner".to_owned()),
-            group: None,
-            role: "worker".to_owned(),
-            model: "vendor/model".to_owned(),
-            turns: 1,
-            queued: false,
-            status: ChildStatus::Working,
-            elapsed_ms: 12_000,
-            steps: 3,
-            task: None,
-            swarm: true,
-            worktree: None,
-            branch: None,
-            report: None,
-        });
+        for (id, name, role) in [("a2", "planner", "worker"), ("a3", "verifier", "verifier")] {
+            state.agents.views.push(crate::bridge::AgentView {
+                id: id.to_owned(),
+                name: Some(name.to_owned()),
+                group: None,
+                role: role.to_owned(),
+                model: "vendor/model".to_owned(),
+                turns: 1,
+                queued: false,
+                status: ChildStatus::Working,
+                elapsed_ms: 12_000,
+                steps: 3,
+                task: None,
+                swarm: true,
+                worktree: None,
+                branch: None,
+                report: None,
+            });
+        }
         state.swarm = Some(SwarmView {
             name: "auth-fix".to_owned(),
             phase: dx_core::swarm::SwarmPhase::Live,
@@ -3679,6 +3696,50 @@ mod tests {
             text: text.to_owned(),
             at_ms: 1_796_000_000_000,
             done: false,
+        }
+    }
+
+    /// One frame through the real render path, which is what retires the
+    /// layout's work set.
+    fn draw_transcript(state: &mut AppState, layout: &mut TranscriptLayout) {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| super::render_transcript(frame, frame.area(), &mut state.view(), layout))
+            .expect("draw succeeds");
+    }
+
+    #[test]
+    fn each_rewritten_card_is_laid_out_once() {
+        let mut state = swarm_session();
+        let mut layout = TranscriptLayout::default();
+
+        draw_transcript(&mut state, &mut layout);
+
+        let mut builds = layout.entry_builds();
+
+        for (agent, role) in [("a2", "worker"), ("a3", "verifier")] {
+            state.apply_event(AgentEvent::AgentFinished {
+                agent: agent.to_owned(),
+                role: role.to_owned(),
+                status: ChildStatus::Sleeping,
+                summary: format!("{agent} is done"),
+                steps: 4,
+                task: None,
+                worktree: None,
+                branch: None,
+                elapsed_ms: 780_000,
+            });
+            draw_transcript(&mut state, &mut layout);
+
+            assert_eq!(
+                layout.entry_builds(),
+                builds + 1,
+                "{agent} laid out every card it ever touched"
+            );
+
+            builds = layout.entry_builds();
         }
     }
 

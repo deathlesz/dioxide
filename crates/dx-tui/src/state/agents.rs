@@ -17,12 +17,18 @@ pub struct Agents {
     /// The tool each working member is running right now, from its own events.
     /// It is display detail for the status rows, never a transcript entry.
     pub(crate) current: std::collections::BTreeMap<String, String>,
-    /// When the rows above were read. Their elapsed values are measured at this
-    /// instant, so a working member's clock runs between publishes.
+    /// When each row's `elapsed_ms` was read, by agent id.
+    ///
+    /// A snapshot dates every row at the same instant; a row the dashboard
+    /// synthesises (a spawn or a report) is dated at its own, so dating one row
+    /// never moves another row's clock.
+    pub(crate) measured: std::collections::BTreeMap<String, Instant>,
+    /// When a row no publish dated was read: the fallback anchor for a view a
+    /// caller built by hand.
     pub(crate) published_at: Instant,
-    /// Steps each member has taken, counted from its own model requests. The
-    /// snapshot carries the same count at publish time; this keeps the column
-    /// moving between publishes.
+    /// Model requests each member made since the rows above were published.
+    /// Added to the published count, this keeps the step column moving between
+    /// publishes; a publish retires them, since it counts them itself.
     pub(crate) steps: std::collections::BTreeMap<String, u32>,
 }
 
@@ -32,6 +38,7 @@ impl Default for Agents {
             views: Vec::new(),
             tasks: Vec::new(),
             current: std::collections::BTreeMap::new(),
+            measured: std::collections::BTreeMap::new(),
             published_at: Instant::now(),
             steps: std::collections::BTreeMap::new(),
         }
@@ -59,8 +66,20 @@ impl AppState {
     }
 
     pub(super) fn set_agents(&mut self, snapshot: AgentsSnapshot) {
+        let now = Instant::now();
+
         self.agents.views = snapshot.agents;
-        self.agents.published_at = Instant::now();
+        self.agents.published_at = now;
+        // Every row in the snapshot was read at this instant; a row that left
+        // the roster keeps no anchor.
+        self.agents.measured = self
+            .agents
+            .views
+            .iter()
+            .map(|view| (view.id.clone(), now))
+            .collect();
+        // The snapshot's own step counts already include these requests.
+        self.agents.steps.clear();
     }
 
     /// One row's elapsed time as of now.
@@ -68,8 +87,8 @@ impl AppState {
     /// The driver publishes an elapsed snapshot, and it only republishes on a
     /// structural change, so a member that works for minutes would otherwise
     /// freeze the column that is meant to prove it is alive. A working member's
-    /// clock runs from the instant its row was read; a sleeping one's stays at
-    /// the value it stopped at.
+    /// clock runs from the instant its own row was read; a sleeping one's stays
+    /// at the value it stopped at.
     pub fn agent_elapsed(&self, view: &crate::bridge::AgentView) -> Duration {
         self.agent_elapsed_at(view, Instant::now())
     }
@@ -78,11 +97,18 @@ impl AppState {
     pub fn agent_elapsed_at(&self, view: &crate::bridge::AgentView, now: Instant) -> Duration {
         let measured = Duration::from_millis(u64::try_from(view.elapsed_ms).unwrap_or(u64::MAX));
 
-        if view.status.is_working() {
-            measured.saturating_add(now.saturating_duration_since(self.agents.published_at))
-        } else {
-            measured
+        if !view.status.is_working() {
+            return measured;
         }
+
+        let anchor = self
+            .agents
+            .measured
+            .get(&view.id)
+            .copied()
+            .unwrap_or(self.agents.published_at);
+
+        measured.saturating_add(now.saturating_duration_since(anchor))
     }
 
     /// Steps a member has taken as of now.
@@ -90,12 +116,9 @@ impl AppState {
     /// The snapshot carries the registry's count at publish time; a member makes
     /// model requests between publishes, and each one is another step.
     pub fn agent_steps(&self, view: &crate::bridge::AgentView) -> u32 {
-        self.agents
-            .steps
-            .get(&view.id)
-            .copied()
-            .unwrap_or(0)
-            .max(view.steps)
+        let since_publish = self.agents.steps.get(&view.id).copied().unwrap_or(0);
+
+        view.steps.saturating_add(since_publish)
     }
 
     /// The live elapsed time of the roster row for `agent`, if it has one.
@@ -131,7 +154,7 @@ impl AppState {
         worktree: Option<String>,
     ) {
         self.set_status(format!("{agent} started ({role})"));
-        self.agents.published_at = Instant::now();
+        self.agents.measured.insert(agent.clone(), Instant::now());
         self.agents.steps.remove(&agent);
         self.agents.views.push(crate::bridge::AgentView {
             id: agent.clone(),
@@ -187,7 +210,8 @@ impl AppState {
             format!("{detail}\n\n{summary}")
         };
 
-        self.agents.published_at = Instant::now();
+        self.agents.measured.insert(agent.clone(), Instant::now());
+        self.agents.steps.remove(&agent);
 
         if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
             view.status = status;
@@ -303,6 +327,7 @@ impl AppState {
 
         self.agents.current.remove(&agent);
         self.agents.steps.remove(&agent);
+        self.agents.measured.remove(&agent);
 
         self.set_status(format!("{agent} removed"));
     }
@@ -335,7 +360,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use dx_core::policy::Mode;
     use dx_core::subagent::ChildStatus;
@@ -426,13 +451,69 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_dated_row_does_not_move_another_members_clock() {
+        use dx_core::event::AgentEvent;
+
+        let mut state = state();
+
+        state.set_agents(AgentsSnapshot {
+            agents: vec![view("a3", ChildStatus::Working, 780_000)],
+        });
+
+        // The driver read these rows two minutes ago.
+        let now = Instant::now();
+        state.agents.published_at = now - Duration::from_secs(120);
+
+        for anchor in state.agents.measured.values_mut() {
+            *anchor = now - Duration::from_secs(120);
+        }
+
+        state.apply_event(AgentEvent::AgentSpawned {
+            agent: "a2".to_owned(),
+            role: "worker".to_owned(),
+            task: None,
+            isolation: "shared".to_owned(),
+            worktree: None,
+        });
+
+        let a3 = state
+            .agents
+            .views
+            .iter()
+            .find(|view| view.id == "a3")
+            .expect("a3's row");
+        let elapsed = state.agent_elapsed_at(a3, now);
+
+        assert_eq!(
+            elapsed,
+            Duration::from_secs(900),
+            "a spawn reset another member's clock"
+        );
+
+        let a2 = state
+            .agents
+            .views
+            .iter()
+            .find(|view| view.id == "a2")
+            .expect("a2's row");
+
+        assert!(
+            state.agent_elapsed_at(a2, now) < Duration::from_secs(1),
+            "the new row started with someone else's elapsed"
+        );
+    }
+
+    #[test]
     fn a_member_view_finds_live_elapsed_for_its_roster_row() {
         let mut state = state();
 
         state.set_agents(AgentsSnapshot {
             agents: vec![view("a2", ChildStatus::Working, 12_000)],
         });
-        state.agents.published_at -= Duration::from_secs(10);
+
+        for anchor in state.agents.measured.values_mut() {
+            *anchor -= Duration::from_secs(10);
+        }
 
         let elapsed = state.member_elapsed("a2").expect("a roster row");
 

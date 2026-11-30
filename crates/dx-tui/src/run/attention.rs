@@ -15,11 +15,11 @@ use crate::state::AppState;
 /// cannot starve the keyboard or the redraw.
 const MAX_EVENTS_PER_FRAME: usize = 512;
 
-/// Backlog at which display-only coalescing starts.
+/// Backlog at which display-only tool progress is dropped.
 ///
-/// Above this mark consecutive text and reasoning deltas are joined and
-/// `ToolProgress`, which is display-only, is dropped; structured events are
-/// still applied in order.
+/// Deltas are joined whether or not the queue is busy; above this mark the
+/// drain also drops `ToolProgress`, which only a live card draws. Structured
+/// events are still applied in order.
 const EVENT_BACKLOG_HIGH_WATER: usize = 4_096;
 
 /// What one drain of the driver bus did.

@@ -1049,9 +1049,12 @@ impl AppState {
         self.clear_tool_runs();
         self.processes.buffers.clear();
         self.processes.exits.clear();
-        // Child ids restart per session, so a kept tool name would label the new
-        // session's member with the old one's work.
+        // Child ids restart per session, so a kept tool name, step count, or clock
+        // anchor would label the new session's member with the old one's work.
         self.agents.current.clear();
+        self.agents.steps.clear();
+        self.agents.measured.clear();
+        self.agents.published_at = std::time::Instant::now();
         self.clear_steering();
         self.transcript.selection = None;
         self.jump_to_latest();
@@ -1998,12 +2001,17 @@ mod tests {
     }
 
     #[test]
-    fn a_session_switch_forgets_the_tool_each_member_was_running() {
+    fn a_session_switch_forgets_what_each_member_was_doing() {
         let mut state = state();
         state
             .agents
             .current
             .insert("a1".to_owned(), "Bash".to_owned());
+        state.agents.steps.insert("a1".to_owned(), 7);
+        state
+            .agents
+            .measured
+            .insert("a1".to_owned(), std::time::Instant::now());
 
         state.apply_event(UiControl::SessionChanged {
             session_id: "session-2".to_owned(),
@@ -2012,6 +2020,14 @@ mod tests {
         assert!(
             state.agents.current.is_empty(),
             "the old session's tool survived into the new one"
+        );
+        assert!(
+            state.agents.steps.is_empty(),
+            "the old session's step count survived into the new one"
+        );
+        assert!(
+            state.agents.measured.is_empty(),
+            "the old session's clock anchor survived into the new one"
         );
     }
 

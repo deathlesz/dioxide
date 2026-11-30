@@ -2675,32 +2675,38 @@ mod tests {
     fn a_status_row_names_the_tool_and_steps_a_member_has_now() {
         let mut state = state();
 
+        // The snapshot was read before either request, and the clock is pinned
+        // so only the live count can move.
         state.agents.views = vec![member("a2", "planner", ChildStatus::Working, 0)];
+        state.agents.views[0].steps = 1;
 
-        for step in 1..=2 {
-            state.apply_event(dx_core::event::AgentEvent::AgentEvent {
-                agent: "a2".to_owned(),
-                event: Box::new(dx_core::event::AgentEvent::ModelStarted {
+        for (step, tool) in [(1, "read_file"), (2, "bash")] {
+            for event in [
+                dx_core::event::AgentEvent::ModelStarted {
                     model: "vendor/model".to_owned(),
                     step,
-                }),
-            });
+                },
+                dx_core::event::AgentEvent::ToolCallStarted {
+                    call_id: format!("call-{step}"),
+                    tool: tool.to_owned(),
+                    arguments: serde_json::json!({ "command": "cargo test" }),
+                },
+            ] {
+                state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+                    agent: "a2".to_owned(),
+                    event: Box::new(event),
+                });
+            }
         }
 
-        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
-            agent: "a2".to_owned(),
-            event: Box::new(dx_core::event::AgentEvent::ToolCallStarted {
-                call_id: "call-1".to_owned(),
-                tool: "bash".to_owned(),
-                arguments: serde_json::json!({ "command": "cargo test" }),
-            }),
-        });
+        state.agents.published_at = Instant::now();
 
         let rows = swarm_status_rows(&state, 80)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
 
-        assert!(rows[1].contains("· 0.0s · 2 steps · Bash"), "{}", rows[1]);
+        // Two model requests since the publish, so the snapshot's 1 is stale.
+        assert!(rows[1].contains("· 0.0s · 3 steps · Bash"), "{}", rows[1]);
     }
 }

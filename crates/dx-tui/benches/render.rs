@@ -684,6 +684,67 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
         });
 }
 
+/// The same burst while one member's view is open: every delta reaches the
+/// member transcript, so this is the coalescing path with its one join per
+/// stream.
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn swarm_member_view_burst_frame(bencher: Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (terminal, mut state, layout) = swarm_frame();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let view = state.agents.views[0].clone();
+
+            state.open_member(&view);
+
+            for index in 0..500 {
+                let _ = tx.send(
+                    AgentEvent::AgentEvent {
+                        agent: view.id.clone(),
+                        event: Box::new(match index % 10 {
+                            7 => AgentEvent::ToolCallStarted {
+                                call_id: format!("call-{index}"),
+                                tool: "bash".to_owned(),
+                                arguments: serde_json::json!({ "command": "cargo test" }),
+                            },
+                            8 => AgentEvent::ToolProgress {
+                                call_id: format!("call-{index}"),
+                                chunk: "running 41 tests\n".repeat(4),
+                                truncated: false,
+                            },
+                            9 => AgentEvent::ToolResult {
+                                call_id: format!("call-{}", index - 2),
+                                tool: "bash".to_owned(),
+                                status: ToolStatus::Ok,
+                                content: "ok\n".repeat(40),
+                                truncated: false,
+                                process_id: None,
+                                images: Vec::new(),
+                            },
+                            _ => AgentEvent::TextDelta {
+                                text: "streamed member prose again and again ".to_owned(),
+                            },
+                        }),
+                    }
+                    .into(),
+                );
+            }
+
+            (terminal, state, layout, rx, tx)
+        })
+        .bench_local_values(|(mut terminal, mut state, mut layout, mut rx, _tx)| {
+            let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
+
+            black_box(dx_tui::run::bench_drain_events(
+                &mut rx,
+                &mut state,
+                &mut attention,
+            ));
+
+            draw_frame(&mut terminal, &mut state, &mut layout);
+        });
+}
+
 /// One frame of the same session with no event and no drawer: the cost every
 /// scenario above adds to.
 #[divan::bench(sample_count = 20, sample_size = 1)]

@@ -43,6 +43,14 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Cap input handled between draws so a paste or key burst becomes one frame.
 const MAX_INPUT_EVENTS_PER_FRAME: usize = 64;
 
+/// How often a working member's row is redrawn when nothing else happens.
+///
+/// The elapsed and step columns are computed at draw time, so they move only
+/// when a frame is drawn. A member at work is the only thing changing while the
+/// root waits at the prompt, and its work arrives as display detail no view
+/// renders, so without this beat the loop parks and the clocks stand still.
+const LIVE_CLOCK_TICK: Duration = Duration::from_secs(1);
+
 /// How often an in-flight clipboard copy is checked for completion.
 const COPY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -330,6 +338,12 @@ async fn run_interface<S: Screen>(
             }
         }
 
+        // A working member's row changes nothing the driver publishes, so the
+        // clock beat above is the only reason to draw while the root waits.
+        if live_clock_due(&state, last_draw) {
+            dirty = true;
+        }
+
         // The frame deadline replaces the old 33 ms streaming-only throttle and
         // the 16 ms blocking poll: content-driven redraws are coalesced here,
         // and the loop sleeps until the next one instead of spinning.
@@ -346,13 +360,7 @@ async fn run_interface<S: Screen>(
             break;
         }
 
-        let mut deadline = if dirty {
-            Some(last_draw + FRAME_INTERVAL)
-        } else if state.busy {
-            next_tick(state.turn.started)
-        } else {
-            None
-        };
+        let mut deadline = frame_deadline(&state, dirty, last_draw);
 
         // A copy runs in its own task; poll for its completion while it is in
         // flight instead of waiting for the next terminal event.
@@ -635,6 +643,41 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
+/// Whether a member is working, so its row's clock has to keep moving.
+fn has_working_member(state: &AppState) -> bool {
+    state
+        .agents
+        .views
+        .iter()
+        .any(|view| view.status.is_working())
+}
+
+/// Whether the live clock owes a frame.
+///
+/// One second is the coarsest beat a reader sees move, and it keeps an idle
+/// interface at one frame a second instead of one per delta.
+fn live_clock_due(state: &AppState, last_draw: Instant) -> bool {
+    has_working_member(state) && last_draw.elapsed() >= LIVE_CLOCK_TICK
+}
+
+/// When the loop must wake next, given what the last frame left behind.
+fn frame_deadline(state: &AppState, dirty: bool, last_draw: Instant) -> Option<Instant> {
+    if dirty {
+        return Some(last_draw + FRAME_INTERVAL);
+    }
+
+    let clock = has_working_member(state).then(|| last_draw + LIVE_CLOCK_TICK);
+
+    if !state.busy {
+        return clock;
+    }
+
+    match next_tick(state.turn.started) {
+        Some(tick) => Some(clock.map_or(tick, |clock| tick.min(clock))),
+        None => clock,
+    }
+}
+
 /// The next moment the busy line changes: a spinner frame or a whole second.
 fn next_tick(started: Option<Instant>) -> Option<Instant> {
     let started = started?;
@@ -885,7 +928,7 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use dx_core::policy::Mode;
     use dx_core::provider::ReasoningEffort;
@@ -893,8 +936,8 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::{
-        AppState, DriverEnd, Header, Screen, Services, TranscriptLayout, TuiConfig, TuiError,
-        run_interface,
+        AppState, DriverEnd, FRAME_INTERVAL, Header, LIVE_CLOCK_TICK, Screen, Services,
+        TranscriptLayout, TuiConfig, TuiError, frame_deadline, live_clock_due, run_interface,
     };
     use crate::clipboard::TextCopyOutcome;
     use crate::notify::RecordingNotifier;
@@ -917,6 +960,74 @@ mod tests {
 
             Ok(())
         }
+    }
+
+    fn member(status: dx_core::subagent::ChildStatus) -> crate::bridge::AgentView {
+        crate::bridge::AgentView {
+            id: "a2".to_owned(),
+            name: Some("planner".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status,
+            elapsed_ms: 780_000,
+            steps: 2,
+            task: None,
+            swarm: true,
+            worktree: None,
+            branch: None,
+            report: None,
+        }
+    }
+
+    #[test]
+    fn a_working_member_keeps_the_loop_waking_for_its_clock() {
+        use dx_core::event::AgentEvent;
+        use dx_core::subagent::ChildStatus;
+
+        let mut state = super::test_support::state();
+        let last_draw = Instant::now() - Duration::from_secs(2);
+
+        // Nothing to draw and an idle root: the loop parks.
+        assert_eq!(frame_deadline(&state, false, last_draw), None);
+
+        // A member at work is the only thing changing, so its row needs a beat.
+        state.agents.views = vec![member(ChildStatus::Working)];
+
+        assert_eq!(
+            frame_deadline(&state, false, last_draw),
+            Some(last_draw + LIVE_CLOCK_TICK),
+            "the loop parked while a member worked, so its clock froze"
+        );
+        assert!(live_clock_due(&state, last_draw));
+        assert!(!live_clock_due(&state, Instant::now()));
+
+        // A sleeping member's clock is stopped, so nothing needs a beat.
+        state.agents.views = vec![member(ChildStatus::Sleeping)];
+
+        assert_eq!(frame_deadline(&state, false, last_draw), None);
+
+        // A busy turn keeps its own tick, and the clock never delays it.
+        state.apply_event(AgentEvent::TurnStarted { turn: 1 });
+
+        let busy = frame_deadline(&state, false, Instant::now()).expect("the busy line's tick");
+
+        assert!(busy <= Instant::now() + Duration::from_secs(1), "{busy:?}");
+    }
+
+    #[test]
+    fn a_dirty_frame_outranks_the_clock() {
+        let mut state = super::test_support::state();
+        let last_draw = Instant::now() - Duration::from_secs(2);
+
+        state.agents.views = vec![member(dx_core::subagent::ChildStatus::Working)];
+
+        assert_eq!(
+            frame_deadline(&state, true, last_draw),
+            Some(last_draw + FRAME_INTERVAL)
+        );
     }
 
     struct NeverCopiesClipboard;
