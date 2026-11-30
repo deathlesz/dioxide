@@ -378,17 +378,24 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         None => discovery.mcp.publish_initial(&session.mcp),
     }
 
+    // The display subscriptions are made here, before the task exists: a
+    // subscription registers when it is created, so subscribing inside the task
+    // would leave a window between the spawn and its first poll.
     let mut process_exits = session.processes.subscribe_exits();
     let progress_task = tokio::spawn(processes::forward_progress(
         Arc::clone(&session.processes),
         events.clone(),
+        session.processes.subscribe_progress(),
+        session.processes.subscribe_exits(),
+        runtime.processes.reported(),
     ));
 
     while !runtime.quit {
         // Exits that happened while the driver was busy are noticed here, not
-        // in the idle wait: only the latest state matters to the next turn.
+        // in the idle wait: only the latest state matters to the next turn. The
+        // card's own status was already published by the forwarder.
         while let Ok(exit) = process_exits.try_recv() {
-            processes::queue_exit(&mut runtime.processes, &session.processes, &events, exit);
+            processes::queue_exit(&mut runtime.processes, &session.processes, exit);
         }
 
         discovery
@@ -501,7 +508,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
             exit = process_exits.recv(),
                 if !runtime.cancelled_by_user => {
                     if let Ok(exit) = exit {
-                        processes::queue_exit(&mut runtime.processes, &session.processes, &events, exit);
+                        processes::queue_exit(&mut runtime.processes, &session.processes, exit);
                     }
 
                     None
@@ -2267,6 +2274,283 @@ mod tests {
         assert!(entry.text.len() <= PROCESS_PROGRESS_PENDING_CAP);
         assert!(entry.text.is_char_boundary(entry.text.len()));
         assert!(entry.truncated);
+    }
+
+    /// A card's spinner must stop the moment its process ends, so the forwarder
+    /// publishes the exit itself instead of waiting for the driver loop's next
+    /// idle pass.
+    #[tokio::test]
+    async fn a_background_exit_is_reported_by_the_forwarder_alone() {
+        use dx_core::event::{AgentEvent, EventEmitter, ProcessState};
+
+        let processes = Arc::new(dx_tools::ManagedProcesses::new(4096));
+        let (emitter, mut agent_stream) = EventEmitter::channel();
+        let (events, mut control) = test_events_with_control(&emitter);
+        let forwarder = tokio::spawn(super::processes::forward_progress(
+            Arc::clone(&processes),
+            events,
+            processes.subscribe_progress(),
+            processes.subscribe_exits(),
+            super::processes::Reported::default(),
+        ));
+
+        let mut command = tokio::process::Command::new("bash");
+
+        command.arg("-c").arg("printf done");
+
+        let id = processes
+            .spawn_background(command, "printf done".to_owned())
+            .await
+            .expect("spawn the background process");
+
+        // The supervisor records the outcome before it publishes the exit, so
+        // the wait can return first; the status is awaited below with a bound.
+        let (snapshot, exited) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            processes.wait_for_exit(&id, Some(std::time::Duration::from_secs(30))),
+        )
+        .await
+        .expect("the wait must return")
+        .expect("wait for the exit");
+
+        assert!(exited);
+        assert_eq!(snapshot.state, ProcessState::Exited);
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), agent_stream.recv())
+            .await
+            .expect("the forwarder must report the exit")
+            .expect("the stream stays open");
+
+        assert_eq!(
+            status.event,
+            AgentEvent::ProcessStatus {
+                process_id: id.clone(),
+                state: ProcessState::Exited,
+                exit_code: Some(0),
+            }
+        );
+
+        // The process's last words reach the card before it commits.
+        let mut streamed = None;
+
+        while let Ok((seq, message)) = control.try_recv() {
+            if let UiControl::ProcessProgress {
+                process_id, chunk, ..
+            } = message
+                && process_id == id
+            {
+                streamed = Some((seq, chunk));
+            }
+        }
+
+        let (streamed_seq, chunk) = streamed.expect("the exit flushed the streamed output");
+
+        assert!(chunk.contains("done"), "{chunk:?}");
+        assert!(
+            streamed_seq < status.seq,
+            "the status overtook the output it commits"
+        );
+
+        forwarder.abort();
+        processes.shutdown().await;
+    }
+
+    /// A lagged exits subscription recovers from the registry: once per exit of
+    /// the session that is on screen, and never twice — the frontend parks a
+    /// repeat where nothing consumes it.
+    #[tokio::test]
+    async fn a_lag_reports_only_the_exits_it_has_not_reported() {
+        use dx_core::event::{AgentEvent, EventEmitter, ProcessState, SequencedEvent};
+
+        /// Everything the stream holds right now.
+        fn drain(
+            stream: &mut tokio::sync::mpsc::UnboundedReceiver<SequencedEvent>,
+        ) -> Vec<AgentEvent> {
+            let mut events = Vec::new();
+
+            while let Ok(event) = stream.try_recv() {
+                events.push(event.event);
+            }
+
+            events
+        }
+
+        // `already_reported`: an earlier recovery saw the exit.
+        // `session_advanced`: the process belongs to a session that is gone.
+        // `redelivered`: the exit is still in the channel after the recovery.
+        let cases = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ];
+
+        for (already_reported, session_advanced, redelivered) in cases {
+            let processes = Arc::new(dx_tools::ManagedProcesses::new(4096));
+            // Subscribed before the spawn, so the exit it publishes is retained.
+            let mut exits = processes.subscribe_exits();
+            let mut command = tokio::process::Command::new("bash");
+
+            command.arg("-c").arg("printf done");
+
+            let id = processes
+                .spawn_background(command, "printf done".to_owned())
+                .await
+                .expect("spawn the background process");
+
+            let (_, exited) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                processes.wait_for_exit(&id, Some(std::time::Duration::from_secs(30))),
+            )
+            .await
+            .expect("the wait must return")
+            .expect("wait for the exit");
+
+            assert!(exited);
+
+            if session_advanced {
+                processes.advance_session();
+            }
+
+            let redelivered = if redelivered {
+                Some(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), exits.recv())
+                        .await
+                        .expect("the exit is published")
+                        .expect("the sender stays alive"),
+                )
+            } else {
+                None
+            };
+
+            let (emitter, mut agent_stream) = EventEmitter::channel();
+            let (events, _control) = test_events_with_control(&emitter);
+            let mut pending = std::collections::BTreeMap::new();
+            let reported = super::processes::Reported::default();
+
+            if already_reported {
+                reported.insert(&id);
+            }
+
+            // A recovery runs twice, as it does after a second lag.
+            for _recovery in 0..2 {
+                super::processes::report_missed_exits(&processes, &events, &mut pending, &reported);
+            }
+
+            let expected = if already_reported || session_advanced {
+                Vec::new()
+            } else {
+                vec![AgentEvent::ProcessStatus {
+                    process_id: id.clone(),
+                    state: ProcessState::Exited,
+                    exit_code: Some(0),
+                }]
+            };
+            let statuses = drain(&mut agent_stream);
+
+            assert_eq!(
+                statuses, expected,
+                "already reported: {already_reported}, session advanced: {session_advanced}"
+            );
+
+            if let Some(exit) = redelivered {
+                let mut progress = processes.subscribe_progress();
+
+                super::processes::report_exit(
+                    &processes,
+                    &events,
+                    &mut progress,
+                    &mut pending,
+                    &reported,
+                    exit,
+                );
+
+                let repeated = drain(&mut agent_stream);
+
+                assert!(
+                    repeated.is_empty(),
+                    "the redelivered exit was announced again: {repeated:?}"
+                );
+            }
+
+            processes.shutdown().await;
+        }
+    }
+
+    /// A stop the loop asks for announces the outcome itself, so the exit still
+    /// in the channel must not become a second status.
+    #[tokio::test]
+    async fn a_stopped_process_is_not_reported_again_by_its_exit() {
+        use dx_core::event::{AgentEvent, EventEmitter, ProcessState};
+        use dx_tui::bridge::ProcessSnapshot;
+
+        let processes = Arc::new(dx_tools::ManagedProcesses::new(4096));
+        // Subscribed before the stop, so the exit it publishes is retained.
+        let mut exits = processes.subscribe_exits();
+        let mut command = tokio::process::Command::new("bash");
+
+        command.arg("-c").arg("sleep 30");
+
+        let id = processes
+            .spawn_background(command, "sleep 30".to_owned())
+            .await
+            .expect("spawn the background process");
+
+        let epoch = dx_tui::bridge::SessionEpoch::new();
+        let (snapshot, _snapshot_rx) = epoch.scoped(ProcessSnapshot::Pending);
+        let (detail, _detail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let panels = super::processes::Processes::new(snapshot, detail, true);
+        let (emitter, mut agent_stream) = EventEmitter::channel();
+        let (events, _control) = test_events_with_control(&emitter);
+
+        super::processes::stop(&processes, &panels, id.clone(), &events).await;
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), agent_stream.recv())
+            .await
+            .expect("the stop reports its outcome")
+            .expect("the stream stays open");
+
+        assert!(
+            matches!(
+                &status.event,
+                AgentEvent::ProcessStatus {
+                    process_id,
+                    state,
+                    ..
+                } if process_id == &id && *state != ProcessState::Running
+            ),
+            "the stop did not publish a terminal status: {:?}",
+            status.event
+        );
+
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(10), exits.recv())
+            .await
+            .expect("the exit is published")
+            .expect("the sender stays alive");
+        let mut progress = processes.subscribe_progress();
+        let mut pending = std::collections::BTreeMap::new();
+
+        super::processes::report_exit(
+            &processes,
+            &events,
+            &mut progress,
+            &mut pending,
+            &panels.reported(),
+            exit,
+        );
+
+        let mut repeated = Vec::new();
+
+        while let Ok(event) = agent_stream.try_recv() {
+            repeated.push(event.event);
+        }
+
+        assert!(
+            repeated.is_empty(),
+            "the stopped process was reported again: {repeated:?}"
+        );
+
+        processes.shutdown().await;
     }
 
     /// The next emitted event, or a test failure when the driver stalls.

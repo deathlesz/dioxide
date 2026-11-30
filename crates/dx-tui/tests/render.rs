@@ -1576,7 +1576,11 @@ fn a_single_select_preview_sits_beside_the_options() {
         }],
     }));
 
-    let wide = draw(&mut app, 131, 30);
+    // The panel is as wide as the composer, so the terminal widths that put the
+    // panel's inner width either side of the preview threshold are 135 and 134
+    // (the sidebar takes 30 columns and the inset takes 4: CARD_GUTTER plus
+    // TRANSCRIPT_RIGHT_INSET).
+    let wide = draw(&mut app, 135, 30);
     let preview_row = wide.lines().find(|line| line.contains("Preview")).unwrap();
     assert!(
         preview_row
@@ -1589,7 +1593,7 @@ fn a_single_select_preview_sits_beside_the_options() {
     assert!(wide.contains("the option details"), "{wide}");
     assert!(wide.contains('│'), "{wide}");
 
-    let narrow = draw(&mut app, 130, 30);
+    let narrow = draw(&mut app, 134, 30);
 
     assert!(!narrow.contains("Preview"), "{narrow}");
     assert!(narrow.contains("│Which file?"), "{narrow}");
@@ -2680,6 +2684,119 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
         1,
         "{rows:#?}"
     );
+}
+
+#[test]
+fn the_side_panel_shares_the_composer_horizontal_bounds() {
+    for (width, sidebar_visible) in [(120, true), (120, false), (60, false)] {
+        let mut app = state();
+        app.sidebar_visible = sidebar_visible;
+        app.set_input("draft text");
+        app.queue.items = vec!["follow up".to_owned()];
+
+        let context = format!("width={width}, sidebar_visible={sidebar_visible}");
+        let row_with = |buffer: &ratatui::buffer::Buffer, text: &str| {
+            (0..buffer.area.height)
+                .find(|&y| row_text(buffer, y).contains(text))
+                .unwrap_or_else(|| panic!("missing {text:?}: {context}\n{}", screen_text(buffer)))
+        };
+        let symbol_column = |buffer: &ratatui::buffer::Buffer, y: u16, symbol: &str| {
+            (0..width)
+                .find(|&x| buffer.cell((x, y)).unwrap().symbol() == symbol)
+                .unwrap_or_else(|| panic!("missing {symbol:?}: {context} {}", row_text(buffer, y)))
+        };
+        let id = app.open_btw("is the composer aligned?");
+
+        // Measure the composer band from the chrome it draws, so the sidebar
+        // case checks the panel's own right inset instead of the terminal's.
+        let probe = draw_buffer(&mut app, width, 30);
+        let draft = row_with(&probe, "draft text");
+        let rail = symbol_column(&probe, draft, "┃");
+        let footer = row_with(&probe, "/work/project/sub (main)");
+        let band_right = (rail..width)
+            .rfind(|&x| probe.cell((x, footer - 1)).unwrap().symbol() == "▀")
+            .unwrap_or_else(|| panic!("missing the composer bottom edge: {context}"));
+        let panel_width = band_right - rail + 1;
+
+        // A token one column longer than the panel's inner width wraps onto a
+        // second row there, but fits on one row at the terminal's full width:
+        // the break row proves which width the body was built at.
+        app.apply_btw(dx_tui::bridge::BtwUpdate::Finished {
+            id,
+            answer: "x".repeat(panel_width as usize),
+        });
+
+        let buffer = draw_buffer(&mut app, width, 30);
+        let panel = row_with(&buffer, "⚑ btw");
+
+        // The panel draws ratatui's plain left border; the composer draws its
+        // own heavier rail. Both must sit on the shared left column.
+        assert_eq!(
+            symbol_column(&buffer, panel, "│"),
+            rail,
+            "panel left rail: {context}\n{}",
+            screen_text(&buffer)
+        );
+
+        let last_panel_row = row_with(&buffer, "esc closes");
+        assert_eq!(
+            last_panel_row - panel,
+            3,
+            "the answer wraps to two body rows: {context}\n{}",
+            screen_text(&buffer)
+        );
+        assert_eq!(
+            buffer.cell((band_right, panel + 1)).unwrap().symbol(),
+            "x",
+            "the first body row fills the band: {context}\n{}",
+            screen_text(&buffer)
+        );
+        assert_eq!(
+            buffer.cell((rail + 1, panel + 2)).unwrap().symbol(),
+            "x",
+            "the overflow char starts the break row: {context}\n{}",
+            screen_text(&buffer)
+        );
+        assert_eq!(
+            buffer.cell((rail + 2, panel + 2)).unwrap().symbol(),
+            " ",
+            "the break row holds the overflow only: {context}\n{}",
+            screen_text(&buffer)
+        );
+
+        // The panel keeps the page margin and the right inset clear, and the
+        // rows above it start on the composer's left column.
+        for y in panel..=last_panel_row {
+            for x in 0..rail {
+                assert_eq!(
+                    buffer.cell((x, y)).unwrap().symbol(),
+                    " ",
+                    "panel margin at {x},{y}: {context}\n{}",
+                    screen_text(&buffer)
+                );
+            }
+
+            for x in band_right + 1..=band_right + 2 {
+                assert_eq!(
+                    buffer.cell((x, y)).unwrap().symbol(),
+                    " ",
+                    "panel right inset at {x},{y}: {context}\n{}",
+                    row_text(&buffer, y)
+                );
+            }
+        }
+
+        let follow_up = row_with(&buffer, "Follow-up:");
+        let follow_up_left = (0..width)
+            .find(|&x| buffer.cell((x, follow_up)).unwrap().symbol() != " ")
+            .unwrap_or_else(|| panic!("missing the follow-up row: {context}"));
+        assert_eq!(
+            follow_up_left,
+            rail,
+            "follow-up left column: {context}\n{}",
+            screen_text(&buffer)
+        );
+    }
 }
 
 #[test]

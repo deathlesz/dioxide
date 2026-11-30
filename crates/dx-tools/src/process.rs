@@ -93,6 +93,9 @@ pub struct ProcessChunk {
 pub struct ProcessSnapshot {
     pub id: String,
     pub command: String,
+    /// The session scope that started the process; see
+    /// [`ProcessManager::advance_session`].
+    pub session_generation: u64,
     pub state: ProcessState,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
@@ -123,6 +126,8 @@ struct ManagedState {
 struct Managed {
     id: String,
     command: String,
+    /// The session scope the process was started in.
+    session_generation: u64,
     started: Instant,
     output: Arc<Mutex<OutputBuffer>>,
     state: Mutex<ManagedState>,
@@ -155,6 +160,7 @@ impl Managed {
         ProcessSnapshot {
             id: self.id.clone(),
             command: self.command.clone(),
+            session_generation: self.session_generation,
             state: state.state.unwrap_or(ProcessState::Running),
             exit_code: state.exit_code,
             signal: state.signal,
@@ -186,7 +192,6 @@ pub struct ForegroundOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExit {
     pub snapshot: ProcessSnapshot,
-    session_generation: u64,
     /// The exit followed an explicit `stop`, so it carries no notice.
     pub requested: bool,
 }
@@ -229,9 +234,17 @@ impl ProcessManager {
         self.session_generation.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Whether a process started in the session this manager is on now.
+    ///
+    /// A process outlives the session that started it, so its own scope decides:
+    /// only the session that started it may report its exits.
+    pub fn is_current(&self, snapshot: &ProcessSnapshot) -> bool {
+        self.session_generation.load(Ordering::Relaxed) == snapshot.session_generation
+    }
+
     /// Check at delivery time: an already buffered exit can predate a switch.
     pub fn is_current_exit(&self, exit: &ProcessExit) -> bool {
-        self.session_generation.load(Ordering::Relaxed) == exit.session_generation
+        self.is_current(&exit.snapshot)
     }
 
     /// Subscribe to background-process exits. Every subscriber receives every
@@ -397,6 +410,7 @@ impl ProcessManager {
         let managed = Arc::new(Managed {
             id: id.clone(),
             command: label,
+            session_generation,
             started: Instant::now(),
             output,
             state: Mutex::new(ManagedState::default()),
@@ -440,7 +454,6 @@ impl ProcessManager {
             if !shutdown_flag.load(Ordering::Acquire) {
                 let _ = exits.send(ProcessExit {
                     snapshot: waiter.snapshot(),
-                    session_generation,
                     requested,
                 });
             }
@@ -1245,6 +1258,39 @@ mod tests {
             assert_eq!(exit.snapshot.id, id);
             assert_eq!(manager.is_current_exit(&exit), current);
         }
+
+        manager.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_snapshot_names_the_session_that_started_the_process() {
+        let manager = super::ProcessManager::new(4096);
+        let mut command = tokio::process::Command::new("bash");
+
+        command.arg("-c").arg("sleep 30");
+
+        let before = manager
+            .spawn_background(command, "sleep 30".to_owned())
+            .await
+            .expect("spawn");
+
+        assert!(manager.is_current(&manager.snapshot(&before).expect("snapshot")));
+
+        manager.advance_session();
+
+        assert!(!manager.is_current(&manager.snapshot(&before).expect("snapshot")));
+
+        let after = manager
+            .spawn_background(tokio::process::Command::new("true"), "true".into())
+            .await
+            .expect("spawn");
+
+        assert!(manager.is_current(&manager.snapshot(&after).expect("snapshot")));
+        assert!(
+            !manager.is_current(&manager.snapshot(&before).expect("snapshot")),
+            "a later process made the earlier one current again"
+        );
 
         manager.shutdown().await;
     }

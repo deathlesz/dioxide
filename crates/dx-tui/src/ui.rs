@@ -47,17 +47,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         render_sidebar(frame, sidebar, state);
     }
 
-    let notice =
-        if state.status.starts_with("unknown command") || state.status.starts_with("usage:") {
-            Some(state.status.clone())
-        } else {
-            queue_notice(state, area.width as usize)
-        };
     let history_loading = state.banner_pending && state.transcript.entries.is_empty();
     let busy_spacing = u16::from(state.busy && !state.detached());
     let jump_height = u16::from(state.detached() || history_loading);
-    let follow_ups = follow_up_lines(state, area.width as usize);
-    let attachments = attachment_tray_lines(state, area.width as usize);
     let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
     let completion_height = if menu_open {
         0
@@ -79,6 +71,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         height: row.height,
         ..composer_bounds
     };
+
+    // The rows above the composer share its horizontal bounds too, so they
+    // elide and wrap at the width they are drawn into.
+    let row_width = composer_bounds.width as usize;
+    let notice =
+        if state.status.starts_with("unknown command") || state.status.starts_with("usage:") {
+            Some(state.status.clone())
+        } else {
+            queue_notice(state, row_width)
+        };
+    let follow_ups = follow_up_lines(state, row_width);
+    let attachments = attachment_tray_lines(state, row_width);
 
     // Wrap the draft and locate the cursor once per frame.
     let composer = composer_layout(
@@ -108,24 +112,27 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         .saturating_sub(input_height)
         .saturating_sub(completion_height)
         .max(1) as usize;
+    // The panel slot above the composer shares the composer's horizontal
+    // bounds, so the whole column reads as one inset block.
+    let panel_width = composer_bounds.width;
     let menu = if state.activity.open && !menu_open {
-        Some(activity_panel(state, area.width, panel_max.min(14)))
+        Some(activity_panel(state, panel_width, panel_max.min(14)))
     } else if let Some(progress) = &state.overlays.question {
         Some(question_panel(
             progress,
             &state.theme,
-            area.width,
+            panel_width,
             panel_max,
         ))
     } else if let Some(choice) = &state.overlays.plan_choice {
-        Some(plan_panel(choice, &state.theme, area.width, panel_max))
+        Some(plan_panel(choice, &state.theme, panel_width, panel_max))
     } else {
         // The side answer is not part of the conversation, so it sits in the
         // panel slot above the composer rather than in the transcript.
         state.btw.panel.as_ref().map(|btw| {
-            let rows = layout.sync_btw(btw, area.width as usize, &state.theme);
+            let rows = layout.sync_btw(btw, panel_width as usize, &state.theme);
 
-            btw_panel(btw, rows, &state.theme, area.width, panel_max)
+            btw_panel(btw, rows, &state.theme, panel_width, panel_max)
         })
     };
     let panel_height = menu.as_ref().map(MenuPanel::height).unwrap_or(0);
@@ -198,19 +205,19 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     }
 
     if let Some(notice) = notice {
-        render_notice(frame, chunks[2], state, &notice);
+        render_notice(frame, composer_row(chunks[2]), state, &notice);
     }
 
     if !follow_ups.is_empty() {
-        render_follow_ups(frame, chunks[3], state, &follow_ups);
+        render_follow_ups(frame, composer_row(chunks[3]), state, &follow_ups);
     }
 
     if !attachments.is_empty() {
-        render_attachment_tray(frame, chunks[4], &attachments);
+        render_attachment_tray(frame, composer_row(chunks[4]), &attachments);
     }
 
     if let Some(menu) = &menu {
-        render_menu_panel(frame, chunks[5], &state.theme, menu);
+        render_menu_panel(frame, composer_row(chunks[5]), &state.theme, menu);
     }
 
     render_completions(frame, chunks[6], state);

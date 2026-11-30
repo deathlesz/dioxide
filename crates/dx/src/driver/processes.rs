@@ -5,14 +5,16 @@
 //! side of it: the snapshots stamped for the frontend, the exit notices waiting
 //! for delivery, and the progress forwarder.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use dx_core::event::AgentEvent;
 use dx_core::notice::ProcessNotice;
+use dx_tools::process::ProcessChunk;
 use dx_tools::{ManagedProcesses, ProcessExit, ProcessState};
 use dx_tui::bridge::{ProcessSnapshot, ProcessView, ScopedSender, UiControl};
-use tokio::sync::mpsc;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 
 use super::events::Events;
 
@@ -31,6 +33,8 @@ pub(super) struct Processes {
     detail: mpsc::UnboundedSender<dx_tui::bridge::ProcessReply>,
     /// Exits of background processes that still need a notice.
     pub(super) notices: Vec<ProcessNotice>,
+    /// Ids the frontend has been told about, shared with the forwarder.
+    reported: Reported,
     notify_on_exit: bool,
 }
 
@@ -44,8 +48,14 @@ impl Processes {
             snapshot,
             detail,
             notices: Vec::new(),
+            reported: Reported::default(),
             notify_on_exit,
         }
+    }
+
+    /// The ids the display stream has already reported.
+    pub(super) fn reported(&self) -> Reported {
+        self.reported.clone()
     }
 
     /// Whether an exit notice should wake an idle driver.
@@ -83,55 +93,217 @@ pub(super) struct PendingProgress {
     pub(super) truncated: bool,
 }
 
-/// Forward managed-process output to the frontend while the agent is active or
-/// idle. This task never touches the conversation or the journal.
-pub(super) async fn forward_progress(processes: Arc<ManagedProcesses>, events: Events) {
-    let mut receiver = processes.subscribe_progress();
+/// Ids whose exit the frontend has already been told about.
+///
+/// Shared by the forwarder and the driver loop: a status the loop sends itself
+/// (`stop`) must not be repeated when the same exit reaches the forwarder, and a
+/// lagged recovery must not repeat what either of them already announced.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Reported {
+    ids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Reported {
+    /// Record an id, answering `false` when it was recorded already.
+    pub(super) fn insert(&self, id: &str) -> bool {
+        self.ids
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id.to_owned())
+    }
+}
+
+/// Forward managed-process output and exits to the frontend while the agent is
+/// active or idle. This task never touches the conversation or the journal.
+///
+/// The terminal status is published here, not by the driver loop: the loop does
+/// not look at exits again until the turn in flight finishes, so a card would
+/// keep spinning for the rest of that turn.
+pub(super) async fn forward_progress(
+    processes: Arc<ManagedProcesses>,
+    events: Events,
+    mut progress: broadcast::Receiver<ProcessChunk>,
+    mut exits: broadcast::Receiver<ProcessExit>,
+    reported: Reported,
+) {
     let mut pending: BTreeMap<String, PendingProgress> = BTreeMap::new();
     let mut ticker = tokio::time::interval(PROCESS_PROGRESS_FLUSH);
 
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        tokio::select! {
-            received = receiver.recv() => match received {
-                Ok(chunk) => {
-                    push_pending(&mut pending, &chunk.id, &chunk.chunk, chunk.truncated);
+        // Only recorded here: committing an exit drains the progress receiver,
+        // which the select below borrows.
+        let exited = tokio::select! {
+            received = progress.recv() => {
+                match received {
+                    Ok(chunk) => push_pending(&mut pending, &chunk.id, &chunk.chunk, chunk.truncated),
+                    Err(RecvError::Lagged(_)) => replace_with_snapshot(&processes, &events, &mut pending),
+                    Err(RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // The frontend may have missed bytes entirely; replace its
-                    // buffer with the authoritative bounded snapshot.
-                    let recently_active = pending.keys().cloned().collect::<Vec<_>>();
 
-                    pending.clear();
+                None
+            }
+            exit = exits.recv() => Some(exit),
+            _ = ticker.tick() => {
+                flush_pending(&mut pending, &events);
 
-                    for snapshot in processes.list() {
-                        let relevant = snapshot.state == ProcessState::Running
-                            || recently_active.contains(&snapshot.id);
+                None
+            }
+        };
 
-                        if !relevant {
-                            continue;
-                        }
+        let Some(exit) = exited else {
+            continue;
+        };
 
-                        if let Ok((text, truncated, _)) = processes.output(&snapshot.id)
-                            && !text.is_empty()
-                        {
-                            events.control(UiControl::ProcessProgress {
-                                process_id: snapshot.id,
-                                chunk: text,
-                                truncated,
-                                reset: true,
-                            });
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
-            _ = ticker.tick() => flush_pending(&mut pending, &events),
+        match exit {
+            Ok(exit) => report_exit(
+                &processes,
+                &events,
+                &mut progress,
+                &mut pending,
+                &reported,
+                exit,
+            ),
+            Err(RecvError::Lagged(_)) => {
+                report_missed_exits(&processes, &events, &mut pending, &reported);
+            }
+            Err(RecvError::Closed) => break,
         }
     }
 
     flush_pending(&mut pending, &events);
+}
+
+/// Commit one exit on the display stream: the output that is still in flight
+/// first, then the terminal status that stops the card's spinner.
+pub(super) fn report_exit(
+    processes: &ManagedProcesses,
+    events: &Events,
+    progress: &mut broadcast::Receiver<ProcessChunk>,
+    pending: &mut BTreeMap<String, PendingProgress>,
+    reported: &Reported,
+    exit: ProcessExit,
+) {
+    let process_id = exit.snapshot.id.clone();
+
+    // Recorded before the staleness check: a stale exit is never a status, but it
+    // is accounted for, so a later lagged recovery cannot resurrect it from the
+    // registry either. An id that is already accounted for — a recovery reported
+    // it, or the loop's own `stop` did — is not news a second time.
+    if !reported.insert(&process_id) {
+        return;
+    }
+
+    // An exit buffered before a session switch belongs to the session that is gone.
+    if !processes.is_current(&exit.snapshot) {
+        return;
+    }
+
+    if drain_progress(progress, pending) {
+        // Chunks were dropped in flight, so the authoritative buffer replaces
+        // them instead of the partial text they left behind.
+        pending.remove(&process_id);
+        reset_process(processes, events, &process_id);
+    }
+
+    flush_process(pending, events, &process_id);
+
+    events.send(AgentEvent::ProcessStatus {
+        process_id,
+        state: exit.snapshot.state,
+        exit_code: exit.snapshot.exit_code,
+    });
+}
+
+/// Take the chunks the frontend has not seen yet, so the card shows the last
+/// output before the status commits it.
+///
+/// Returns whether chunks were dropped: the caller then replaces the buffer.
+fn drain_progress(
+    progress: &mut broadcast::Receiver<ProcessChunk>,
+    pending: &mut BTreeMap<String, PendingProgress>,
+) -> bool {
+    let mut dropped = false;
+
+    // Draining continues past a lag: whatever follows it was published after the
+    // gap, so it would otherwise be appended on top of the replacement text the
+    // caller sends.
+    loop {
+        match progress.try_recv() {
+            Ok(chunk) => push_pending(pending, &chunk.id, &chunk.chunk, chunk.truncated),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => dropped = true,
+            Err(_) => return dropped,
+        }
+    }
+}
+
+/// Recover from a lagged exits subscription: every process that belongs to the
+/// session on screen, is no longer running, and has not been announced yet is
+/// committed now, so a missed exit event cannot leave a card spinning.
+///
+/// A process from an earlier session is left out: its card belongs to a
+/// conversation that is gone. The reported set keeps the repeat out, since a
+/// repeated status is not free — the frontend parks it where nothing consumes it.
+pub(super) fn report_missed_exits(
+    processes: &ManagedProcesses,
+    events: &Events,
+    pending: &mut BTreeMap<String, PendingProgress>,
+    reported: &Reported,
+) {
+    for snapshot in processes.list() {
+        if snapshot.state == ProcessState::Running || !processes.is_current(&snapshot) {
+            continue;
+        }
+
+        // Recorded before the flush, so the answer decides whether this is news.
+        if !reported.insert(&snapshot.id) {
+            continue;
+        }
+
+        flush_process(pending, events, &snapshot.id);
+
+        events.send(AgentEvent::ProcessStatus {
+            process_id: snapshot.id,
+            state: snapshot.state,
+            exit_code: snapshot.exit_code,
+        });
+    }
+}
+
+/// The frontend may have missed bytes entirely; replace its buffers with the
+/// authoritative bounded snapshot.
+fn replace_with_snapshot(
+    processes: &ManagedProcesses,
+    events: &Events,
+    pending: &mut BTreeMap<String, PendingProgress>,
+) {
+    let recently_active = pending.keys().cloned().collect::<Vec<_>>();
+
+    pending.clear();
+
+    for snapshot in processes.list() {
+        let relevant =
+            snapshot.state == ProcessState::Running || recently_active.contains(&snapshot.id);
+
+        if relevant {
+            reset_process(processes, events, &snapshot.id);
+        }
+    }
+}
+
+/// Replace one process's display buffer with its authoritative output.
+fn reset_process(processes: &ManagedProcesses, events: &Events, process_id: &str) {
+    if let Ok((text, truncated, _)) = processes.output(process_id)
+        && !text.is_empty()
+    {
+        events.control(UiControl::ProcessProgress {
+            process_id: process_id.to_owned(),
+            chunk: text,
+            truncated,
+            reset: true,
+        });
+    }
 }
 
 pub(super) fn push_pending(
@@ -165,19 +337,34 @@ pub(super) fn push_pending(
     }
 }
 
+/// Flush one process's buffered output, leaving the others for the next tick.
+fn flush_process(
+    pending: &mut BTreeMap<String, PendingProgress>,
+    events: &Events,
+    process_id: &str,
+) {
+    if let Some(entry) = pending.remove(process_id) {
+        send_progress(events, process_id.to_owned(), entry);
+    }
+}
+
 fn flush_pending(pending: &mut BTreeMap<String, PendingProgress>, events: &Events) {
     for (process_id, entry) in std::mem::take(pending) {
-        if entry.text.is_empty() && !entry.truncated {
-            continue;
-        }
-
-        events.control(UiControl::ProcessProgress {
-            process_id,
-            chunk: entry.text,
-            truncated: entry.truncated,
-            reset: false,
-        });
+        send_progress(events, process_id, entry);
     }
+}
+
+fn send_progress(events: &Events, process_id: String, entry: PendingProgress) {
+    if entry.text.is_empty() && !entry.truncated {
+        return;
+    }
+
+    events.control(UiControl::ProcessProgress {
+        process_id,
+        chunk: entry.text,
+        truncated: entry.truncated,
+        reset: false,
+    });
 }
 
 /// Publish the running rows and the full detail list for `/processes`.
@@ -243,11 +430,16 @@ pub(super) async fn stop(
 ) {
     let (state, error) = match processes.stop(&id).await {
         Ok(snapshot) => {
-            events.send(AgentEvent::ProcessStatus {
-                process_id: snapshot.id,
-                state: snapshot.state,
-                exit_code: snapshot.exit_code,
-            });
+            // The forwarder sees this exit too; whichever of them announces it
+            // first, the frontend hears it once.
+            if panels.reported.insert(&snapshot.id) {
+                events.send(AgentEvent::ProcessStatus {
+                    process_id: snapshot.id,
+                    state: snapshot.state,
+                    exit_code: snapshot.exit_code,
+                });
+            }
+
             (Some(snapshot.state), snapshot.cleanup_error)
         }
         Err(error) => {
@@ -288,26 +480,14 @@ pub(super) fn publish_detail(
 
 /// Remember a natural background-process exit for the next injection.
 ///
+/// The display status is not this function's job: the progress forwarder
+/// publishes it the moment the process ends, inside a turn or between turns.
 /// A stop the user asked for is not news, and neither is one that happened
 /// during shutdown, which goes through the same stop path.
-pub(super) fn queue_exit(
-    panels: &mut Processes,
-    processes: &ManagedProcesses,
-    events: &Events,
-    exit: ProcessExit,
-) {
+pub(super) fn queue_exit(panels: &mut Processes, processes: &ManagedProcesses, exit: ProcessExit) {
     if !processes.is_current_exit(&exit) {
         return;
     }
-
-    // The frontend may be showing a live card for this process; tell it the
-    // process ended even when the user requested the stop. Only a natural exit
-    // also becomes a conversation notice.
-    events.send(AgentEvent::ProcessStatus {
-        process_id: exit.snapshot.id.clone(),
-        state: exit.snapshot.state,
-        exit_code: exit.snapshot.exit_code,
-    });
 
     if exit.requested {
         return;

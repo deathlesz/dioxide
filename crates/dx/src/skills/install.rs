@@ -655,6 +655,7 @@ mod tests {
         run_git(Some(repo), &["config", "user.email", "test@example.com"]).expect("email");
         run_git(Some(repo), &["config", "user.name", "dx test"]).expect("name");
         run_git(Some(repo), &["config", "commit.gpgsign", "false"]).expect("gpg");
+        run_git(Some(repo), &["config", "tag.gpgsign", "false"]).expect("gpg");
         write(
             &repo.join("SKILL.md"),
             &format!("---\nname: review\ndescription: {description}\n---\n\nBody.\n"),
@@ -749,6 +750,7 @@ mod tests {
         run_git(Some(&repo), &["config", "user.email", "test@example.com"]).expect("email");
         run_git(Some(&repo), &["config", "user.name", "dx test"]).expect("name");
         run_git(Some(&repo), &["config", "commit.gpgsign", "false"]).expect("gpg");
+        run_git(Some(&repo), &["config", "tag.gpgsign", "false"]).expect("gpg");
         write(
             &skill.join("SKILL.md"),
             "---\ndescription: A monorepo skill.\n---\nbody\n",
@@ -887,6 +889,7 @@ mod tests {
         run_git(Some(&repo), &["config", "user.email", "test@example.com"]).expect("email");
         run_git(Some(&repo), &["config", "user.name", "dx test"]).expect("name");
         run_git(Some(&repo), &["config", "commit.gpgsign", "false"]).expect("gpg");
+        run_git(Some(&repo), &["config", "tag.gpgsign", "false"]).expect("gpg");
         write(&repo.join("SKILL.md"), "no frontmatter here");
         commit(&repo, "initial");
 

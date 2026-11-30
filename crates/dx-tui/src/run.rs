@@ -431,10 +431,8 @@ async fn run_interface<S: Screen>(
                 dirty = true;
             }
             Some(reply) = bridge.process_detail_rx.recv() => {
-                if let crate::bridge::ProcessReply::Stop { id, state: Some(confirmed), .. } = &reply
-                    && let Some(row) = state.processes.views.iter_mut().find(|row| &row.id == id)
-                {
-                    row.state = *confirmed;
+                if let crate::bridge::ProcessReply::Stop { id, state: stopped, error } = &reply {
+                    state.process_stop_replied(id, *stopped, error.as_deref());
                 }
                 state.activity.accept(reply);
                 dirty = true;

@@ -1096,6 +1096,51 @@ mod tests {
         );
     }
 
+    /// `/process stop` is confirmed by the stop's own reply: a process that had
+    /// already ended and been reported gets no second terminal status.
+    #[test]
+    fn a_process_stop_is_confirmed_by_its_reply() {
+        let cases = [
+            (
+                "a confirmed stop",
+                Some(ProcessState::Exited),
+                None,
+                "process-1 stopped (exited)",
+            ),
+            (
+                "a failed stop",
+                None,
+                Some("no such process"),
+                "could not stop process-1: no such process",
+            ),
+        ];
+
+        for (name, stopped, error, expected) in cases {
+            let mut state = state();
+            let (commands, _received) = mpsc::unbounded_channel();
+
+            run_command(&mut state, &commands, "/process stop process-1");
+            state.process_stop_replied("process-1", stopped, error);
+
+            assert_eq!(
+                state.transcript.entries.last(),
+                Some(&Entry::Info(expected.to_owned())),
+                "{name}"
+            );
+
+            // A later status for the same process is not a second confirmation.
+            let entries = state.transcript.entries.len();
+
+            state.apply_event(AgentEvent::ProcessStatus {
+                process_id: "process-1".to_owned(),
+                state: ProcessState::Exited,
+                exit_code: Some(0),
+            });
+
+            assert_eq!(state.transcript.entries.len(), entries, "{name}");
+        }
+    }
+
     #[test]
     fn skill_waits_for_the_catalog_before_listing_it() {
         let mut state = state();

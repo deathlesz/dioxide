@@ -463,7 +463,7 @@ impl Agent {
         let mut messages =
             Arc::unwrap_or_clone(Self::request_messages(conversation, projection.as_ref()));
 
-        messages.push(Message::user_text(question));
+        messages.push(side_question(question));
 
         let system = with_summary(self.config.system.clone(), projection.as_ref());
 
@@ -478,7 +478,7 @@ impl Agent {
         let (published, projection) = self.snapshot.as_ref()?.published()?;
         let mut messages = Arc::unwrap_or_clone(published);
 
-        messages.push(Message::user_text(question));
+        messages.push(side_question(question));
 
         let system = with_summary(self.config.system.clone(), projection.as_ref());
 
@@ -2136,6 +2136,25 @@ fn summary_message(projection: &Projection) -> Message {
         "Previous conversation summary:\n{}",
         projection.summary
     ))
+}
+
+/// What a side question adds in front of the question itself.
+///
+/// A side request keeps the main system prompt, which tells the model to
+/// inspect files, and carries no tools. A model that is not told that writes
+/// its tool-call markup out as prose instead of answering, so the framing says
+/// the reply is tool-less and must be a direct answer from the conversation.
+const SIDE_QUESTION_PREAMBLE: &str = concat!(
+    "A side question about the conversation so far, separate from the main task.\n",
+    "No tools are available for this reply: do not call a tool and do not write ",
+    "out tool-call markup of any kind.\n",
+    "Answer directly in prose from what the conversation already contains, and ",
+    "say briefly if the answer needs information it does not contain.",
+);
+
+/// The user message a side request ends with: the framing, then the question.
+fn side_question(question: &str) -> Message {
+    Message::user_text(format!("{SIDE_QUESTION_PREAMBLE}\n\n{question}"))
 }
 
 /// Append a projection summary to the system prompt.

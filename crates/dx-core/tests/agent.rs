@@ -2963,11 +2963,74 @@ fn a_side_request_carries_the_conversation_without_tools() {
 
     assert!(request.tools.is_empty(), "{:?}", request.tools);
     assert_eq!(request.messages.len(), 2, "{:?}", request.messages);
-    assert_eq!(
-        request.messages.last().map(dx_core::Message::text),
-        Some("what does the sandbox deny?".to_owned())
-    );
+
+    let last = request.messages.last().expect("the side question").text();
+
+    assert!(last.contains("what does the sandbox deny?"), "{last}");
     assert_eq!(request.system, agent.config().system);
+}
+
+/// Both `/btw` paths frame the question identically: a tool-less prose answer.
+///
+/// The side request reuses the main system prompt, which tells the model to
+/// inspect files, while carrying no tools. Without the framing a model writes
+/// its tool-call markup out as text instead of answering.
+#[test]
+fn a_side_request_tells_the_model_its_reply_carries_no_tools() {
+    let provider = ScriptedProvider::new(Vec::new());
+    let mut agent = agent_with(provider, Vec::new(), Mode::Coding);
+    let question = "what does the sandbox deny?";
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("why is the build slow?");
+
+    let snapshot = dx_core::agent::ConversationSnapshot::default();
+
+    snapshot.publish(
+        std::sync::Arc::new(vec![dx_core::Message::user_text("first")]),
+        None,
+    );
+    agent.set_snapshot(snapshot);
+
+    let requests = [
+        ("side_request", agent.side_request(&conversation, question)),
+        (
+            "side_request_snapshot",
+            agent
+                .side_request_snapshot(question)
+                .expect("the snapshot was published"),
+        ),
+    ];
+
+    for (path, request) in requests {
+        assert!(request.tools.is_empty(), "{path}: {:?}", request.tools);
+        assert_eq!(request.system, agent.config().system, "{path}");
+
+        let framed = request.messages.last().expect("the side question").text();
+
+        assert!(framed.ends_with(question), "{path}: {framed}");
+        assert!(
+            framed.contains("No tools are available"),
+            "{path} never said the reply is tool-less: {framed}"
+        );
+        assert!(
+            framed.contains("prose"),
+            "{path} never asked for a prose answer: {framed}"
+        );
+
+        // The framing belongs to the appended question alone: the conversation
+        // it is answered from is sent unchanged.
+        assert!(
+            request
+                .messages
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|message| !message.text().contains("No tools are available")),
+            "{path} framed a conversation message: {:?}",
+            request.messages
+        );
+    }
 }
 
 #[test]
@@ -3126,18 +3189,16 @@ async fn a_projection_summary_rides_the_system_prompt_not_the_messages() {
     // A side question replays the summary its published messages were built
     // with, so the summary is carried exactly once, in the system prompt.
     let side = agent
-        .side_request_snapshot("q")
+        .side_request_snapshot("is that all?")
         .expect("the turn published its messages");
 
     assert!(side.system.ends_with("earlier turns"), "{}", side.system);
 
     let side_texts: Vec<_> = side.messages.iter().map(dx_core::Message::text).collect();
 
-    assert_eq!(
-        side_texts,
-        vec!["kept prompt".to_owned(), "q".to_owned()],
-        "{side_texts:?}"
-    );
+    assert_eq!(side_texts.len(), 2, "{side_texts:?}");
+    assert_eq!(side_texts[0], "kept prompt");
+    assert!(side_texts[1].ends_with("is that all?"), "{}", side_texts[1]);
 }
 
 #[tokio::test]

@@ -20,7 +20,7 @@ pub(crate) struct Processes {
     pub(crate) buffers: HashMap<String, PendingProcessOutput>,
     /// Processes that exited before their Bash result linked the card.
     pub(crate) exits: HashMap<String, (ProcessState, Option<i32>)>,
-    /// Process id a `/process stop` is waiting on, for the status line.
+    /// Process id a `/process stop` is waiting on, for its confirmation.
     pub(crate) pending_stop: Option<String>,
 }
 
@@ -50,6 +50,38 @@ impl AppState {
     /// Remember a requested stop so the status line can report its outcome.
     pub fn expect_process_stop(&mut self, id: impl Into<String>) {
         self.processes.pending_stop = Some(id.into());
+    }
+
+    /// The driver answered a stop request.
+    ///
+    /// The reply, not a process status, confirms a `/process stop`: a process
+    /// that had already ended and been reported gets no second status, so the
+    /// confirmation would otherwise never arrive.
+    pub fn process_stop_replied(
+        &mut self,
+        id: &str,
+        stopped: Option<ProcessState>,
+        error: Option<&str>,
+    ) {
+        if let Some(stopped) = stopped
+            && let Some(row) = self.processes.views.iter_mut().find(|row| row.id == id)
+        {
+            row.state = stopped;
+        }
+
+        if self.processes.pending_stop.as_deref() != Some(id) {
+            return;
+        }
+
+        self.processes.pending_stop = None;
+
+        let message = match (stopped, error) {
+            (Some(stopped), _) => format!("{id} stopped ({})", stopped.as_str()),
+            (None, Some(error)) => format!("could not stop {id}: {error}"),
+            (None, None) => format!("could not stop {id}"),
+        };
+
+        self.transcript.entries.push(Entry::Info(message));
     }
 
     /// The multi-line `/process list` report.
@@ -102,14 +134,6 @@ impl AppState {
             self.processes
                 .exits
                 .insert(process_id.clone(), (state, exit_code));
-        }
-
-        if self.processes.pending_stop.as_deref() == Some(process_id.as_str()) {
-            self.processes.pending_stop = None;
-            self.transcript.entries.push(Entry::Info(format!(
-                "{process_id} stopped ({})",
-                state.as_str()
-            )));
         }
 
         if let Some(view) = self
