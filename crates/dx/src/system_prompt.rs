@@ -83,6 +83,20 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
         "Report what members are doing without waiting",
     ),
     (
+        "board_post",
+        "Post a message to the swarm board, addressed to members, groups, all, the coordinator, \
+         or the user; an addressed member is woken with what it has not read",
+    ),
+    (
+        "board_read",
+        "Read the swarm board in full, after a cursor and optionally from one author",
+    ),
+    (
+        "swarm_land",
+        "Land your worktree's finished work on the swarm's integration branch, for the user and the \
+         other members to review",
+    ),
+    (
         "ask_user_question",
         "Ask the user structured questions (2-4 options each) when requirements are ambiguous",
     ),
@@ -451,13 +465,16 @@ mod tests {
         // Tools that exist only in a session with children are described
         // like any other builtin, but they are not part of the static
         // `BUILTIN_TOOL_NAMES` registry.
-        const SESSION_ONLY: [&str; 6] = [
+        const SESSION_ONLY: [&str; 9] = [
             "recall",
             "agent_steer",
             "agent_remove",
             "agent_update",
             "agent_wait",
             "agent_status",
+            "board_post",
+            "board_read",
+            "swarm_land",
         ];
 
         for (name, _) in TOOL_GUIDANCE {

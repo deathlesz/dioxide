@@ -28,17 +28,17 @@ pub mod ui;
 pub use board::{Board, open_board};
 pub use bridge::{
     AuthKind, AuthSnapshot, CatalogSnapshot, ContextSnapshot, McpServerRow, McpSnapshot, ModelRow,
-    TuiBridge, TuiCommand, TuiEndpoints, bridge,
+    SwarmCommand, TuiBridge, TuiCommand, TuiEndpoints, bridge,
 };
 pub use clipboard::{ClipboardError, ClipboardImage, ClipboardImageSource, SystemClipboard};
-pub use commands::{COMMANDS, CommandSpec, Completion, ValueSpec, suggestions};
+pub use commands::{COMMANDS, CommandSpec, Completion, ValueSpec, parse_swarm, suggestions};
 pub use markdown::{RenderedLine, render as render_markdown};
 pub use notify::{Notifier, RecordingNotifier, SystemNotifier};
 pub use question::{PendingQuestion, TuiQuestionRouter};
 pub use run::{AskOutcome, DriverEnd, TuiConfig, TuiError, ask, run as run_tui, run_with_services};
 pub use state::{
-    AppState, DownView, Entry, Header, MemberView, PostView, SwarmView, UsageTotals, format_age,
-    now_seconds,
+    AppState, DownView, Entry, Header, MemberView, PostView, PromptRoute, SwarmView, UsageTotals,
+    format_age, now_seconds, route_prompt,
 };
 pub use terminal::TerminalGuard;
 pub use theme::Theme;

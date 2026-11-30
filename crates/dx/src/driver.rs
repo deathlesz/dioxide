@@ -35,6 +35,7 @@ mod model;
 mod processes;
 mod queue;
 mod session;
+mod swarm;
 mod turn;
 
 use auth::Auth;
@@ -764,6 +765,16 @@ async fn handle_command(
 
             true
         }
+        TuiCommand::Swarm(command) => {
+            swarm::command(session, runtime, discovery, command_rx, command, events).await;
+
+            true
+        }
+        TuiCommand::MessageMember { target, text } => {
+            swarm::message_member(session, &target, &text, events).await;
+
+            true
+        }
         TuiCommand::ActivateSkill { name, prompt } => {
             turn::activate_skill_command(
                 session, runtime, discovery, command_rx, name, prompt, events,
@@ -988,6 +999,7 @@ mod tests {
                 events: emitter.clone(),
                 tasks: vec![],
                 members: Vec::new(),
+                swarm: None,
             }),
         })
         .await
@@ -1531,6 +1543,7 @@ mod tests {
                 events: dx_core::EventEmitter::channel().0,
                 tasks: Vec::new(),
                 members: Vec::new(),
+                swarm: None,
             }),
         })
         .await
@@ -1796,6 +1809,8 @@ mod tests {
                     worktree: None,
                     name: None,
                     group: None,
+                    swarm: None,
+                    brief: None,
                 })
                 .unwrap();
 
@@ -2887,6 +2902,7 @@ mod tests {
                 events: emitter.clone(),
                 tasks: vec![],
                 members: Vec::new(),
+                swarm: None,
             }),
         })
         .await
@@ -3148,6 +3164,65 @@ mod tests {
         (bridge, handle)
     }
 
+    /// The same driver, with child agents enabled: the hub that publishes the
+    /// swarm snapshot only exists in a session that has one.
+    async fn start_driver_with_agents(
+        settings: &crate::config::Settings,
+        paths: &crate::state::StatePaths,
+        project: &std::path::Path,
+        ledger: &std::sync::Arc<crate::usage::UsageLedger>,
+        journal: std::sync::Arc<crate::session::SessionJournal>,
+        conversation: dx_core::message::Conversation,
+        projection: Option<dx_core::context::Projection>,
+    ) -> (dx_tui::bridge::TuiBridge, tokio::task::JoinHandle<()>) {
+        use dx_core::{EventEmitter, Mode};
+
+        let session_id = journal.id().to_string();
+        let (emitter, event_rx) = EventEmitter::channel();
+        let session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings,
+            instructions: &Default::default(),
+            questions: None,
+            model: Some("openrouter:vendor/model-a".to_owned()),
+            mode: Mode::Coding,
+            conversation,
+            projection,
+            journal: Some(journal),
+            recall: None,
+            agents: Some(crate::compose::AgentEnv {
+                paths: paths.clone(),
+                ledger: Some(std::sync::Arc::clone(ledger)),
+                events: emitter.clone(),
+                tasks: vec![],
+                members: Vec::new(),
+                swarm: None,
+            }),
+        })
+        .await
+        .unwrap();
+        let (bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger: std::sync::Arc::clone(ledger),
+                project_root: project.to_owned(),
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![],
+                session_id,
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        (bridge, handle)
+    }
+
     /// A resume must publish exactly what a fresh start of the same session
     /// publishes: the same events, in the same order, under one new epoch.
     ///
@@ -3309,6 +3384,172 @@ mod tests {
             started_epoch, 1,
             "the fresh start must open exactly one epoch"
         );
+    }
+
+    /// A live swarm restored by `/resume` reaches the frontend as one snapshot,
+    /// so its board is complete before any new event arrives.
+    #[tokio::test]
+    async fn a_resume_publishes_the_restored_swarm_as_a_snapshot() {
+        use std::sync::Arc;
+
+        use dx_core::board::Post;
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        use crate::session::JournalRecord;
+        use crate::{config, root, session::SessionJournal, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &config::EnvSource::Map(std::collections::BTreeMap::new()),
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+
+        // A session that ran a swarm and went quiet with it still live.
+        let saved = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        saved
+            .append(JournalRecord::SwarmStarted {
+                name: "audit".to_owned(),
+                task: "audit the parser".to_owned(),
+                budget_usd: "5".to_owned(),
+                at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        saved
+            .append(JournalRecord::BoardPost {
+                swarm: "audit".to_owned(),
+                post: Post {
+                    id: 1,
+                    at_ms: 1_000,
+                    from: "coordinator".to_owned(),
+                    to: vec!["all".to_owned()],
+                    text: "the brief".to_owned(),
+                    done: false,
+                },
+            })
+            .await
+            .unwrap();
+        saved
+            .append(JournalRecord::SwarmIntegration {
+                name: "audit".to_owned(),
+                branch: Some("dx/session/swarm-audit".to_owned()),
+                path: temp
+                    .path()
+                    .join("worktrees/swarm-audit")
+                    .display()
+                    .to_string(),
+                base_commit: Some("abc123".to_owned()),
+            })
+            .await
+            .unwrap();
+        let saved_id = saved.id().to_string();
+        drop(saved);
+
+        let other = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let other_id = other.id().to_string();
+        let (mut bridge, task) = start_driver_with_agents(
+            &settings,
+            &paths,
+            &project,
+            &ledger,
+            Arc::new(other),
+            dx_core::message::Conversation::new(),
+            None,
+        )
+        .await;
+        published_block(&mut bridge.event_rx, &other_id).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::ResumeSession(saved_id.clone()))
+            .unwrap();
+
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let UiEvent::Control(UiControl::SwarmSnapshot {
+                    name,
+                    phase,
+                    budget_usd,
+                    spent_usd,
+                    posts,
+                    integration_branch,
+                }) = next_emitted(&mut bridge.event_rx).await
+                {
+                    return (
+                        name,
+                        phase,
+                        budget_usd,
+                        spent_usd,
+                        posts,
+                        integration_branch,
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the restored swarm is published");
+
+        assert_eq!(snapshot.0, "audit");
+        assert_eq!(snapshot.1, dx_core::swarm::SwarmPhase::Live);
+        assert_eq!(snapshot.2, "5");
+        assert_eq!(snapshot.3, "0");
+        assert_eq!(snapshot.4.len(), 1, "the restored board is complete");
+        assert_eq!(snapshot.4[0].text, "the brief");
+        assert_eq!(snapshot.4[0].at_ms, 1_000, "the board's own stamp");
+        assert_eq!(
+            snapshot.5.as_deref(),
+            Some("dx/session/swarm-audit"),
+            "the board's branch is restored with it"
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        task.await.unwrap();
     }
 
     /// A resume replays the journaled usage of the session it opens, so the

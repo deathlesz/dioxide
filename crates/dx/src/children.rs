@@ -22,8 +22,8 @@ use dx_core::policy::{Mode, Policy};
 use dx_core::provider::Provider;
 use dx_core::subagent::{
     ALWAYS_EXCLUDED_CHILD_TOOLS, AgentId, AgentRegistry, AgentReport, ChildAgent, ChildFactory,
-    ChildProfile, ChildStatus, MemberCommand, MemberHandle, RoleProfile, SpawnError, SpawnRequest,
-    ToolSelection,
+    ChildProfile, ChildStatus, Isolation, MemberCommand, MemberHandle, RoleProfile, SpawnError,
+    SpawnRequest, ToolSelection,
 };
 use dx_core::tool::{ToolContext, ToolRegistry};
 
@@ -74,6 +74,9 @@ pub struct ChildRuntime {
     /// The driver's idle wake, shared with [`crate::spawner::SpawnerState`] so a
     /// report can start a turn on a sleeping parent.
     pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// The swarm runtime, so a member's journal feeds the budget and a child
+    /// built for a swarm can inherit its board tools.
+    pub swarm: Arc<crate::swarm_hub::SwarmHub>,
 }
 
 impl std::fmt::Debug for ChildRuntime {
@@ -304,6 +307,19 @@ impl SessionChildFactory {
 
         let mut system = format!("{base}\n\n{identity}");
 
+        if let Some(swarm) = &request.swarm {
+            let name = request.name.as_deref().unwrap_or(request.id.as_str());
+
+            system.push_str(&format!(
+                "\n\n<swarm name=\"{swarm}\">\nYou are @{name} in swarm `{swarm}`, coordinated by \
+                 @coordinator. Read your brief on the board with board_read. Coordinate only \
+                 through board_post: mention @name, @group, @all, or @coordinator; there are no \
+                 private messages. Post when you finish, block, or need someone. If you have a \
+                 worktree of your own, land finished work with swarm_land; then end your turn — \
+                 you sleep until mentioned.\n</swarm>"
+            ));
+        }
+
         if !instructions.is_empty() {
             system.push_str(&format!(
                 "\n\n<role name=\"{}\">\n{instructions}\n</role>",
@@ -312,11 +328,27 @@ impl SessionChildFactory {
         }
 
         if let Some(worktree) = &request.worktree {
+            // Where the member works decides what it owes the integration
+            // branch: a member with a checkout of its own lands its work, and a
+            // member standing in the integration worktree reviews it.
+            let landing = match (request.isolation, request.swarm.is_some()) {
+                (Isolation::Integration, _) => {
+                    " It is the swarm's integration worktree itself, so do not edit files or \
+                     commit here and do not land: your job is to check what the swarm assembled \
+                     and report findings to @coordinator."
+                }
+                (Isolation::Worktree, true) => {
+                    " It was cut from the swarm's integration branch, so build on what the swarm \
+                     already landed. Land finished work with swarm_land, which commits for you; \
+                     do not commit by hand."
+                }
+                _ => " Do not commit unless you were asked to.",
+            };
+
             system.push_str(&format!(
                 "\n\n<worktree>\nYou are working in {}, a Git worktree on branch {}. The user's \
                  main working tree is elsewhere and is not affected by your edits. Your changes \
-                 stay here; nothing is merged for you. Do not commit unless you were asked \
-                 to.\n</worktree>",
+                 stay here; nothing is merged for you.{landing}\n</worktree>",
                 worktree.path.display(),
                 worktree.branch.as_deref().unwrap_or("(detached)"),
             ));
@@ -364,6 +396,31 @@ impl ChildFactory for SessionChildFactory {
             .cloned()
             .unwrap_or_default();
         let mut tools = self.tools_for(&role, request.tools.as_ref());
+
+        // A swarm member always holds the board tools, whatever its role lists:
+        // the board is the only way a member coordinates with the swarm, and the
+        // tools themselves refuse a caller the swarm does not offer them to. A
+        // member with a worktree of its own also holds `swarm_land`, which is how
+        // its work reaches the integration branch.
+        if request.swarm.is_some() {
+            let root = self
+                .runtime
+                .root
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            for name in ["board_post", "board_read"] {
+                if let Some(tool) = root.tools.get(name) {
+                    tools.register_arc(tool);
+                }
+            }
+
+            if request.worktree.is_some()
+                && let Some(tool) = root.tools.get("swarm_land")
+            {
+                tools.register_arc(tool);
+            }
+        }
 
         if let Some(tasks) = &self.runtime.tasks {
             dx_tools::task_tools::pin_task_tools(&mut tools, tasks, &request.session_id);
@@ -448,12 +505,19 @@ impl ChildFactory for SessionChildFactory {
 
         // One journal instance per child: two would each keep their own file
         // handle and mutex over the same path, which is two writers to one file.
-        let journal = Arc::new(ChildJournal::new(
-            &self.runtime.paths.session_dir(&request.session_id),
-            &request.session_id,
-            request.id.as_str(),
-            self.runtime.ledger.clone(),
-        ));
+        let spend = request
+            .swarm
+            .as_ref()
+            .map(|_| crate::swarm_hub::WeakSpendTap::tap(&self.runtime.swarm));
+        let journal = Arc::new(
+            ChildJournal::new(
+                &self.runtime.paths.session_dir(&request.session_id),
+                &request.session_id,
+                request.id.as_str(),
+                self.runtime.ledger.clone(),
+            )
+            .with_spend_tap(spend),
+        );
 
         journal.materialize().map_err(|error| SpawnError::Refused {
             agent: request.id.to_string(),
@@ -567,7 +631,35 @@ pub async fn run_member(
         };
 
         match command {
-            MemberCommand::Turn { input, cancel } => {
+            MemberCommand::Turn {
+                input,
+                cancel,
+                soft_stop,
+            } => {
+                // A turn that starts after the budget is spent would outspend
+                // it before its first step boundary, so the member pauses here
+                // without making a request. It continues when someone raises the
+                // budget and wakes it.
+                if runtime.swarm.is_exhausted() {
+                    let report = AgentReport {
+                        agent: request.id.clone(),
+                        role: request.role.clone(),
+                        status: ChildStatus::Paused,
+                        summary: "the swarm budget is exhausted; the member paused before \
+                                  starting its turn"
+                            .to_owned(),
+                        steps: 0,
+                        usage: dx_core::usage::Usage::default(),
+                        task: request.task.clone(),
+                        worktree: request.worktree.clone(),
+                        elapsed_ms: 0,
+                    };
+
+                    finish_turn(&runtime, &request, report, ChildStatus::Paused).await;
+
+                    continue;
+                }
+
                 // The member runs under the mode the parent is in now, not the
                 // one it was spawned in: the policy gate, the tool context, and
                 // the system prompt all follow it.
@@ -594,6 +686,10 @@ pub async fn run_member(
 
                 child.conversation.push(message);
 
+                // The budget's stop is armed for this turn only: it ends the turn
+                // at its next step boundary, after the tool it is running.
+                child.agent.set_soft_stop(Some(soft_stop));
+
                 let started = std::time::Instant::now();
                 let outcome = child
                     .agent
@@ -603,6 +699,8 @@ pub async fn run_member(
                         &cancel,
                     )
                     .await;
+
+                child.agent.set_soft_stop(None);
 
                 // A cancelled turn on a removed member is not a report: the
                 // member is gone, so its outcome is unknown and nobody is
@@ -622,7 +720,12 @@ pub async fn run_member(
                 // paused, and a failed one cannot continue.
                 let (status, failure) = match &outcome {
                     Ok(_) => (ChildStatus::Sleeping, None),
-                    Err(dx_core::AgentError::Cancelled) => (ChildStatus::Paused, None),
+                    // A budget stop and a cancel both leave the member paused: it
+                    // did not finish the work it was given, and it continues only
+                    // when someone wakes it.
+                    Err(dx_core::AgentError::Cancelled | dx_core::AgentError::Stopped) => {
+                        (ChildStatus::Paused, None)
+                    }
                     Err(error) => (ChildStatus::Failed, Some(error.to_string())),
                 };
 
@@ -968,6 +1071,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn runtime_at(state: &std::path::Path, tools: ToolRegistry) -> Arc<ChildRuntime> {
+        let binding = Arc::new(std::sync::Mutex::new(super::SessionBinding {
+            id: "session-1".to_owned(),
+            journal: None,
+        }));
+        let registry = dx_core::AgentRegistry::new(dx_core::AgentLimits::default());
+        let (events, _) = EventEmitter::channel();
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+
         Arc::new(ChildRuntime {
             provider: Arc::new(NoProvider),
             routing: None,
@@ -991,22 +1110,21 @@ pub(crate) mod tests {
                 sessions: state.join("sessions"),
                 usage: state.join("usage"),
             },
-            binding: Arc::new(std::sync::Mutex::new(super::SessionBinding {
-                id: "session-1".to_owned(),
-                journal: None,
-            })),
+            binding,
             tasks: None,
             ledger: None,
-            registry: dx_core::AgentRegistry::new(dx_core::AgentLimits::default()),
-            events: EventEmitter::channel().0,
+            registry,
+            events,
             mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
-            wake: Arc::new(std::sync::Mutex::new(None)),
+            wake,
+            swarm,
         })
     }
 
     pub(crate) fn test_settings() -> crate::config::Settings {
         crate::config::Settings {
             agents: crate::config::AgentSettings::default(),
+            swarm: crate::config::SwarmSettings::default(),
             root: crate::root::RootInfo {
                 path: "/work".into(),
                 source: crate::root::RootSource::Git,
@@ -1074,6 +1192,8 @@ pub(crate) mod tests {
             worktree,
             name: None,
             group: None,
+            swarm: None,
+            brief: None,
         }
     }
 
@@ -1328,6 +1448,46 @@ pub(crate) mod tests {
         assert!(system.contains("branch dx/s1/a1"));
         assert!(system.contains("not affected by your edits"));
         assert!(system.contains("Do not commit unless you were asked"));
+        assert!(
+            !system.contains("do not edit files or commit here"),
+            "a plain worktree member lands its own work"
+        );
+    }
+
+    /// A member that runs inside the integration worktree is told what that
+    /// means: it checks the assembled branch, and it lands nothing.
+    #[test]
+    fn an_integration_member_is_told_to_check_and_not_to_land() {
+        let runtime = runtime(registry(&["read_file"]));
+        let factory = factory(runtime);
+        let mut request = request(
+            Isolation::Integration,
+            Some(Worktree {
+                path: "/state/worktrees/s1/swarm-audit".into(),
+                branch: Some("dx/s1/swarm-audit".to_owned()),
+                base_commit: Some("abc123".to_owned()),
+                ignored_paths: Vec::new(),
+            }),
+        );
+
+        request.swarm = Some("audit".to_owned());
+        request.name = Some("checker".to_owned());
+
+        let system = factory.system_for(&request, &RoleProfile::default());
+
+        assert!(
+            system.contains("is the swarm's integration worktree itself"),
+            "{system}"
+        );
+        assert!(system.contains("do not land"), "{system}");
+        assert!(
+            system.contains("report findings to @coordinator"),
+            "{system}"
+        );
+        assert!(
+            !system.contains("Land finished work with swarm_land"),
+            "an integration member has nothing of its own to land: {system}"
+        );
     }
 
     /// Where a section starts, so ordering can be asserted instead of guessed.
@@ -1460,6 +1620,66 @@ pub(crate) mod tests {
             "plan mode still refuses a mutating tool the selection added"
         );
     }
+
+    /// A swarm member always holds the board, whatever its role lists, and is
+    /// told where it is; a plain child may inherit the tools but can never use
+    /// them.
+    #[tokio::test]
+    async fn a_swarm_member_gets_the_board_tools_and_the_swarm_section() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(
+            dir.path(),
+            registry(&["read_file", "board_post", "board_read"]),
+        );
+        let factory = SessionChildFactory::new(Arc::clone(&runtime), AgentId::root());
+
+        let plain = factory
+            .build(&request(Isolation::Shared, None))
+            .await
+            .expect("built");
+
+        assert!(
+            plain.agent.tool_names().contains(&"board_post"),
+            "a role inherits the board tools"
+        );
+
+        let mut member = request(Isolation::Shared, None);
+        member.swarm = Some("auth-fix".to_owned());
+        member.name = Some("worker-1".to_owned());
+
+        let child = factory.build(&member).await.expect("built");
+        let names = child.agent.tool_names();
+
+        assert!(names.contains(&"board_post"), "{names:?}");
+        assert!(names.contains(&"board_read"), "{names:?}");
+
+        let system = factory.system_for_mode(
+            &member,
+            &RoleProfile::default(),
+            dx_core::policy::Mode::Coding,
+        );
+
+        assert!(
+            system.contains("<swarm name=\"auth-fix\">"),
+            "the member is told where it is: {system}"
+        );
+        assert!(system.contains("You are @worker-1 in swarm `auth-fix`"));
+        assert!(system.contains("@coordinator"));
+        assert!(system.contains("board_post"));
+        assert!(system.contains("end your turn"));
+        assert!(system.contains("</swarm>"));
+
+        // A plain child inherits the tools through its role, but never gets the
+        // swarm section: the board is offered by the gate only to a member, and
+        // the prompt never claims a board the child is not on.
+        let plain_system = factory.system_for_mode(
+            &request(Isolation::Shared, None),
+            &RoleProfile::default(),
+            dx_core::policy::Mode::Coding,
+        );
+
+        assert!(!plain_system.contains("<swarm "), "{plain_system}");
+    }
 }
 
 #[cfg(test)]
@@ -1467,15 +1687,18 @@ mod shared_target_tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use dx_core::AgentLimits;
     use dx_core::event::EventEmitter;
     use dx_core::policy::Mode;
     use dx_core::provider::{
         ModelInfo, Provider, ProviderRequest, ProviderStream, ReasoningEffort, ReasoningProfile,
     };
-    use dx_core::subagent::{AgentId, ChildFactory, ChildProfile, Isolation, SpawnRequest};
+    use dx_core::subagent::{
+        AgentId, AgentRegistry, ChildFactory, ChildProfile, Isolation, SpawnRequest,
+    };
     use dx_core::tool::{ToolContext, ToolRegistry};
 
-    use super::{ChildRuntime, SessionChildFactory};
+    use super::{ChildRuntime, SessionBinding, SessionChildFactory};
 
     struct NoProvider;
 
@@ -1498,6 +1721,21 @@ mod shared_target_tests {
             shared_target_dir,
             ..crate::config::AgentSettings::default()
         };
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: "session-1".to_owned(),
+            journal: None,
+        }));
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let (events, _) = EventEmitter::channel();
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
 
         Arc::new(ChildRuntime {
             provider: Arc::new(NoProvider),
@@ -1519,16 +1757,14 @@ mod shared_target_tests {
                 sessions: state.join("sessions"),
                 usage: state.join("usage"),
             },
-            binding: Arc::new(std::sync::Mutex::new(super::SessionBinding {
-                id: "session-1".to_owned(),
-                journal: None,
-            })),
+            binding,
             tasks: None,
             ledger: None,
-            registry: dx_core::AgentRegistry::new(dx_core::AgentLimits::default()),
-            events: EventEmitter::channel().0,
+            registry,
+            events,
             mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
-            wake: Arc::new(std::sync::Mutex::new(None)),
+            wake,
+            swarm,
         })
     }
 
@@ -1556,6 +1792,8 @@ mod shared_target_tests {
             worktree: None,
             name: None,
             group: None,
+            swarm: None,
+            brief: None,
         }
     }
 
@@ -1603,7 +1841,7 @@ mod member_tests {
         FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
     };
     use dx_core::subagent::{
-        AgentId, AgentLimits, AgentRegistry, ChildFactory, ChildStatus, MemberHandle,
+        AgentId, AgentLimits, AgentRegistry, ChildFactory, ChildStatus, Isolation, MemberHandle,
         MemberLauncher, SpawnRequest, ToolSelection,
     };
     use dx_core::tool::{ToolCall, ToolContext, ToolEffect, ToolRegistry, ToolStatus};
@@ -1677,6 +1915,19 @@ mod member_tests {
         }
 
         let (events, _emitted) = EventEmitter::channel();
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: "session-1".to_owned(),
+            journal: None,
+        }));
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
         let runtime = Arc::new(ChildRuntime {
             provider,
             routing: None,
@@ -1694,16 +1945,14 @@ mod member_tests {
                 sessions: state.join("sessions"),
                 usage: state.join("usage"),
             },
-            binding: Arc::new(std::sync::Mutex::new(SessionBinding {
-                id: "session-1".to_owned(),
-                journal: None,
-            })),
+            binding,
             tasks: None,
             ledger: None,
             registry: registry.clone(),
             events,
             mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
-            wake: Arc::new(std::sync::Mutex::new(None)),
+            wake,
+            swarm,
         });
 
         registry.set_launcher(Arc::new(RuntimeLauncher {
@@ -1780,6 +2029,50 @@ mod member_tests {
                 )
                 .await,
             "the member's turn ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_starts_after_exhaustion_pauses_before_any_request() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, requests) = scripted_runtime(
+            dir.path(),
+            &[("read_file", ToolEffect::ReadOnly)],
+            vec![text_turn("this turn must never run")],
+        );
+        let budget = dx_core::usage::Decimal::parse("1").expect("a budget");
+
+        runtime
+            .swarm
+            .start("fix the auth flow", budget)
+            .await
+            .expect("started");
+        runtime
+            .swarm
+            .record_spend(&AgentId::root(), Some(budget))
+            .await;
+        assert!(runtime.swarm.is_exhausted());
+
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member starts");
+
+        wait_until_idle(&runtime, &id).await;
+
+        assert!(
+            requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "an exhausted budget makes no request for a turn that starts now"
+        );
+        assert_eq!(
+            runtime.registry.snapshots()[0].status,
+            ChildStatus::Paused,
+            "the member is paused, not failed"
         );
     }
 

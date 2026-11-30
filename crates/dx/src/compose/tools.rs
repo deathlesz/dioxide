@@ -155,6 +155,7 @@ impl ChildInputs<'_> {
         } = self;
 
         let agents = AgentRegistry::new(settings.agents.limits);
+        let swarm_budget = settings.swarm.budget;
 
         // The roster of a resumed session comes back without a loop: a member
         // runs again only when something wakes it, so no turn is replayed.
@@ -200,6 +201,47 @@ impl ChildInputs<'_> {
         )));
         registry.register(dx_tools::task_tools::TaskListTool::new(Arc::clone(&tasks)));
 
+        // One cell, shared by the runtime that wakes the parent and the state
+        // the driver attaches the wake to.
+        let wake = Arc::new(Mutex::new(None));
+
+        // The swarm hub exists before the child view is snapshotted: the board
+        // tools belong to the registry children inherit from, and the hub is the
+        // one place a post, a spend record, and a watchdog notice are written.
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            agents.clone(),
+            Arc::clone(&binding),
+            env.events.clone(),
+            Arc::clone(&wake),
+            settings.agents.wake_on_finish,
+            swarm_budget,
+        ));
+
+        swarm.restore(env.swarm.clone());
+
+        // Root usage feeds the budget from the journal that records it.
+        if let Some(journal) = journal {
+            journal.set_spend_tap(crate::swarm_hub::WeakSpendTap::tap(&swarm));
+        }
+
+        registry.register(dx_tools::board_tools::BoardPostTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+        registry.register(dx_tools::board_tools::BoardReadTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+
+        // A member's way of putting finished work on the swarm's integration
+        // branch. It is offered to a member with a worktree and to nobody else,
+        // which the tool decides from the roster.
+        registry.register(dx_tools::swarm_land::SwarmLandTool::new(Arc::new(
+            crate::landing::SessionLanding::new(
+                agents.clone(),
+                Arc::clone(&swarm),
+                Arc::clone(&worktrees),
+            ),
+        )));
+
         // Withhold before the snapshot below, so a child cannot inherit a
         // namespace the root configuration took away.
         super::withhold_tools(registry, settings);
@@ -212,10 +254,6 @@ impl ChildInputs<'_> {
             system_coding: prompts.coding.clone(),
             system_plan: prompts.plan.clone(),
         }));
-
-        // One cell, shared by the runtime that wakes the parent and the state
-        // the driver attaches the wake to.
-        let wake = Arc::new(Mutex::new(None));
 
         let runtime = ChildRuntime {
             provider,
@@ -233,12 +271,14 @@ impl ChildInputs<'_> {
             events: env.events.clone(),
             mode: Arc::new(RwLock::new(mode)),
             wake: Arc::clone(&wake),
+            swarm: Arc::clone(&swarm),
         };
 
         let state = Arc::new(crate::spawner::SpawnerState {
             registry: agents,
             tasks: Arc::clone(&tasks),
             runtime,
+            swarm: Arc::clone(&swarm),
             worktrees,
             catalog: Arc::new(RwLock::new(Vec::new())),
             events: env.events.clone(),
@@ -255,6 +295,10 @@ impl ChildInputs<'_> {
             .set_launcher(Arc::new(crate::spawner::SpawnerLauncher::new(&state)));
 
         let spawner = Arc::new(crate::spawner::SessionSpawner::new(Arc::clone(&state)));
+
+        // The watchdog is code, not a model: it wakes on member transitions and
+        // board posts, and does nothing while the swarm is busy.
+        let _watchdog = crate::swarm_hub::spawn_watchdog(&swarm);
 
         // Beside the task tools. These cannot precede the RootView snapshot:
         // their spawner owns the state built from it. A child never receives

@@ -2970,6 +2970,7 @@ fn swarm_state(app: &mut AppState) {
     app.apply_event(AgentEvent::BoardPosted {
         swarm: "audit".to_owned(),
         id: 1,
+        at_ms: 1_000,
         from: "coordinator".to_owned(),
         to: vec!["parser".to_owned()],
         text: "own the parser".to_owned(),
@@ -2978,6 +2979,7 @@ fn swarm_state(app: &mut AppState) {
     app.apply_event(AgentEvent::BoardPosted {
         swarm: "audit".to_owned(),
         id: 2,
+        at_ms: 1_000,
         from: "parser".to_owned(),
         to: vec!["coordinator".to_owned()],
         text: "the parser compiles\nand the tests pass".to_owned(),

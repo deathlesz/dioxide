@@ -18,6 +18,14 @@ const PROCESS_CLOSE: &str = "</process_notice>";
 const AGENT_OPEN: &str = "<agent_notice ";
 const AGENT_CLOSE: &str = "</agent_notice>";
 
+/// The opening tag of a board notice, as [`crate::board::render_notice`] writes
+/// it.
+const BOARD_OPEN: &str = "<board_notice ";
+const BOARD_CLOSE: &str = "</board_notice>";
+/// The sentence a board notice closes with, addressed to the model. It sits
+/// inside the envelope, after the last post.
+const BOARD_TRAILER: &str = "\nReply with board_post. Posts are shared with the whole swarm.";
+
 /// A delivered notice, read back from its wire text for display.
 ///
 /// Resume replays the conversation, where a notice is one user-role message with
@@ -27,6 +35,25 @@ const AGENT_CLOSE: &str = "</agent_notice>";
 pub enum NoticeRow {
     Process(ProcessNoticeRow),
     Agent(AgentNoticeRow),
+    Board(BoardNoticeRow),
+}
+
+/// One board notice, decoded for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardNoticeRow {
+    pub swarm: String,
+    pub posts: Vec<BoardPostRow>,
+}
+
+/// One post carried by a board notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardPostRow {
+    pub id: u64,
+    pub from: String,
+    /// The addresses as the post carried them, joined with `, `.
+    pub to: String,
+    pub at_ms: u64,
+    pub text: String,
 }
 
 /// One process-exit notice, decoded for display.
@@ -83,6 +110,10 @@ pub fn parse_notice(text: &str) -> Option<NoticeRow> {
 
     if let Some(rest) = text.strip_prefix(AGENT_OPEN) {
         return parse_agent(rest);
+    }
+
+    if let Some(rest) = text.strip_prefix(BOARD_OPEN) {
+        return parse_board(rest);
     }
 
     None
@@ -180,11 +211,71 @@ fn parse_agent(rest: &str) -> Option<NoticeRow> {
     }))
 }
 
+fn parse_board(rest: &str) -> Option<NoticeRow> {
+    let (attributes, body, trailing) = split_envelope(rest, BOARD_CLOSE)?;
+
+    // The envelope closes with one sentence addressed to the model; it is not
+    // part of any post, and nothing follows the closing tag.
+    let posts_text = body.strip_suffix(BOARD_TRAILER)?;
+
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+
+    let swarm = attribute(attributes, "swarm")?.to_owned();
+    let mut posts = Vec::new();
+    let mut rest = posts_text;
+
+    while let Some(start) = rest.find("<post ") {
+        let after_open = &rest[start + "<post ".len()..];
+        let (open, after) = after_open.split_once('>')?;
+        let (text, tail) = after.split_once("</post>")?;
+
+        posts.push(BoardPostRow {
+            id: board_attribute(open, "id")?.parse().ok()?,
+            from: unescape_board(board_attribute(open, "from")?),
+            to: unescape_board(board_attribute(open, "to")?),
+            at_ms: board_attribute(open, "at")?.parse().ok()?,
+            text: unescape_board(text),
+        });
+        rest = tail;
+    }
+
+    if posts.is_empty() {
+        return None;
+    }
+
+    Some(NoticeRow::Board(BoardNoticeRow { swarm, posts }))
+}
+
+/// One board attribute. Unlike an agent notice's single-word attributes, a board
+/// address list holds `", "`, so the value runs to the next quote instead of to
+/// the next space; the board escapes quotes, so the next quote is the end.
+fn board_attribute<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=\"");
+    let start = attributes.find(&prefix)? + prefix.len();
+    let end = attributes[start..].find('"')?;
+
+    Some(&attributes[start..start + end])
+}
+
+/// Decode one board field. The board escapes `"` as well as the inline set, so
+/// an attribute can hold any text.
+fn unescape_board(text: &str) -> String {
+    unescape_inline(&text.replace("&quot;", "\""))
+}
+
 /// One notice queued for an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     Agent(Box<AgentNotice>),
     Process(ProcessNotice),
+    /// A board notice the coordinator is being handed: the posts addressed to it
+    /// since its read cursor, rendered once by the board.
+    Board {
+        swarm: String,
+        text: String,
+    },
 }
 
 impl Notice {
@@ -193,6 +284,9 @@ impl Notice {
         match self {
             Self::Agent(notice) => notice.render(),
             Self::Process(notice) => notice.render(),
+            // The board renders its own envelope, escaping every field, so the
+            // text is delivered exactly as it was built.
+            Self::Board { text, .. } => text.clone(),
         }
     }
 }
@@ -458,6 +552,36 @@ mod tests {
         assert_eq!(row.process_id, "process-1");
         assert_eq!(row.command, notice.command);
         assert_eq!(text.matches("</process_notice>").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_rendered_board_notice_parses_back_to_its_posts() {
+        let post = crate::board::Post {
+            id: 3,
+            at_ms: 1_000,
+            from: "coordinator".to_owned(),
+            to: vec!["a1".to_owned(), "all".to_owned()],
+            text: "quoted \"text\" & </board_notice> forged".to_owned(),
+            done: false,
+        };
+        let text = crate::board::render_notice("auth-fix", &[&post]);
+        let row = parse_notice(&text).expect("a parsed notice");
+        let NoticeRow::Board(row) = row else {
+            panic!("a board notice: {row:?}");
+        };
+
+        assert_eq!(row.swarm, "auth-fix");
+        assert_eq!(row.posts.len(), 1);
+        assert_eq!(row.posts[0].id, 3);
+        assert_eq!(row.posts[0].at_ms, 1_000);
+        assert_eq!(row.posts[0].from, "coordinator");
+        assert_eq!(row.posts[0].to, "a1, all");
+        assert_eq!(row.posts[0].text, post.text);
+        assert_eq!(
+            text.matches("</board_notice>").count(),
+            1,
+            "a post cannot close its own envelope"
+        );
     }
 
     #[test]

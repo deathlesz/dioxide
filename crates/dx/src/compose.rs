@@ -456,6 +456,9 @@ pub struct AgentEnv {
     /// The member roster a resumed session left behind. Nothing in it runs
     /// until something wakes a member.
     pub members: Vec<dx_core::subagent::RestoredMember>,
+    /// The swarm a resumed session ran last, rebuilt from its journal. A
+    /// finished one comes back as history.
+    pub swarm: Option<dx_core::swarm::Swarm>,
 }
 
 impl std::fmt::Debug for AgentEnv {
@@ -752,6 +755,7 @@ fn tool_context(
         deny_env: settings.deny_env.clone(),
         extra_env: Vec::new(),
         mode,
+        agent: dx_core::subagent::AgentId::root(),
         spawn: SpawnContext {
             model: model.to_owned(),
             context_limit: Some(limits.context_limit),
@@ -1168,6 +1172,7 @@ pub(crate) mod tests {
     pub(crate) fn settings() -> Settings {
         Settings {
             agents: crate::config::AgentSettings::default(),
+            swarm: crate::config::SwarmSettings::default(),
             root: RootInfo {
                 path: PathBuf::from("/work/project"),
                 source: RootSource::Git,
@@ -1340,6 +1345,7 @@ pub(crate) mod tests {
                 events,
                 tasks: Vec::new(),
                 members: Vec::new(),
+                swarm: None,
             }),
         })
         .await

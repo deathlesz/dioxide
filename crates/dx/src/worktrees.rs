@@ -349,11 +349,23 @@ impl Worktrees for GitWorktrees {
                     ))
                 })?;
 
+            // The same report whether this call created the worktree or joined
+            // it, so two members of one swarm are told the same thing. Reading
+            // it is best effort: a status that fails must not refuse the join.
+            let ignored_paths = match self.tree_status().await {
+                Ok(status) => status.ignored,
+                Err(error) => {
+                    tracing::debug!(target: "dx::agents", "{error}");
+
+                    Vec::new()
+                }
+            };
+
             return Ok(Worktree {
                 path,
                 branch: Some(branch),
                 base_commit: Some(tip),
-                ignored_paths: Vec::new(),
+                ignored_paths,
             });
         }
 
@@ -400,6 +412,13 @@ impl Worktrees for GitWorktrees {
         message: &str,
     ) -> Result<Landing, LandError> {
         integration_is_clean(integration).await?;
+
+        // Both branches are checked before anything moves: a worktree that was
+        // switched to another branch is not the one this landing is for, and
+        // committing or fast-forwarding the wrong branch would be silent damage.
+        expect_branch(member, "the member worktree").await?;
+        expect_branch(integration, "the integration worktree").await?;
+
         commit_member(member, message).await?;
 
         let tip = git_query(&integration.path, &["rev-parse", "HEAD"])
@@ -439,7 +458,7 @@ impl Worktrees for GitWorktrees {
                 LandError::Failed(format!("cannot resolve the landed commit: {error}"))
             })?;
 
-        describe_landing(&integration.path, &tip, &landed).await
+        Ok(describe_landing(&integration.path, &tip, &landed).await)
     }
 
     async fn remove(&self, worktree: &Worktree) -> Result<(), WorktreeError> {
@@ -779,6 +798,18 @@ async fn rebase_onto(member: &Worktree, tip: &str) -> Result<(), LandError> {
         return Ok(());
     }
 
+    // A rebase that refused to start (a pre-rebase hook, a missing identity)
+    // leaves nothing to abort, and `git rebase --abort` would then fail for its
+    // own reason and hide the real one.
+    if !rebase_in_progress(&member.path).await {
+        return Err(LandError::Failed(format!(
+            "cannot rebase {} onto {tip}: {}. No rebase was left in progress; the branch was not \
+             rewritten",
+            member.branch.as_deref().unwrap_or("the member worktree"),
+            rebase.stderr.trim()
+        )));
+    }
+
     let conflicts = git_query(&member.path, &["diff", "--name-only", "--diff-filter=U"])
         .await
         .unwrap_or_default();
@@ -788,9 +819,13 @@ async fn rebase_onto(member: &Worktree, tip: &str) -> Result<(), LandError> {
         .map_err(LandError::Failed)?;
 
     if !aborted.passed() {
-        return Err(LandError::Failed(
-            aborted.refused("cannot abort the conflicted rebase"),
-        ));
+        return Err(LandError::Failed(format!(
+            "cannot abort the conflicted rebase ({}); a rebase may remain in progress at {}. Run \
+             `git -C {} rebase --abort` before the next landing",
+            aborted.stderr.trim(),
+            member.path.display(),
+            member.path.display()
+        )));
     }
 
     let restored = git_query(&member.path, &["rev-parse", "HEAD"])
@@ -822,27 +857,79 @@ async fn rebase_onto(member: &Worktree, tip: &str) -> Result<(), LandError> {
     })
 }
 
+/// Whether a rebase is under way in `dir`.
+///
+/// Git records an interrupted rebase in one of two directories; when neither
+/// exists there is nothing to abort. A query that fails is treated as a rebase
+/// in progress, so a conflict is never hidden behind a failed probe.
+async fn rebase_in_progress(dir: &Path) -> bool {
+    for name in ["rebase-merge", "rebase-apply"] {
+        let listed = match git_query(dir, &["rev-parse", "--git-path", name]).await {
+            Ok(listed) => listed,
+            Err(_) => return true,
+        };
+        let path = Path::new(&listed);
+        let path = match path.is_absolute() {
+            true => path.to_path_buf(),
+            false => dir.join(path),
+        };
+
+        if path.exists() {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Refuse a worktree that is checked out on a branch other than the one the
+/// landing names.
+///
+async fn expect_branch(worktree: &Worktree, what: &str) -> Result<(), LandError> {
+    let Some(expected) = worktree.branch.as_deref() else {
+        return Ok(());
+    };
+
+    let current = git_query(&worktree.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .map_err(|error| {
+            LandError::Failed(format!(
+                "cannot read the branch of {what} {}: {error}",
+                worktree.path.display()
+            ))
+        })?;
+
+    match current == expected {
+        true => Ok(()),
+        false => Err(LandError::Failed(format!(
+            "{what} {} is on `{current}`, not `{expected}`; a landing only moves the branch it was \
+             started for, so check it out again before landing",
+            worktree.path.display()
+        ))),
+    }
+}
+
 /// Summarize what `from..to` added to the integration worktree.
-async fn describe_landing(dir: &Path, from: &str, to: &str) -> Result<Landing, LandError> {
+///
+/// The summary is cosmetic: the branch already moved, so a diff that cannot be
+/// read is reported as an empty summary rather than as a failed landing.
+async fn describe_landing(dir: &Path, from: &str, to: &str) -> Landing {
     let range = format!("{from}..{to}");
     let shortstat = git_query(dir, &["diff", "--shortstat", &range])
         .await
-        .map_err(|error| LandError::Failed(format!("cannot summarize the landing: {error}")))?;
+        .unwrap_or_default();
     let (files_changed, insertions, deletions) = parse_shortstat(&shortstat);
-
-    // The stat text is cosmetic: a branch that already moved is not undone
-    // because its summary could not be read.
     let stat = git_query(dir, &["diff", "--stat", &range])
         .await
         .unwrap_or_default();
 
-    Ok(Landing {
+    Landing {
         commit: to.to_owned(),
         files_changed,
         insertions,
         deletions,
         stat: bounded(&stat, LANDING_STAT_LIMIT),
-    })
+    }
 }
 
 /// Read `<n> files changed, <n> insertions(+), <n> deletions(-)`.
@@ -1578,6 +1665,149 @@ pub(crate) mod tests {
         assert!(cut.len() <= 1_000 + 4, "{} bytes", cut.len());
         assert!(cut.ends_with('…'), "the cut is marked: {cut:?}");
         assert!(cut.starts_with("→→→\n"));
+    }
+
+    /// A landing only moves the branch it was started for. A worktree that was
+    /// switched elsewhere is refused before anything is committed or merged.
+    #[tokio::test]
+    async fn a_landing_refuses_a_worktree_that_is_on_another_branch() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+        git(&member.path, &["checkout", "--detach", "HEAD"]);
+
+        let member_head = git_stdout(&member.path, &["rev-parse", "HEAD"]);
+
+        match trees.land(&member, &integration, "@w1: add x").await {
+            Err(LandError::Failed(message)) => {
+                assert!(message.contains("dx/s1/a1"), "{message}");
+                assert!(message.contains("HEAD"), "{message}");
+            }
+            other => panic!("a detached member worktree has to refuse: {other:?}"),
+        }
+
+        assert_eq!(
+            git_stdout(&member.path, &["rev-parse", "HEAD"]),
+            member_head,
+            "nothing was committed on the wrong branch"
+        );
+        assert!(
+            git_stdout(&member.path, &["status", "--porcelain"]).contains("member.txt"),
+            "the refused landing did not commit the member's work either"
+        );
+        assert_eq!(
+            git_stdout(&integration.path, &["log", "-1", "--format=%s"]),
+            "initial",
+            "the integration branch never moved"
+        );
+    }
+
+    /// A rebase git refuses to start — a pre-rebase hook, a missing identity —
+    /// leaves no state to abort, so the landing reports that instead of running a
+    /// misleading abort.
+    #[tokio::test]
+    async fn a_rebase_that_refuses_to_start_reports_it_without_aborting() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let (trees, integration, member) = swarm(repo.path(), state.path()).await;
+
+        std::fs::write(member.path.join("member.txt"), "from w1\n").expect("write");
+
+        // The rebase has to have work to replay, or git reports the branch as up
+        // to date and never starts it.
+        std::fs::write(integration.path.join("integration.txt"), "landed\n").expect("write");
+        git(&integration.path, &["add", "-A"]);
+        git(&integration.path, &["commit", "-m", "integration work"]);
+
+        // Worktrees share the repository's hooks, so the member's rebase runs
+        // this one.
+        let hooks = repo.path().join(".git/hooks");
+
+        std::fs::create_dir_all(&hooks).expect("hooks dir");
+
+        let hook = hooks.join("pre-rebase");
+
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write hook");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod hook");
+        }
+
+        let before = git_stdout(&member.path, &["rev-parse", "HEAD"]);
+
+        match trees.land(&member, &integration, "@w1: add x").await {
+            Err(LandError::Failed(message)) => {
+                assert!(message.contains("cannot rebase"), "{message}");
+                assert!(
+                    !message.contains("cannot abort"),
+                    "nothing was in progress, so nothing was aborted: {message}"
+                );
+                assert!(
+                    message.contains("not rewritten"),
+                    "the member is told its branch is intact: {message}"
+                );
+            }
+            other => panic!("a refused rebase has to be reported: {other:?}"),
+        }
+
+        assert_eq!(
+            git_stdout(&member.path, &["rev-parse", "HEAD~1"]),
+            before,
+            "the landing's own commit is the only change to the member branch"
+        );
+        assert!(
+            !rebase_in_progress(&member.path),
+            "no rebase was left behind"
+        );
+        assert_eq!(
+            git_stdout(&integration.path, &["log", "-1", "--format=%s"]),
+            "integration work",
+            "the integration branch did not move any further"
+        );
+    }
+
+    /// The diff summary is cosmetic, so a landing that happened is reported even
+    /// when the summary cannot be read.
+    #[tokio::test]
+    async fn a_landing_summary_that_cannot_be_read_keeps_the_commit() {
+        let dir = tempfile::tempdir().expect("not a repository");
+        let landing = super::describe_landing(dir.path(), "before", "0123456789abcdef").await;
+
+        assert_eq!(landing.commit, "0123456789abcdef");
+        assert_eq!(landing.files_changed, 0);
+        assert_eq!(landing.insertions, 0);
+        assert_eq!(landing.deletions, 0);
+        assert!(landing.stat.is_empty(), "{:?}", landing.stat);
+    }
+
+    /// The integration worktree reports the parent's ignored paths whether this
+    /// call created it or joined it, so two members of one swarm agree.
+    #[tokio::test]
+    async fn an_existing_integration_worktree_reports_the_parents_ignored_paths() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+
+        build_output(repo.path());
+
+        let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
+        let created = trees.integration("alpha").await.expect("created");
+        let joined = trees.integration("alpha").await.expect("joined");
+
+        assert!(
+            created
+                .ignored_paths
+                .iter()
+                .any(|path| path.contains("target")),
+            "{:?}",
+            created.ignored_paths
+        );
+        assert_eq!(joined, created, "joining reports the same worktree");
     }
 
     #[tokio::test]

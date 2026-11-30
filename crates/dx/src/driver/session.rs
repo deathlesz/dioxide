@@ -100,8 +100,9 @@ pub(super) async fn new_session(
                     queue_paused: false,
                     attachments: Vec::new(),
                     usage: Vec::new(),
-                    // A fresh session has no roster yet.
+                    // A fresh session has no roster and no swarm yet.
                     members: Vec::new(),
+                    swarm: None,
                     // `/new` deliberately keeps the current model and its
                     // profile: only the conversation changes. `/resume` is the
                     // path that restores a different model and must republish
@@ -270,6 +271,7 @@ async fn resume_session(
                     attachments: loaded.attachments,
                     usage: loaded.usage,
                     members: loaded.members,
+                    swarm: loaded.swarm,
                     // The picker's levels belong to the model, and this session
                     // restored a different one.
                     reasoning: true,

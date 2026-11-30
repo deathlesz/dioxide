@@ -233,7 +233,12 @@ pub(super) fn handle_key(
             let text = state.input.take();
             state.dismiss_plan_choice();
             state.refresh_completions();
-            let _ = commands.send(TuiCommand::Queue(text));
+
+            // A follow-up addressed to a member is that member's message, not a
+            // prompt for the session's own agent, exactly as a submitted one is.
+            if !deliver_member_message(state, commands, text.trim()) {
+                let _ = commands.send(TuiCommand::Queue(text));
+            }
         }
         KeyCode::Tab => {
             let next = match state.header.mode {
@@ -279,6 +284,50 @@ pub(super) fn handle_key(
     }
 }
 
+/// Deliver a prompt that addresses a member, and answer whatever it asked.
+///
+/// Returns `true` when the text was handled — it was a member message, or a name
+/// that addresses nobody — so it must not become a root prompt. A prompt that
+/// begins with a member's address is a message to that member, not a turn for
+/// the session's own agent, and a name that addresses nobody is refused instead
+/// of sent: the user was writing to someone.
+fn deliver_member_message(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    text: &str,
+) -> bool {
+    let swarm_live = state.swarm.as_ref().is_some_and(|swarm| swarm.is_active());
+
+    match crate::state::route_prompt(text, &state.agents.views, swarm_live) {
+        crate::state::PromptRoute::Prompt => false,
+        crate::state::PromptRoute::Member {
+            target,
+            text: message,
+        } => {
+            state.clear_input();
+            let _ = commands.send(TuiCommand::MessageMember {
+                target: target.clone(),
+                text: message,
+            });
+            state.set_status(format!("sending to @{target}…"));
+
+            true
+        }
+        crate::state::PromptRoute::Unknown { token } => {
+            state.set_status(format!(
+                "no agent named @{token}; nothing was sent. Use /agents to see who exists"
+            ));
+
+            true
+        }
+        crate::state::PromptRoute::Empty { target } => {
+            state.set_status(format!("nothing to send to @{target}"));
+
+            true
+        }
+    }
+}
+
 fn enter(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
     let text = state.input().trim().to_owned();
 
@@ -292,6 +341,10 @@ fn enter(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
         state.clear_input();
         run_command(state, commands, &text);
 
+        return;
+    }
+
+    if deliver_member_message(state, commands, &text) {
         return;
     }
 
@@ -469,6 +522,7 @@ mod tests {
             elapsed_ms: 1_000,
             steps: 1,
             task: None,
+            swarm: false,
             worktree: None,
             branch: None,
             report: None,
@@ -1139,5 +1193,286 @@ mod tests {
             received.try_recv(),
             Ok(TuiCommand::Queue(text)) if text == "next"
         ));
+    }
+
+    /// `@name text` is a message to that member: the session's own agent never
+    /// sees it, so nothing is submitted for a model turn.
+    #[test]
+    fn a_submitted_address_is_a_message_to_that_member_not_a_prompt() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        type_text(&mut state, &commands, "@worker check the loader");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::MessageMember { target, text })
+                if target == "worker" && text == "check the loader"
+        ));
+        assert_eq!(state.input(), "");
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the driver draws the card for a message it delivered"
+        );
+    }
+
+    /// A name that addresses nobody is refused: it must not become a prompt for
+    /// the session's agent, because the user was writing to someone else.
+    #[test]
+    fn an_unknown_address_is_refused_and_never_reaches_the_model() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        type_text(&mut state, &commands, "@nobody check the loader");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(received.try_recv().is_err(), "something was sent");
+        assert!(
+            state.status.contains("no agent named @nobody"),
+            "{}",
+            state.status
+        );
+        assert_eq!(
+            state.input(),
+            "@nobody check the loader",
+            "the draft is kept so it can be corrected"
+        );
+    }
+
+    #[test]
+    fn an_address_with_no_text_sends_nothing() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        type_text(&mut state, &commands, "@worker");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(received.try_recv().is_err(), "something was sent");
+        assert!(state.status.contains("nothing to send"), "{}", state.status);
+    }
+
+    /// A file mention keeps its meaning: `@src/main.rs` is a path, not a member.
+    #[test]
+    fn a_prompt_that_mentions_a_file_is_still_a_prompt() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        type_text(&mut state, &commands, "@src/main.rs explain this");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Submit(prompt)) if prompt == "@src/main.rs explain this"
+        ));
+    }
+
+    /// `/swarm` opens the board and the status report from state the TUI holds,
+    /// and sends only the commands that change the swarm.
+    #[test]
+    fn the_swarm_command_draws_the_board_and_reports_the_status_locally() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        // The status report lists the swarm's own members, which the roster flag
+        // marks at spawn.
+        state.agents.views.last_mut().expect("the member").swarm = true;
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+
+        run_command(&mut state, &commands, "/swarm board");
+
+        assert!(state.board.open, "the board did not open");
+        assert!(
+            !matches!(received.try_recv(), Ok(TuiCommand::Swarm(_))),
+            "the board is drawn from the TUI's own state"
+        );
+
+        run_command(&mut state, &commands, "/swarm status");
+
+        let report = state
+            .transcript
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Info(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(report.contains("swarm audit · live"), "{report}");
+        assert!(report.contains("@worker sleeping"), "{report}");
+        assert!(report.contains("integration branch: none yet"), "{report}");
+    }
+
+    #[test]
+    fn the_swarm_command_answers_a_malformed_command_with_its_usage() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        for text in [
+            "/swarm",
+            "/swarm start",
+            "/swarm budget",
+            "/swarm board now",
+            "/swarm --budget free audit it",
+        ] {
+            run_command(&mut state, &commands, text);
+
+            assert!(state.status.contains("/swarm"), "{text}: {}", state.status);
+            assert!(received.try_recv().is_err(), "{text} sent a command");
+        }
+    }
+
+    #[test]
+    fn a_swarm_start_is_refused_while_one_is_live_and_while_a_turn_runs() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        run_command(&mut state, &commands, "/swarm start audit the parser");
+
+        assert!(received.try_recv().is_err(), "a second swarm was started");
+        assert!(state.status.contains("is active"), "{}", state.status);
+
+        // A finished swarm leaves the session free again, but a running turn does
+        // not: starting a swarm submits a turn of its own.
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Finished);
+        state.busy = true;
+        run_command(&mut state, &commands, "/swarm start audit the parser");
+
+        assert!(received.try_recv().is_err(), "a swarm started mid-turn");
+
+        state.busy = false;
+        run_command(&mut state, &commands, "/swarm audit the parser");
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Swarm(crate::bridge::SwarmCommand::Start {
+                task,
+                budget_usd: None,
+            })) if task == "audit the parser"
+        ));
+
+        // A budget the user names travels with the task, and a malformed one is
+        // answered here instead of opening a swarm with an invented budget.
+        run_command(&mut state, &commands, "/swarm --budget 2.50 audit it");
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Swarm(crate::bridge::SwarmCommand::Start {
+                task,
+                budget_usd: Some(usd),
+            })) if task == "audit it" && usd == "2.5"
+        ));
+
+        run_command(&mut state, &commands, "/swarm --budget free audit it");
+
+        assert!(received.try_recv().is_err(), "a bad budget was sent");
+        assert!(
+            state.status.contains("not a dollar amount"),
+            "{}",
+            state.status
+        );
+    }
+
+    /// Ctrl+Q queues a follow-up, but a follow-up addressed to a member is that
+    /// member's message: the "never leak to the model" rule holds for both
+    /// submit paths.
+    #[test]
+    fn a_queued_address_is_a_message_to_the_member_not_a_root_prompt() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let mut question = None;
+
+        sleeping_agent(&mut state);
+        state.set_input("@worker check the loader".to_owned());
+
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &commands,
+            &mut question,
+        );
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::MessageMember { target, text })
+                if target == "worker" && text == "check the loader"
+        ));
+        assert_eq!(state.input(), "");
+
+        // An ordinary follow-up still queues, and a name that addresses nobody is
+        // refused rather than queued for the model.
+        state.set_input("next".to_owned());
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &commands,
+            &mut question,
+        );
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Queue(text)) if text == "next"
+        ));
+
+        state.set_input("@nobody look here".to_owned());
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &commands,
+            &mut question,
+        );
+
+        assert!(received.try_recv().is_err(), "an unknown name was queued");
+        assert!(
+            state.status.contains("no agent named @nobody"),
+            "{}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn a_budget_below_the_spend_is_refused_and_a_raise_is_sent() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        state.apply_event(AgentEvent::SwarmBudget {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+            spent_usd: "3".to_owned(),
+            exhausted: false,
+        });
+
+        run_command(&mut state, &commands, "/swarm budget 2");
+
+        assert!(received.try_recv().is_err(), "a lower budget was sent");
+        assert!(
+            state.status.contains("already spent $3"),
+            "{}",
+            state.status
+        );
+
+        run_command(&mut state, &commands, "/swarm budget 7");
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Swarm(crate::bridge::SwarmCommand::Budget { usd })) if usd == "7"
+        ));
+
+        run_command(&mut state, &commands, "/swarm budget free");
+
+        assert!(
+            state.status.contains("not a dollar amount"),
+            "{}",
+            state.status
+        );
     }
 }

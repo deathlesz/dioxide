@@ -3,7 +3,7 @@
 //! Dispatch stays in [`crate::run`] because arguments carry command-specific
 //! meaning; this module only decides what to show and how to complete it.
 
-use crate::bridge::{SessionSummary, SkillView};
+use crate::bridge::{SessionSummary, SkillView, SwarmCommand};
 use crate::fuzzy;
 
 /// A fixed argument value a command accepts.
@@ -40,7 +40,7 @@ impl CommandSpec {
             "/model" | "/reasoning" | "/show-reasoning" | "/plan" | "/code" | "/new"
             | "/sessions" | "/resume" => "Session / model",
             "/skill" | "/attach" | "/btw" | "/handoff" | "/latest" => "Prompt",
-            "/agents" | "/tasks" | "/process" | "/mcp" | "/activity" => "Activity",
+            "/agents" | "/tasks" | "/process" | "/mcp" | "/activity" | "/swarm" => "Activity",
             _ => "App",
         }
     }
@@ -130,6 +130,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         hint: "",
         description: "inspect subagents and processes",
         values: &[],
+    },
+    CommandSpec {
+        name: "/swarm",
+        usage: "/swarm [--budget <usd>] <task> | /swarm <board|budget <usd>|finish|status>",
+        hint: "[--budget <usd>] <task>",
+        description: "start, inspect, or finish a swarm of members",
+        values: SWARM_ACTIONS,
     },
     CommandSpec {
         name: "/latest",
@@ -275,6 +282,29 @@ const PROVIDERS: &[ValueSpec] = &[
     ValueSpec {
         value: "google",
         description: "Google Gemini API key",
+    },
+];
+
+const SWARM_ACTIONS: &[ValueSpec] = &[
+    ValueSpec {
+        value: "start",
+        description: "start a swarm for a task",
+    },
+    ValueSpec {
+        value: "board",
+        description: "open the swarm board",
+    },
+    ValueSpec {
+        value: "budget",
+        description: "raise the swarm's budget",
+    },
+    ValueSpec {
+        value: "finish",
+        description: "finish the swarm, keeping its branches",
+    },
+    ValueSpec {
+        value: "status",
+        description: "report the swarm's members, spend, and branch",
     },
 ];
 
@@ -432,6 +462,77 @@ impl Completion {
     /// The composer text after accepting this row.
     pub fn completed_input(&self) -> String {
         self.completed.clone()
+    }
+}
+
+/// What one `/swarm` argument asks for.
+///
+/// The grammar is the specification's: `/swarm [--budget <usd>] <task>` starts a
+/// swarm, and `board`, `budget <usd>`, `finish`, and `status` are subcommands.
+/// A bare task is the common case, so the first word names a subcommand only
+/// when it is one; `start` stays an accepted alias. The board and the status
+/// report need nothing from the driver, but they are parsed here with the rest
+/// so the command has one grammar and one usage line.
+pub fn parse_swarm(argument: &str) -> Result<SwarmCommand, String> {
+    const USAGE: &str =
+        "usage: /swarm [--budget <usd>] <task> | /swarm <board|budget <usd>|finish|status>";
+
+    let argument = argument.trim();
+
+    if argument.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+
+    let (action, rest) = argument
+        .split_once(char::is_whitespace)
+        .map(|(action, rest)| (action, rest.trim()))
+        .unwrap_or((argument, ""));
+
+    let no_argument = || match rest.is_empty() {
+        true => Ok(()),
+        false => Err(format!("/swarm {action} takes no argument; {USAGE}")),
+    };
+
+    match action {
+        "board" => no_argument().map(|()| SwarmCommand::Board),
+        "budget" if rest.is_empty() => Err("usage: /swarm budget <usd>".to_owned()),
+        "budget" => Ok(SwarmCommand::Budget {
+            usd: rest.to_owned(),
+        }),
+        "finish" => no_argument().map(|()| SwarmCommand::Finish),
+        "status" => no_argument().map(|()| SwarmCommand::Status),
+        "start" => start_command(rest),
+        // Anything else is a task: `/swarm audit the parser` is the documented
+        // form, and a task is never mistaken for a subcommand.
+        _ => start_command(argument),
+    }
+}
+
+/// The `[--budget <usd>] <task>` part of `/swarm`.
+fn start_command(argument: &str) -> Result<SwarmCommand, String> {
+    const USAGE: &str = "usage: /swarm [--budget <usd>] <task>";
+
+    let (budget_usd, task) = match argument.strip_prefix("--budget") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            let rest = rest.trim_start();
+
+            if rest.is_empty() {
+                return Err(USAGE.to_owned());
+            }
+
+            let (amount, task) = rest
+                .split_once(char::is_whitespace)
+                .map(|(amount, task)| (amount, task.trim()))
+                .unwrap_or((rest, ""));
+
+            (Some(amount.to_owned()), task.to_owned())
+        }
+        _ => (None, argument.trim().to_owned()),
+    };
+
+    match task.is_empty() {
+        true => Err(USAGE.to_owned()),
+        false => Ok(SwarmCommand::Start { task, budget_usd }),
     }
 }
 
@@ -1160,5 +1261,68 @@ mod tests {
             super::suggestions("/attach @src", &[], &[], &files, super::DEFAULT_LEVELS, NOW)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_swarm_command_takes_a_budget_flag_a_task_and_four_subcommands() {
+        use crate::bridge::SwarmCommand;
+
+        let start = |task: &str| SwarmCommand::Start {
+            task: task.to_owned(),
+            budget_usd: None,
+        };
+        let budgeted = |task: &str, usd: &str| SwarmCommand::Start {
+            task: task.to_owned(),
+            budget_usd: Some(usd.to_owned()),
+        };
+
+        // The specification's grammar: a bare task starts a swarm.
+        let cases = [
+            ("audit the parser", Ok(start("audit the parser"))),
+            ("  audit the parser  ", Ok(start("audit the parser"))),
+            ("Fix the Auth Flow", Ok(start("Fix the Auth Flow"))),
+            ("start audit the parser", Ok(start("audit the parser"))),
+            ("start   spaced   task  ", Ok(start("spaced   task"))),
+            ("--budget 2.50 audit it", Ok(budgeted("audit it", "2.50"))),
+            (
+                "start --budget 2.50 audit it",
+                Ok(budgeted("audit it", "2.50")),
+            ),
+            ("board", Ok(SwarmCommand::Board)),
+            (
+                "budget 2.50",
+                Ok(SwarmCommand::Budget {
+                    usd: "2.50".to_owned(),
+                }),
+            ),
+            ("finish", Ok(SwarmCommand::Finish)),
+            ("status", Ok(SwarmCommand::Status)),
+        ];
+
+        for (argument, expected) in cases {
+            assert_eq!(super::parse_swarm(argument), expected, "{argument}");
+        }
+
+        for (argument, expected) in [
+            ("", "usage: /swarm"),
+            ("start", "usage: /swarm [--budget <usd>] <task>"),
+            ("--budget", "usage: /swarm [--budget <usd>] <task>"),
+            ("--budget 3", "usage: /swarm [--budget <usd>] <task>"),
+            ("--budget 3 ", "usage: /swarm [--budget <usd>] <task>"),
+            ("budget", "usage: /swarm budget <usd>"),
+            ("board now", "takes no argument"),
+            ("finish later", "takes no argument"),
+            ("status please", "takes no argument"),
+        ] {
+            let error = super::parse_swarm(argument).expect_err(argument);
+
+            assert!(error.contains(expected), "{argument}: {error}");
+        }
+
+        // A first word that is a subcommand is one: a task spelled with it is
+        // told which argument the subcommand takes rather than started.
+        let error = super::parse_swarm("status of the parsers please").expect_err("not a task");
+
+        assert!(error.contains("takes no argument"), "{error}");
     }
 }

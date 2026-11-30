@@ -273,6 +273,17 @@ impl Bus {
                 | AgentEvent::TaskChanged { .. }
         );
 
+        // A post updates the board exactly; a swarm-level change (start, budget,
+        // done, finish) is re-published in full after its event, so a frontend
+        // that missed an earlier event still shows the whole swarm.
+        let swarm_changed = matches!(
+            event.event,
+            AgentEvent::SwarmStarted { .. }
+                | AgentEvent::SwarmBudget { .. }
+                | AgentEvent::SwarmDone { .. }
+                | AgentEvent::SwarmFinished { .. }
+        );
+
         if self.event_tx.send(event.event.into()).is_err() {
             return false;
         }
@@ -281,21 +292,58 @@ impl Bus {
             self.publish_state();
         }
 
+        if swarm_changed && let Some(control) = self.swarm_snapshot() {
+            let _ = self.event_tx.send(control.into());
+        }
+
         true
+    }
+
+    /// The whole swarm as a snapshot, when this session has one.
+    fn swarm_snapshot(&self) -> Option<UiControl> {
+        let state = self.snapshot_agents.as_ref()?;
+        let view = state.swarm.view()?;
+        let posts = view
+            .posts
+            .into_iter()
+            .map(|post| dx_tui::PostView {
+                id: post.id,
+                from: post.from,
+                to: post.to,
+                text: post.text,
+                at_ms: post.at_ms,
+                done: post.done,
+            })
+            .collect();
+
+        Some(UiControl::SwarmSnapshot {
+            name: view.name,
+            phase: view.phase,
+            budget_usd: view.budget_usd,
+            spent_usd: view.spent_usd,
+            posts,
+            integration_branch: view.integration.and_then(|worktree| worktree.branch),
+        })
     }
 
     /// Forward one frontend message. Returns `false` when the TUI has gone.
     fn forward_control(&mut self, control: UiControl) -> bool {
         // A session switch replaces the task graph and the rows describing it,
         // so the dashboard is refreshed here too.
-        let refresh = matches!(control, UiControl::SessionChanged { .. });
+        let switch = matches!(control, UiControl::SessionChanged { .. });
 
         if self.event_tx.send(control.into()).is_err() {
             return false;
         }
 
-        if refresh {
+        if switch {
             self.publish_state();
+
+            // The session that was switched to may have restored a swarm; the
+            // events that built it happened in the session the user left.
+            if let Some(control) = self.swarm_snapshot() {
+                let _ = self.event_tx.send(control.into());
+            }
         }
 
         true
@@ -514,6 +562,7 @@ fn publish_agent_rows(
                 elapsed_ms: snapshot.elapsed.as_millis(),
                 steps: snapshot.steps,
                 task: snapshot.task.as_ref().map(ToString::to_string),
+                swarm: snapshot.swarm.is_some(),
                 worktree: snapshot
                     .worktree
                     .as_ref()

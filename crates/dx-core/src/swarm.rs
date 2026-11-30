@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::board::Board;
+use crate::subagent::Worktree;
 use crate::usage::Decimal;
 
 /// Where a swarm is in its life. `Done` still accepts posts and members;
@@ -44,6 +45,9 @@ pub struct Swarm {
     exhausted_reported: bool,
     watchdog: Watchdog,
     board: Board,
+    /// The worktree and branch the swarm's members land on, once the first
+    /// worktree member needed one.
+    integration: Option<Worktree>,
 }
 
 impl Swarm {
@@ -67,6 +71,7 @@ impl Swarm {
             unknown_cost_seen: false,
             exhausted_reported: false,
             watchdog: Watchdog::default(),
+            integration: None,
         }
     }
 
@@ -100,6 +105,19 @@ impl Swarm {
 
     pub fn board_mut(&mut self) -> &mut Board {
         &mut self.board
+    }
+
+    /// The worktree the swarm's members land on, when it has one.
+    pub fn integration(&self) -> Option<&Worktree> {
+        self.integration.as_ref()
+    }
+
+    /// Record the integration worktree this swarm lands on.
+    ///
+    /// The first worktree member creates it; every later member joins the same
+    /// one, so this is a once-per-swarm record rather than a list.
+    pub fn set_integration(&mut self, worktree: Worktree) {
+        self.integration = Some(worktree);
     }
 
     pub fn watchdog_mut(&mut self) -> &mut Watchdog {
@@ -281,6 +299,28 @@ mod tests {
             SwarmPhase::Finished,
             "finishing is final for this swarm"
         );
+    }
+
+    #[test]
+    fn a_swarm_remembers_the_integration_worktree_it_lands_on() {
+        let mut swarm = swarm();
+
+        assert!(swarm.integration().is_none(), "no member needed one yet");
+
+        swarm.set_integration(Worktree {
+            path: "/state/worktrees/s1/swarm-auth-fix".into(),
+            branch: Some("dx/s1/swarm-auth-fix".to_owned()),
+            base_commit: Some("abc123".to_owned()),
+            ignored_paths: Vec::new(),
+        });
+
+        let integration = swarm.integration().expect("the worktree");
+
+        assert_eq!(integration.branch.as_deref(), Some("dx/s1/swarm-auth-fix"));
+
+        // Finishing keeps it: the branch is the user's to review and merge.
+        swarm.finish();
+        assert!(swarm.integration().is_some());
     }
 
     #[test]

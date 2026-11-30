@@ -26,7 +26,10 @@ impl AppState {
             self.drop_steering(&text);
         }
 
-        if !text.is_empty() {
+        // The instructions `/swarm` wrote for the coordinator are not a prompt
+        // the user typed: the driver publishes a card for them instead, and the
+        // full block lives only in the journal and the conversation.
+        if source != dx_core::event::UserMessageSource::Swarm && !text.is_empty() {
             self.transcript
                 .entries
                 .push(Entry::User(text, self.header.mode));

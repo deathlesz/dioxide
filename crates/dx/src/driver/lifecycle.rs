@@ -129,6 +129,8 @@ pub(super) struct Adoption {
     /// The roster the session left behind. Nothing in it is running: a restored
     /// member continues only when something wakes it.
     pub members: Vec<RestoredMember>,
+    /// The swarm the session left behind, rebuilt from its journal.
+    pub swarm: Option<dx_core::swarm::Swarm>,
     /// Republish the restored model's reasoning levels. `/new` keeps the model
     /// and its profile, so only a restore asks for this.
     pub reasoning: bool,
@@ -188,6 +190,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
         attachments,
         usage,
         members,
+        swarm,
         reasoning,
     } = adoption;
 
@@ -198,7 +201,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     session.agent.set_session_id(id.clone());
     if let Some(state) = &session.agents {
         state
-            .rebind(Some(Arc::clone(&journal)), &tasks, members)
+            .rebind(Some(Arc::clone(&journal)), &tasks, members, swarm)
             .await;
 
         // Members follow the mode of the session they now belong to.

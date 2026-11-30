@@ -1,0 +1,573 @@
+//! The swarm board tools: `board_post` and `board_read`.
+//!
+//! The board belongs to the swarm runtime, so the tools never hold it: they
+//! talk to a [`SwarmBoard`], which dx implements over the hub that owns the
+//! board, the journal, and the members' notice queues. Both tools are offered
+//! only while a swarm is active and only to its coordinator and members, and
+//! both are read-only: a post changes no file, so plan mode keeps them.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use dx_core::board::Post;
+use dx_core::subagent::AgentId;
+use dx_core::tool::{
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+/// How many posts `board_read` returns when the caller names no limit.
+pub const DEFAULT_READ_LIMIT: usize = 20;
+/// The most posts one `board_read` returns.
+pub const MAX_READ_LIMIT: usize = 100;
+
+/// What posting did: the numbered post, and any delivery the runtime refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posted {
+    pub post: Post,
+    /// One message per recipient that could not be woken (a removed or failed
+    /// member). The post itself stays on the board for everyone else.
+    pub errors: Vec<String>,
+}
+
+/// The board of the active swarm, as the tools see it.
+///
+/// Implemented by the swarm runtime in dx. Methods are synchronous reads apart
+/// from [`SwarmBoard::post`], which journals before it delivers and therefore
+/// awaits the journal.
+#[async_trait]
+pub trait SwarmBoard: Send + Sync {
+    /// The name of the active swarm, or `None` when there is none.
+    fn active_name(&self) -> Option<String>;
+
+    /// Whether the board is offered to `caller`: the root (the coordinator) or
+    /// a member of the active swarm.
+    fn offered_to(&self, caller: &AgentId) -> bool;
+
+    /// The name a post from `caller` is signed with: `coordinator` for the
+    /// root, the member's name or id otherwise.
+    fn sender_of(&self, caller: &AgentId) -> String;
+
+    /// Journal a post, then deliver it. A refusal that happened before the
+    /// post was numbered is an `Err`; a delivery failure is in
+    /// [`Posted::errors`].
+    async fn post(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+    ) -> Result<Posted, String>;
+
+    /// The posts after `since`, sent by `from`, at most `limit`.
+    fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post>;
+}
+
+/// Whether the board is offered to `caller` right now.
+fn availability(board: &dyn SwarmBoard, caller: &AgentId) -> Availability {
+    match board.active_name() {
+        None => Availability::Unavailable("no active swarm".to_owned()),
+        Some(_) if board.offered_to(caller) => Availability::Offered,
+        Some(_) => Availability::Unavailable("only swarm members can use the board".to_owned()),
+    }
+}
+
+/// Post one message to the swarm board.
+pub struct BoardPostTool {
+    board: Arc<dyn SwarmBoard>,
+}
+
+impl std::fmt::Debug for BoardPostTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardPostTool").finish_non_exhaustive()
+    }
+}
+
+impl BoardPostTool {
+    pub fn new(board: Arc<dyn SwarmBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PostArgs {
+    to: Vec<String>,
+    text: String,
+    #[serde(default)]
+    done: bool,
+}
+
+#[async_trait]
+impl Tool for BoardPostTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "board_post".to_owned(),
+            description: "Post one message to the swarm board. Address it to members by name \
+                          (`@verifier`), to a whole group (`@worker`), to `all`, to `coordinator`, \
+                          or to `user`. A member that is addressed is woken with every post it has \
+                          not read; a post is shared with the whole swarm, so there are no private \
+                          messages. The coordinator marks the swarm done with done: true."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" },
+                        "description": "Who the post is for: member names, group names, `all`, `coordinator`, or `user`. An optional leading @ is accepted."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "The post. Say what you did, what you need, or what you owe; a sleeping member wakes with the full text."
+                    },
+                    "done": {
+                        "type": "boolean",
+                        "description": "The coordinator only: mark the swarm done and awaiting /swarm finish. It does not retire members."
+                    }
+                },
+                "required": ["to", "text"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, caller: &AgentId) -> Availability {
+        availability(self.board.as_ref(), caller)
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: PostArgs = serde_json::from_value(call.arguments.clone())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+
+        if args.to.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "a board post needs at least one recipient".to_owned(),
+            ));
+        }
+
+        if args.text.trim().is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "a board post needs text".to_owned(),
+            ));
+        }
+
+        let from = self.board.sender_of(&ctx.agent);
+        let posted = self
+            .board
+            .post(&from, args.to, args.text, args.done)
+            .await
+            .map_err(ToolError::Failed)?;
+
+        let recipients = posted
+            .post
+            .to
+            .iter()
+            .map(|name| format!("@{name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut content = format!("posted #{} to {recipients}", posted.post.id);
+
+        if posted.post.done {
+            content.push_str("; the swarm is done, awaiting /swarm finish");
+        }
+
+        for error in posted.errors {
+            content.push_str(&format!("\nnot delivered: {error}"));
+        }
+
+        Ok(ToolOutput::text(content))
+    }
+}
+
+/// Read posts off the swarm board, in full.
+pub struct BoardReadTool {
+    board: Arc<dyn SwarmBoard>,
+}
+
+impl std::fmt::Debug for BoardReadTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardReadTool").finish_non_exhaustive()
+    }
+}
+
+impl BoardReadTool {
+    pub fn new(board: Arc<dyn SwarmBoard>) -> Self {
+        Self { board }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadArgs {
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[async_trait]
+impl Tool for BoardReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "board_read".to_owned(),
+            description: "Read the swarm board: the posts after a cursor, optionally only those \
+                          from one author, newest last. A wake notice carries every unread post \
+                          truncated at 8000 bytes; this shows the full text. Use `since` with the \
+                          newest id you already read to page forward."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "since": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Only posts with an id greater than this."
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "Only posts sent by this name, such as `coordinator` or a member name."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_READ_LIMIT,
+                        "description": format!("How many posts to return, newest last. Default {DEFAULT_READ_LIMIT}, maximum {MAX_READ_LIMIT}.")
+                    }
+                },
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn availability(&self, caller: &AgentId) -> Availability {
+        availability(self.board.as_ref(), caller)
+    }
+
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: ReadArgs = serde_json::from_value(call.arguments.clone())
+            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+
+        let limit = args.limit.unwrap_or(DEFAULT_READ_LIMIT).min(MAX_READ_LIMIT);
+
+        if limit == 0 {
+            return Err(ToolError::InvalidArguments(
+                "`limit` must be at least 1".to_owned(),
+            ));
+        }
+
+        let posts = self
+            .board
+            .read(args.since, args.from.as_deref(), Some(limit));
+
+        if posts.is_empty() {
+            return Ok(ToolOutput::text("the board has no matching posts"));
+        }
+
+        let lines = posts
+            .iter()
+            .map(|post| {
+                format!(
+                    "#{} {} → {} ({}): {}",
+                    post.id,
+                    post.from,
+                    post.to.join(", "),
+                    clock(post.at_ms),
+                    post.text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        Ok(ToolOutput::text(lines))
+    }
+}
+
+/// A post's time as UTC `hh:mm:ss`.
+///
+/// The board stores unix milliseconds and dx carries no timezone database, so a
+/// post is shown in UTC rather than in a local time it cannot compute.
+fn clock(at_ms: u64) -> String {
+    let seconds = (at_ms / 1_000) % 86_400;
+
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        seconds / 3_600,
+        (seconds % 3_600) / 60,
+        seconds % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dx_core::provider::ReasoningEffort;
+
+    /// A board with one swarm and one member, and no runtime behind it.
+    #[derive(Default)]
+    struct FakeBoard {
+        swarm: std::sync::Mutex<Option<String>>,
+        member: AgentId,
+        posts: std::sync::Mutex<Vec<Post>>,
+        refusal: std::sync::Mutex<Option<String>>,
+        errors: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeBoard {
+        fn active() -> Self {
+            Self {
+                member: AgentId::new("a1"),
+                swarm: std::sync::Mutex::new(Some("auth-fix".to_owned())),
+                ..Self::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SwarmBoard for FakeBoard {
+        fn active_name(&self) -> Option<String> {
+            self.swarm
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn offered_to(&self, caller: &AgentId) -> bool {
+            caller.is_root() || caller == &self.member
+        }
+
+        fn sender_of(&self, caller: &AgentId) -> String {
+            if caller.is_root() {
+                "coordinator".to_owned()
+            } else {
+                caller.to_string()
+            }
+        }
+
+        async fn post(
+            &self,
+            from: &str,
+            to: Vec<String>,
+            text: String,
+            done: bool,
+        ) -> Result<Posted, String> {
+            if let Some(refusal) = self
+                .refusal
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+            {
+                return Err(refusal);
+            }
+
+            let mut posts = self
+                .posts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let post = Post {
+                id: posts.len() as u64 + 1,
+                at_ms: 1_000,
+                from: from.to_owned(),
+                to,
+                text,
+                done,
+            };
+
+            posts.push(post.clone());
+
+            Ok(Posted {
+                post,
+                errors: self
+                    .errors
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone(),
+            })
+        }
+
+        fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
+            self.posts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .iter()
+                .filter(|post| since.is_none_or(|since| post.id > since))
+                .filter(|post| from.is_none_or(|from| post.from == from))
+                .take(limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn context(agent: &str) -> ToolContext {
+        let mut context = ToolContext::new("/work".into(), "/work".into());
+
+        context.agent = AgentId::new(agent);
+        context.spawn.reasoning_effort = ReasoningEffort::Default;
+
+        context
+    }
+
+    fn tool(name: &str, board: Arc<FakeBoard>) -> Arc<dyn Tool> {
+        match name {
+            "board_post" => Arc::new(BoardPostTool::new(board)),
+            "board_read" => Arc::new(BoardReadTool::new(board)),
+            other => panic!("no board tool named {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_board_tools_are_offered_only_to_the_coordinator_and_swarm_members() {
+        let board = Arc::new(FakeBoard::active());
+
+        // (caller, availability, described)
+        let cases = [
+            ("root", Availability::Offered, "the coordinator"),
+            ("a1", Availability::Offered, "a swarm member"),
+            (
+                "a2",
+                Availability::Unavailable("only swarm members can use the board".to_owned()),
+                "a plain child",
+            ),
+        ];
+
+        for name in ["board_post", "board_read"] {
+            for (caller, expected, described) in &cases {
+                let tool = tool(name, Arc::clone(&board));
+
+                assert_eq!(
+                    tool.availability(&AgentId::new(*caller)),
+                    *expected,
+                    "{name} for {described}"
+                );
+            }
+        }
+
+        // With no active swarm neither tool is offered to anybody.
+        let idle = Arc::new(FakeBoard::default());
+
+        for name in ["board_post", "board_read"] {
+            let tool = tool(name, Arc::clone(&idle));
+
+            assert_eq!(
+                tool.availability(&AgentId::root()),
+                Availability::Unavailable("no active swarm".to_owned()),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_post_is_signed_with_its_own_id_and_reports_a_delivery_failure() {
+        let board = Arc::new(FakeBoard::active());
+
+        board
+            .errors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push("`a3` was removed; it cannot be woken".to_owned());
+
+        let tool = tool("board_post", Arc::clone(&board));
+        let call = ToolCall::new(
+            "call-1",
+            "board_post",
+            json!({ "to": ["coordinator"], "text": "half done" }),
+        );
+        let output = tool.execute(&call, &context("a1")).await.expect("posted");
+
+        assert_eq!(
+            output.content,
+            "posted #1 to @coordinator\nnot delivered: `a3` was removed; it cannot be woken"
+        );
+
+        let posts = board
+            .posts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        assert_eq!(posts[0].from, "a1", "a member's post carries its own id");
+        assert_eq!(posts[0].text, "half done");
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_is_a_tool_error_and_a_done_post_says_so() {
+        let board = Arc::new(FakeBoard::active());
+        let tool = tool("board_post", Arc::clone(&board));
+
+        *board
+            .refusal
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) =
+            Some("only the coordinator can mark the swarm done".to_owned());
+
+        let call = ToolCall::new(
+            "call-1",
+            "board_post",
+            json!({ "to": ["all"], "text": "nothing left", "done": true }),
+        );
+        let error = tool
+            .execute(&call, &context("a1"))
+            .await
+            .expect_err("refused");
+
+        assert!(
+            matches!(&error, ToolError::Failed(message) if message.contains("only the coordinator")),
+            "{error}"
+        );
+
+        *board
+            .refusal
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+
+        let output = tool
+            .execute(&call, &context("root"))
+            .await
+            .expect("the coordinator may mark it done");
+
+        assert_eq!(
+            output.content,
+            "posted #1 to @all; the swarm is done, awaiting /swarm finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn reading_renders_each_post_in_full_with_its_time_and_clamps_the_limit() {
+        let board = Arc::new(FakeBoard::active());
+        let post_tool = tool("board_post", Arc::clone(&board));
+        let call = ToolCall::new(
+            "call-1",
+            "board_post",
+            json!({ "to": ["all"], "text": "first line\nsecond line" }),
+        );
+
+        post_tool
+            .execute(&call, &context("root"))
+            .await
+            .expect("posted");
+
+        let read = tool("board_read", Arc::clone(&board));
+        let output = read
+            .execute(
+                &ToolCall::new("call-2", "board_read", json!({ "limit": 500 })),
+                &context("a1"),
+            )
+            .await
+            .expect("read");
+
+        assert_eq!(
+            output.content,
+            "#1 coordinator → all (00:00:01 UTC): first line\nsecond line"
+        );
+        assert_eq!(clock(3_661_000), "01:01:01 UTC");
+    }
+}

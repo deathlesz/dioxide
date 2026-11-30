@@ -20,8 +20,7 @@ pub struct PostView {
     /// The addresses the post was delivered to, without a leading `@`.
     pub to: Vec<String>,
     pub text: String,
-    /// Unix milliseconds of arrival. The event carries no stamp, so the frontend
-    /// records the moment it saw the post.
+    /// Unix milliseconds when the board numbered the post.
     pub at_ms: u64,
     pub done: bool,
 }
@@ -84,6 +83,9 @@ pub struct SwarmView {
     pub spent_usd: String,
     /// Posts in board order; the newest is last.
     pub posts: Vec<PostView>,
+    /// The branch the members land on, once the swarm has an integration
+    /// worktree. Nothing is merged into the user's branch by it.
+    pub integration_branch: Option<String>,
 }
 
 impl SwarmView {
@@ -127,6 +129,32 @@ impl SwarmView {
         self.posts.iter().any(|post| post.mentions(key))
     }
 
+    /// The report `/swarm status` prints: the header, who is where, and the
+    /// integration branch the members land on.
+    pub fn status_report(&self, members: &[(String, String)]) -> String {
+        let mut lines = vec![self.header()];
+
+        lines.push(format!(
+            "members: {}",
+            if members.is_empty() {
+                "none".to_owned()
+            } else {
+                members
+                    .iter()
+                    .map(|(name, state)| format!("@{name} {state}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
+
+        match &self.integration_branch {
+            Some(branch) => lines.push(format!("integration branch: {branch}")),
+            None => lines.push("integration branch: none yet".to_owned()),
+        }
+
+        lines.join("\n")
+    }
+
     /// The header line: `swarm <name> · live · 3 posts · $0.42 / $5`.
     pub fn header(&self) -> String {
         format!(
@@ -150,6 +178,7 @@ impl AppState {
             budget_usd,
             spent_usd: "0".to_owned(),
             posts: Vec::new(),
+            integration_branch: None,
         });
         self.set_status("swarm started".to_owned());
     }
@@ -163,10 +192,16 @@ impl AppState {
     }
 
     /// The swarms finished: the board stays as read-only history.
-    pub(super) fn swarm_finished(&mut self, name: String, spent_usd: String) {
+    pub(super) fn swarm_finished(
+        &mut self,
+        name: String,
+        spent_usd: String,
+        integration_branch: Option<String>,
+    ) {
         if let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == name) {
             swarm.phase = SwarmPhase::Finished;
             swarm.spent_usd = spent_usd;
+            swarm.integration_branch = integration_branch.or(swarm.integration_branch.take());
             self.set_status("swarm finished".to_owned());
         }
     }
@@ -210,6 +245,7 @@ impl AppState {
         budget_usd: String,
         spent_usd: String,
         posts: Vec<PostView>,
+        integration_branch: Option<String>,
     ) {
         self.swarm = Some(SwarmView {
             name,
@@ -217,6 +253,7 @@ impl AppState {
             budget_usd,
             spent_usd,
             posts,
+            integration_branch,
         });
     }
 
@@ -276,6 +313,7 @@ mod tests {
         state.apply_event(dx_core::event::AgentEvent::BoardPosted {
             swarm: "audit".to_owned(),
             id: 1,
+            at_ms: 1_000,
             from: "coordinator".to_owned(),
             to: vec!["worker".to_owned()],
             text: "own the parser".to_owned(),
@@ -307,6 +345,44 @@ mod tests {
         assert!(!swarm.is_active());
         assert_eq!(swarm.spent_usd, "0.5");
         assert_eq!(swarm.posts.len(), 1, "finishing keeps the board");
+        assert_eq!(
+            swarm.integration_branch.as_deref(),
+            Some("dx/session/swarm-audit"),
+            "the finish event names the branch the user reviews"
+        );
+    }
+
+    /// The instructions `/swarm` submits are dx's, not the user's: the card
+    /// carries them and the transcript gets no user line of twenty lines.
+    #[test]
+    fn a_swarm_card_takes_the_place_of_the_users_own_line() {
+        let mut state = state();
+        let instruction = "Start swarm \"audit\" for: audit the parser\n\n<swarm_start>…";
+
+        state.apply_event(dx_core::event::AgentEvent::UserMessage {
+            text: instruction.to_owned(),
+            source: dx_core::event::UserMessageSource::Swarm,
+            images: Vec::new(),
+        });
+
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the wrapper was echoed as a user turn: {:?}",
+            state.transcript.entries
+        );
+
+        state.apply_event(UiControl::SwarmCard {
+            name: "audit".to_owned(),
+            task: "audit the parser".to_owned(),
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::MemberCard {
+                heading: "▸ swarm audit".to_owned(),
+                body: "audit the parser".to_owned(),
+            }]
+        );
     }
 
     #[test]
@@ -325,6 +401,7 @@ mod tests {
             budget_usd: "2".to_owned(),
             spent_usd: "1.5".to_owned(),
             posts: posts.clone(),
+            integration_branch: Some("dx/session/swarm-audit".to_owned()),
         });
 
         let swarm = state.swarm.as_ref().expect("the snapshot");
@@ -348,6 +425,7 @@ mod tests {
         state.apply_event(dx_core::event::AgentEvent::BoardPosted {
             swarm: "audit".to_owned(),
             id: 7,
+            at_ms: 1_000,
             from: "coordinator".to_owned(),
             to: vec!["user".to_owned()],
             text: "The parser is ready; the tests are next.".to_owned(),
@@ -378,6 +456,7 @@ mod tests {
         state.apply_event(dx_core::event::AgentEvent::BoardPosted {
             swarm: "other".to_owned(),
             id: 1,
+            at_ms: 1_000,
             from: "coordinator".to_owned(),
             to: vec!["all".to_owned()],
             text: "not this board".to_owned(),
@@ -410,6 +489,7 @@ mod tests {
                 post(2, "verifier", &["all"], "two"),
                 post(3, "worker", &["all"], "three"),
             ],
+            integration_branch: None,
         };
 
         // The board numbers posts in arrival order, so the newest match also

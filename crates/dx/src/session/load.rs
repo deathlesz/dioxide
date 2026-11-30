@@ -482,6 +482,21 @@ impl JournalScan {
                     current.restore_spent(journaled_usd(&spent_usd));
                 }
             }
+            JournalRecord::SwarmIntegration {
+                name,
+                branch,
+                path,
+                base_commit,
+            } => {
+                if let Some(current) = self.current_swarm(&name) {
+                    current.set_integration(dx_core::subagent::Worktree {
+                        path: std::path::PathBuf::from(path),
+                        branch,
+                        base_commit,
+                        ignored_paths: Vec::new(),
+                    });
+                }
+            }
             JournalRecord::SwarmFinished { name, spent_usd } => {
                 if let Some(current) = self.current_swarm(&name) {
                     current.restore_spent(journaled_usd(&spent_usd));
@@ -1154,6 +1169,8 @@ mod tests {
             id: dx_core::subagent::AgentId::new(id),
             name: name.map(str::to_owned),
             group: None,
+            swarm: None,
+            brief: None,
             role: "general".to_owned(),
             prompt: "count the files".to_owned(),
             system_prompt: None,

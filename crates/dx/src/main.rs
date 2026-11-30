@@ -49,6 +49,7 @@ mod headless;
 mod history;
 mod images;
 mod instructions;
+mod landing;
 mod model_select;
 mod private_state;
 mod providers;
@@ -58,6 +59,7 @@ mod session;
 mod skills;
 mod spawner;
 mod state;
+mod swarm_hub;
 mod system_prompt;
 mod text;
 mod trust;
@@ -668,6 +670,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
             .as_ref()
             .map(|loaded| loaded.members.clone())
             .unwrap_or_default(),
+        swarm: loaded.as_ref().and_then(|loaded| loaded.swarm.clone()),
     };
 
     let session = match compose::build_interactive(compose::SessionInputs {
@@ -969,6 +972,7 @@ async fn headless_session(
             .as_ref()
             .map(|loaded| loaded.members.clone())
             .unwrap_or_default(),
+        swarm: loaded.as_ref().and_then(|loaded| loaded.swarm.clone()),
     };
 
     let mut session: Session = compose::build(compose::SessionInputs {
@@ -2516,6 +2520,7 @@ mod tests {
                         events: emitter,
                         tasks: Vec::new(),
                         members: Vec::new(),
+                        swarm: None,
                     }),
                 })
                 .await

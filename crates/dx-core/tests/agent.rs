@@ -4610,3 +4610,88 @@ async fn a_batch_boundary_ends_the_turn_by_its_termination_rules() {
         );
     }
 }
+
+/// A tool that asks the runtime to soft-stop the turn while it runs.
+struct SoftStoppingTool {
+    stop: CancellationToken,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for SoftStoppingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stop-after".to_owned(),
+            description: "asks for a step-boundary stop".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.stop.cancel();
+
+        Ok(ToolOutput::text("the tool finished its work"))
+    }
+}
+
+#[tokio::test]
+async fn a_soft_stop_ends_the_turn_after_the_running_tool_and_before_the_next_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop = CancellationToken::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![call("call-1", "stop-after")]),
+        ScriptedProvider::text_step("this request must never be made"),
+    ]);
+    let requests = provider.requests();
+    let mut harness = harness(
+        provider,
+        vec![Box::new(SoftStoppingTool {
+            stop: stop.clone(),
+            calls: Arc::clone(&calls),
+        })],
+    );
+
+    harness.agent.set_soft_stop(Some(stop));
+
+    let error = harness.run().await.expect_err("the turn is stopped");
+
+    assert!(matches!(error, AgentError::Stopped), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the running tool finished");
+    assert_eq!(
+        requests.lock().expect("requests").len(),
+        1,
+        "no model request is made after the stop"
+    );
+
+    let results = harness.tool_results();
+
+    assert_eq!(results.len(), 1, "the tool's result was recorded");
+    assert_eq!(results[0].1, ToolStatus::Ok);
+    assert_eq!(results[0].2, "the tool finished its work");
+
+    // A budget pause is not a failure: it is announced by its own finish
+    // reason, so the frontends do not draw an error line for it.
+    let events = harness.drain();
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. })),
+        "a soft stop must not be reported as an error: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished {
+                reason: TurnFinishReason::Stopped,
+                ..
+            }
+        )),
+        "the turn ends with the stopped reason: {events:?}"
+    );
+}

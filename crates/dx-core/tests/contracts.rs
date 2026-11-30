@@ -240,6 +240,13 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
         (
             AgentEvent::TurnFinished {
                 turn: 7,
+                reason: TurnFinishReason::Stopped,
+            },
+            r#"{"type":"turn_finished","turn":7,"reason":"stopped"}"#,
+        ),
+        (
+            AgentEvent::TurnFinished {
+                turn: 7,
                 reason: TurnFinishReason::Error,
             },
             r#"{"type":"turn_finished","turn":7,"reason":"error"}"#,
@@ -390,12 +397,13 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
             AgentEvent::BoardPosted {
                 swarm: "auth-fix".to_owned(),
                 id: 3,
+                at_ms: 1_000,
                 from: "coordinator".to_owned(),
                 to: vec!["verifier".to_owned(), "all".to_owned()],
                 text: "the brief".to_owned(),
                 done: false,
             },
-            r#"{"type":"board_posted","swarm":"auth-fix","id":3,"from":"coordinator","to":["verifier","all"],"text":"the brief","done":false}"#,
+            r#"{"type":"board_posted","swarm":"auth-fix","id":3,"at_ms":1000,"from":"coordinator","to":["verifier","all"],"text":"the brief","done":false}"#,
         ),
         (
             AgentEvent::SwarmStarted {

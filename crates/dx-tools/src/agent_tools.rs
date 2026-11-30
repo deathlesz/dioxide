@@ -61,6 +61,14 @@ pub trait AgentSpawner: Send + Sync {
     /// The registry every child in this session belongs to.
     fn registry(&self) -> AgentRegistry;
 
+    /// The name of the active swarm, when one accepts members.
+    ///
+    /// A spawner that has no swarm leaves this `None`, and then no spawn joins
+    /// one.
+    fn active_swarm(&self) -> Option<String> {
+        None
+    }
+
     /// The worktree source, or `None` when isolation cannot be provided.
     fn worktrees(&self) -> Arc<dyn Worktrees>;
 
@@ -154,6 +162,15 @@ struct SpawnSpec {
     /// replaces the role's list, and `+name`/`-name` entries edit it.
     #[serde(default)]
     tools: Option<Vec<String>>,
+    /// The public brief posted to the swarm board when the child joins.
+    ///
+    /// Omitted means the board carries the first paragraph of `prompt`.
+    #[serde(default)]
+    brief: Option<String>,
+    /// Whether this child joins the active swarm. Omitted means it does;
+    /// `false` keeps it a plain child with no board.
+    #[serde(default)]
+    swarm: Option<bool>,
 }
 
 fn default_role() -> String {
@@ -256,18 +273,41 @@ fn role_description() -> String {
     )
 }
 
+/// The role whose default isolation a live swarm raises.
+///
+/// A verifier checks the assembled result, which only exists on the swarm's
+/// integration branch: running it in the user's checkout would verify code the
+/// swarm did not produce. `BUILTIN_ROLES` cannot say this itself, because a
+/// verifier outside a swarm has no integration branch to run in.
+const VERIFIER_ROLE: &str = "verifier";
+
 /// Resolve a spec's isolation: an explicit mode, else the role's default.
 ///
 /// Both the gate's plan-mode rule and `execute` use this, so the isolation a
-/// call is denied for is the isolation that would have run.
-fn isolation_for(spec: &SpawnSpec, role: &RoleProfile) -> Result<Isolation, ToolError> {
+/// call is denied for is the isolation that would have run. `swarm` says whether
+/// a swarm is live, which is what makes the verifier default meaningful.
+fn isolation_for(
+    spec: &SpawnSpec,
+    role: &RoleProfile,
+    swarm: bool,
+) -> Result<Isolation, ToolError> {
     match spec.isolation.as_deref() {
         Some(raw) => Isolation::parse(raw).ok_or_else(|| {
             ToolError::InvalidArguments(format!(
-                "`{raw}` is not an isolation mode; use shared or worktree"
+                "`{raw}` is not an isolation mode; use shared, worktree, or integration"
             ))
         }),
-        None => Ok(role.isolation.unwrap_or_default()),
+        None => {
+            let by_role = role.isolation.unwrap_or_default();
+
+            match (swarm, spec.role.as_str(), by_role) {
+                // A verifier in a swarm reviews the integration branch itself.
+                // A role or a call that names a worktree isolation of its own
+                // keeps it: only the shared default is raised.
+                (true, VERIFIER_ROLE, Isolation::Shared) => Ok(Isolation::Integration),
+                _ => Ok(by_role),
+            }
+        }
     }
 }
 
@@ -324,8 +364,12 @@ impl Tool for SpawnAgentsTool {
                           what they are doing and agent_wait to block until they report. Use \
                           isolation \"worktree\" for a child that writes files, so it cannot \
                           disturb your working tree; its work stays in its own worktree and branch \
-                          and is never merged for you. Use \"shared\" for a child that only reads or \
-                          runs tests."
+                          and is never merged for you. While a swarm is active, every worktree \
+                          member is cut from the swarm's integration branch and lands finished work \
+                          on it with swarm_land, and isolation \"integration\" runs a member inside \
+                          that integration worktree itself, which is how a verifier reviews the \
+                          assembled branch. Use \"shared\" for a child that only reads or runs \
+                          tests."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -348,8 +392,8 @@ impl Tool for SpawnAgentsTool {
                                 },
                                 "isolation": {
                                     "type": "string",
-                                    "enum": ["shared", "worktree"],
-                                    "description": "shared (default) edits the real tree; worktree gives the child its own checkout based on HEAD"
+                                    "enum": ["shared", "worktree", "integration"],
+                                    "description": "shared (default) edits the real tree; worktree gives the child its own checkout, cut from the swarm's integration branch while the child is a swarm member and from HEAD otherwise; integration runs the member inside the swarm's integration worktree itself, for a read-only checker that must see the assembled branch, and only works while a swarm is active"
                                 },
                                 "task": {
                                     "type": "string",
@@ -387,6 +431,14 @@ impl Tool for SpawnAgentsTool {
                                     "type": "array",
                                     "items": { "type": "string" },
                                     "description": "Tools for this child, applied to the role's tool list. Omit to use the role's list unchanged; [] gives the child no tools. A plain list replaces the role's list with the eligible tools it names, while a list of \"+name\"/\"-name\" entries adds to and removes from it, such as [\"-bash\"]. A child can never gain a tool you lack."
+                                },
+                                "brief": {
+                                    "type": "string",
+                                    "description": "The public brief the swarm board carries for this member: what it owns, what it must not touch, and what done means. Omit to use the first paragraph of the prompt."
+                                },
+                                "swarm": {
+                                    "type": "boolean",
+                                    "description": "Whether this member joins the active swarm and gets the board tools. Default true while a swarm is active; false keeps it a plain child."
                                 }
                             },
                             "required": ["prompt"],
@@ -407,16 +459,23 @@ impl Tool for SpawnAgentsTool {
     fn plan_mode_denial(&self, call: &ToolCall) -> Option<String> {
         let args: SpawnArgs = serde_json::from_value(call.arguments.clone()).ok()?;
 
+        let swarm = self.spawner.active_swarm().is_some();
+
         for spec in &args.agents {
             // An unknown role or a bad isolation string is `execute`'s report,
             // not a plan-mode rule.
             let role = self.spawner.role(&spec.role)?;
-            let isolation = isolation_for(spec, &role).ok()?;
+            let isolation = isolation_for(spec, &role, swarm).ok()?;
 
-            if isolation == Isolation::Worktree {
+            if isolation.is_worktree() {
+                let what = match isolation {
+                    Isolation::Integration => "the swarm's integration branch",
+                    _ => "the repository",
+                };
+
                 return Some(format!(
-                    "plan mode cannot create a worktree for `{}`: `git worktree add` mutates the \
-                     repository; use isolation \"shared\" or leave plan mode",
+                    "plan mode cannot create a worktree for `{}`: `git worktree add` mutates \
+                     {what}; use isolation \"shared\" or leave plan mode",
                     spec.role
                 ));
             }
@@ -506,6 +565,11 @@ impl Tool for SpawnAgentsTool {
         // not leave a worktree, a task, or a half-started batch behind.
         let mut prepared = Vec::with_capacity(expanded.len());
 
+        // Membership is decided once per batch: every entry that does not opt
+        // out joins the swarm that is active now. Read before the loop, because
+        // an integration spawn is refused without one.
+        let active_swarm = self.spawner.active_swarm();
+
         for entry in &expanded {
             let spec = entry.spec;
 
@@ -523,7 +587,20 @@ impl Tool for SpawnAgentsTool {
                 ))
             })?;
 
-            let isolation = isolation_for(spec, &role_profile)?;
+            let isolation = isolation_for(spec, &role_profile, active_swarm.is_some())?;
+
+            // An integration member lands on the swarm's branch, so there has to
+            // be one: the spawn is refused here, before any id, task, or
+            // worktree exists.
+            if isolation == Isolation::Integration
+                && (!spec.swarm.unwrap_or(true) || active_swarm.is_none())
+            {
+                return Err(ToolError::InvalidArguments(
+                    "isolation \"integration\" needs an active swarm and a member that joins \
+                     it; start one with /swarm start <task>, or use isolation \"worktree\""
+                        .to_owned(),
+                ));
+            }
 
             let tools = match &spec.tools {
                 Some(entries) => Some(
@@ -601,8 +678,17 @@ impl Tool for SpawnAgentsTool {
                     break;
                 }
             };
+            // Membership is decided before the worktree: a member's checkout
+            // comes from the swarm's branch, not from HEAD.
+            let joins = spec.swarm.unwrap_or(true) && active_swarm.is_some();
             let worktree = match isolation {
                 Isolation::Shared => None,
+                // A member of a live swarm works on the swarm's branch, which
+                // only the spawner can create: it makes the integration worktree
+                // once and cuts this member from its tip, so a refused swarm
+                // leaves nothing behind. A lone worktree child is cut here, from
+                // the repository's HEAD.
+                Isolation::Worktree if joins => None,
                 Isolation::Worktree => match self.spawner.worktrees().create(&id).await {
                     Ok(tree) => Some(tree),
                     Err(error) => {
@@ -610,6 +696,9 @@ impl Tool for SpawnAgentsTool {
                         break;
                     }
                 },
+                // An integration member runs inside the integration worktree
+                // itself, which the spawner hands over.
+                Isolation::Integration => None,
             };
             let task = match existing_task {
                 Some(task) => Some(task),
@@ -623,6 +712,8 @@ impl Tool for SpawnAgentsTool {
                 id: id.clone(),
                 role: spec.role.clone(),
                 prompt: spec.prompt.clone(),
+                swarm: active_swarm.clone().filter(|_| joins),
+                brief: spec.brief.clone().filter(|_| joins),
                 system_prompt,
                 task: task.clone(),
                 isolation,
@@ -645,6 +736,15 @@ impl Tool for SpawnAgentsTool {
                 failure = Some(format!("could not start {id}: {message}"));
                 break;
             }
+
+            // The spawner created the integration member's worktree, so the
+            // report line reads the roster the member was registered with
+            // rather than what this call created.
+            let worktree = registry
+                .snapshots_of(std::slice::from_ref(&id))
+                .first()
+                .and_then(|snapshot| snapshot.worktree.clone())
+                .or(worktree);
 
             // A spawn beyond the concurrency cap is accepted and queued, so the
             // line has to say so rather than claim the member is running.
@@ -1560,6 +1660,11 @@ mod tests {
         refused: std::sync::Mutex<Option<(usize, String)>>,
         /// Allow this many successful starts, then refuse; `None` never refuses.
         fail_after: std::sync::Mutex<Option<usize>>,
+        /// The swarm this spawner reports as active, when a test runs one.
+        swarm: std::sync::Mutex<Option<String>>,
+        /// The worktree this spawner gives an `integration` member, as the real
+        /// spawner cuts one from the swarm's integration branch.
+        integration_worktree: std::sync::Mutex<Option<Worktree>>,
     }
 
     impl std::fmt::Debug for FakeSpawner {
@@ -1585,7 +1690,11 @@ mod tests {
                     "run",
                     Arc::new(NullTaskSink),
                 )),
-                roles: vec!["general".to_owned(), "researcher".to_owned()],
+                roles: vec![
+                    "general".to_owned(),
+                    "researcher".to_owned(),
+                    "verifier".to_owned(),
+                ],
                 role_isolation: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 worktrees: Arc::new(NoWorktrees),
                 next_task: std::sync::Mutex::new(0),
@@ -1593,7 +1702,27 @@ mod tests {
                 selections: std::sync::Mutex::new(Vec::new()),
                 refused: std::sync::Mutex::new(None),
                 fail_after: std::sync::Mutex::new(None),
+                swarm: std::sync::Mutex::new(None),
+                integration_worktree: std::sync::Mutex::new(None),
             })
+        }
+
+        /// Hand an `integration` member the integration worktree the real
+        /// spawner would create for the swarm.
+        fn give_integration_members(&self, worktree: Worktree) {
+            *self
+                .integration_worktree
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(worktree);
+        }
+
+        /// Report `name` as the active swarm, as the runtime does while one
+        /// accepts members.
+        fn report_active_swarm(&self, name: &str) {
+            *self
+                .swarm
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(name.to_owned());
         }
 
         /// Register `a1` as a named member that is working now.
@@ -1608,6 +1737,8 @@ mod tests {
                 id: id.clone(),
                 name: name.map(str::to_owned),
                 group: None,
+                swarm: None,
+                brief: None,
                 role: "general".to_owned(),
                 prompt: "work".to_owned(),
                 system_prompt: None,
@@ -1761,6 +1892,13 @@ mod tests {
             self.registry.clone()
         }
 
+        fn active_swarm(&self) -> Option<String> {
+            self.swarm
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
         fn worktrees(&self) -> Arc<dyn Worktrees> {
             Arc::clone(&self.worktrees)
         }
@@ -1780,6 +1918,20 @@ mod tests {
             }
 
             drop(started);
+
+            // The real spawner creates an integration member's worktree here,
+            // because only it owns the integration branch.
+            let mut request = request;
+
+            if request.isolation == Isolation::Integration {
+                request.worktree = self
+                    .integration_worktree
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone()
+                    .filter(|_| request.worktree.is_none());
+            }
+
             self.registry.register(request.clone())?;
             self.started
                 .lock()
@@ -1897,6 +2049,66 @@ mod tests {
 
     fn call(arguments: serde_json::Value) -> ToolCall {
         ToolCall::new("c1", "spawn_agents", arguments)
+    }
+
+    #[tokio::test]
+    async fn a_spawn_batch_joins_the_active_swarm_with_its_brief_unless_it_opts_out() {
+        let spawner = FakeSpawner::new();
+        spawner.report_active_swarm("audit");
+
+        let tool = SpawnAgentsTool::new(spawner.clone());
+
+        tool.execute(
+            &call(json!({
+                "agents": [
+                    {
+                        "prompt": "own the parser",
+                        "name": "parser",
+                        "brief": "owns src/parser.rs; done means the parser tests pass"
+                    },
+                    { "prompt": "check the tests", "name": "verifier" },
+                    { "prompt": "plain work", "name": "plain", "swarm": false }
+                ]
+            })),
+            &context(),
+        )
+        .await
+        .expect("spawned");
+
+        let started = spawner.started();
+
+        assert_eq!(started.len(), 3);
+        assert_eq!(started[0].swarm.as_deref(), Some("audit"), "an entry joins");
+        assert_eq!(
+            started[0].brief.as_deref(),
+            Some("owns src/parser.rs; done means the parser tests pass"),
+            "the brief reaches the member's request"
+        );
+        assert_eq!(started[1].swarm.as_deref(), Some("audit"));
+        assert_eq!(
+            started[1].brief, None,
+            "the runtime derives the brief from the prompt"
+        );
+        assert_eq!(
+            started[2].swarm, None,
+            "`swarm: false` keeps the child out of the swarm"
+        );
+        assert_eq!(started[2].brief, None);
+
+        // A `swarm: true` entry with no active swarm stays a plain child too.
+        let idle = FakeSpawner::new();
+
+        SpawnAgentsTool::new(idle.clone())
+            .execute(
+                &call(json!({
+                    "agents": [{ "prompt": "work", "name": "lonely", "swarm": true }]
+                })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        assert_eq!(idle.started()[0].swarm, None);
     }
 
     #[tokio::test]
@@ -2030,7 +2242,222 @@ mod tests {
             .await
             .expect_err("rejected");
 
-        assert!(error.to_string().contains("use shared or worktree"));
+        assert!(
+            error
+                .to_string()
+                .contains("use shared, worktree, or integration")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_integration_spawn_is_refused_without_an_active_swarm() {
+        let spawner = FakeSpawner::new();
+        let error = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "x", "isolation": "integration" }] })),
+                &context(),
+            )
+            .await
+            .expect_err("refused");
+
+        let message = error.to_string();
+
+        assert!(message.contains("needs an active swarm"), "{message}");
+        assert!(message.contains("/swarm start"), "{message}");
+        assert_eq!(spawner.registry.working(), 0, "nothing started");
+
+        // An entry that opts out of the swarm has no integration branch to cut
+        // from either, even while one is live.
+        spawner.report_active_swarm("audit");
+
+        let error = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({
+                    "agents": [
+                        { "prompt": "x", "isolation": "integration", "swarm": false }
+                    ]
+                })),
+                &context(),
+            )
+            .await
+            .expect_err("refused");
+
+        assert!(
+            error.to_string().contains("needs an active swarm"),
+            "{error}"
+        );
+        assert_eq!(spawner.registry.working(), 0, "nothing started");
+    }
+
+    #[tokio::test]
+    async fn integration_isolated_members_run_inside_the_integration_worktree() {
+        let mut spawner = FakeSpawner::new();
+        let counting = Arc::new(CountingWorktrees::default());
+
+        spawner.report_active_swarm("audit");
+        // The spawner owns the swarm's integration worktree: it creates it once
+        // and hands it to every member that runs inside it.
+        spawner.give_integration_members(Worktree {
+            path: "/state/worktrees/s1/swarm-audit".into(),
+            branch: Some("dx/s1/swarm-audit".to_owned()),
+            base_commit: Some("abc123".to_owned()),
+            ignored_paths: Vec::new(),
+        });
+
+        let owned = Arc::get_mut(&mut spawner).expect("sole owner");
+
+        owned.worktrees = counting.clone();
+
+        let output = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({
+                    "agents": [
+                        { "prompt": "verify the parser", "name": "verifier-1",
+                          "isolation": "integration" }
+                    ]
+                })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        assert_eq!(
+            counting.created(),
+            0,
+            "an integration member runs in the swarm's own worktree, which the tool cannot cut"
+        );
+        assert!(
+            output.content.contains("isolation integration"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output
+                .content
+                .contains("worktree /state/worktrees/s1/swarm-audit on branch dx/s1/swarm-audit"),
+            "the report names the worktree the member was registered with: {}",
+            output.content
+        );
+
+        let started = spawner.started();
+
+        assert_eq!(started[0].isolation, Isolation::Integration);
+        assert_eq!(started[0].swarm.as_deref(), Some("audit"));
+        assert_eq!(
+            started[0]
+                .worktree
+                .as_ref()
+                .and_then(|worktree| worktree.branch.as_deref()),
+            Some("dx/s1/swarm-audit")
+        );
+    }
+
+    /// A worktree member of a live swarm works on the swarm's branch: the
+    /// spawner cuts its checkout from the integration tip, so the tool creates
+    /// nothing of its own.
+    #[tokio::test]
+    async fn a_worktree_member_of_a_swarm_is_cut_by_the_spawner() {
+        let mut spawner = FakeSpawner::new();
+        let counting = Arc::new(CountingWorktrees::default());
+
+        spawner.report_active_swarm("audit");
+
+        let owned = Arc::get_mut(&mut spawner).expect("sole owner");
+
+        owned.worktrees = counting.clone();
+
+        let output = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({
+                    "agents": [
+                        { "prompt": "own the parser", "name": "worker-1",
+                          "isolation": "worktree" }
+                    ]
+                })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        assert_eq!(
+            counting.created(),
+            0,
+            "the spawner cuts a member's worktree from the integration branch"
+        );
+        assert!(
+            output.content.contains("isolation worktree"),
+            "{}",
+            output.content
+        );
+
+        let started = spawner.started();
+
+        assert_eq!(started[0].isolation, Isolation::Worktree);
+        assert_eq!(started[0].swarm.as_deref(), Some("audit"));
+    }
+
+    /// A verifier has to check the branch the swarm assembled, so its default
+    /// isolation is raised from the role's shared to the integration worktree —
+    /// and only while a swarm is live.
+    #[tokio::test]
+    async fn a_verifier_checks_the_integration_worktree_of_a_live_swarm() {
+        let spawner = FakeSpawner::new();
+
+        spawner.give_integration_members(Worktree {
+            path: "/state/worktrees/s1/swarm-audit".into(),
+            branch: Some("dx/s1/swarm-audit".to_owned()),
+            base_commit: Some("abc123".to_owned()),
+            ignored_paths: Vec::new(),
+        });
+
+        let tool = SpawnAgentsTool::new(spawner.clone());
+        let verifier = |name: &str| {
+            call(json!({
+                "agents": [{ "prompt": "verify it", "name": name, "role": "verifier" }]
+            }))
+        };
+
+        // No swarm: the verifier stays a shared child with no checkout of its
+        // own, and nothing needs an integration branch.
+        tool.execute(&verifier("checker"), &context())
+            .await
+            .expect("spawned");
+
+        assert_eq!(spawner.started()[0].isolation, Isolation::Shared);
+        assert!(spawner.started()[0].worktree.is_none());
+
+        // A live swarm: the verifier runs inside the integration worktree.
+        spawner.report_active_swarm("audit");
+
+        tool.execute(&verifier("checker-swarm"), &context())
+            .await
+            .expect("spawned");
+
+        let started = spawner.started();
+
+        assert_eq!(started[1].isolation, Isolation::Integration);
+        assert_eq!(
+            started[1]
+                .worktree
+                .as_ref()
+                .map(|worktree| worktree.path.display().to_string()),
+            Some("/state/worktrees/s1/swarm-audit".to_owned())
+        );
+
+        // An isolation the caller or the role names is never overridden.
+        tool.execute(
+            &call(json!({
+                "agents": [
+                    { "prompt": "verify it", "name": "checker-2", "role": "verifier",
+                      "isolation": "shared" }
+                ]
+            })),
+            &context(),
+        )
+        .await
+        .expect("spawned");
+
+        assert_eq!(spawner.started()[2].isolation, Isolation::Shared);
     }
 
     #[tokio::test]
@@ -2536,6 +2963,10 @@ mod tests {
                 json!({ "agents": [{ "prompt": "edit it", "role": "researcher" }] }),
                 "researcher",
             ),
+            (
+                json!({ "agents": [{ "prompt": "edit it", "isolation": "integration" }] }),
+                "general",
+            ),
         ];
 
         for (arguments, role) in cases {
@@ -2546,6 +2977,31 @@ mod tests {
             assert!(reason.contains(role), "{role}: {reason}");
             assert!(reason.contains("isolation \"shared\""), "{reason}");
         }
+    }
+
+    /// A verifier's integration worktree is refused in plan mode, because it is
+    /// still `git worktree add` — and only while a swarm makes it its default.
+    #[test]
+    fn plan_mode_refuses_the_worktree_a_verifier_would_use_in_a_swarm() {
+        let spawner = FakeSpawner::new();
+        let tool = SpawnAgentsTool::new(spawner.clone());
+        let verifier = call(json!({
+            "agents": [{ "prompt": "check it", "role": "verifier" }]
+        }));
+
+        assert!(
+            tool.plan_mode_denial(&verifier).is_none(),
+            "without a swarm the verifier has no integration worktree to create"
+        );
+
+        spawner.report_active_swarm("audit");
+
+        let reason = tool
+            .plan_mode_denial(&verifier)
+            .expect("plan mode may not create the integration worktree");
+
+        assert!(reason.contains("verifier"), "{reason}");
+        assert!(reason.contains("integration branch"), "{reason}");
     }
 
     #[test]

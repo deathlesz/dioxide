@@ -22,6 +22,7 @@ mod gates;
 mod history;
 mod login;
 mod member;
+mod mention;
 mod overlays;
 mod processes;
 mod queue;
@@ -42,6 +43,7 @@ use gates::SessionGates;
 use history::PromptHistory;
 pub use login::{Login, LoginModal};
 pub use member::MemberView;
+pub use mention::{PromptRoute, route_prompt};
 pub use overlays::{Overlays, PlanAction, PlanChoice};
 use processes::Processes;
 use queue::Queue;
@@ -846,13 +848,14 @@ impl AppState {
             AgentEvent::BoardPosted {
                 swarm,
                 id,
+                at_ms,
                 from,
                 to,
                 text,
                 done,
             } => {
-                // The event carries no stamp of its own, so the frontend records
-                // the moment it saw the post.
+                // The board stamps the post when it numbers it, so a resumed
+                // transcript and a live one show the same time.
                 self.board_post(
                     &swarm,
                     PostView {
@@ -860,7 +863,7 @@ impl AppState {
                         from,
                         to,
                         text,
-                        at_ms: now_millis(),
+                        at_ms,
                         done,
                     },
                 );
@@ -870,8 +873,10 @@ impl AppState {
             }
             AgentEvent::SwarmDone { name } => self.swarm_done(name),
             AgentEvent::SwarmFinished {
-                name, spent_usd, ..
-            } => self.swarm_finished(name, spent_usd),
+                name,
+                spent_usd,
+                integration_branch,
+            } => self.swarm_finished(name, spent_usd, integration_branch),
             AgentEvent::SwarmBudget {
                 name,
                 budget_usd,
@@ -1000,14 +1005,29 @@ impl AppState {
                 });
                 self.transcript.generation = self.transcript.generation.wrapping_add(1);
             }
+            UiControl::SwarmCard { name, task } => {
+                self.transcript.entries.push(Entry::MemberCard {
+                    heading: format!("▸ swarm {name}"),
+                    body: task,
+                });
+                self.transcript.generation = self.transcript.generation.wrapping_add(1);
+            }
             UiControl::SwarmSnapshot {
                 name,
                 phase,
                 budget_usd,
                 spent_usd,
                 posts,
+                integration_branch,
             } => {
-                self.apply_swarm_snapshot(name, phase, budget_usd, spent_usd, posts);
+                self.apply_swarm_snapshot(
+                    name,
+                    phase,
+                    budget_usd,
+                    spent_usd,
+                    posts,
+                    integration_branch,
+                );
             }
         }
     }
@@ -1219,14 +1239,6 @@ pub fn now_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
-}
-
-/// The wall clock in Unix milliseconds, for a stamp the events do not carry.
-pub fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -1902,6 +1914,20 @@ fn notice_entry(text: &str) -> Option<Entry> {
             }
             .to_owned(),
         },
+        dx_core::notice::NoticeRow::Board(notice) => {
+            let body = notice
+                .posts
+                .iter()
+                .map(|post| format!("#{} {} → {}: {}", post.id, post.from, post.to, post.text))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+
+            Entry::Notice {
+                title: format!("Swarm {} · board", notice.swarm),
+                body,
+                status: "info".to_owned(),
+            }
+        }
     })
 }
 
@@ -2123,6 +2149,7 @@ mod tests {
                 elapsed_ms: 0,
                 steps: 0,
                 task: None,
+                swarm: false,
                 worktree: None,
                 branch: None,
                 report: None,

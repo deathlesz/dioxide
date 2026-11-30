@@ -64,6 +64,7 @@ pub(super) fn run_command(
         "/reasoning" => choose_reasoning(state, commands, argument),
         "/show-reasoning" => toggle_reasoning(state),
         "/process" => process_command(state, commands, argument),
+        "/swarm" => swarm_command(state, commands, argument),
         "/quit" => state.should_quit = true,
         "/help" => open_palette(state),
         other => state.set_status(format!("unknown command {other}; try /help")),
@@ -382,6 +383,140 @@ fn toggle_reasoning(state: &mut AppState) {
     } else {
         "reasoning hidden".to_owned()
     });
+}
+
+/// `/swarm`: start, budget, and finish travel to the driver; the board and the
+/// status report are drawn from state the TUI already holds.
+fn swarm_command(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    argument: &str,
+) {
+    use crate::bridge::SwarmCommand;
+
+    let parsed = match crate::commands::parse_swarm(argument) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            state.set_status(message);
+
+            return;
+        }
+    };
+
+    match parsed {
+        SwarmCommand::Board => crate::board::open_board(state),
+        SwarmCommand::Status => report_swarm(state),
+        SwarmCommand::Start { task, budget_usd } => {
+            start_swarm(state, commands, task, budget_usd.as_deref())
+        }
+        SwarmCommand::Budget { usd } => raise_budget(state, commands, &usd),
+        SwarmCommand::Finish => finish_swarm(state, commands),
+    }
+}
+
+/// What `/swarm status` reports: the header, the members, and the branch their
+/// work lands on.
+fn report_swarm(state: &mut AppState) {
+    let Some(swarm) = &state.swarm else {
+        state.set_status("no swarm in this session".to_owned());
+
+        return;
+    };
+
+    let members = state
+        .agents
+        .views
+        .iter()
+        .filter(|agent| agent.swarm)
+        .map(|agent| (agent.address(), agent.status_label().to_owned()))
+        .collect::<Vec<_>>();
+    let report = swarm.status_report(&members);
+    let status = format!("swarm {} · {}", swarm.name, swarm.phase_label());
+
+    state.push_info(report);
+    state.set_status(status);
+}
+
+fn start_swarm(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    task: String,
+    budget_usd: Option<&str>,
+) {
+    // A budget the user named is checked here, so a typo is answered at once
+    // instead of opening a swarm with a budget dx invented.
+    let budget_usd = match budget_usd {
+        Some(usd) => match dx_core::swarm::parse_usd(usd) {
+            Ok(amount) => Some(amount.render()),
+            Err(error) => {
+                state.set_status(format!("usage: /swarm --budget <usd> <task> ({error})"));
+
+                return;
+            }
+        },
+        None => None,
+    };
+
+    if let Some(active) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
+        state.set_status(format!(
+            "swarm {} is active; finish it with /swarm finish first",
+            active.name
+        ));
+    } else if state.busy {
+        state.push_info("finish the current turn before starting a swarm");
+    } else {
+        let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Start {
+            task,
+            budget_usd,
+        }));
+        state.set_status("starting the swarm…".to_owned());
+    }
+}
+
+fn raise_budget(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, usd: &str) {
+    let amount = match dx_core::swarm::parse_usd(usd) {
+        Ok(amount) => amount,
+        Err(error) => {
+            state.set_status(format!("usage: /swarm budget <usd> ({error})"));
+
+            return;
+        }
+    };
+
+    let Some(swarm) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) else {
+        state.set_status("no active swarm to budget".to_owned());
+
+        return;
+    };
+
+    // The hub refuses this too; saying it here answers the command at once.
+    if let Some(spent) = dx_core::usage::Decimal::parse(&swarm.spent_usd)
+        && amount < spent
+    {
+        state.set_status(format!(
+            "the swarm already spent ${}; the budget cannot go below that",
+            swarm.spent_usd
+        ));
+
+        return;
+    }
+
+    let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Budget {
+        usd: amount.render(),
+    }));
+    state.set_status(format!("swarm budget → ${}", amount.render()));
+}
+
+fn finish_swarm(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    match state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
+        Some(swarm) => {
+            let name = swarm.name.clone();
+
+            let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Finish));
+            state.set_status(format!("finishing swarm {name}…"));
+        }
+        None => state.set_status("no active swarm to finish".to_owned()),
+    }
 }
 
 fn process_command(

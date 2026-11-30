@@ -328,6 +328,12 @@ pub struct ToolContext {
     /// Filled by the dispatching agent at every dispatch; only `spawn_agents`
     /// reads it.
     pub spawn: SpawnContext,
+    /// The agent making the call: [`AgentId::root`] for the root, the member's
+    /// id for a child.
+    ///
+    /// Filled by the dispatching agent at every dispatch, so a tool shared by a
+    /// parent and its children knows who is speaking.
+    pub agent: AgentId,
     pub sandbox: Option<Arc<dyn Sandbox>>,
     /// Read-only mount roots used by plan-mode shell execution.
     pub read_scope: Option<ReadScope>,
@@ -349,6 +355,7 @@ impl ToolContext {
             extra_env: Vec::new(),
             mode: Mode::Coding,
             spawn: SpawnContext::default(),
+            agent: AgentId::root(),
             sandbox: None,
             read_scope: None,
             questions: None,
@@ -376,6 +383,7 @@ impl fmt::Debug for ToolContext {
             .field("extra_env", &self.extra_env.len())
             .field("mode", &self.mode)
             .field("spawn", &self.spawn)
+            .field("agent", &self.agent)
             .field(
                 "sandbox",
                 &self.sandbox.as_ref().map(|sandbox| sandbox.name()),

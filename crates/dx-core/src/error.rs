@@ -100,6 +100,11 @@ pub enum AgentError {
     #[error("turn cancelled")]
     Cancelled,
 
+    /// The turn was stopped at a step boundary without interrupting the tool
+    /// that was running.
+    #[error("turn stopped at a step boundary")]
+    Stopped,
+
     #[error("event consumer disconnected during the turn")]
     EventSinkClosed,
 

@@ -289,6 +289,7 @@ mod tests {
             elapsed_ms: 1_000,
             steps: 1,
             task: None,
+            swarm: false,
             worktree: None,
             branch: None,
             report: None,

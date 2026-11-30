@@ -115,6 +115,9 @@ pub enum TurnFinishReason {
     ModeChanged,
     /// The turn was cancelled before it finished.
     Cancelled,
+    /// The turn was stopped at a step boundary, after the step it was in and
+    /// before its next request. This is a deliberate stop, not a failure.
+    Stopped,
     /// The turn ended with an error.
     Error,
 }
@@ -129,6 +132,7 @@ impl TurnFinishReason {
             Self::PlanPresented => "plan_presented",
             Self::ModeChanged => "mode_changed",
             Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
             Self::Error => "error",
         }
     }
@@ -347,6 +351,12 @@ pub struct Agent {
     reasoning_effort: Mutex<ReasoningEffort>,
     /// The levels the selected model offers and their provider values.
     reasoning_profile: ReasoningProfile,
+    /// Ends the turn in flight at its next step boundary.
+    ///
+    /// Set by a runtime that has to stop a member without cutting off the tool
+    /// it is running: the tool finishes and records its result, and the turn
+    /// stops before the next model request. Read at every step boundary.
+    soft_stop: Mutex<Option<CancellationToken>>,
     /// What the running turn has sent, readable while it owns the conversation.
     ///
     /// A side question asked mid-turn needs the messages the turn is using, but
@@ -445,8 +455,29 @@ impl Agent {
             warned_unknown_images: AtomicBool::new(false),
             reasoning_effort: Mutex::new(ReasoningEffort::Default),
             reasoning_profile: ReasoningProfile::unknown(),
+            soft_stop: Mutex::new(None),
             snapshot: None,
         }
+    }
+
+    /// Arm (or disarm) the turn's step-boundary stop.
+    ///
+    /// A runtime sets this before `run` for the turn it is about to start; the
+    /// token is observed between steps, never inside a tool.
+    pub fn set_soft_stop(&self, stop: Option<CancellationToken>) {
+        *self
+            .soft_stop
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = stop;
+    }
+
+    /// Whether the turn was asked to stop before its next step.
+    fn soft_stopped(&self) -> bool {
+        self.soft_stop
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Publish what the running turn sends into `snapshot`, so a side question
@@ -880,6 +911,9 @@ impl Agent {
                     process_id: notice.process_id,
                 });
             }
+            // A board post was announced where it was made, once; delivering the
+            // queued notice only puts it in front of the model.
+            Notice::Board { .. } => {}
         }
 
         Ok(())
@@ -911,6 +945,9 @@ impl Agent {
         let reason = match &outcome {
             Ok(outcome) => TurnFinishReason::from(outcome.finish),
             Err(AgentError::Cancelled) => TurnFinishReason::Cancelled,
+            // A soft stop is a deliberate pause, not a failure the user should
+            // read as an error: it is announced by its own reason.
+            Err(AgentError::Stopped) => TurnFinishReason::Stopped,
             Err(error) => {
                 events.send_turn_error(error);
                 TurnFinishReason::Error
@@ -970,6 +1007,13 @@ impl Agent {
                 .is_some_and(|limit| step >= limit.max(1))
             {
                 break;
+            }
+
+            // A soft stop ends the turn here and nowhere else: the step that
+            // just ran is complete, its tool finished and was recorded, and no
+            // request is billed for the next one.
+            if self.soft_stopped() {
+                return Err(AgentError::Stopped);
             }
 
             if self.requested_mode() != ModeRequest::None {
@@ -1611,6 +1655,7 @@ impl Agent {
         // parent has now rather than what it had at construction.
         context.mode = self.policy.mode();
         context.spawn = self.spawn_context();
+        context.agent = AgentId::new(self.config.agent_id.clone());
 
         let call_id = call.id.as_str().to_owned();
         let limit = self.context.max_output_bytes;

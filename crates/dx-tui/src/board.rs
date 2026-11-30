@@ -198,14 +198,17 @@ impl Board {
 
         for agent in &state.agents.views {
             let key = agent.name.clone().unwrap_or_else(|| agent.id.clone());
-            let member = swarm.is_some_and(|swarm| {
-                swarm.mentions(&key)
-                    || swarm.mentions(&agent.id)
-                    || agent
-                        .group
-                        .as_ref()
-                        .is_some_and(|group| swarm.mentions(group))
-            });
+            // The registry knows a member; board traffic is only the fallback
+            // for a row whose snapshot predates the flag.
+            let member = agent.swarm
+                || swarm.is_some_and(|swarm| {
+                    swarm.mentions(&key)
+                        || swarm.mentions(&agent.id)
+                        || agent
+                            .group
+                            .as_ref()
+                            .is_some_and(|group| swarm.mentions(group))
+                });
             let queued = agent.queued && agent.status == ChildStatus::Sleeping;
 
             rows.push(RosterRow {
@@ -559,6 +562,7 @@ mod tests {
             elapsed_ms: 12_000,
             steps: 3,
             task: None,
+            swarm: false,
             worktree: None,
             branch: None,
             report: None,
@@ -584,6 +588,7 @@ mod tests {
         state.apply_event(AgentEvent::BoardPosted {
             swarm: "audit".to_owned(),
             id,
+            at_ms: 1_000,
             from: from.to_owned(),
             to: to.iter().map(|address| (*address).to_owned()).collect(),
             text: text.to_owned(),

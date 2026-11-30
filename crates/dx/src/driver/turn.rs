@@ -49,6 +49,55 @@ pub(super) async fn submit(
     prompt: String,
     events: &Events,
 ) {
+    submit_from(
+        session,
+        runtime,
+        discovery,
+        command_rx,
+        prompt,
+        dx_core::event::UserMessageSource::Submitted,
+        events,
+    )
+    .await;
+}
+
+/// `TuiCommand::Swarm`: run the instructions dx wrote for a swarm's coordinator.
+///
+/// The message is the conversation's user turn, but it is not text the user
+/// typed, so its preamble carries a source of its own and a frontend draws a
+/// card instead of echoing it. Everything else is a submitted prompt: a model
+/// and a settled discovery are required, and a prompt that cannot run yet is
+/// queued rather than lost.
+pub(super) async fn submit_swarm(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    discovery: &mut Discovery,
+    command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
+    prompt: String,
+    events: &Events,
+) {
+    submit_from(
+        session,
+        runtime,
+        discovery,
+        command_rx,
+        prompt,
+        dx_core::event::UserMessageSource::Swarm,
+        events,
+    )
+    .await;
+}
+
+/// Submit one prompt with the origin its frontend needs.
+async fn submit_from(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    discovery: &mut Discovery,
+    command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
+    prompt: String,
+    source: dx_core::event::UserMessageSource,
+    events: &Events,
+) {
     if prompt.trim().is_empty() {
         return;
     }
@@ -73,7 +122,7 @@ pub(super) async fn submit(
         return;
     }
 
-    if !submit_prompt(session, runtime, prompt, None, events).await {
+    if !submit_prompt(session, runtime, prompt, None, source, events).await {
         return;
     }
 
@@ -109,6 +158,7 @@ pub(super) async fn handoff(
         runtime,
         HANDOFF_INSTRUCTION.to_owned(),
         None,
+        dx_core::event::UserMessageSource::Submitted,
         events,
     )
     .await
@@ -149,7 +199,16 @@ pub(super) async fn activate_skill_command(
         return;
     }
 
-    if !submit_prompt(session, runtime, prompt, None, events).await {
+    if !submit_prompt(
+        session,
+        runtime,
+        prompt,
+        None,
+        dx_core::event::UserMessageSource::Submitted,
+        events,
+    )
+    .await
+    {
         return;
     }
 
@@ -223,7 +282,16 @@ pub(super) async fn run_queued(
     queue_id: Option<String>,
     events: &Events,
 ) -> bool {
-    if !submit_prompt(session, runtime, text, queue_id, events).await {
+    if !submit_prompt(
+        session,
+        runtime,
+        text,
+        queue_id,
+        dx_core::event::UserMessageSource::Submitted,
+        events,
+    )
+    .await
+    {
         return false;
     }
 
@@ -244,6 +312,7 @@ async fn submit_prompt(
     runtime: &mut Runtime,
     text: String,
     queue_id: Option<String>,
+    source: dx_core::event::UserMessageSource,
     events: &Events,
 ) -> bool {
     // A notice queued behind a cancel, or while the idle wake was disabled, is
@@ -284,7 +353,7 @@ async fn submit_prompt(
         runtime.queue.emit(events);
         dx_core::event::UserMessageSource::Queued
     } else {
-        dx_core::event::UserMessageSource::Submitted
+        source
     };
     session.conversation.push(message);
     events.send(AgentEvent::UserMessage {
@@ -516,6 +585,24 @@ async fn handle_while_running(
                 message: "finish the current turn before loading a skill".to_owned(),
             });
         }
+        // Finishing only pauses members and journals, so it is allowed while the
+        // session's own turn runs. Starting a swarm submits the coordinator's own
+        // turn, which cannot begin inside the one that is running, and changing
+        // the budget mid-turn would answer the coordinator with a notice it
+        // cannot read until this turn ends.
+        TuiCommand::Swarm(dx_tui::bridge::SwarmCommand::Finish) => {
+            super::swarm::finish(session, events).await;
+        }
+        TuiCommand::Swarm(_) => {
+            events.send(AgentEvent::Warning {
+                message: "finish the current turn before changing the swarm".to_owned(),
+            });
+        }
+        // A message to a member is delivered now: it never touches this turn's
+        // conversation, and the member may be waiting for it.
+        TuiCommand::MessageMember { target, text } => {
+            super::swarm::message_member(session, &target, &text, events).await;
+        }
         TuiCommand::Quit => {
             runtime.quit = true;
             session.agent.steer("");
@@ -662,6 +749,40 @@ pub(super) async fn deliver_queued_notices(
             }
 
             delivered = true;
+        }
+
+        // Board posts addressed to the coordinator arrive the same way, one
+        // notice per turn, and the read cursor moves only once the turn that
+        // shows them exists.
+        let board = state.swarm.drain_notices();
+        let mut read = 0;
+
+        for notice in board {
+            if let Err(error) = session
+                .agent
+                .deliver_notice(
+                    Notice::Board {
+                        swarm: notice.swarm,
+                        text: notice.text,
+                    },
+                    &mut session.conversation,
+                    events.agent(),
+                )
+                .await
+            {
+                events.send(AgentEvent::Error {
+                    message: format!("could not deliver a board post: {error}"),
+                });
+
+                return Err(());
+            }
+
+            read = read.max(notice.upto);
+            delivered = true;
+        }
+
+        if read > 0 {
+            state.swarm.mark_coordinator_read(read).await;
         }
     }
 

@@ -111,6 +111,12 @@ pub enum Isolation {
     /// A Git worktree based on `HEAD`, so concurrent writers cannot corrupt the
     /// parent's tree.
     Worktree,
+    /// A swarm member's own worktree, cut from the swarm's integration tip
+    /// instead of `HEAD`, so the member builds on what the swarm already landed.
+    ///
+    /// Only a member of an active swarm may use it: there is no integration
+    /// branch to cut from otherwise.
+    Integration,
 }
 
 impl Isolation {
@@ -118,6 +124,7 @@ impl Isolation {
         match value.trim().to_ascii_lowercase().as_str() {
             "shared" | "none" => Some(Self::Shared),
             "worktree" | "isolated" => Some(Self::Worktree),
+            "integration" => Some(Self::Integration),
             _ => None,
         }
     }
@@ -126,7 +133,13 @@ impl Isolation {
         match self {
             Self::Shared => "shared",
             Self::Worktree => "worktree",
+            Self::Integration => "integration",
         }
+    }
+
+    /// Whether the child runs in a worktree of its own.
+    pub fn is_worktree(self) -> bool {
+        matches!(self, Self::Worktree | Self::Integration)
     }
 }
 
@@ -527,6 +540,18 @@ pub struct SpawnRequest {
     /// The member's complete initial user message, and the message of its first
     /// turn.
     pub prompt: String,
+    /// The swarm this member joined, when one was active at spawn.
+    ///
+    /// The name is the address the board knows it by, so membership survives a
+    /// resume without a second roster.
+    #[serde(default)]
+    pub swarm: Option<String>,
+    /// The public brief posted to the board when the member joined.
+    ///
+    /// `None` means the spawn had no brief of its own: the board carries the
+    /// first paragraph of `prompt` instead.
+    #[serde(default)]
+    pub brief: Option<String>,
     /// An extra system-prompt section, appended after every inherited part.
     ///
     /// `None`, and a whitespace-only section, leave the system prompt exactly
@@ -953,6 +978,8 @@ pub struct ChildSnapshot {
     pub name: Option<String>,
     /// The group a numbered spawn belongs to.
     pub group: Option<String>,
+    /// The swarm this member is part of, when it joined one at spawn.
+    pub swarm: Option<String>,
     pub role: String,
     pub task: Option<TaskId>,
     pub isolation: Isolation,
@@ -1008,9 +1035,13 @@ impl ChildSnapshot {
 pub enum MemberCommand {
     /// Run one turn with `input` as the user message; `cancel` cancels only
     /// this turn, so cancelling it leaves the member alive.
+    ///
+    /// `soft_stop` ends the turn at its next step boundary without interrupting
+    /// a running tool, which is how a budget stops working members.
     Turn {
         input: String,
         cancel: CancellationToken,
+        soft_stop: CancellationToken,
     },
     /// Replace the member's model profile before its next turn, which is why
     /// the registry sends it only while the member is not working.
@@ -1082,6 +1113,9 @@ struct ChildEntry {
     lifetime: CancellationToken,
     /// Cancels the turn in flight and nothing else.
     turn_cancel: Option<CancellationToken>,
+    /// Ends the turn in flight at its next step boundary, without interrupting
+    /// the tool that is running now.
+    turn_stop: Option<CancellationToken>,
 }
 
 /// What [`AgentRegistry::start_turn`] did with one input.
@@ -1349,6 +1383,7 @@ impl AgentRegistry {
                     commands: Some(commands),
                     lifetime: lifetime.clone(),
                     turn_cancel: None,
+                    turn_stop: None,
                 },
             );
 
@@ -1429,6 +1464,7 @@ impl AgentRegistry {
         };
 
         let cancel = entry.lifetime.child_token();
+        let soft_stop = CancellationToken::new();
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
@@ -1437,6 +1473,7 @@ impl AgentRegistry {
         if let Err(error) = commands.send(MemberCommand::Turn {
             input,
             cancel: cancel.clone(),
+            soft_stop: soft_stop.clone(),
         }) {
             if let MemberCommand::Turn { input, .. } = error.0 {
                 entry.inbox.push(input);
@@ -1445,6 +1482,7 @@ impl AgentRegistry {
             entry.status = ChildStatus::Failed;
             entry.queued = false;
             entry.turn_cancel = None;
+            entry.turn_stop = None;
             entry.finished = Some(Instant::now());
 
             return TurnStart::Unreachable;
@@ -1454,6 +1492,7 @@ impl AgentRegistry {
         entry.queued = false;
         entry.finished = None;
         entry.turn_cancel = Some(cancel);
+        entry.turn_stop = Some(soft_stop);
 
         TurnStart::Started
     }
@@ -1634,6 +1673,7 @@ impl AgentRegistry {
         entry.steps = report.steps;
         entry.turns += 1;
         entry.turn_cancel = None;
+        entry.turn_stop = None;
         entry.finished = Some(Instant::now());
 
         if status == ChildStatus::Paused {
@@ -1671,15 +1711,37 @@ impl AgentRegistry {
     /// and the inputs that were waiting are discarded rather than run in a later
     /// session. Returns the members this changed, in id order.
     pub fn pause_all(&self) -> Vec<AgentId> {
+        let ids = self
+            .lock_inner()
+            .children
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+
+        self.pause(&ids)
+    }
+
+    /// Pause the named members, and nobody else.
+    ///
+    /// The same transitions [`Self::pause_all`] makes, so a caller that owns a
+    /// subset — `/swarm finish` pausing the swarm's members — leaves the rest of
+    /// the roster alone. Members that are already idle are not listed in the
+    /// result.
+    pub fn pause(&self, ids: &[AgentId]) -> Vec<AgentId> {
         let mut inner = self.lock_inner();
         let mut paused = Vec::new();
 
-        for entry in inner.children.values_mut() {
+        for id in ids {
+            let Some(entry) = inner.children.get_mut(id) else {
+                continue;
+            };
+
             if entry.status.is_working() {
                 if let Some(cancel) = &entry.turn_cancel {
                     cancel.cancel();
                 }
 
+                entry.turn_stop = None;
                 entry.status = ChildStatus::Paused;
                 entry.queued = false;
                 entry.inbox.clear();
@@ -1693,12 +1755,40 @@ impl AgentRegistry {
             }
         }
 
-        inner.wake_queue.clear();
+        inner.wake_queue.retain(|queued| !paused.contains(queued));
 
         drop(inner);
         self.bump();
 
         paused
+    }
+
+    /// End the turn in flight for each listed member at its next step boundary.
+    ///
+    /// Nothing is interrupted: a running tool finishes, its result is recorded,
+    /// and the turn stops before the next model request. A member that is not
+    /// working has no turn to stop, so only the members this changed are
+    /// returned.
+    pub fn soft_stop(&self, ids: &[AgentId]) -> Vec<AgentId> {
+        let mut inner = self.lock_inner();
+        let mut stopped = Vec::new();
+
+        for id in ids {
+            let Some(entry) = inner.children.get_mut(id) else {
+                continue;
+            };
+
+            if !entry.status.is_working() {
+                continue;
+            }
+
+            if let Some(stop) = &entry.turn_stop {
+                stop.cancel();
+                stopped.push(id.clone());
+            }
+        }
+
+        stopped
     }
 
     /// Remove members permanently.
@@ -1732,6 +1822,7 @@ impl AgentRegistry {
                 entry.queued = false;
                 entry.inbox.clear();
                 entry.turn_cancel = None;
+                entry.turn_stop = None;
                 entry.finished = Some(Instant::now());
                 entry.lifetime.cancel();
                 entry.commands = None;
@@ -1833,6 +1924,7 @@ impl AgentRegistry {
                     commands: None,
                     lifetime: CancellationToken::new(),
                     turn_cancel: None,
+                    turn_stop: None,
                 },
             );
         }
@@ -2045,6 +2137,7 @@ impl AgentRegistry {
                 id: entry.request.id.clone(),
                 name: entry.request.name.clone(),
                 group: entry.request.group.clone(),
+                swarm: entry.request.swarm.clone(),
                 role: entry.request.role.clone(),
                 task: entry.request.task.clone(),
                 isolation: entry.request.isolation,
@@ -2254,8 +2347,20 @@ mod tests {
 
         /// The next turn and the token that cancels only that turn.
         fn turn(&self, id: &str) -> (String, CancellationToken) {
+            let (input, cancel, _) = self.turn_with_stop(id);
+
+            (input, cancel)
+        }
+
+        /// The next turn, its cancel token, and the token that ends it at its
+        /// next step boundary.
+        fn turn_with_stop(&self, id: &str) -> (String, CancellationToken, CancellationToken) {
             match self.next(id) {
-                Some(MemberCommand::Turn { input, cancel }) => (input, cancel),
+                Some(MemberCommand::Turn {
+                    input,
+                    cancel,
+                    soft_stop,
+                }) => (input, cancel, soft_stop),
                 other => panic!("{id} was not sent a turn: {other:?}"),
             }
         }
@@ -2293,6 +2398,8 @@ mod tests {
             worktree: None,
             name: None,
             group: None,
+            swarm: None,
+            brief: None,
         }
     }
 
@@ -2683,6 +2790,29 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_stop_cancels_the_turn_of_the_members_that_are_working() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("a1");
+        registry.register(request("a2")).expect("a2");
+
+        let (_, _, stop) = launcher.turn_with_stop("a1");
+        let (_, _, other) = launcher.turn_with_stop("a2");
+
+        // a2 finishes before the stop, so only a1 has a turn left to end.
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &AgentId::root());
+
+        let stopped = registry.soft_stop(&[AgentId::new("a1"), AgentId::new("a2")]);
+
+        assert_eq!(stopped, vec![AgentId::new("a1")]);
+        assert!(stop.is_cancelled(), "the working member's turn is stopped");
+        assert!(
+            !other.is_cancelled(),
+            "a member with no turn has nothing to stop"
+        );
+    }
+
+    #[test]
     fn a_wake_beyond_the_concurrency_cap_waits_for_a_slot() {
         let (registry, launcher) = registry_with(AgentLimits {
             max_concurrent: 2,
@@ -2906,6 +3036,38 @@ mod tests {
             Ok(WakeOutcome::Started)
         );
         assert_eq!(launcher.turn("a2").0, "new");
+    }
+
+    #[test]
+    fn pausing_named_members_leaves_the_rest_of_the_roster_running() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+
+        assert_eq!(launcher.turn("a1").0, "first");
+        assert_eq!(launcher.turn("a2").0, "second");
+
+        assert_eq!(
+            registry.pause(&[AgentId::new("a1")]),
+            vec![AgentId::new("a1")]
+        );
+
+        assert_eq!(
+            registry.snapshots()[0].status,
+            ChildStatus::Paused,
+            "the named member is paused"
+        );
+        assert_eq!(
+            registry.snapshots()[1].status,
+            ChildStatus::Working,
+            "a member the caller did not name keeps working"
+        );
+        assert_eq!(registry.working(), 1);
+
+        // An idle member and an unknown id change nothing and report nothing.
+        registry.register(request_with("a3", "third")).ok();
+        assert_eq!(registry.pause(&[AgentId::new("a9")]), Vec::<AgentId>::new());
     }
 
     #[test]
@@ -3515,8 +3677,29 @@ mod tests {
         assert_eq!(Isolation::parse("none"), Some(Isolation::Shared));
         assert_eq!(Isolation::parse("worktree"), Some(Isolation::Worktree));
         assert_eq!(Isolation::parse("isolated"), Some(Isolation::Worktree));
+        assert_eq!(
+            Isolation::parse(" Integration "),
+            Some(Isolation::Integration)
+        );
         assert_eq!(Isolation::parse("maybe"), None);
         assert_eq!(Isolation::default(), Isolation::Shared);
+    }
+
+    /// The word a spawn journals and an event publishes is the word that reads
+    /// back, so a resumed session restores the isolation the member ran in.
+    #[test]
+    fn every_isolation_mode_reads_back_from_the_word_it_prints() {
+        for isolation in [
+            Isolation::Shared,
+            Isolation::Worktree,
+            Isolation::Integration,
+        ] {
+            assert_eq!(Isolation::parse(isolation.as_str()), Some(isolation));
+        }
+
+        assert!(Isolation::Worktree.is_worktree());
+        assert!(Isolation::Integration.is_worktree());
+        assert!(!Isolation::Shared.is_worktree());
     }
 
     /// Threads racing on one registry, each asking to register a distinct id.
@@ -3607,6 +3790,7 @@ mod tests {
             id: AgentId::new("a1"),
             name: None,
             group: None,
+            swarm: None,
             role: "tester".to_owned(),
             task: None,
             isolation: Isolation::Worktree,

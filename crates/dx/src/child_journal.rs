@@ -53,6 +53,8 @@ pub struct ChildJournal {
     ledger: Option<std::sync::Arc<UsageLedger>>,
     /// Total of every usage record this child wrote, for its final report.
     usage: std::sync::Arc<std::sync::Mutex<Usage>>,
+    /// The swarm's spend meter, when this member belongs to a swarm.
+    spend: std::sync::Mutex<Option<std::sync::Arc<dyn crate::swarm_hub::SpendTap>>>,
 }
 
 impl std::fmt::Debug for ChildJournal {
@@ -108,7 +110,23 @@ impl ChildJournal {
             session: session.to_owned(),
             ledger,
             usage: std::sync::Arc::new(std::sync::Mutex::new(Usage::default())),
+            spend: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Install the swarm spend meter this member's usage feeds.
+    ///
+    /// A member that does not belong to a swarm has none: the hub would ignore
+    /// its records anyway, but not installing the tap says so structurally.
+    pub fn with_spend_tap(
+        self,
+        tap: Option<std::sync::Arc<dyn crate::swarm_hub::SpendTap>>,
+    ) -> Self {
+        if let Ok(mut spend) = self.spend.lock() {
+            *spend = tap;
+        }
+
+        self
     }
 
     /// The running total of this child's usage.
@@ -267,6 +285,22 @@ impl AgentJournal for ChildJournal {
         }
 
         self.write("usage", usage)?;
+
+        // Metered for every member that belongs to a swarm; the hub ignores
+        // records from anyone else.
+        let tap = self
+            .spend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        if let Some(tap) = tap {
+            tap.record_spend(
+                &AgentId::new(self.agent.clone()),
+                usage.usage.cost_usd.as_deref().and_then(Decimal::parse),
+            )
+            .await;
+        }
 
         // The ledger is shared with the root session so per-agent cost is
         // attributed in one place. A ledger failure must not stop the child: the

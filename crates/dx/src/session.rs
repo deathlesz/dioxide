@@ -27,6 +27,7 @@ use dx_core::subagent::{ChildProfile, ChildStatus, RestoredMember, SpawnRequest}
 use dx_core::swarm::Swarm;
 use dx_core::task::TaskRecord;
 use dx_core::tool::{ToolCall, ToolResult};
+use dx_core::usage::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::state::{StatePaths, ensure_private_dir, ensure_private_file, open_private_append};
@@ -244,6 +245,14 @@ pub enum JournalRecord {
     SwarmSpend {
         name: String,
         spent_usd: String,
+    },
+    /// The worktree the swarm's members land on, recorded once when the first
+    /// worktree member creates it.
+    SwarmIntegration {
+        name: String,
+        branch: Option<String>,
+        path: String,
+        base_commit: Option<String>,
     },
     SwarmFinished {
         name: String,
@@ -543,6 +552,11 @@ impl JournalWriter {
 pub struct SessionJournal {
     params: Arc<JournalParams>,
     writer: Arc<JournalWriter>,
+    /// The swarm's spend meter, installed once the hub exists.
+    ///
+    /// Every usage record the root journals is cost the coordinator spent, so the
+    /// tap is fed here rather than by a reader of the journal.
+    spend: Mutex<Option<Arc<dyn crate::swarm_hub::SpendTap>>>,
 }
 
 impl std::fmt::Debug for SessionJournal {
@@ -605,6 +619,7 @@ impl SessionJournal {
                 ledger,
             }),
             writer: Arc::new(JournalWriter::new(WriterState::Pending)),
+            spend: Mutex::new(None),
         })
     }
 
@@ -672,9 +687,21 @@ impl SessionJournal {
                 // Resume repaired and synced the tail before returning.
                 unsynced: false,
             }))),
+            spend: Mutex::new(None),
         };
 
         Ok((journal, loaded))
+    }
+
+    /// Install the swarm spend meter this journal feeds.
+    ///
+    /// Called once the hub exists; a journal that is replaced by a session switch
+    /// gets the same hub installed again by the rebind.
+    pub fn set_spend_tap(&self, tap: Arc<dyn crate::swarm_hub::SpendTap>) {
+        *self
+            .spend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(tap);
     }
 
     pub fn id(&self) -> &SessionId {
@@ -872,6 +899,22 @@ impl SessionJournal {
             record: record.clone(),
         })
         .await?;
+
+        // Metered after the record is durable: a spend that the journal does not
+        // hold would be a budget nobody can audit.
+        let tap = self
+            .spend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        if let Some(tap) = tap {
+            tap.record_spend(
+                &dx_core::subagent::AgentId::root(),
+                record.usage.cost_usd.as_deref().and_then(Decimal::parse),
+            )
+            .await;
+        }
 
         if let Some(ledger) = &self.params.ledger
             && let Err(error) = ledger.append(&self.params.id, &record).await

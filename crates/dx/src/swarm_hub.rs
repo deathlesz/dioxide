@@ -1,0 +1,2655 @@
+//! The swarm runtime: one active swarm, its board, its members, its budget, and
+//! its watchdog.
+//!
+//! The hub is the only writer of swarm records and the only deliverer of board
+//! posts. It lives in [`crate::spawner::SpawnerState`], so the tools and the
+//! driver reach the same swarm: `board_post` and `board_read` talk to it, the
+//! two journal append points feed it spend, and the driver drains the notices it
+//! queues for the coordinator.
+//!
+//! Nothing in here runs a member. The hub asks the registry to wake a member and
+//! to soft-stop a turn; the registry decides who runs.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use dx_core::board::{
+    self, ALL, Addressee, COORDINATOR, DX, Post, render_notice, resolve_recipients,
+};
+use dx_core::event::{AgentEvent, EventEmitter};
+use dx_core::subagent::{
+    AgentId, AgentRegistry, ChildSnapshot, ChildStatus, SpawnRequest, Worktree,
+    validate_member_name,
+};
+use dx_core::swarm::{SpendOutcome, Swarm, SwarmPhase, watchdog_text};
+use dx_core::usage::Decimal;
+use tokio_util::sync::CancellationToken;
+
+use crate::children::SessionBinding;
+use crate::session::{JournalRecord, SessionJournal};
+
+/// The longest brief the board carries, in bytes.
+pub const BRIEF_BYTES: usize = 2_000;
+/// The longest first line the watchdog quotes per member, in characters.
+pub const WATCHDOG_LINE_CHARS: usize = 120;
+/// Why a board operation was refused when no swarm is active.
+pub const NO_SWARM: &str = "no active swarm";
+/// The name a swarm falls back to when the task yields no usable one.
+const FALLBACK_SWARM_NAME: &str = "swarm";
+/// The most words of the task a derived swarm name keeps.
+const SWARM_NAME_WORDS: usize = 4;
+/// The longest derived swarm name, in bytes.
+const SWARM_NAME_BYTES: usize = 24;
+
+/// A board notice waiting for the coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardNotice {
+    pub swarm: String,
+    /// The rendered `<board_notice>` envelope.
+    pub text: String,
+    /// The newest post it carries, which is the coordinator's cursor once it is
+    /// delivered.
+    pub upto: u64,
+}
+
+/// The whole swarm as a frontend snapshot needs it.
+///
+/// Events build the view incrementally; this is what a frontend replaces it
+/// with when a session is restored, and what the driver re-publishes when the
+/// swarm's own state changes outside a post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmView {
+    pub name: String,
+    pub phase: SwarmPhase,
+    pub budget_usd: String,
+    pub spent_usd: String,
+    pub posts: Vec<Post>,
+    /// The worktree the members land on, once one exists.
+    pub integration: Option<Worktree>,
+}
+
+/// A swarm that was finished, as `/swarm finish` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedSwarm {
+    pub name: String,
+    pub spent: Decimal,
+    /// The members the swarm had when it was finished, by display name. Finishing
+    /// retires nobody: the caller removes them.
+    pub members: Vec<String>,
+}
+
+/// A sink for the spend of one journal append.
+///
+/// The two journals that record usage — the root session journal and each
+/// member's own — call this, so the budget is metered where cost is recorded and
+/// nowhere else.
+#[async_trait]
+pub trait SpendTap: Send + Sync {
+    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>);
+}
+
+/// The spend tap a journal holds.
+///
+/// The journal must not keep the hub alive: the hub reaches the same journal
+/// through the session binding, so a strong reference here is a cycle that
+/// outlives the session and keeps its writer lock, which makes a later resume
+/// of the same session fail as in use.
+#[derive(Clone)]
+pub struct WeakSpendTap(Weak<SwarmHub>);
+
+impl WeakSpendTap {
+    /// The tap for `hub`, to be installed on a journal.
+    pub fn tap(hub: &Arc<SwarmHub>) -> Arc<dyn SpendTap> {
+        Arc::new(Self(Arc::downgrade(hub)))
+    }
+}
+
+impl std::fmt::Debug for WeakSpendTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WeakSpendTap")
+    }
+}
+
+#[async_trait]
+impl SpendTap for WeakSpendTap {
+    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) {
+        if let Some(hub) = self.0.upgrade() {
+            hub.record_spend(agent, cost).await;
+        }
+    }
+}
+
+/// One swarm and everything that belongs to it.
+pub struct SwarmHub {
+    swarm: Mutex<Option<Swarm>>,
+    registry: AgentRegistry,
+    /// The root journal binding, so a session switch re-points it together with
+    /// the spawner and the task graph.
+    binding: Arc<Mutex<SessionBinding>>,
+    events: EventEmitter,
+    /// The driver's idle wake, shared with [`crate::spawner::SpawnerState`].
+    wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    wake_on_finish: bool,
+    default_budget: Decimal,
+    /// The swarm whose board has posts the coordinator has not been handed yet.
+    ///
+    /// Only the fact is queued: the notice text is rendered when the driver
+    /// drains it, so posts that arrived while one was already waiting are not
+    /// lost and an earlier post is never shown twice.
+    notices: Mutex<Option<String>>,
+    /// Root usage records seen, and the count at which the active swarm started:
+    /// the coordinator's spend counts only past its `/swarm`.
+    root_seen: AtomicU64,
+    root_from: AtomicU64,
+    /// Signalled when a board post or a swarm transition happens, so the
+    /// watchdog waits without polling. Shared so the task can wait on it without
+    /// holding the hub alive.
+    changed: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
+}
+
+impl std::fmt::Debug for SwarmHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmHub")
+            .field("swarm", &self.active_name())
+            .field("notices", &self.pending_notices())
+            .field("wake_on_finish", &self.wake_on_finish)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SwarmHub {
+    pub fn new(
+        registry: AgentRegistry,
+        binding: Arc<Mutex<SessionBinding>>,
+        events: EventEmitter,
+        wake: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+        wake_on_finish: bool,
+        default_budget: Decimal,
+    ) -> Self {
+        Self {
+            swarm: Mutex::new(None),
+            registry,
+            binding,
+            events,
+            wake,
+            wake_on_finish,
+            default_budget,
+            notices: Mutex::new(None),
+            root_seen: AtomicU64::new(0),
+            root_from: AtomicU64::new(0),
+            changed: Arc::new(tokio::sync::Notify::new()),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// The budget a `/swarm start` without a budget of its own begins with.
+    pub fn default_budget(&self) -> Decimal {
+        self.default_budget
+    }
+
+    fn lock_swarm(&self) -> std::sync::MutexGuard<'_, Option<Swarm>> {
+        self.swarm
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn journal(&self) -> Option<Arc<SessionJournal>> {
+        self.binding
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .journal
+            .clone()
+    }
+
+    fn pending_notices(&self) -> usize {
+        usize::from(
+            self.notices
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_some(),
+        )
+    }
+
+    /// Start a swarm for `task`, refusing while one is still active.
+    pub async fn start(&self, task: &str, budget: Decimal) -> Result<String, String> {
+        if budget <= Decimal::zero() {
+            return Err("the swarm budget must be greater than zero".to_owned());
+        }
+
+        let name = derive_swarm_name(task);
+
+        {
+            let mut swarm = self.lock_swarm();
+
+            if let Some(active) = swarm.as_ref().filter(|swarm| swarm.is_active()) {
+                return Err(format!(
+                    "swarm `{}` is already active; finish it with /swarm finish first",
+                    active.name()
+                ));
+            }
+
+            *swarm = Some(Swarm::start(&name, task, budget, now_ms()));
+        }
+
+        // The coordinator's spend counts from here: records the root journal
+        // already holds belong to the turns before `/swarm`.
+        self.root_from
+            .store(self.root_seen.load(Ordering::SeqCst), Ordering::SeqCst);
+
+        let budget_usd = budget.render();
+
+        self.append(JournalRecord::SwarmStarted {
+            name: name.clone(),
+            task: task.to_owned(),
+            budget_usd: budget_usd.clone(),
+            at_ms: now_ms(),
+        })
+        .await;
+
+        self.events.send(AgentEvent::SwarmStarted {
+            name: name.clone(),
+            budget_usd,
+        });
+        self.changed.notify_one();
+
+        Ok(name)
+    }
+
+    /// The name of the swarm that still accepts work, if any.
+    pub fn active_name(&self) -> Option<String> {
+        self.lock_swarm()
+            .as_ref()
+            .filter(|swarm| swarm.is_active())
+            .map(|swarm| swarm.name().to_owned())
+    }
+
+    /// Whether the active swarm has spent its whole budget.
+    ///
+    /// A turn that would start now would outspend it, so the member pauses
+    /// before its first request instead.
+    pub fn is_exhausted(&self) -> bool {
+        self.lock_swarm()
+            .as_ref()
+            .is_some_and(|swarm| swarm.is_active() && swarm.is_exhausted())
+    }
+
+    /// Whether `agent` is a member of the active swarm.
+    pub fn is_member(&self, agent: &AgentId) -> bool {
+        let Some(name) = self.active_name() else {
+            return false;
+        };
+
+        self.registry
+            .snapshots_of(std::slice::from_ref(agent))
+            .first()
+            .is_some_and(|snapshot| member_of(snapshot, &name))
+    }
+
+    /// Whether the board is offered to `caller`: the coordinator or a member.
+    pub fn offered_to(&self, caller: &AgentId) -> bool {
+        self.active_name().is_some() && (caller.is_root() || self.is_member(caller))
+    }
+
+    /// The name a post from `caller` is signed with.
+    pub fn sender_of(&self, caller: &AgentId) -> String {
+        if caller.is_root() {
+            return COORDINATOR.to_owned();
+        }
+
+        self.registry
+            .snapshots_of(std::slice::from_ref(caller))
+            .first()
+            .map(|snapshot| snapshot.name.clone().unwrap_or_else(|| caller.to_string()))
+            .unwrap_or_else(|| caller.to_string())
+    }
+
+    /// Every non-removed member of the active swarm, in id order.
+    pub fn roster(&self) -> Vec<Addressee> {
+        let Some(name) = self.active_name() else {
+            return Vec::new();
+        };
+
+        self.registry
+            .snapshots()
+            .into_iter()
+            .filter(|snapshot| member_of(snapshot, &name))
+            .map(|snapshot| Addressee {
+                id: snapshot.id.clone(),
+                name: snapshot.name.unwrap_or_else(|| snapshot.id.to_string()),
+                group: snapshot.group,
+            })
+            .collect()
+    }
+
+    /// Post to the board, journaling before delivering.
+    ///
+    /// A post that addresses a member wakes it with every post it has not read; a
+    /// post that addresses the coordinator queues a notice for its next turn.
+    /// Delivery failures are collected, because one failed member must not stop
+    /// the others from reading.
+    pub async fn post(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
+        self.publish(from, to, text, done, true).await
+    }
+
+    /// The whole swarm, or `None` when this session never ran one.
+    pub fn view(&self) -> Option<SwarmView> {
+        self.lock_swarm().as_ref().map(|swarm| SwarmView {
+            name: swarm.name().to_owned(),
+            phase: swarm.phase(),
+            budget_usd: swarm.budget().render(),
+            spent_usd: swarm.spent().render(),
+            posts: swarm.board().posts().to_vec(),
+            integration: swarm.integration().cloned(),
+        })
+    }
+
+    /// The worktree the active swarm's members land on, once one exists.
+    pub fn integration(&self) -> Option<Worktree> {
+        self.lock_swarm()
+            .as_ref()
+            .and_then(|swarm| swarm.integration().cloned())
+    }
+
+    /// Record the integration worktree, journaling the first one.
+    ///
+    /// The first worktree member creates it; every later member joins it, so a
+    /// resumed session needs the record once, not once per member.
+    pub async fn set_integration(&self, worktree: Worktree) {
+        let recorded = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard.as_mut() else {
+                return;
+            };
+
+            // The branch and its path are what this record says. A restored
+            // worktree carries no ignored paths, so comparing the whole value
+            // would journal the same branch again after a resume.
+            if swarm
+                .integration()
+                .is_some_and(|known| known.path == worktree.path && known.branch == worktree.branch)
+            {
+                return;
+            }
+
+            swarm.set_integration(worktree.clone());
+
+            (swarm.name().to_owned(), worktree)
+        };
+        let (name, worktree) = recorded;
+
+        self.append(JournalRecord::SwarmIntegration {
+            name,
+            branch: worktree.branch.clone(),
+            path: worktree.path.display().to_string(),
+            base_commit: worktree.base_commit.clone(),
+        })
+        .await;
+    }
+
+    /// The worktree one member works in, when it has one.
+    pub fn member_worktree(&self, agent: &AgentId) -> Option<Worktree> {
+        if !self.is_member(agent) {
+            return None;
+        }
+
+        self.registry
+            .snapshots_of(std::slice::from_ref(agent))
+            .first()
+            .and_then(|snapshot| snapshot.worktree.clone())
+    }
+
+    /// Whether `address` names the board: `all`, or a member by id, name, or
+    /// group.
+    ///
+    /// The composer uses this to tell a swarm member from a plain child while a
+    /// swarm is live: only the first is delivered through the board.
+    pub fn addresses(&self, address: &str) -> bool {
+        if self.active_name().is_none() {
+            return false;
+        }
+
+        if address == ALL {
+            return true;
+        }
+
+        self.roster().iter().any(|member| {
+            member.id.as_str() == address
+                || member.name == address
+                || member.group.as_deref() == Some(address)
+        })
+    }
+
+    /// The ids of the active swarm's members, in id order.
+    pub fn member_ids(&self) -> Vec<AgentId> {
+        self.member_snapshots()
+            .into_iter()
+            .map(|snapshot| snapshot.id)
+            .collect()
+    }
+
+    /// Each member's display name and state, in id order.
+    pub fn members_by_status(&self) -> Vec<(String, ChildStatus)> {
+        self.member_snapshots()
+            .into_iter()
+            .map(|snapshot| {
+                let name = snapshot.name.unwrap_or_else(|| snapshot.id.to_string());
+
+                (name, snapshot.status)
+            })
+            .collect()
+    }
+
+    /// The posts after `since`, sent by `from`, at most `limit`.
+    pub fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
+        self.lock_swarm()
+            .as_ref()
+            .map(|swarm| {
+                swarm
+                    .board()
+                    .read(since, from, limit)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Post the brief of a member that just joined.
+    ///
+    /// The member's first turn already carries the prompt, so the brief is
+    /// recorded and marked read for it instead of waking it.
+    pub async fn member_joined(&self, request: &SpawnRequest) -> Result<(), String> {
+        let Some(swarm) = request.swarm.as_deref() else {
+            return Ok(());
+        };
+
+        if self.active_name().as_deref() != Some(swarm) {
+            return Ok(());
+        }
+
+        let Some(target) = request
+            .name
+            .clone()
+            .or_else(|| Some(request.id.to_string()))
+        else {
+            return Ok(());
+        };
+
+        let brief = brief_for(request);
+        let posted = self
+            .publish(COORDINATOR, vec![target.clone()], brief, false, false)
+            .await?;
+
+        // Its first turn already carries the prompt, so the brief is read, not
+        // delivered: a wake here would burn a whole extra turn.
+        if let Ok(ids) = self.registry.resolve(&target) {
+            for id in ids {
+                self.mark_read(id.as_str(), posted.post.id).await;
+            }
+        }
+
+        // A member that joins a quiet swarm changes what the watchdog watches,
+        // and it may never post before going quiet itself.
+        self.changed.notify_one();
+
+        Ok(())
+    }
+
+    /// Record spend against the active swarm.
+    ///
+    /// The coordinator counts only for records after [`Self::start`], and a child
+    /// only while it is a member. An unknown cost counts as zero and is warned
+    /// about once; exhaustion is announced once and soft-stops the members that
+    /// are working.
+    pub async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) {
+        let counted = if agent.is_root() {
+            let seen = self.root_seen.fetch_add(1, Ordering::SeqCst) + 1;
+
+            seen > self.root_from.load(Ordering::SeqCst)
+        } else {
+            self.is_member(agent)
+        };
+
+        if !counted {
+            return;
+        }
+
+        let recorded = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard.as_mut().filter(|swarm| swarm.is_active()) else {
+                return;
+            };
+
+            let outcome = swarm.record_spend(cost);
+
+            (
+                swarm.name().to_owned(),
+                outcome,
+                swarm.budget(),
+                swarm.spent(),
+            )
+        };
+        let (name, outcome, budget, spent) = recorded;
+
+        if cost.is_some() {
+            self.append(JournalRecord::SwarmSpend {
+                name: name.clone(),
+                spent_usd: spent.render(),
+            })
+            .await;
+        }
+
+        match outcome {
+            SpendOutcome::Ok => {
+                if cost.is_some() {
+                    self.events.send(AgentEvent::SwarmBudget {
+                        name,
+                        budget_usd: budget.render(),
+                        spent_usd: spent.render(),
+                        exhausted: false,
+                    });
+                }
+            }
+            SpendOutcome::UnknownCost => {
+                self.events.send(AgentEvent::Warning {
+                    message: "swarm spend excludes requests with unknown cost".to_owned(),
+                });
+            }
+            SpendOutcome::Exhausted => {
+                self.events.send(AgentEvent::SwarmBudget {
+                    name: name.clone(),
+                    budget_usd: budget.render(),
+                    spent_usd: spent.render(),
+                    exhausted: true,
+                });
+
+                let text = format!(
+                    "budget of ${} exhausted (${} spent); working members pause after their \
+                     current step; raise it with /swarm budget <usd>",
+                    budget.render(),
+                    spent.render()
+                );
+
+                // Nobody is woken by this one: at exhaustion a wake would be the
+                // next turn's spend.
+                let _ = self
+                    .publish(DX, vec![ALL.to_owned()], text, false, false)
+                    .await;
+
+                let working: Vec<AgentId> = self
+                    .working_members()
+                    .into_iter()
+                    .map(|snapshot| snapshot.id)
+                    .collect();
+
+                self.registry.soft_stop(&working);
+            }
+        }
+    }
+
+    /// Raise the budget, and tell the coordinator what is still paused.
+    ///
+    /// A budget below what the swarm already spent is refused: it would report
+    /// every later request as an overspend and pause members for money that is
+    /// already gone. Paused members are never woken by a raise: they continue
+    /// when someone messages them.
+    pub async fn raise_budget(&self, budget: Decimal) -> Result<(), String> {
+        let (name, spent) = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard.as_mut().filter(|swarm| swarm.is_active()) else {
+                return Err(NO_SWARM.to_owned());
+            };
+
+            if budget < swarm.spent() {
+                return Err(format!(
+                    "the swarm already spent ${}; the budget cannot go below that",
+                    swarm.spent().render()
+                ));
+            }
+
+            swarm.raise_budget(budget)?;
+
+            (swarm.name().to_owned(), swarm.spent())
+        };
+        let budget_usd = budget.render();
+
+        self.append(JournalRecord::SwarmBudget {
+            name: name.clone(),
+            budget_usd: budget_usd.clone(),
+        })
+        .await;
+
+        self.events.send(AgentEvent::SwarmBudget {
+            name: name.clone(),
+            budget_usd: budget_usd.clone(),
+            spent_usd: spent.render(),
+            exhausted: false,
+        });
+
+        let paused = self
+            .paused_members()
+            .into_iter()
+            .map(|snapshot| {
+                format!(
+                    "@{}",
+                    snapshot.name.unwrap_or_else(|| snapshot.id.to_string())
+                )
+            })
+            .collect::<Vec<_>>();
+        let text = format!(
+            "budget raised to ${budget_usd}; paused: {}",
+            if paused.is_empty() {
+                "nobody".to_owned()
+            } else {
+                paused.join(", ")
+            }
+        );
+
+        // Authored by dx, the system sender, so the coordinator reads it as a
+        // note about the budget and not as one of its own posts.
+        self.publish(DX, vec![COORDINATOR.to_owned()], text, false, false)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Mark the swarm done: it still accepts posts, and the watchdog stops.
+    pub async fn mark_done(&self) {
+        let name = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard.as_mut() else {
+                return;
+            };
+
+            if swarm.phase() != SwarmPhase::Live {
+                return;
+            }
+
+            swarm.mark_done();
+            swarm.name().to_owned()
+        };
+
+        self.append(JournalRecord::SwarmDone { name: name.clone() })
+            .await;
+        self.events.send(AgentEvent::SwarmDone { name });
+    }
+
+    /// Finish the swarm, returning what `/swarm finish` reports.
+    ///
+    /// The board stays as read-only history: later posts are refused because the
+    /// swarm is no longer active.
+    pub async fn finish(&self) -> Option<FinishedSwarm> {
+        let members = self
+            .roster()
+            .into_iter()
+            .map(|member| member.name)
+            .collect::<Vec<_>>();
+        let (name, spent) = {
+            let mut guard = self.lock_swarm();
+            let swarm = guard.as_mut().filter(|swarm| swarm.is_active())?;
+
+            swarm.finish();
+
+            (swarm.name().to_owned(), swarm.spent())
+        };
+
+        self.append(JournalRecord::SwarmFinished {
+            name: name.clone(),
+            spent_usd: spent.render(),
+        })
+        .await;
+
+        self.events.send(AgentEvent::SwarmFinished {
+            name: name.clone(),
+            spent_usd: spent.render(),
+            integration_branch: self.integration().and_then(|worktree| worktree.branch),
+        });
+        self.changed.notify_one();
+
+        Some(FinishedSwarm {
+            name,
+            spent,
+            members,
+        })
+    }
+
+    /// Take over the swarm a resumed session left behind.
+    ///
+    /// A finished swarm comes back as history: it is present, and inactive.
+    pub fn restore(&self, swarm: Option<Swarm>) {
+        {
+            let mut guard = self.lock_swarm();
+
+            if let Some(swarm) = guard.as_mut() {
+                // A restored live swarm watches for quiet again from here.
+                swarm.watchdog_mut().rearm();
+            }
+
+            *guard = swarm;
+        }
+
+        // Notices belong to the session that queued them: delivering one into
+        // the session switched to would put another swarm's post in its
+        // conversation and journal a cursor for a swarm that is gone.
+        *self
+            .notices
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+
+        self.root_from
+            .store(self.root_seen.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+
+    /// Take the board notice the coordinator has not been handed yet.
+    ///
+    /// The posts are read now, against the persisted cursor: a post that arrived
+    /// after the notice was queued is part of the same delivery, and nothing is
+    /// rendered twice.
+    pub fn drain_notices(&self) -> Vec<BoardNotice> {
+        let queued = self
+            .notices
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+
+        let Some(swarm) = queued else {
+            return Vec::new();
+        };
+
+        self.coordinator_notice(&swarm)
+            .map(|(text, upto)| vec![BoardNotice { swarm, text, upto }])
+            .unwrap_or_default()
+    }
+
+    /// Move the coordinator's read cursor past a delivered notice.
+    pub async fn mark_coordinator_read(&self, upto: u64) {
+        self.mark_read(COORDINATOR, upto).await;
+    }
+
+    /// Move one reader's read cursor and journal it.
+    async fn mark_read(&self, reader: &str, upto: u64) {
+        let name = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard.as_mut() else {
+                return;
+            };
+
+            swarm.board_mut().mark_read(reader, upto);
+            swarm.name().to_owned()
+        };
+
+        self.append(JournalRecord::BoardRead {
+            swarm: name,
+            reader: reader.to_owned(),
+            upto,
+        })
+        .await;
+    }
+
+    /// The board notice for one reader, and its newest post id.
+    fn notice_for(&self, swarm: &str, reader: &Addressee) -> Option<(String, u64)> {
+        let keys = reader_keys(reader);
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let posts: Vec<Post> = self
+            .lock_swarm()
+            .as_ref()?
+            .board()
+            .unread_for(reader.id.as_str(), &keys)
+            .into_iter()
+            .cloned()
+            .collect();
+        let upto = posts.last()?.id;
+        let references: Vec<&Post> = posts.iter().collect();
+
+        Some((render_notice(swarm, &references), upto))
+    }
+
+    /// The coordinator's notice, which is the root read cursor's keys.
+    fn coordinator_notice(&self, swarm: &str) -> Option<(String, u64)> {
+        let posts: Vec<Post> = self
+            .lock_swarm()
+            .as_ref()?
+            .board()
+            .unread_for(COORDINATOR, &[COORDINATOR])
+            .into_iter()
+            .cloned()
+            .collect();
+        let upto = posts.last()?.id;
+        let references: Vec<&Post> = posts.iter().collect();
+
+        Some((render_notice(swarm, &references), upto))
+    }
+
+    /// Number, journal, announce, and deliver one post.
+    async fn publish(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+        wake_members: bool,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
+        // The roster is read before the board lock: the registry lock is never
+        // taken while the swarm lock is held.
+        let roster = self.roster();
+        let name = {
+            let mut guard = self.lock_swarm();
+            let swarm = guard
+                .as_mut()
+                .filter(|swarm| swarm.is_active())
+                .ok_or_else(|| NO_SWARM.to_owned())?;
+
+            if done && from != COORDINATOR {
+                return Err("only the coordinator can mark the swarm done".to_owned());
+            }
+
+            let recipients = resolve_recipients(&to, from, &roster)?;
+            let post = swarm.board_mut().post(from, to, text, done, now_ms());
+
+            // Only a member's post re-arms the watchdog: it says the swarm moved.
+            if from != COORDINATOR && from != DX {
+                swarm.watchdog_mut().rearm();
+            }
+
+            (swarm.name().to_owned(), post, recipients)
+        };
+        let (swarm, post, recipients) = name;
+
+        // Journaled before it is delivered, so a resumed session and a live one
+        // see the same posts in the same order.
+        self.append(JournalRecord::BoardPost {
+            swarm: swarm.clone(),
+            post: post.clone(),
+        })
+        .await;
+
+        self.events.send(AgentEvent::BoardPosted {
+            swarm: swarm.clone(),
+            id: post.id,
+            at_ms: post.at_ms,
+            from: post.from.clone(),
+            to: post.to.clone(),
+            text: post.text.clone(),
+            done: post.done,
+        });
+
+        if done {
+            self.mark_done().await;
+        }
+
+        let mut errors = Vec::new();
+
+        if wake_members {
+            for member in &roster {
+                if !recipients.members.contains(&member.id) {
+                    continue;
+                }
+
+                let Some((notice, upto)) = self.notice_for(&swarm, member) else {
+                    continue;
+                };
+
+                match self.registry.wake(&member.id, notice) {
+                    Ok(_) => {
+                        self.mark_read(member.id.as_str(), upto).await;
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
+        }
+
+        // One queued notice is enough: the text is rendered from the persisted
+        // cursor when it is drained, so a later post is already inside it and an
+        // earlier post is never shown twice.
+        if recipients.coordinator {
+            let queued = {
+                let mut notices = self
+                    .notices
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let fresh = notices.is_none();
+
+                if fresh {
+                    *notices = Some(swarm.clone());
+                }
+
+                fresh
+            };
+
+            if queued && self.wake_on_finish {
+                self.notify_idle();
+            }
+        }
+
+        // A post that names `user` needs no delivery here: the frontend renders
+        // the event this published above.
+
+        self.changed.notify_one();
+
+        Ok(dx_tools::board_tools::Posted { post, errors })
+    }
+
+    /// Wake the driver's idle loop, if it attached one.
+    fn notify_idle(&self) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
+    }
+
+    fn working_members(&self) -> Vec<ChildSnapshot> {
+        self.member_snapshots()
+            .into_iter()
+            .filter(|snapshot| snapshot.status.is_working() || snapshot.queued)
+            .collect()
+    }
+
+    fn paused_members(&self) -> Vec<ChildSnapshot> {
+        self.member_snapshots()
+            .into_iter()
+            .filter(|snapshot| snapshot.status == ChildStatus::Paused)
+            .collect()
+    }
+
+    fn member_snapshots(&self) -> Vec<ChildSnapshot> {
+        let Some(name) = self.active_name() else {
+            return Vec::new();
+        };
+
+        self.registry
+            .snapshots()
+            .into_iter()
+            .filter(|snapshot| member_of(snapshot, &name))
+            .collect()
+    }
+
+    /// Fire the watchdog once if the swarm is quiet, live, and not done.
+    async fn watchdog_step(&self) -> bool {
+        let roster = self.roster();
+
+        if roster.is_empty() {
+            return false;
+        }
+
+        let quiet = self
+            .member_snapshots()
+            .iter()
+            .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued);
+        let owed = {
+            let mut guard = self.lock_swarm();
+            let Some(swarm) = guard
+                .as_mut()
+                .filter(|swarm| swarm.phase() == SwarmPhase::Live)
+            else {
+                return false;
+            };
+
+            if !swarm.watchdog_mut().check(quiet, false) {
+                return false;
+            }
+
+            owed_by(swarm.board(), &roster)
+        };
+
+        let text = watchdog_text(&owed);
+
+        self.publish(DX, vec![COORDINATOR.to_owned()], text, false, false)
+            .await
+            .is_ok()
+    }
+
+    async fn append(&self, record: JournalRecord) {
+        let Some(journal) = self.journal() else {
+            return;
+        };
+
+        if let Err(error) = journal.append(record).await {
+            tracing::warn!(target: "dx::swarm", "cannot journal a swarm record: {error}");
+        }
+    }
+}
+
+impl Drop for SwarmHub {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+#[async_trait]
+impl dx_tools::board_tools::SwarmBoard for SwarmHub {
+    fn active_name(&self) -> Option<String> {
+        SwarmHub::active_name(self)
+    }
+
+    fn offered_to(&self, caller: &AgentId) -> bool {
+        SwarmHub::offered_to(self, caller)
+    }
+
+    fn sender_of(&self, caller: &AgentId) -> String {
+        SwarmHub::sender_of(self, caller)
+    }
+
+    async fn post(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
+        SwarmHub::post(self, from, to, text, done).await
+    }
+
+    fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
+        SwarmHub::read(self, since, from, limit)
+    }
+}
+
+/// Whether a snapshot is a live member of the named swarm.
+fn member_of(snapshot: &ChildSnapshot, swarm: &str) -> bool {
+    snapshot.swarm.as_deref() == Some(swarm) && snapshot.status != ChildStatus::Removed
+}
+
+/// The keys a member answers to on the board.
+fn reader_keys(reader: &Addressee) -> Vec<String> {
+    let mut keys = vec![reader.id.to_string(), reader.name.clone()];
+
+    if let Some(group) = &reader.group {
+        keys.push(group.clone());
+    }
+
+    keys
+}
+
+/// What each member was last told: the first line of the latest post addressed to
+/// it, or that it has none.
+fn owed_by(board: &board::Board, roster: &[Addressee]) -> Vec<(String, String)> {
+    roster
+        .iter()
+        .map(|member| {
+            let addressed = board.posts().iter().rev().find(|post| {
+                post.to.iter().any(|target| {
+                    target == ALL
+                        || target == member.id.as_str()
+                        || target == &member.name
+                        || member.group.as_deref() == Some(target.as_str())
+                })
+            });
+            let what = addressed
+                .map(|post| first_line(&post.text))
+                .unwrap_or_else(|| "has no instructions yet".to_owned());
+
+            (member.name.clone(), what)
+        })
+        .collect()
+}
+
+/// The first line of `text`, at most [`WATCHDOG_LINE_CHARS`] characters.
+fn first_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(WATCHDOG_LINE_CHARS)
+        .collect()
+}
+
+/// The brief a joining member's post carries.
+fn brief_for(request: &SpawnRequest) -> String {
+    let text = request
+        .brief
+        .as_deref()
+        .map(str::trim)
+        .filter(|brief| !brief.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .prompt
+                .split("\n\n")
+                .next()
+                .map(str::trim)
+                .filter(|paragraph| !paragraph.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "(no brief)".to_owned());
+
+    truncate_bytes(&text, BRIEF_BYTES)
+}
+
+/// Cut `text` to at most `limit` bytes without splitting a character.
+fn truncate_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+
+    let mut end = limit;
+
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    text[..end].to_owned()
+}
+
+/// Turn a task into the swarm's name.
+///
+/// Lowercase, non-alphanumerics become `-`, dashes collapse and are trimmed, the
+/// first four words survive, and the result is at most 24 bytes and shaped like a
+/// member name. A task that yields nothing usable names the swarm `swarm`.
+pub fn derive_swarm_name(task: &str) -> String {
+    let mut words = Vec::new();
+
+    for word in task.split_whitespace() {
+        let mut cleaned = String::new();
+        let mut pending_dash = false;
+
+        for character in word.chars() {
+            if character.is_ascii_alphanumeric() {
+                if pending_dash && !cleaned.is_empty() {
+                    cleaned.push('-');
+                }
+
+                pending_dash = false;
+                cleaned.push(character.to_ascii_lowercase());
+            } else {
+                pending_dash = true;
+            }
+        }
+
+        if !cleaned.is_empty() {
+            words.push(cleaned);
+        }
+
+        if words.len() == SWARM_NAME_WORDS {
+            break;
+        }
+    }
+
+    let mut name = words.join("-");
+
+    if name.len() > SWARM_NAME_BYTES {
+        name = truncate_bytes(&name, SWARM_NAME_BYTES);
+        name = name.trim_end_matches('-').to_owned();
+    }
+
+    if validate_member_name(&name).is_ok() {
+        return name;
+    }
+
+    FALLBACK_SWARM_NAME.to_owned()
+}
+
+/// Unix milliseconds now, for the board's post stamps.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+/// Run the swarm watchdog until the hub is dropped.
+///
+/// It waits on the registry for members to go quiet and on the hub's signal for a
+/// post, so a quiet swarm costs nothing. The task never holds the hub across a
+/// wait: it upgrades a `Weak` for one step and drops it again, so a session that
+/// is closed releases its journal instead of staying alive behind the watchdog.
+/// A dropped hub cancels the shutdown token, which ends the task.
+pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
+    let weak = Arc::downgrade(hub);
+    let registry = hub.registry.clone();
+    let changed = Arc::clone(&hub.changed);
+    let shutdown = hub.shutdown.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let (ids, quiet) = {
+                let Some(hub) = weak.upgrade() else {
+                    return;
+                };
+
+                let ids: Vec<AgentId> = hub.roster().into_iter().map(|member| member.id).collect();
+                let quiet = hub
+                    .member_snapshots()
+                    .iter()
+                    .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued);
+
+                if (ids.is_empty() || quiet) && !ids.is_empty() {
+                    hub.watchdog_step().await;
+                }
+
+                (ids, quiet)
+            };
+
+            if ids.is_empty() || quiet {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = changed.notified() => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = registry.wait_for_change(&ids, None) => {}
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use dx_core::subagent::{
+        AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
+        MemberCommand, MemberHandle, MemberLauncher, SpawnRequest,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{COORDINATOR, DX, SwarmHub, derive_swarm_name};
+    use crate::children::SessionBinding;
+
+    fn dollars(value: &str) -> dx_core::usage::Decimal {
+        dx_core::usage::Decimal::parse(value).expect("a dollar amount")
+    }
+
+    fn profile() -> ChildProfile {
+        ChildProfile {
+            route: None,
+            model: "test/model".to_owned(),
+            context_limit: 128_000,
+            max_output_tokens: Some(8_192),
+            supports_images: None,
+            supports_reasoning: None,
+            reasoning_effort: ReasoningEffort::Default,
+            reasoning_profile: dx_core::provider::ReasoningProfile::unknown(),
+        }
+    }
+
+    fn request(id: &str, name: Option<&str>, swarm: Option<&str>) -> SpawnRequest {
+        SpawnRequest {
+            id: AgentId::new(id),
+            role: "general".to_owned(),
+            prompt: "work on the parser".to_owned(),
+            swarm: swarm.map(str::to_owned),
+            brief: None,
+            system_prompt: None,
+            task: None,
+            isolation: Isolation::Shared,
+            tools: None,
+            profile: profile(),
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            worktree: None,
+            name: name.map(str::to_owned),
+            group: None,
+        }
+    }
+
+    fn report(id: &str, status: ChildStatus) -> AgentReport {
+        AgentReport {
+            agent: AgentId::new(id),
+            role: "general".to_owned(),
+            status,
+            summary: "done".to_owned(),
+            steps: 1,
+            usage: dx_core::usage::Usage::default(),
+            task: None,
+            worktree: None,
+            elapsed_ms: 1,
+        }
+    }
+
+    /// A turn a holding launcher kept in flight.
+    struct HeldTurn {
+        agent: String,
+        input: String,
+        soft_stop: CancellationToken,
+    }
+
+    /// Runs every turn to completion, recording what each member was given.
+    #[derive(Clone)]
+    struct RunningMembers {
+        registry: AgentRegistry,
+        turns: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl MemberLauncher for RunningMembers {
+        fn launch(&self, request: SpawnRequest, mut handle: MemberHandle) {
+            let registry = self.registry.clone();
+            let turns = Arc::clone(&self.turns);
+
+            tokio::spawn(async move {
+                while let Some(command) = handle.commands.recv().await {
+                    let MemberCommand::Turn { input, .. } = command else {
+                        continue;
+                    };
+
+                    turns
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push((request.id.to_string(), input));
+                    registry.end_turn(
+                        report(request.id.as_str(), ChildStatus::Sleeping),
+                        &AgentId::root(),
+                    );
+                }
+            });
+        }
+    }
+
+    /// Keeps every turn in flight, so the members stay working.
+    #[derive(Clone, Default)]
+    struct HoldingMembers {
+        turns: Arc<Mutex<Vec<HeldTurn>>>,
+    }
+
+    impl MemberLauncher for HoldingMembers {
+        fn launch(&self, request: SpawnRequest, mut handle: MemberHandle) {
+            let turns = Arc::clone(&self.turns);
+
+            tokio::spawn(async move {
+                while let Some(command) = handle.commands.recv().await {
+                    let MemberCommand::Turn {
+                        input, soft_stop, ..
+                    } = command
+                    else {
+                        continue;
+                    };
+
+                    turns
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push(HeldTurn {
+                            agent: request.id.to_string(),
+                            input,
+                            soft_stop,
+                        });
+                }
+            });
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Launcher {
+        Running,
+        Holding,
+    }
+
+    struct Fixture {
+        hub: Arc<SwarmHub>,
+        registry: AgentRegistry,
+        turns: Arc<Mutex<Vec<(String, String)>>>,
+        held: Arc<Mutex<Vec<HeldTurn>>>,
+        events: mpsc::UnboundedReceiver<SequencedEvent>,
+        wake: Arc<tokio::sync::Notify>,
+        journal: Option<(tempfile::TempDir, Arc<crate::session::SessionJournal>)>,
+    }
+
+    impl Fixture {
+        fn running() -> Self {
+            Self::build(Launcher::Running, false)
+        }
+
+        fn holding() -> Self {
+            Self::build(Launcher::Holding, false)
+        }
+
+        fn running_with_journal() -> Self {
+            Self::build(Launcher::Running, true)
+        }
+
+        fn build(launcher: Launcher, with_journal: bool) -> Self {
+            let registry = AgentRegistry::new(AgentLimits::default());
+            let (emitter, events) = EventEmitter::channel();
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let turns = Arc::new(Mutex::new(Vec::new()));
+            let held = Arc::new(Mutex::new(Vec::new()));
+
+            match launcher {
+                Launcher::Running => registry.set_launcher(Arc::new(RunningMembers {
+                    registry: registry.clone(),
+                    turns: Arc::clone(&turns),
+                })),
+                Launcher::Holding => registry.set_launcher(Arc::new(HoldingMembers {
+                    turns: Arc::clone(&held),
+                })),
+            }
+
+            let journal = if with_journal {
+                let dir = tempfile::TempDir::new().expect("temp dir");
+                let paths = crate::state::StatePaths {
+                    root: dir.path().to_path_buf(),
+                    sessions: dir.path().join("sessions"),
+                    usage: dir.path().join("usage"),
+                };
+                let journal = crate::session::SessionJournal::pending(
+                    &paths,
+                    dir.path(),
+                    Some("openrouter:vendor/model".to_owned()),
+                    Mode::Coding,
+                    ReasoningEffort::Default,
+                    None,
+                    None,
+                )
+                .expect("journal");
+
+                Some((dir, Arc::new(journal)))
+            } else {
+                None
+            };
+
+            let binding = Arc::new(Mutex::new(SessionBinding {
+                id: "session-1".to_owned(),
+                journal: journal.as_ref().map(|(_, journal)| Arc::clone(journal)),
+            }));
+            let hub = Arc::new(SwarmHub::new(
+                registry.clone(),
+                binding,
+                emitter,
+                Arc::new(Mutex::new(Some(Arc::clone(&wake)))),
+                true,
+                dollars("5"),
+            ));
+
+            Self {
+                hub,
+                registry,
+                turns,
+                held,
+                events,
+                wake,
+                journal,
+            }
+        }
+
+        /// Start the one swarm these tests run, and return the name dx derived.
+        async fn start(&self) -> String {
+            self.hub
+                .start("fix the auth flow", dollars("5"))
+                .await
+                .expect("started")
+        }
+
+        fn register(&self, id: &str, name: Option<&str>, swarm: Option<&str>) {
+            self.register_grouped(id, name, None, swarm);
+        }
+
+        fn register_grouped(
+            &self,
+            id: &str,
+            name: Option<&str>,
+            group: Option<&str>,
+            swarm: Option<&str>,
+        ) {
+            let mut request = request(id, name, swarm);
+
+            request.group = group.map(str::to_owned);
+            self.registry
+                .register(request)
+                .expect("a member registered");
+        }
+
+        /// Wait until the holding launcher has taken `count` turns.
+        async fn held(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if self
+                        .held
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .len()
+                        >= count
+                    {
+                        return;
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the members started their turns");
+        }
+
+        /// Wait until no member is working.
+        async fn quiet(&self) {
+            assert!(
+                self.registry.wait_for_change(&[], None).await,
+                "the members settle"
+            );
+        }
+
+        /// What the swarm has spent, as the tests read it off the view.
+        fn spent(&self) -> Option<dx_core::usage::Decimal> {
+            self.hub
+                .view()
+                .and_then(|view| dx_core::usage::Decimal::parse(&view.spent_usd))
+        }
+
+        fn inputs(&self) -> Vec<(String, String)> {
+            self.turns
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn woken(&self, agent: &str) -> Vec<String> {
+            self.inputs()
+                .into_iter()
+                .filter(|(id, input)| id == agent && input.contains("<board_notice"))
+                .map(|(_, input)| input)
+                .collect()
+        }
+
+        fn posts(&self) -> Vec<dx_core::board::Post> {
+            self.hub.read(None, None, None)
+        }
+
+        fn events(&mut self) -> Vec<AgentEvent> {
+            let mut collected = Vec::new();
+
+            while let Ok(event) = self.events.try_recv() {
+                collected.push(event.event);
+            }
+
+            collected
+        }
+
+        fn journal_kinds(&self) -> Vec<String> {
+            let Some((dir, journal)) = &self.journal else {
+                return Vec::new();
+            };
+            let path = dir
+                .path()
+                .join("sessions")
+                .join(journal.id().as_str())
+                .join("journal.jsonl");
+
+            std::fs::read_to_string(path)
+                .expect("journal")
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("json line")["kind"]
+                        .as_str()
+                        .expect("a kind")
+                        .to_owned()
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn mention_wakes_only_the_members_it_addresses_and_groups_and_all_expand() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register_grouped("a1", Some("worker-1"), Some("worker"), Some(&swarm));
+        fixture.register_grouped("a2", Some("worker-2"), Some("worker"), Some(&swarm));
+        fixture.register("a3", Some("verifier"), Some(&swarm));
+        fixture.quiet().await;
+
+        // One name.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "one".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a1").len(), 1);
+        assert!(fixture.woken("a2").is_empty());
+        assert!(fixture.woken("a3").is_empty());
+        assert!(fixture.woken("a1")[0].contains("one"));
+
+        // A group name expands to every member in it.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["@worker".to_owned()],
+                "group".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a1").len(), 2);
+        assert_eq!(fixture.woken("a2").len(), 1);
+        assert!(fixture.woken("a3").is_empty());
+
+        // `all` reaches everybody.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "everybody".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a1").len(), 3);
+        assert_eq!(fixture.woken("a2").len(), 2);
+        assert_eq!(fixture.woken("a3").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_joining_members_brief_is_posted_and_marked_read_without_a_wake() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        let mut join = request("a1", Some("worker-1"), Some(&swarm));
+        join.brief = Some("owns src/auth; done means the login test passes".to_owned());
+
+        fixture.hub.member_joined(&join).await.expect("joined");
+
+        let turns = fixture.inputs();
+        let board_notices = turns
+            .iter()
+            .filter(|(_, input)| input.contains("<board_notice"))
+            .count();
+
+        assert_eq!(
+            board_notices, 0,
+            "the member's first turn already carries the prompt"
+        );
+
+        let posts = fixture.posts();
+        let brief = posts.last().expect("a brief post");
+
+        assert_eq!(brief.from, COORDINATOR);
+        assert_eq!(brief.to, vec!["worker-1".to_owned()]);
+        assert!(brief.text.contains("owns src/auth"));
+
+        // It was marked read for the member, so the next post wakes it with the
+        // next message only.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "next".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        let woken = fixture.woken("a1");
+
+        assert_eq!(woken.len(), 1);
+        assert!(woken[0].contains("next"));
+        assert!(
+            !woken[0].contains("owns src/auth"),
+            "the brief was marked read: {}",
+            woken[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_notice_is_queued_once_and_moves_the_read_cursor() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "half done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let notices = fixture.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "one notice carries the unread posts");
+        assert_eq!(notices[0].swarm, swarm);
+        assert!(notices[0].text.contains("half done"));
+        assert!(fixture.hub.drain_notices().is_empty(), "drained once");
+
+        // Delivering it is what moves the cursor.
+        fixture.hub.mark_coordinator_read(notices[0].upto).await;
+
+        assert!(
+            fixture
+                .hub
+                .read(None, Some(COORDINATOR), None)
+                .iter()
+                .all(|post| post.id <= notices[0].upto)
+        );
+
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "all done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let next = fixture.hub.drain_notices();
+
+        assert_eq!(next.len(), 1);
+        assert!(next[0].text.contains("all done"));
+        assert!(!next[0].text.contains("half done"), "{}", next[0].text);
+    }
+
+    #[tokio::test]
+    async fn a_post_for_the_coordinator_wakes_the_idle_parent() {
+        let fixture = Fixture::running();
+
+        fixture.start().await;
+
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "half done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        tokio::time::timeout(Duration::from_secs(1), fixture.wake.notified())
+            .await
+            .expect("the idle parent is woken");
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_posts_once_per_quiet_period_and_rearms_only_on_a_member_post() {
+        let mut fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", Some("verifier"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "build the login".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert!(fixture.hub.watchdog_step().await, "the quiet swarm fires");
+
+        let watchdog = fixture
+            .posts()
+            .into_iter()
+            .rev()
+            .find(|post| post.from == DX)
+            .expect("a watchdog post");
+
+        assert_eq!(watchdog.to, vec![COORDINATOR.to_owned()]);
+        assert!(watchdog.text.contains("The swarm is quiet but not done"));
+        assert!(
+            watchdog.text.contains("@worker-1: build the login"),
+            "the watchdog names who owes what: {}",
+            watchdog.text
+        );
+        assert!(
+            watchdog.text.contains("@verifier: has no instructions yet"),
+            "{}",
+            watchdog.text
+        );
+
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "it stays quiet until a member posts"
+        );
+
+        // A post from `dx` (here: a budget raise) does not re-arm it.
+        fixture
+            .hub
+            .raise_budget(dollars("6"))
+            .await
+            .expect("raised");
+
+        let raised = fixture
+            .posts()
+            .into_iter()
+            .find(|post| post.text.contains("budget raised"))
+            .expect("the raise is a board post");
+
+        assert_eq!(raised.from, DX, "the note is authored by dx");
+        assert_eq!(
+            raised.to,
+            vec![COORDINATOR.to_owned()],
+            "and addressed to the coordinator"
+        );
+
+        let notices = fixture.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "the coordinator is handed the note");
+        assert!(notices[0].text.contains("budget raised to $6"));
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "a dx post does not re-arm the watchdog"
+        );
+
+        // A member post does.
+        fixture
+            .hub
+            .post(
+                "worker-1",
+                vec!["coordinator".to_owned()],
+                "login works".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert!(
+            fixture.hub.watchdog_step().await,
+            "a member post re-arms it"
+        );
+        assert!(
+            fixture.events().iter().any(|event| matches!(
+                event,
+                AgentEvent::BoardPosted { from, .. } if from == DX
+            )),
+            "the watchdog post is announced"
+        );
+    }
+
+    #[tokio::test]
+    async fn spend_counts_the_coordinator_only_after_start_and_members_only() {
+        let mut fixture = Fixture::running();
+
+        // Before `/swarm`, the root's requests are not the swarm's spend.
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("4")))
+            .await;
+        assert_eq!(fixture.spent(), None);
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", None, None);
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1.50")))
+            .await;
+        fixture
+            .hub
+            .record_spend(&AgentId::new("a1"), Some(dollars("1")))
+            .await;
+        // A plain child is not part of the swarm.
+        fixture
+            .hub
+            .record_spend(&AgentId::new("a2"), Some(dollars("3")))
+            .await;
+
+        assert_eq!(fixture.spent(), Some(dollars("2.50")));
+
+        // An unknown cost counts as zero and is warned about once.
+        fixture.hub.record_spend(&AgentId::root(), None).await;
+        fixture.hub.record_spend(&AgentId::root(), None).await;
+
+        let warnings = fixture
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, AgentEvent::Warning { .. }))
+            .count();
+
+        assert_eq!(warnings, 1, "one warning for unknown cost");
+        assert_eq!(fixture.spent(), Some(dollars("2.50")));
+    }
+
+    #[tokio::test]
+    async fn exhaustion_posts_once_and_soft_stops_the_working_members() {
+        let fixture = Fixture::holding();
+
+        let swarm = fixture
+            .hub
+            .start("fix the auth flow", dollars("1"))
+            .await
+            .expect("started");
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", Some("verifier"), Some(&swarm));
+
+        fixture.held(2).await;
+
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1.20")))
+            .await;
+
+        let exhausted: Vec<_> = fixture
+            .posts()
+            .into_iter()
+            .filter(|post| post.from == DX && post.text.contains("exhausted"))
+            .collect();
+
+        assert_eq!(exhausted.len(), 1, "the exhaustion is announced once");
+        assert_eq!(
+            exhausted[0].to,
+            vec!["all".to_owned()],
+            "the coordinator is told too"
+        );
+        assert!(
+            exhausted[0]
+                .text
+                .contains("budget of $1 exhausted ($1.2 spent)"),
+            "{}",
+            exhausted[0].text
+        );
+        assert!(
+            !fixture.hub.drain_notices().is_empty(),
+            "the coordinator receives the notice"
+        );
+
+        let (agents, all_stopped, first_input) = {
+            let held = fixture
+                .held
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            (
+                held.iter()
+                    .map(|turn| turn.agent.clone())
+                    .collect::<Vec<_>>(),
+                held.iter().all(|turn| turn.soft_stop.is_cancelled()),
+                held[0].input.clone(),
+            )
+        };
+
+        assert!(all_stopped, "every working member is stopped");
+        assert_eq!(agents, vec!["a1".to_owned(), "a2".to_owned()]);
+        assert_eq!(first_input, "work on the parser");
+
+        // Raising the budget posts the paused list and does not wake anybody.
+        fixture
+            .hub
+            .raise_budget(dollars("3"))
+            .await
+            .expect("raised");
+
+        let notes = fixture.posts();
+        let raised = notes
+            .iter()
+            .rev()
+            .find(|post| post.text.contains("budget raised"));
+
+        assert!(raised.is_some(), "the coordinator is told about the raise");
+        assert_eq!(
+            fixture
+                .held
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len(),
+            2,
+            "a raise wakes nobody"
+        );
+
+        // Spending past the new budget reports exhaustion again, once.
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("2")))
+            .await;
+
+        let exhausted = fixture
+            .posts()
+            .into_iter()
+            .filter(|post| post.from == DX && post.text.contains("exhausted"))
+            .count();
+
+        assert_eq!(exhausted, 2, "a new budget can be exhausted once more");
+    }
+
+    #[tokio::test]
+    async fn only_the_coordinator_can_mark_the_swarm_done() {
+        let mut fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        let refused = fixture
+            .hub
+            .post(
+                "a1",
+                vec!["all".to_owned()],
+                "nothing left".to_owned(),
+                true,
+            )
+            .await;
+
+        assert_eq!(
+            refused.expect_err("a member cannot mark it done"),
+            "only the coordinator can mark the swarm done"
+        );
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "nothing left".to_owned(),
+                true,
+            )
+            .await
+            .expect("the coordinator may");
+
+        assert!(
+            fixture.posts().last().expect("the done post").done,
+            "the done flag is on the board"
+        );
+        assert!(
+            fixture
+                .events()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::SwarmDone { .. })),
+            "marking done is announced"
+        );
+        assert_eq!(fixture.hub.active_name().as_deref(), Some(swarm.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_post_to_a_failed_member_is_reported_not_fatal() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", Some("worker-2"), Some(&swarm));
+        fixture.quiet().await;
+
+        // a1 cannot continue, so a post addressed to it is delivered to a2 only.
+        fixture
+            .registry
+            .end_turn(report("a1", ChildStatus::Failed), &AgentId::root());
+
+        let posted = fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "status?".to_owned(),
+                false,
+            )
+            .await
+            .expect("the post is numbered and delivered to the rest");
+
+        assert_eq!(posted.errors.len(), 1, "{:?}", posted.errors);
+        assert!(posted.errors[0].contains("failed"), "{:?}", posted.errors);
+        fixture.quiet().await;
+        assert_eq!(fixture.woken("a2").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finishing_returns_the_summary_and_retires_the_board() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1.20")))
+            .await;
+
+        let finished = fixture.hub.finish().await.expect("finished");
+
+        assert_eq!(finished.name, swarm);
+        assert_eq!(finished.spent, dollars("1.20"));
+        assert_eq!(finished.members, vec!["worker-1".to_owned()]);
+        assert_eq!(fixture.hub.active_name(), None);
+
+        let refused = fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "late".to_owned(),
+                false,
+            )
+            .await;
+
+        assert_eq!(refused.expect_err("history is read-only"), super::NO_SWARM);
+
+        assert!(fixture.hub.finish().await.is_none(), "finishing is final");
+    }
+
+    /// A composer message is delivered through the board only for an address the
+    /// board knows; a plain child of the session is woken directly instead.
+    #[tokio::test]
+    async fn only_a_board_address_is_delivered_through_the_board() {
+        let fixture = Fixture::running();
+
+        assert!(!fixture.hub.addresses("worker-1"), "no swarm yet");
+
+        let swarm = fixture.start().await;
+
+        fixture.register_grouped("a1", Some("worker-1"), Some("workers"), Some(&swarm));
+        fixture.register("a2", Some("reviewer"), Some(&swarm));
+        // A plain child of the session, not a swarm member.
+        fixture.register("a3", Some("plain"), None);
+        fixture.quiet().await;
+
+        for address in ["worker-1", "a1", "workers", "reviewer", "all"] {
+            assert!(fixture.hub.addresses(address), "{address}");
+        }
+
+        for address in ["plain", "a3", "nobody"] {
+            assert!(!fixture.hub.addresses(address), "{address}");
+        }
+    }
+
+    /// The budget cannot be lowered below what the swarm already spent: every
+    /// later request would look like an overspend for money that is gone.
+    #[tokio::test]
+    async fn lowering_the_budget_below_the_spend_is_refused() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("3")))
+            .await;
+
+        let error = fixture
+            .hub
+            .raise_budget(dollars("2"))
+            .await
+            .expect_err("below the spend");
+
+        assert!(error.contains("already spent $3"), "{error}");
+        assert_eq!(fixture.spent(), Some(dollars("3")));
+
+        // Raising it is fine, and so is lowering it to exactly the spend.
+        fixture
+            .hub
+            .raise_budget(dollars("9"))
+            .await
+            .expect("a raise");
+
+        let notices = fixture.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "the coordinator is told");
+        assert!(
+            notices[0].text.contains("budget raised to $9"),
+            "{}",
+            notices[0].text
+        );
+        fixture
+            .hub
+            .raise_budget(dollars("3"))
+            .await
+            .expect("the spend itself is a floor, not a ceiling");
+
+        let view = fixture.hub.view().expect("the swarm");
+
+        assert_eq!(view.budget_usd, "3");
+        assert_eq!(view.name, swarm);
+    }
+
+    /// The integration worktree is recorded once, on the swarm, so a resumed
+    /// session restores the branch the members land on.
+    #[tokio::test]
+    async fn the_integration_worktree_is_recorded_once_and_restored() {
+        let fixture = Fixture::running_with_journal();
+
+        let swarm = fixture.start().await;
+        let worktree = dx_core::subagent::Worktree {
+            path: std::path::PathBuf::from("/state/worktrees/s1/swarm-audit"),
+            branch: Some("dx/s1/swarm-audit".to_owned()),
+            base_commit: Some("abc123".to_owned()),
+            ignored_paths: Vec::new(),
+        };
+
+        fixture.hub.set_integration(worktree.clone()).await;
+
+        assert_eq!(fixture.hub.integration().as_ref(), Some(&worktree));
+        assert_eq!(
+            fixture.hub.view().expect("the swarm").integration,
+            Some(worktree.clone()),
+            "the frontend draws the branch the members land on"
+        );
+
+        // Recording the same worktree again writes no second record.
+        fixture.hub.set_integration(worktree.clone()).await;
+
+        let (dir, journal) = fixture.journal.as_ref().expect("a journal");
+
+        let text = std::fs::read_to_string(
+            crate::state::StatePaths {
+                root: dir.path().to_path_buf(),
+                sessions: dir.path().join("sessions"),
+                usage: dir.path().join("usage"),
+            }
+            .journal_path(journal.id().as_str()),
+        )
+        .expect("journal");
+
+        let records = text
+            .lines()
+            .filter(|line| line.contains("swarm_integration"))
+            .count();
+
+        assert_eq!(records, 1, "{text}");
+
+        // A resume folds the branch back onto the swarm.
+        let loaded = crate::session::load_read_only(
+            &crate::state::StatePaths {
+                root: dir.path().to_path_buf(),
+                sessions: dir.path().join("sessions"),
+                usage: dir.path().join("usage"),
+            },
+            journal.id(),
+        )
+        .expect("the journal");
+        let restored = loaded.swarm.expect("the swarm");
+
+        assert_eq!(restored.name(), swarm);
+        assert_eq!(
+            restored
+                .integration()
+                .and_then(|tree| tree.branch.as_deref()),
+            Some("dx/s1/swarm-audit")
+        );
+
+        // A resumed swarm carries the branch without the ignored paths the
+        // record does not hold, and the next member's spawn must not journal the
+        // same worktree again.
+        let fixture = Fixture::running_with_journal();
+
+        fixture.start().await;
+
+        fixture.hub.restore(Some(restored));
+        fixture
+            .hub
+            .set_integration(dx_core::subagent::Worktree {
+                path: std::path::PathBuf::from("/state/worktrees/s1/swarm-audit"),
+                branch: Some("dx/s1/swarm-audit".to_owned()),
+                base_commit: Some("abc123".to_owned()),
+                ignored_paths: vec!["target/".to_owned()],
+            })
+            .await;
+
+        let (dir, journal) = fixture.journal.as_ref().expect("a journal");
+        let text = std::fs::read_to_string(
+            crate::state::StatePaths {
+                root: dir.path().to_path_buf(),
+                sessions: dir.path().join("sessions"),
+                usage: dir.path().join("usage"),
+            }
+            .journal_path(journal.id().as_str()),
+        )
+        .expect("journal");
+
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("swarm_integration"))
+                .count(),
+            0,
+            "a restored record is not journaled a second time: {text}"
+        );
+        assert_eq!(
+            fixture.hub.integration().and_then(|tree| tree.branch),
+            Some("dx/s1/swarm-audit".to_owned()),
+            "the restored branch is the one the swarm lands on"
+        );
+    }
+
+    /// Finishing reports the branch the user reviews, and a finished swarm is
+    /// history: it can no longer be started over.
+    #[tokio::test]
+    async fn finishing_reports_the_integration_branch() {
+        let mut fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture
+            .hub
+            .set_integration(dx_core::subagent::Worktree {
+                path: std::path::PathBuf::from("/state/worktrees/s1/swarm-audit"),
+                branch: Some("dx/s1/swarm-audit".to_owned()),
+                base_commit: Some("abc123".to_owned()),
+                ignored_paths: Vec::new(),
+            })
+            .await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture.hub.finish().await.expect("finished");
+
+        assert!(
+            fixture.events().iter().any(|event| matches!(
+                event,
+                AgentEvent::SwarmFinished {
+                    integration_branch: Some(branch),
+                    ..
+                } if branch == "dx/s1/swarm-audit"
+            )),
+            "the finish event names the branch: {:?}",
+            fixture.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_swarm_keeps_its_board_and_spend() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "the brief".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1")))
+            .await;
+
+        let restored = fixture.hub.lock_swarm().clone();
+        let fresh = Fixture::running();
+
+        fresh.hub.restore(restored);
+
+        assert_eq!(fresh.hub.active_name().as_deref(), Some(swarm.as_str()));
+        assert_eq!(fresh.spent(), Some(dollars("1")));
+        assert_eq!(fresh.hub.read(None, None, None).len(), 1);
+    }
+
+    #[test]
+    fn a_swarm_name_is_derived_from_the_task_and_shaped_like_a_member_name() {
+        type Case = (&'static str, &'static str);
+
+        let cases: Vec<Case> = vec![
+            ("Fix the auth flow, please", "fix-the-auth-flow"),
+            (
+                "add pagination to the session list and the CLI",
+                "add-pagination-to-the",
+            ),
+            ("2024 cleanup", "swarm"),
+            ("ALL", "swarm"),
+            ("   ", "swarm"),
+            ("!!!", "swarm"),
+            (
+                "an extremely long task about many things at once",
+                "an-extremely-long-task",
+            ),
+        ];
+
+        for (task, expected) in cases {
+            assert_eq!(derive_swarm_name(task), expected, "{task:?}");
+            assert!(
+                dx_core::subagent::validate_member_name(&derive_swarm_name(task)).is_ok(),
+                "{task:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn swarm_records_are_journaled_before_and_after_the_post_is_delivered() {
+        let fixture = Fixture::running_with_journal();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        // A post that wakes a member records the member's read cursor.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "the brief".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("1")))
+            .await;
+        fixture
+            .hub
+            .raise_budget(dollars("6"))
+            .await
+            .expect("raised");
+
+        // A member's post to the coordinator queues a notice, and delivering it
+        // records the coordinator's cursor.
+        fixture
+            .hub
+            .post(
+                "worker-1",
+                vec!["coordinator".to_owned()],
+                "half done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let upto = fixture
+            .hub
+            .drain_notices()
+            .iter()
+            .map(|notice| notice.upto)
+            .max()
+            .expect("notices");
+        fixture.hub.mark_coordinator_read(upto).await;
+        fixture.hub.mark_done().await;
+        fixture.hub.finish().await.expect("finished");
+
+        let kinds: Vec<String> = fixture
+            .journal_kinds()
+            .into_iter()
+            .filter(|kind| !matches!(kind.as_str(), "header" | "settings"))
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![
+                "swarm_started",
+                "board_post",
+                "board_read",
+                "swarm_spend",
+                "swarm_budget",
+                "board_post",
+                "board_post",
+                "board_read",
+                "swarm_done",
+                "swarm_finished",
+            ],
+            "{kinds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restoring_a_session_drops_the_notices_the_old_one_queued() {
+        let fixture = Fixture::running();
+
+        fixture.start().await;
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "for the old session".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        assert_eq!(
+            fixture.hub.pending_notices(),
+            1,
+            "the old session has one queued notice"
+        );
+
+        // What `/new` does: there is no swarm in the session switched to, and
+        // the notice belongs to the one left behind.
+        fixture.hub.restore(None);
+
+        assert!(
+            fixture.hub.drain_notices().is_empty(),
+            "a notice queued before the switch must not reach the new session"
+        );
+
+        // The same holds when the session switched to runs a different swarm.
+        let other = Fixture::running();
+        let other_name = other.start().await;
+
+        other
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "for the other session".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.hub.restore(other.hub.lock_swarm().clone());
+
+        assert_eq!(
+            fixture.hub.active_name().as_deref(),
+            Some(other_name.as_str())
+        );
+        assert!(
+            fixture.hub.drain_notices().is_empty(),
+            "the restored swarm starts with no notice from the session left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_rapid_posts_share_one_coordinator_notice_and_repeat_no_text() {
+        let fixture = Fixture::running();
+
+        fixture.start().await;
+
+        for text in ["first report", "second report"] {
+            fixture
+                .hub
+                .post("a1", vec!["coordinator".to_owned()], text.to_owned(), false)
+                .await
+                .expect("posted");
+        }
+
+        let notices = fixture.hub.drain_notices();
+
+        assert_eq!(notices.len(), 1, "one queued notice is enough");
+        assert_eq!(
+            notices[0].text.matches("first report").count(),
+            1,
+            "the earlier post is not repeated: {}",
+            notices[0].text
+        );
+        assert_eq!(notices[0].text.matches("second report").count(), 1);
+
+        // The single notice already reaches the newest post, so one cursor move
+        // covers both.
+        fixture.hub.mark_coordinator_read(notices[0].upto).await;
+        assert!(fixture.hub.drain_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_task_fires_once_when_quiet_and_ends_with_the_hub() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        // What the spawner does for a joining member; it is also the signal the
+        // task needs to start watching a swarm that gained its first member.
+        let member = request("a1", Some("worker-1"), Some(&swarm));
+
+        fixture.hub.member_joined(&member).await.expect("joined");
+
+        let handle = super::spawn_watchdog(&fixture.hub);
+
+        let fired = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if fixture
+                    .posts()
+                    .iter()
+                    .any(|post| post.from == DX && post.text.contains("quiet but not done"))
+                {
+                    return;
+                }
+
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        fired.expect("the quiet swarm fires without a post to nudge the task");
+
+        // It disarms itself: no second post appears while the swarm stays quiet.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let watchdog_posts = fixture
+            .posts()
+            .iter()
+            .filter(|post| post.from == DX)
+            .count();
+
+        assert_eq!(watchdog_posts, 1, "one post per quiet period");
+
+        drop(fixture);
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("the watchdog ends when the hub is dropped")
+            .expect("the task did not panic");
+    }
+}

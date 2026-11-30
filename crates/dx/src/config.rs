@@ -23,6 +23,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_CONTEXT_LIMIT_FALLBACK: u64 = dx_core::DEFAULT_CONTEXT_LIMIT_FALLBACK;
 pub const DEFAULT_CATALOG_TIMEOUT_MS: u64 = 10_000;
+/// The swarm budget in US dollars when none is configured.
+pub const DEFAULT_SWARM_BUDGET_USD: &str = "5";
 
 /// Every tool name `[tools] disabled` accepts.
 ///
@@ -43,6 +45,8 @@ pub fn known_tool_names() -> Vec<&'static str> {
         "agent_steer",
         "agent_remove",
         "agent_update",
+        "board_post",
+        "board_read",
     ]);
 
     names
@@ -67,6 +71,7 @@ pub struct FileConfig {
     pub skills: SkillsSection,
     pub agents: AgentsSection,
     pub tools: ToolsSection,
+    pub swarm: SwarmSection,
     pub mcp: dx_mcp::McpSection,
 }
 
@@ -177,6 +182,21 @@ pub struct AgentsSection {
     pub wake_on_finish: Option<bool>,
     /// Reusable child profiles by name.
     pub roles: BTreeMap<String, RoleSection>,
+}
+
+/// The `[swarm]` section.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SwarmSection {
+    /// The swarm budget in US dollars. Zero, negative, and non-numeric values are
+    /// refused; the default is five dollars.
+    pub budget_usd: Option<String>,
+}
+
+impl SwarmSection {
+    fn merge_from(&mut self, higher: SwarmSection) {
+        self.budget_usd = higher.budget_usd.or(self.budget_usd.take());
+    }
 }
 
 /// One child profile.
@@ -294,6 +314,7 @@ impl FileConfig {
         // whole rather than blending a local command with a remote URL.
         self.mcp.servers.extend(higher.mcp.servers);
         self.agents.merge_from(higher.agents);
+        self.swarm.merge_from(higher.swarm);
 
         self
     }
@@ -519,6 +540,8 @@ pub struct Settings {
     /// Directory dx was launched from; shell commands start here.
     pub launch_dir: PathBuf,
     pub agents: AgentSettings,
+    /// The swarm budget `[swarm] budget_usd` resolves to.
+    pub swarm: SwarmSettings,
     pub model: Option<String>,
     pub base_url: String,
     /// OpenRouter credential. The environment pairs with `base_url`; the Go
@@ -605,6 +628,22 @@ impl Default for AgentSettings {
     }
 }
 
+/// Fully resolved swarm settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwarmSettings {
+    /// The budget one `/swarm` starts with, and the ceiling a restricted project
+    /// layer may lower but not raise.
+    pub budget: dx_core::usage::Decimal,
+}
+
+impl Default for SwarmSettings {
+    fn default() -> Self {
+        Self {
+            budget: default_swarm_budget(),
+        }
+    }
+}
+
 /// Add every built-in role whose name the resolved configuration leaves absent.
 ///
 /// Installed after the last configuration layer is resolved, so a role the user
@@ -661,8 +700,8 @@ fn resolve_agents(
                 Some(isolation) => Some(isolation),
                 None => {
                     warnings.push(format!(
-                        "unknown agents.roles.{name}.isolation `{raw}`; expected `shared` or \
-                         `worktree`; using `shared`"
+                        "unknown agents.roles.{name}.isolation `{raw}`; expected `shared`, \
+                         `worktree`, or `integration`; using `shared`"
                     ));
                     None
                 }
@@ -702,6 +741,26 @@ fn resolve_agents(
         wake_on_finish: section.wake_on_finish.unwrap_or(true),
         roles,
     })
+}
+
+/// Validate and flatten the `[swarm]` section.
+fn resolve_swarm(
+    section: SwarmSection,
+    _warnings: &mut Vec<String>,
+) -> Result<SwarmSettings, ConfigError> {
+    let budget = match section.budget_usd.as_deref().map(str::trim) {
+        None | Some("") => default_swarm_budget(),
+        Some(raw) => dx_core::swarm::parse_usd(raw)
+            .map_err(|error| ConfigError::Invalid(format!("swarm.budget_usd: {error}")))?,
+    };
+
+    Ok(SwarmSettings { budget })
+}
+
+/// The built-in swarm budget.
+fn default_swarm_budget() -> dx_core::usage::Decimal {
+    dx_core::usage::Decimal::parse(DEFAULT_SWARM_BUDGET_USD)
+        .expect("the built-in swarm budget is a dollar amount")
 }
 
 /// Validate and deduplicate the `[tools]` section.
@@ -959,6 +1018,10 @@ impl FileConfig {
             keys.push("agents.wake_on_finish".to_owned());
         }
 
+        if raises_swarm_budget(self.swarm.budget_usd.as_deref(), None) {
+            keys.push("swarm.budget_usd".to_owned());
+        }
+
         for (name, server) in &self.mcp.servers {
             // Name what the server would do, because "defines an MCP server"
             // does not tell the user whether it runs a program or talks to a
@@ -1017,6 +1080,21 @@ fn raises_reasoning_effort(layer: Option<&str>, baseline: Option<&str>) -> bool 
     level > baseline
 }
 
+/// Whether an untrusted layer raises the swarm budget above the lower layers'.
+///
+/// An unparseable value is not a raise here: it stays for the ordinary
+/// validation error instead of being silently dropped.
+fn raises_swarm_budget(layer: Option<&str>, baseline: Option<&str>) -> bool {
+    let Some(amount) = layer.and_then(|value| dx_core::swarm::parse_usd(value.trim()).ok()) else {
+        return false;
+    };
+    let baseline = baseline
+        .and_then(|value| dx_core::swarm::parse_usd(value.trim()).ok())
+        .unwrap_or_else(default_swarm_budget);
+
+    amount > baseline
+}
+
 /// Keep an untrusted layer to tightening authority, never granting it.
 ///
 /// The exhaustive destructuring is deliberate: a new `FileConfig` section must
@@ -1041,6 +1119,7 @@ fn restrict_untrusted_layer(
         skills,
         agents,
         tools: _,
+        swarm,
         mcp,
     } = config;
 
@@ -1161,6 +1240,22 @@ fn restrict_untrusted_layer(
         agents.wake_on_finish = None;
     }
 
+    // The swarm budget multiplies unattended spend the same way the child caps
+    // do, so an untrusted layer may lower it and not raise it.
+    if raises_swarm_budget(
+        swarm.budget_usd.as_deref(),
+        baseline.swarm.budget_usd.as_deref(),
+    ) {
+        warnings.push(format!(
+            "ignoring `swarm.budget_usd` from {} configuration {}: untrusted configuration may \
+             lower the swarm budget but not raise it; trust the project or raise it in user \
+             configuration",
+            kind.description(),
+            path.display()
+        ));
+        swarm.budget_usd = None;
+    }
+
     if raises_output_budget(agent.max_output_tokens, baseline.agent.max_output_tokens) {
         warnings.push(format!(
             "ignoring `agent.max_output_tokens` from {} configuration {}: untrusted configuration \
@@ -1219,7 +1314,15 @@ fn parse_layer(
         for key in table.keys() {
             if !matches!(
                 key.as_str(),
-                "provider" | "agent" | "shell" | "ui" | "skills" | "agents" | "tools" | "mcp"
+                "provider"
+                    | "agent"
+                    | "shell"
+                    | "ui"
+                    | "skills"
+                    | "agents"
+                    | "tools"
+                    | "swarm"
+                    | "mcp"
             ) {
                 warnings.push(format!(
                     "unknown configuration section `{key}` in {}",
@@ -1345,6 +1448,7 @@ pub fn resolve(
 
     let skill_roots = skill_roots(paths, &project_root, &merged.skills.paths);
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
+    let swarm = resolve_swarm(merged.swarm, &mut warnings)?;
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;
@@ -1372,6 +1476,7 @@ pub fn resolve(
 
     let settings = Settings {
         agents,
+        swarm,
         root,
         launch_dir,
         model,
@@ -2252,6 +2357,105 @@ mod tests {
         );
         assert_eq!(settings.max_steps, Some(4));
         assert_eq!(settings.agents.limits.max_concurrent, 2);
+    }
+
+    #[test]
+    fn the_swarm_budget_defaults_to_five_dollars_and_an_untrusted_layer_can_only_lower_it() {
+        use super::ProjectTrust::{Restricted, Trusted};
+
+        let dollars = |value: &str| dx_core::usage::Decimal::parse(value).expect("an amount");
+
+        let default = agent_settings("");
+        assert_eq!(default.swarm.budget, dollars("5"));
+
+        // A trusted project may raise it.
+        let trusted = agent_settings("[swarm]\nbudget_usd = \"25\"\n");
+        assert_eq!(trusted.swarm.budget, dollars("25"));
+
+        // An untrusted project may lower it.
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        fixture.write(&paths.project, "[swarm]\nbudget_usd = \"2\"\n");
+
+        let lowered = resolve_with_trust(
+            &fixture,
+            CliOverrides::default(),
+            &fixture.env(),
+            false,
+            Restricted,
+        )
+        .expect("settings");
+        assert_eq!(lowered.swarm.budget, dollars("2"));
+        assert!(
+            lowered
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("swarm.budget_usd")),
+            "{:?}",
+            lowered.warnings
+        );
+
+        // An untrusted project may not raise it: the value is dropped and the
+        // layer below keeps the default.
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        fixture.write(&paths.project, "[swarm]\nbudget_usd = \"50\"\n");
+
+        let raised = resolve_with_trust(
+            &fixture,
+            CliOverrides::default(),
+            &fixture.env(),
+            false,
+            Restricted,
+        )
+        .expect("settings");
+        assert_eq!(raised.swarm.budget, dollars("5"));
+        assert!(
+            raised
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("swarm.budget_usd")),
+            "{:?}",
+            raised.warnings
+        );
+
+        // The same project, trusted, keeps the raise.
+        let trusted = resolve_with_trust(
+            &fixture,
+            CliOverrides::default(),
+            &fixture.env(),
+            false,
+            Trusted,
+        )
+        .expect("settings");
+        assert_eq!(trusted.swarm.budget, dollars("50"));
+    }
+
+    #[test]
+    fn a_swarm_budget_that_is_not_a_positive_amount_is_refused() {
+        for body in [
+            "[swarm]\nbudget_usd = \"0\"\n",
+            "[swarm]\nbudget_usd = \"-1\"\n",
+            "[swarm]\nbudget_usd = \"cheap\"\n",
+        ] {
+            let fixture = Fixture::new();
+            let paths = fixture.paths();
+            fixture.write(&paths.project, body);
+
+            let error = resolve_with_trust(
+                &fixture,
+                CliOverrides::default(),
+                &fixture.env(),
+                false,
+                super::ProjectTrust::Trusted,
+            )
+            .expect_err("refused");
+
+            assert!(
+                error.to_string().contains("swarm.budget_usd"),
+                "{body}: {error}"
+            );
+        }
     }
 
     #[test]

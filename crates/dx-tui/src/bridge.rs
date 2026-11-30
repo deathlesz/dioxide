@@ -96,7 +96,35 @@ pub enum TuiCommand {
     OpenMember {
         agent: String,
     },
+    /// Start, budget, or finish the session's swarm. The board and the status
+    /// report are drawn from state the TUI already holds, so they never travel.
+    Swarm(SwarmCommand),
+    /// One message from the composer to a member, a group, or the whole swarm.
+    MessageMember {
+        target: String,
+        text: String,
+    },
     Quit,
+}
+
+/// What `/swarm` asked the driver to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwarmCommand {
+    /// Start a swarm for this task, which submits the coordinator's turn. The
+    /// budget is the dollar amount `/swarm --budget <usd>` named, or the
+    /// configured one when the user gave none.
+    Start {
+        task: String,
+        budget_usd: Option<String>,
+    },
+    /// Show the board. Drawn from state the TUI holds.
+    Board,
+    /// Raise the swarm's budget, as a dollar amount.
+    Budget { usd: String },
+    /// Finish the swarm: pause its members and keep everything they made.
+    Finish,
+    /// Report the swarm. Drawn from state the TUI holds.
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +185,8 @@ pub struct AgentView {
     pub elapsed_ms: u128,
     pub steps: u32,
     pub task: Option<String>,
+    /// Whether the child belongs to the active swarm.
+    pub swarm: bool,
     /// Worktree path when the agent is isolated.
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -699,6 +729,14 @@ pub enum UiControl {
         target: String,
         text: String,
     },
+    /// The instructions a `/swarm` submitted on the user's behalf. It is not a
+    /// prompt the user typed, so the transcript draws it as a card with the
+    /// swarm's name and the task, while the whole instruction block stays in the
+    /// journal and the conversation.
+    SwarmCard {
+        name: String,
+        task: String,
+    },
     /// The whole swarm view, replacing whatever the events built: the driver
     /// publishes it on resume and on a session switch.
     SwarmSnapshot {
@@ -707,6 +745,8 @@ pub enum UiControl {
         budget_usd: String,
         spent_usd: String,
         posts: Vec<crate::state::PostView>,
+        /// The integration branch the swarm's members land on, once one exists.
+        integration_branch: Option<String>,
     },
 }
 

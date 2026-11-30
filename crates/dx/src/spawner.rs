@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::provider::{ModelInfo, ReasoningEffort};
 use dx_core::subagent::{
-    AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, MemberHandle, MemberLauncher,
-    RestoredMember, RoleProfile, SpawnRequest, WakeOutcome,
+    AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation, MemberHandle,
+    MemberLauncher, RestoredMember, RoleProfile, SpawnRequest, WakeOutcome,
 };
 use dx_core::task::{TaskGraph, TaskRecord};
 use dx_core::tool::SpawnContext;
@@ -31,6 +31,8 @@ pub struct SpawnerState {
     pub tasks: Arc<SharedTasks>,
     /// The child factory state, whose binding names the session records go to.
     pub runtime: ChildRuntime,
+    /// The one swarm this session runs, when it runs one.
+    pub swarm: Arc<crate::swarm_hub::SwarmHub>,
     /// The worktree source, rebound to the current session by [`Self::rebind`].
     pub worktrees: Arc<SessionWorktrees>,
     pub events: EventEmitter,
@@ -82,6 +84,7 @@ impl SpawnerState {
         journal: Option<Arc<SessionJournal>>,
         records: &[TaskRecord],
         members: Vec<RestoredMember>,
+        swarm: Option<dx_core::swarm::Swarm>,
     ) {
         let id = journal
             .as_ref()
@@ -92,6 +95,10 @@ impl SpawnerState {
         // would mark the new session's task ids and journal those changes here.
         self.pause_members().await;
         self.registry.abandon_all();
+
+        // Kept beside the binding: `switch_session` takes the journal, and the
+        // spend tap still has to be installed on it afterwards.
+        let spend_journal = journal.clone();
 
         switch_session(
             &self.tasks,
@@ -109,6 +116,15 @@ impl SpawnerState {
         // The roster is restored without a loop: a restored member runs again
         // only when something wakes it.
         self.registry.restore(members);
+
+        // The swarm the session left behind comes back as its journal recorded
+        // it: a live one keeps its board and budget, a finished one is history.
+        self.swarm.restore(swarm);
+
+        // The journal that now receives root usage feeds the same budget meter.
+        if let Some(journal) = &spend_journal {
+            journal.set_spend_tap(crate::swarm_hub::WeakSpendTap::tap(&self.swarm));
+        }
     }
 
     /// Pause every member, and record the interruption in the journal it
@@ -122,6 +138,14 @@ impl SpawnerState {
     pub async fn pause_members(&self) -> usize {
         let paused = self.registry.pause_all();
 
+        self.record_pauses(paused).await
+    }
+
+    /// Journal and announce the interruptions [`AgentRegistry::pause`] made.
+    ///
+    /// Returns how many transitions were recorded: a member whose turn reported
+    /// while the pause was being recorded is left as its own report says.
+    async fn record_pauses(&self, paused: Vec<AgentId>) -> usize {
         if paused.is_empty() {
             return 0;
         }
@@ -185,6 +209,258 @@ impl SpawnerState {
     /// Whether a finished child should start a turn on an idle parent.
     pub fn wake_on_finish(&self) -> bool {
         self.wake_on_finish
+    }
+
+    /// The swarm's integration worktree, created the first time a member needs
+    /// one.
+    ///
+    /// A worktree member is cut from its tip and an `integration` member runs
+    /// inside it, so both need it before they exist. It is recorded on the swarm
+    /// before the member is, so a resume restores the branch and a refused spawn
+    /// leaves nothing behind but that (idempotent) worktree.
+    async fn integration_worktree(
+        &self,
+        request: &SpawnRequest,
+    ) -> Result<dx_core::subagent::Worktree, String> {
+        let Some(swarm) = request.swarm.as_deref() else {
+            return Err(
+                "a member's worktree comes from the swarm's integration branch, which needs an \
+                 active swarm; start one with /swarm <task>, or use isolation \"shared\""
+                    .to_owned(),
+            );
+        };
+
+        if self.swarm.active_name().as_deref() != Some(swarm) {
+            return Err(format!(
+                "swarm `{swarm}` is no longer active, so it has no integration branch to work from"
+            ));
+        }
+
+        let integration =
+            self.worktrees.integration(swarm).await.map_err(|error| {
+                format!("cannot create the swarm's integration worktree: {error}")
+            })?;
+
+        self.swarm.set_integration(integration.clone()).await;
+
+        Ok(integration)
+    }
+
+    /// The worktree a member runs in, given its isolation.
+    ///
+    /// A worktree member gets a checkout of its own, cut from the swarm's
+    /// integration tip, so it builds on what the swarm already landed and lands
+    /// its own work back with `swarm_land`. An `integration` member runs inside
+    /// the integration worktree itself, for a read-only checker that has to see
+    /// the assembled branch. A plain child (`swarm: None`) keeps whatever
+    /// worktree the spawn tool created for it.
+    async fn member_worktree(
+        &self,
+        request: &SpawnRequest,
+    ) -> Result<Option<dx_core::subagent::Worktree>, String> {
+        if request.swarm.is_none() {
+            return Ok(None);
+        }
+
+        match request.isolation {
+            Isolation::Worktree => {
+                let integration = self.integration_worktree(request).await?;
+
+                self.worktrees
+                    .create_from(&request.id, &integration)
+                    .await
+                    .map(Some)
+                    .map_err(|error| {
+                        format!(
+                            "cannot create a worktree for {} from the integration branch: {error}",
+                            request.id
+                        )
+                    })
+            }
+            Isolation::Integration => self.integration_worktree(request).await.map(Some),
+            Isolation::Shared => Ok(None),
+        }
+    }
+
+    /// Finish the swarm: summarize it for the user, retire it, and pause its
+    /// members.
+    ///
+    /// Nothing is deleted and nothing is merged: the integration branch and every
+    /// member's worktree and branch stay exactly where they are, reported in the
+    /// summary. Returns that summary, or `None` when the session has no live
+    /// swarm.
+    pub async fn finish_swarm(&self) -> Option<String> {
+        let view = self.swarm.view()?;
+
+        if !matches!(
+            view.phase,
+            dx_core::swarm::SwarmPhase::Live | dx_core::swarm::SwarmPhase::Done
+        ) {
+            return None;
+        }
+
+        let summary = self.swarm_summary(&view);
+
+        // Posted while the board still accepts posts, and addressed to the user:
+        // finishing is the user's own command, so the note belongs in the
+        // transcript, not in a turn for the coordinator to spend money on.
+        if let Err(error) = self
+            .swarm
+            .post(
+                dx_core::board::DX,
+                vec![dx_core::board::USER.to_owned()],
+                summary.clone(),
+                false,
+            )
+            .await
+        {
+            tracing::warn!(target: "dx::swarm", "cannot post the swarm summary: {error}");
+        }
+
+        // Finishing retires the swarm, so the roster is read first: after it,
+        // the hub no longer lists members.
+        let members = self.swarm.member_ids();
+
+        self.swarm.finish().await?;
+
+        if let Err(error) = self.remove_members(&members).await {
+            tracing::warn!(target: "dx::swarm", "cannot remove the swarm's members: {error}");
+        }
+
+        Some(summary)
+    }
+
+    /// Mark the named members removed and record it.
+    ///
+    /// A finished swarm's members stop where they are: a cancelled turn is an
+    /// unknown outcome and is never replayed, and a removed member cannot be
+    /// woken, so nothing spends money on work nobody will land. Removal keeps
+    /// everything on disk — the journal, the worktree, the branch, and the last
+    /// report — because nothing is deleted by removal or finish.
+    async fn remove_members(&self, ids: &[AgentId]) -> Result<(), String> {
+        let snapshots = self.registry.snapshots_of(ids);
+        let removed = self.registry.remove(ids)?;
+
+        for id in &removed {
+            let snapshot = snapshots.iter().find(|snapshot| &snapshot.id == id);
+
+            if let Some(journal) = self.runtime.journal()
+                && let Err(error) = journal
+                    .append(crate::session::JournalRecord::MemberRemoved {
+                        agent: id.to_string(),
+                    })
+                    .await
+            {
+                tracing::warn!(
+                    target: "dx::agents",
+                    agent = %id,
+                    "cannot journal the removal: {error}"
+                );
+            }
+
+            self.events.send(AgentEvent::MemberRemoved {
+                agent: id.to_string(),
+            });
+
+            if let Some(task) = snapshot.and_then(|snapshot| snapshot.task.clone()) {
+                self.cancel_task(&task);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Cancel a task whose work stopped without finishing.
+    ///
+    /// A task the member's last report completed keeps that outcome: removal and
+    /// finishing delete nothing the member produced.
+    fn cancel_task(&self, id: &dx_core::task::TaskId) {
+        let shared = &self.tasks;
+        let mut graph = shared.graph();
+
+        if graph.get(id).is_some_and(|task| task.state.is_done()) {
+            return;
+        }
+
+        if graph
+            .set_state(id, dx_core::task::TaskState::Cancelled)
+            .is_ok()
+        {
+            shared.sink().changed(&graph, id);
+        }
+    }
+
+    /// What `/swarm finish` tells the user, in one board post.
+    fn swarm_summary(&self, view: &crate::swarm_hub::SwarmView) -> String {
+        let members = self
+            .swarm
+            .roster()
+            .into_iter()
+            .map(|member| format!("@{}", member.name))
+            .collect::<Vec<_>>();
+        let statuses = self
+            .swarm
+            .members_by_status()
+            .into_iter()
+            .map(|(name, status)| format!("@{name} {}", status.as_str()))
+            .collect::<Vec<_>>();
+        let mut text = format!(
+            "swarm `{}` finished · {} post(s) · ${} of ${}",
+            view.name,
+            view.posts.len(),
+            view.spent_usd,
+            view.budget_usd
+        );
+
+        text.push_str(&format!(
+            "\nmembers: {}",
+            if members.is_empty() {
+                "none".to_owned()
+            } else {
+                members.join(", ")
+            }
+        ));
+
+        if !statuses.is_empty() {
+            text.push_str(&format!("\nstate: {}", statuses.join(", ")));
+        }
+
+        // Where each member's work sits, so the user can read every branch before
+        // merging the integration one. A shared member has no branch of its own.
+        let branches = self
+            .swarm
+            .roster()
+            .into_iter()
+            .map(|member| {
+                let branch = self
+                    .swarm
+                    .member_worktree(&member.id)
+                    .and_then(|worktree| worktree.branch)
+                    .unwrap_or_else(|| "the shared tree".to_owned());
+
+                format!("  @{}: {branch}", member.name)
+            })
+            .collect::<Vec<_>>();
+
+        if !branches.is_empty() {
+            text.push_str(&format!("\nmember branches:\n{}", branches.join("\n")));
+        }
+
+        match &view.integration {
+            Some(worktree) => text.push_str(&format!(
+                "\nintegration branch {} at {}",
+                worktree.branch.as_deref().unwrap_or("(detached)"),
+                worktree.path.display()
+            )),
+            None => text.push_str("\nno integration branch: no member needed a worktree"),
+        }
+
+        text.push_str(
+            "\nNothing was merged into your branch and nothing was deleted; the members are \
+             removed and keep what they made.",
+        );
+
+        text
     }
 }
 
@@ -487,6 +763,10 @@ impl AgentSpawner for SessionSpawner {
         self.state.registry.clone()
     }
 
+    fn active_swarm(&self) -> Option<String> {
+        self.state.swarm.active_name()
+    }
+
     fn worktrees(&self) -> Arc<dyn Worktrees> {
         Arc::<SessionWorktrees>::clone(&self.state.worktrees)
     }
@@ -517,21 +797,7 @@ impl AgentSpawner for SessionSpawner {
     }
 
     fn cancel_task(&self, id: &dx_core::task::TaskId) {
-        let shared = &self.state.tasks;
-        let mut graph = shared.graph();
-
-        // Work that already finished keeps its outcome: a member removed after
-        // reporting success cannot journal a cancellation over its own report.
-        if graph.get(id).is_some_and(|task| task.state.is_done()) {
-            return;
-        }
-
-        if graph
-            .set_state(id, dx_core::task::TaskState::Cancelled)
-            .is_ok()
-        {
-            shared.sink().changed(&graph, id);
-        }
+        self.state.cancel_task(id);
     }
 
     fn task_for(&self, title: &str) -> Option<dx_core::task::TaskId> {
@@ -565,6 +831,15 @@ impl AgentSpawner for SessionSpawner {
         // only decides what is worth recording.
         state.registry.check_registerable(&request)?;
 
+        // A swarm member works in a checkout of the swarm's branch: one of its
+        // own, cut from the integration tip, or the integration worktree itself
+        // for a checker. Both are created here, before the roster entry, so the
+        // record carries the worktree the member really ran in and a refused
+        // spawn records nothing.
+        if let Some(worktree) = state.member_worktree(&request).await? {
+            request.worktree = Some(worktree);
+        }
+
         // The roster entry is written before the member can end its first turn,
         // so the journal order is the order the member lived. A failure to
         // append must not strand the member: its own journal is authoritative.
@@ -597,6 +872,17 @@ impl AgentSpawner for SessionSpawner {
         // slot is held and the turn is queued before the tool returns: no caller
         // can observe a member that has not started.
         state.registry.register(request.clone())?;
+
+        // A member that joined a swarm owes the board its brief. It is posted
+        // from the coordinator and marked read for the member, whose first turn
+        // already carries the prompt, so no extra turn is spent on it.
+        if let Err(error) = state.swarm.member_joined(&request).await {
+            tracing::warn!(
+                target: "dx::swarm",
+                agent = %request.id,
+                "cannot post the member's brief: {error}"
+            );
+        }
 
         // A first turn that waits for a slot has no loop running yet to
         // announce it, so the queued state is published here. When the slot
@@ -664,40 +950,7 @@ impl AgentSpawner for SessionSpawner {
     }
 
     async fn remove(&self, agents: &[AgentId]) -> Result<(), String> {
-        let state = &self.state;
-        let snapshots = state.registry.snapshots_of(agents);
-        let removed = state.registry.remove(agents)?;
-
-        for id in &removed {
-            let snapshot = snapshots.iter().find(|snapshot| &snapshot.id == id);
-
-            if let Some(journal) = state.runtime.journal()
-                && let Err(error) = journal
-                    .append(crate::session::JournalRecord::MemberRemoved {
-                        agent: id.to_string(),
-                    })
-                    .await
-            {
-                tracing::warn!(
-                    target: "dx::agents",
-                    agent = %id,
-                    "cannot journal the removal: {error}"
-                );
-            }
-
-            state.events.send(AgentEvent::MemberRemoved {
-                agent: id.to_string(),
-            });
-
-            // A task that is still open is cancelled, because the work stopped
-            // without finishing. One its last report completed keeps that
-            // outcome: removal deletes nothing the member produced.
-            if let Some(task) = snapshot.and_then(|snapshot| snapshot.task.clone()) {
-                self.cancel_task(&task);
-            }
-        }
-
-        Ok(())
+        self.state.remove_members(agents).await
     }
 
     async fn update(
@@ -1123,6 +1376,14 @@ mod tests {
             )
         });
 
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            EventEmitter::channel().0,
+            Arc::new(std::sync::Mutex::new(None)),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
         let runtime = ChildRuntime {
             provider: Arc::new(NoProvider),
             routing,
@@ -1143,11 +1404,13 @@ mod tests {
             events: EventEmitter::channel().0,
             mode: Arc::new(std::sync::RwLock::new(dx_core::policy::Mode::Coding)),
             wake: Arc::new(std::sync::Mutex::new(None)),
+            swarm: Arc::clone(&swarm),
         };
         let state = Arc::new(SpawnerState {
             registry,
             tasks: Arc::clone(&tasks),
             runtime,
+            swarm,
             worktrees,
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
             events: EventEmitter::channel().0,
@@ -1435,6 +1698,8 @@ mod tests {
             id: AgentId::new(id),
             name: None,
             group: None,
+            swarm: None,
+            brief: None,
             role: "worker".to_owned(),
             prompt: "look at the parser".to_owned(),
             system_prompt: None,
@@ -1524,6 +1789,7 @@ mod tests {
                 Some(Arc::clone(&fixture.second)),
                 &[created("task-7", "restored")],
                 Vec::new(),
+                None,
             )
             .await;
 
@@ -1631,7 +1897,7 @@ mod tests {
 
         fixture
             .state
-            .rebind(Some(Arc::clone(&fixture.second)), &[], Vec::new())
+            .rebind(Some(Arc::clone(&fixture.second)), &[], Vec::new(), None)
             .await;
 
         let after = spawner.allocate().await.expect("the new session has room");
@@ -1673,7 +1939,7 @@ mod tests {
         run(&create, &fixture.context, json!({ "title": "schema" })).await;
 
         // What `/new-session` in a run that keeps no journal does.
-        fixture.state.rebind(None, &[], Vec::new()).await;
+        fixture.state.rebind(None, &[], Vec::new(), None).await;
 
         assert_eq!(fixture.state.runtime.session_id(), "run");
         assert!(
@@ -2252,6 +2518,14 @@ mod member_tests {
             id: journal.id().to_string(),
             journal: Some(Arc::clone(&journal)),
         }));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::new(std::sync::Mutex::new(None)),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
         let runtime = ChildRuntime {
             provider: Arc::new(NoProvider),
             routing: None,
@@ -2276,6 +2550,7 @@ mod member_tests {
             events: events.clone(),
             mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake: Arc::new(std::sync::Mutex::new(None)),
+            swarm: Arc::clone(&swarm),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -2285,6 +2560,7 @@ mod member_tests {
                 Arc::new(dx_tools::task_tools::NullTaskSink),
             )),
             runtime,
+            swarm,
             worktrees: Arc::new(crate::worktrees::SessionWorktrees::unavailable()),
             events,
             roles: std::collections::BTreeMap::new(),
@@ -2342,6 +2618,8 @@ mod member_tests {
             id: AgentId::new(id),
             name: None,
             group: None,
+            swarm: None,
+            brief: None,
             role: "general".to_owned(),
             prompt: "long job".to_owned(),
             system_prompt: None,
@@ -2447,6 +2725,7 @@ mod member_tests {
             registry: state.registry.clone(),
             tasks: Arc::clone(&state.tasks),
             runtime,
+            swarm: Arc::clone(&state.swarm),
             worktrees: Arc::clone(&state.worktrees),
             events,
             roles: std::collections::BTreeMap::new(),
@@ -2493,7 +2772,7 @@ mod member_tests {
 
         // What `/new` does: adopt a session that has no roster of its own.
         state
-            .rebind(Some(Arc::clone(&journal)), &[], Vec::new())
+            .rebind(Some(Arc::clone(&journal)), &[], Vec::new(), None)
             .await;
 
         assert!(state.registry.is_empty(), "no member outlives the switch");
@@ -2831,5 +3110,894 @@ mod member_tests {
                 .is_empty(),
             "restoring a member does not start it"
         );
+    }
+
+    /// A provider that drives a two-member swarm end to end.
+    ///
+    /// The member the system prompt calls `@poster` posts once through the real
+    /// `board_post` tool and then reports; every other request answers with text.
+    struct SwarmProvider {
+        requests: Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for SwarmProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, request: ProviderRequest) -> ProviderStream {
+            let posted = request
+                .messages
+                .iter()
+                .flat_map(|message| message.results())
+                .any(|result| result.name == "board_post");
+            // The first turn of every member is its prompt; the poster is told to
+            // post in a later wake, once every member of the batch exists.
+            let told_to_post = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == dx_core::message::Role::User)
+                .is_some_and(|message| message.text().contains("post to the watcher"));
+
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(request.clone());
+
+            let steps = if request.system.contains("You are @poster") && told_to_post && !posted {
+                vec![
+                    Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
+                        "call-post",
+                        "board_post",
+                        serde_json::json!({ "to": ["watcher"], "text": "the parser is done" }),
+                    ))),
+                    Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderEvent::TextDelta("ok".to_owned())),
+                    Ok(ProviderEvent::Finished(FinishReason::Stop)),
+                ]
+            };
+
+            Box::pin(futures_util::stream::iter(steps))
+        }
+    }
+
+    /// A spawner whose members really run, over a swarm provider, with the board
+    /// tools in the root registry.
+    fn swarm_spawner(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+    ) -> (
+        Arc<SpawnerState>,
+        Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    ) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let (events, _received) = EventEmitter::channel();
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: journal.id().to_string(),
+            journal: Some(journal),
+        }));
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+        let mut tools = ToolRegistry::new();
+
+        tools.register(dx_tools::board_tools::BoardPostTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+        tools.register(dx_tools::board_tools::BoardReadTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+
+        let roles: std::collections::BTreeMap<String, dx_core::subagent::RoleProfile> =
+            dx_core::BUILTIN_ROLES
+                .iter()
+                .map(|role| (role.name.to_owned(), role.profile()))
+                .collect();
+        let runtime = ChildRuntime {
+            provider: Arc::new(SwarmProvider {
+                requests: Arc::clone(&requests),
+            }),
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tools),
+                system_coding: "coding rules".to_owned(),
+                system_plan: "plan rules".to_owned(),
+            })),
+            context: ToolContext::new(dir.to_path_buf(), dir.to_path_buf()),
+            max_output_tokens: 1_024,
+            roles: Arc::new(roles.clone()),
+            settings: Arc::new(crate::children::tests::test_settings()),
+            paths: crate::state::StatePaths {
+                root: dir.to_path_buf(),
+                sessions: dir.join("sessions"),
+                usage: dir.join("usage"),
+            },
+            binding,
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events: events.clone(),
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake,
+            swarm: Arc::clone(&swarm),
+        };
+        let state = Arc::new(SpawnerState {
+            registry,
+            tasks: Arc::new(dx_tools::task_tools::SharedTasks::new(
+                dx_core::task::TaskGraph::new(),
+                "session-1".to_owned(),
+                Arc::new(dx_tools::task_tools::NullTaskSink),
+            )),
+            runtime,
+            swarm,
+            worktrees: Arc::new(crate::worktrees::SessionWorktrees::unavailable()),
+            events,
+            roles,
+            catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            wake_on_finish: false,
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            task_writer: spawn_task_writer(),
+        });
+
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        (state, requests)
+    }
+
+    #[tokio::test]
+    async fn a_member_post_wakes_only_its_addressee_with_a_board_notice() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_, journal) = pending_journal(dir.path());
+        let (state, requests) = swarm_spawner(dir.path(), journal);
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+
+        state
+            .swarm
+            .start(
+                "fix the auth flow",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+
+        let tool = dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        );
+        let context = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        let call = ToolCall::new(
+            "call-spawn",
+            "spawn_agents",
+            serde_json::json!({
+                "agents": [
+                    { "prompt": "own the parser", "name": "poster", "brief": "owns src/parser.rs" },
+                    { "prompt": "check the parser", "name": "watcher" },
+                    { "prompt": "unrelated work", "name": "plain", "swarm": false }
+                ]
+            }),
+        );
+
+        tool.execute(&call, &context).await.expect("spawned");
+
+        // Every member exists now, so the roster is complete when the poster is
+        // told to post.
+        state
+            .swarm
+            .post(
+                "coordinator",
+                vec!["poster".to_owned()],
+                "post to the watcher now".to_owned(),
+                false,
+            )
+            .await
+            .expect("the coordinator wakes the poster");
+
+        // The watcher's next request carries the post: member A posted, and only
+        // member B was addressed.
+        let noticed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let found = requests
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .iter()
+                    .find(|request| {
+                        request.system.contains("You are @watcher")
+                            && request.messages.iter().any(|message| {
+                                message.text().contains("<board_notice")
+                                    && message.text().contains("the parser is done")
+                            })
+                    })
+                    .is_some();
+
+                if found {
+                    return;
+                }
+
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        noticed.expect("the addressed member is woken with a board notice");
+
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        let tools_of = |name: &str| {
+            requests
+                .iter()
+                .find(|request| request.system.contains(&format!("You are @{name}")))
+                .map(|request| {
+                    request
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.as_str())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| panic!("no request from {name}"))
+        };
+        let plain = requests
+            .iter()
+            .find(|request| {
+                request
+                    .messages
+                    .first()
+                    .is_some_and(|message| message.text() == "unrelated work")
+            })
+            .map(|request| {
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .expect("a request from the plain child");
+
+        assert!(
+            tools_of("poster").contains(&"board_post"),
+            "a member is offered the board"
+        );
+        assert!(
+            tools_of("watcher").contains(&"board_post"),
+            "a member is offered the board"
+        );
+        assert!(
+            !plain.contains(&"board_post"),
+            "a swarm: false child is never offered the board"
+        );
+        assert!(
+            !plain.contains(&"board_read"),
+            "a swarm: false child is never offered the board"
+        );
+    }
+
+    /// A provider that writes nothing itself: the member the system prompt calls
+    /// `@worker-a` lands its worktree once it is woken to, and every other
+    /// request answers with text.
+    struct LandingProvider;
+
+    #[async_trait]
+    impl Provider for LandingProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, request: ProviderRequest) -> ProviderStream {
+            let landed = request
+                .messages
+                .iter()
+                .flat_map(|message| message.results())
+                .any(|result| result.name == "swarm_land");
+            let told = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == dx_core::message::Role::User)
+                .is_some_and(|message| message.text().contains("land your work"));
+
+            // A member told to wait stays in its turn, so a test can finish the
+            // swarm while it is working.
+            let held = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == dx_core::message::Role::User)
+                .is_some_and(|message| message.text().contains("hold still"));
+
+            if held {
+                return Box::pin(futures_util::stream::pending());
+            }
+
+            let steps = if request.system.contains("You are @worker-a") && told && !landed {
+                vec![
+                    Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
+                        "call-land",
+                        "swarm_land",
+                        serde_json::json!({ "summary": "add member.txt" }),
+                    ))),
+                    Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+                ]
+            } else {
+                vec![
+                    Ok(ProviderEvent::TextDelta("ok".to_owned())),
+                    Ok(ProviderEvent::Finished(FinishReason::Stop)),
+                ]
+            };
+
+            Box::pin(futures_util::stream::iter(steps))
+        }
+    }
+
+    /// A spawner over a real repository, whose members really run, with the board
+    /// and land tools registered as the composition root registers them.
+    fn landing_spawner(
+        project: &std::path::Path,
+        state_dir: &std::path::Path,
+    ) -> (Arc<SpawnerState>, Arc<crate::worktrees::SessionWorktrees>) {
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let (events, _received) = EventEmitter::channel();
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: "s1".to_owned(),
+            journal: None,
+        }));
+        let worktrees = Arc::new(crate::worktrees::SessionWorktrees::discovered(
+            crate::worktrees::GitWorktrees::discover(project, state_dir, "s1")
+                .expect("a repository"),
+        ));
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+        let mut tools = ToolRegistry::new();
+
+        tools.register(dx_tools::board_tools::BoardPostTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+        tools.register(dx_tools::board_tools::BoardReadTool::new(
+            Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>,
+        ));
+        tools.register(dx_tools::swarm_land::SwarmLandTool::new(Arc::new(
+            crate::landing::SessionLanding::new(
+                registry.clone(),
+                Arc::clone(&swarm),
+                Arc::clone(&worktrees),
+            ),
+        )));
+
+        let roles: std::collections::BTreeMap<String, dx_core::subagent::RoleProfile> =
+            dx_core::BUILTIN_ROLES
+                .iter()
+                .map(|role| (role.name.to_owned(), role.profile()))
+                .collect();
+        let runtime = ChildRuntime {
+            provider: Arc::new(LandingProvider),
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tools),
+                system_coding: "coding rules".to_owned(),
+                system_plan: "plan rules".to_owned(),
+            })),
+            context: ToolContext::new(project.to_path_buf(), project.to_path_buf()),
+            max_output_tokens: 1_024,
+            roles: Arc::new(roles.clone()),
+            settings: Arc::new(crate::children::tests::test_settings()),
+            paths: crate::state::StatePaths {
+                root: state_dir.to_path_buf(),
+                sessions: state_dir.join("sessions"),
+                usage: state_dir.join("usage"),
+            },
+            binding,
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events: events.clone(),
+            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
+            wake,
+            swarm: Arc::clone(&swarm),
+        };
+        let state = Arc::new(SpawnerState {
+            registry,
+            tasks: Arc::new(dx_tools::task_tools::SharedTasks::new(
+                dx_core::task::TaskGraph::new(),
+                "s1".to_owned(),
+                Arc::new(dx_tools::task_tools::NullTaskSink),
+            )),
+            runtime,
+            swarm,
+            worktrees: Arc::clone(&worktrees),
+            events,
+            roles,
+            catalog: std::sync::RwLock::new(Vec::new()).into(),
+            wake_on_finish: false,
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            task_writer: spawn_task_writer(),
+        });
+
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        (state, worktrees)
+    }
+
+    /// The trimmed stdout of one git query, with the developer's global
+    /// configuration ignored, so a signing policy cannot decide these tests.
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git runs");
+
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Wait until `query` answers something other than an empty string.
+    async fn wait_until(mut query: impl FnMut() -> String) -> String {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let answer = query();
+
+                if !answer.is_empty() {
+                    return answer;
+                }
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the swarm got there")
+    }
+
+    /// One `integration` member lands its worktree's work, and the next member
+    /// starts from what it landed. The user's checkout and branch never move.
+    #[tokio::test]
+    async fn worktree_members_are_cut_from_the_integration_branch_and_land_onto_it() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let before_head = git_stdout(project.path(), &["rev-parse", "HEAD"]);
+        let before_status = git_stdout(project.path(), &["status", "--porcelain"]);
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let swarm_name = state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        let tool = dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        );
+        let context = ToolContext::new(project.path().to_path_buf(), project.path().to_path_buf());
+
+        tool.execute(
+            &ToolCall::new(
+                "call-spawn-a",
+                "spawn_agents",
+                serde_json::json!({
+                    "agents": [{
+                        "prompt": "own the parser",
+                        "name": "worker-a",
+                        "brief": "owns src/parser.rs",
+                        "isolation": "worktree"
+                    }]
+                }),
+            ),
+            &context,
+        )
+        .await
+        .expect("the worktree member starts");
+
+        let first = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("the member");
+        let first_worktree = first.worktree.clone().expect("a worktree of its own");
+        let integration = state.swarm.integration().expect("the integration branch");
+
+        assert!(
+            integration
+                .branch
+                .as_deref()
+                .is_some_and(|branch| branch.ends_with(&format!("swarm-{swarm_name}"))),
+            "{integration:?}"
+        );
+        assert_ne!(
+            first_worktree.path, integration.path,
+            "a worktree member writes in a checkout of its own"
+        );
+        assert_eq!(
+            git_stdout(&first_worktree.path, &["rev-parse", "HEAD"]),
+            git_stdout(&integration.path, &["rev-parse", "HEAD"]),
+            "the first worktree member creates the integration branch and starts from its tip"
+        );
+
+        // Wait for the member's first turn to end, then give it work to land.
+        assert!(
+            state
+                .registry
+                .wait_for_change(&[AgentId::new("a1")], Some(Duration::from_secs(20)))
+                .await
+        );
+        std::fs::write(first_worktree.path.join("member.txt"), "from worker-a\n").expect("write");
+        state
+            .registry
+            .wake(&AgentId::new("a1"), "land your work".to_owned())
+            .expect("the member is woken");
+
+        let landed_subject = wait_until(|| {
+            let discussed = git_stdout(
+                project.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%s",
+                    &format!("dx/s1/swarm-{swarm_name}"),
+                ],
+            );
+
+            match discussed == "@worker-a: add member.txt" {
+                true => discussed,
+                false => String::new(),
+            }
+        })
+        .await;
+
+        assert_eq!(landed_subject, "@worker-a: add member.txt");
+        assert!(
+            integration.path.join("member.txt").exists(),
+            "the landing fast-forwarded the integration worktree"
+        );
+
+        // The swarm learns what landed, without the member having to post it.
+        // The board post follows the Git work, so it is waited for.
+        let announced = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let found = state
+                    .swarm
+                    .read(None, Some("worker-a"), None)
+                    .into_iter()
+                    .find(|post| post.text.contains("landed"));
+
+                if let Some(post) = found {
+                    return post;
+                }
+
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the landing is announced on the board");
+
+        assert_eq!(announced.to, vec!["coordinator".to_owned()]);
+        assert!(announced.text.contains("member.txt"), "{}", announced.text);
+
+        // A member spawned after the landing builds on it.
+        tool.execute(
+            &ToolCall::new(
+                "call-spawn-b",
+                "spawn_agents",
+                serde_json::json!({
+                    "agents": [{
+                        "prompt": "extend the parser",
+                        "name": "worker-b",
+                        "isolation": "worktree"
+                    }]
+                }),
+            ),
+            &context,
+        )
+        .await
+        .expect("the second worktree member starts");
+
+        let second = state
+            .registry
+            .snapshots_of(&[AgentId::new("a2")])
+            .pop()
+            .expect("the second member");
+        let second_worktree = second.worktree.clone().expect("a worktree of its own");
+
+        assert_eq!(
+            git_stdout(&second_worktree.path, &["rev-parse", "HEAD"]),
+            git_stdout(&integration.path, &["rev-parse", "HEAD"]),
+            "the second member starts from what the first landed"
+        );
+        assert!(
+            second_worktree.path.join("member.txt").exists(),
+            "the second member sees the first member's landed work"
+        );
+        assert_ne!(
+            first_worktree.path, second_worktree.path,
+            "each member has a worktree of its own"
+        );
+
+        // The user's checkout and branch are exactly where they were.
+        assert_eq!(
+            git_stdout(project.path(), &["rev-parse", "HEAD"]),
+            before_head
+        );
+        assert_eq!(
+            git_stdout(project.path(), &["status", "--porcelain"]),
+            before_status
+        );
+        assert_eq!(
+            git_stdout(project.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert!(!project.path().join("member.txt").exists());
+    }
+
+    /// An `integration` member runs inside the integration worktree itself: it
+    /// gets no branch of its own, and the swarm creates the worktree for it.
+    #[tokio::test]
+    async fn an_integration_member_runs_inside_the_integration_worktree() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let swarm_name = state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        let tool = dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        );
+        let context = ToolContext::new(project.path().to_path_buf(), project.path().to_path_buf());
+
+        tool.execute(
+            &ToolCall::new(
+                "call-spawn-verifier",
+                "spawn_agents",
+                serde_json::json!({
+                    "agents": [{
+                        "prompt": "verify the parser",
+                        "name": "checker",
+                        "role": "verifier"
+                    }]
+                }),
+            ),
+            &context,
+        )
+        .await
+        .expect("the verifier starts");
+
+        let member = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("the member");
+        let integration = state.swarm.integration().expect("the integration branch");
+
+        assert_eq!(
+            member.isolation,
+            Isolation::Integration,
+            "a verifier checks the assembled branch"
+        );
+        assert_eq!(
+            member
+                .worktree
+                .as_ref()
+                .map(|worktree| worktree.path.clone()),
+            Some(integration.path.clone()),
+            "the verifier runs in the integration worktree itself"
+        );
+        assert!(
+            integration
+                .branch
+                .as_deref()
+                .is_some_and(|branch| branch == format!("dx/s1/swarm-{swarm_name}")),
+            "{integration:?}"
+        );
+        assert!(
+            !project
+                .path()
+                .join(".git/refs/heads")
+                .join("dx/s1/a1")
+                .exists(),
+            "an integration member gets no branch of its own"
+        );
+        assert!(
+            state
+                .swarm
+                .integration()
+                .is_some_and(|tree| tree.path == integration.path),
+            "the swarm records the worktree it runs in"
+        );
+    }
+
+    /// Finishing removes the swarm's members and keeps everything they made: the
+    /// integration branch, its worktree, and every member worktree and branch.
+    #[tokio::test]
+    async fn finishing_removes_the_members_and_keeps_their_work() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let swarm_name = state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        let tool = dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        );
+        let context = ToolContext::new(project.path().to_path_buf(), project.path().to_path_buf());
+
+        tool.execute(
+            &ToolCall::new(
+                "call-spawn-a",
+                "spawn_agents",
+                serde_json::json!({
+                    "agents": [{
+                        "prompt": "own the parser",
+                        "name": "worker-a",
+                        "isolation": "worktree"
+                    }]
+                }),
+            ),
+            &context,
+        )
+        .await
+        .expect("the worktree member starts");
+
+        let worktree = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .and_then(|snapshot| snapshot.worktree)
+            .expect("a worktree of its own");
+        let integration = state.swarm.integration().expect("the integration branch");
+        let branch = integration.branch.clone().expect("a branch");
+
+        // Make the member work again, so finishing has a turn to cancel.
+        assert!(
+            state
+                .registry
+                .wait_for_change(&[AgentId::new("a1")], Some(Duration::from_secs(20)))
+                .await
+        );
+        state
+            .registry
+            .wake(&AgentId::new("a1"), "hold still".to_owned())
+            .expect("the member is woken");
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while state.registry.working() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the member is working");
+
+        let summary = state.finish_swarm().await.expect("the swarm finished");
+
+        assert!(summary.contains("swarm `"), "{summary}");
+        assert!(summary.contains(&branch), "{summary}");
+        assert!(summary.contains("nothing was deleted"), "{summary}");
+        assert!(
+            summary.contains("@worker-a: dx/s1/a1"),
+            "each member's branch is named: {summary}"
+        );
+        assert!(
+            summary.contains(&integration.path.display().to_string()),
+            "the worktree the user reviews is named: {summary}"
+        );
+
+        let member = state
+            .registry
+            .snapshots_of(&[AgentId::new("a1")])
+            .pop()
+            .expect("the member");
+
+        assert_eq!(
+            member.status,
+            ChildStatus::Removed,
+            "finishing retires the swarm's members without replaying their turn"
+        );
+        assert_eq!(state.swarm.active_name(), None, "the swarm is history");
+        assert!(state.finish_swarm().await.is_none(), "finishing is final");
+
+        // A removed member cannot be woken, by the composer or by the model:
+        // its work is preserved for the user, not extended after the swarm ends.
+        let error = state
+            .registry
+            .wake(&AgentId::new("a1"), "keep going".to_owned())
+            .expect_err("a removed member cannot be woken");
+
+        assert!(error.contains("removed"), "{error}");
+        assert!(
+            SessionSpawner::new(Arc::clone(&state))
+                .steer(&AgentId::new("a1"), "keep going".to_owned())
+                .await
+                .is_err(),
+            "steering a removed member has to be refused"
+        );
+
+        // Its transcript and work are still on disk, so the user still sees what
+        // it did.
+        assert!(
+            worktree.path.exists(),
+            "removal keeps the member's transcript"
+        );
+
+        // Nothing on disk was removed.
+        assert!(worktree.path.exists(), "the member worktree stays");
+        assert!(integration.path.exists(), "the integration worktree stays");
+        assert_eq!(
+            git_stdout(
+                project.path(),
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")]
+            )
+            .len(),
+            40,
+            "the integration branch stays"
+        );
+        assert_eq!(
+            git_stdout(
+                project.path(),
+                &["rev-parse", "--verify", "refs/heads/dx/s1/a1"]
+            )
+            .len(),
+            40,
+            "the member branch stays"
+        );
+
+        // The user reviews the summary on the board, addressed to them.
+        let posted = state
+            .swarm
+            .read(None, None, None)
+            .into_iter()
+            .last()
+            .expect("the summary post");
+
+        assert_eq!(posted.from, dx_core::board::DX);
+        assert_eq!(posted.to, vec![dx_core::board::USER.to_owned()]);
+        assert!(posted.text.contains(&swarm_name), "{}", posted.text);
     }
 }

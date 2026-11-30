@@ -993,6 +993,7 @@ mod tests {
                 AgentEvent::BoardPosted {
                     swarm: "auth-fix".to_owned(),
                     id: 3,
+                    at_ms: 1_000,
                     from: "coordinator".to_owned(),
                     to: vec!["verifier".to_owned(), "all".to_owned()],
                     text: "first line\nsecond line".to_owned(),
@@ -1005,6 +1006,7 @@ mod tests {
                 AgentEvent::BoardPosted {
                     swarm: "auth-fix".to_owned(),
                     id: 1,
+                    at_ms: 1_000,
                     from: "a1".to_owned(),
                     to: vec!["all".to_owned()],
                     text: "bad\u{1b}[31m".to_owned(),

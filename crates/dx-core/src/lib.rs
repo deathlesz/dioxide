@@ -56,8 +56,8 @@ pub use journal::{
 };
 pub use message::{Conversation, Message, Role};
 pub use notice::{
-    AgentNoticeRow, Notice, NoticeRow, PROCESS_NOTICE_TAIL, ProcessNotice, ProcessNoticeRow,
-    parse_notice,
+    AgentNoticeRow, BoardNoticeRow, BoardPostRow, Notice, NoticeRow, PROCESS_NOTICE_TAIL,
+    ProcessNotice, ProcessNoticeRow, parse_notice,
 };
 pub use policy::{Decision, Mode, Policy};
 pub use provider::{

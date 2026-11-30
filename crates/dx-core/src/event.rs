@@ -19,6 +19,10 @@ pub enum UserMessageSource {
     Submitted,
     Steered,
     Queued,
+    /// Instructions dx wrote for the conversation, not text the user typed: the
+    /// message a `/swarm` starts a coordinator with. A frontend draws it as a
+    /// card of its own instead of echoing it as the user's own line.
+    Swarm,
 }
 
 /// Role of one restored transcript entry.
@@ -387,6 +391,8 @@ pub enum AgentEvent {
     BoardPosted {
         swarm: String,
         id: u64,
+        /// When the board numbered the post, in unix milliseconds.
+        at_ms: u64,
         from: String,
         to: Vec<String>,
         text: String,

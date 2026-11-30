@@ -5,6 +5,7 @@
 
 pub mod agent_tools;
 pub mod attachments;
+pub mod board_tools;
 pub mod edit;
 pub mod env;
 pub mod patch;
@@ -17,6 +18,7 @@ pub mod read;
 pub mod recall;
 pub mod shell;
 pub mod skill;
+pub mod swarm_land;
 pub mod task_tools;
 pub mod write;
 
@@ -32,6 +34,7 @@ pub use attachments::{
     AttachmentStore, ImageContainer, NoAttachments, Sniff, SniffedImage, caption,
     check_raw_size_fits, encoded_limit_message, encoded_size, image_magic, sniff, sniff_image,
 };
+pub use board_tools::{BoardPostTool, BoardReadTool, Posted, SwarmBoard};
 pub use edit::EditFileTool;
 pub use patch::ApplyPatchTool;
 pub use plan::PresentPlanTool;
@@ -47,6 +50,7 @@ pub use read::ReadFileTool;
 pub use recall::{NoRecall, RecallTool};
 pub use shell::BashTool;
 pub use skill::{NoSkills, SkillDocument, SkillLibrary, SkillLoadSource, SkillSummary, SkillTool};
+pub use swarm_land::{SwarmLandTool, SwarmLanding};
 pub use write::WriteFileTool;
 
 /// Create the built-in tool set backed by one process manager, the discovered
