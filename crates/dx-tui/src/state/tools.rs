@@ -197,6 +197,44 @@ impl AppState {
         }
 
         let start = self.take_tool_run(&call_id);
+
+        // A steer carries text for one member, so it reads as a card the way a
+        // message to that member does, not as a one-line tool row.
+        if tool == "agent_steer" {
+            let arguments = start.as_ref().map(|start| &start.arguments);
+            let target = arguments
+                .and_then(super::member_address)
+                .unwrap_or_else(|| "member".to_owned());
+            let mut body = arguments
+                .and_then(|arguments| arguments.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let heading = match status {
+                ToolStatus::Ok => format!("→ @{target}"),
+                other => {
+                    // A refused steer never reaches the member, so the tool's
+                    // own text is the only thing that says why.
+                    if !content.trim().is_empty() {
+                        if !body.is_empty() {
+                            body.push_str("\n\n");
+                        }
+
+                        body.push_str(content.trim());
+                    }
+
+                    format!("→ @{target} · {}", status_label(other))
+                }
+            };
+
+            self.transcript
+                .entries
+                .push(Entry::MemberCard { heading, body });
+            self.transcript.generation = self.transcript.generation.wrapping_add(1);
+
+            return;
+        }
+
         // A result with no matching start event has no dispatch
         // position, so it belongs where it arrived.
         let placement = start

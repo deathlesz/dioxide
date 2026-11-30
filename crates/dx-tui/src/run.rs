@@ -433,6 +433,7 @@ async fn run_interface<S: Screen>(
             Some(reply) = bridge.process_detail_rx.recv() => {
                 if let crate::bridge::ProcessReply::Stop { id, state: stopped, error } = &reply {
                     state.process_stop_replied(id, *stopped, error.as_deref());
+                    state.board.accept(&reply);
                 }
                 state.activity.accept(reply);
                 dirty = true;

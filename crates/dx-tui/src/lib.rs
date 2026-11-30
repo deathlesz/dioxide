@@ -6,6 +6,7 @@
 //! questions through [`question::TuiQuestionRouter`].
 
 mod activity;
+mod board;
 pub mod bridge;
 pub mod clipboard;
 pub mod commands;
@@ -24,6 +25,7 @@ pub mod theme;
 pub mod transcript;
 pub mod ui;
 
+pub use board::{Board, open_board};
 pub use bridge::{
     AuthKind, AuthSnapshot, CatalogSnapshot, ContextSnapshot, McpServerRow, McpSnapshot, ModelRow,
     TuiBridge, TuiCommand, TuiEndpoints, bridge,
@@ -34,7 +36,10 @@ pub use markdown::{RenderedLine, render as render_markdown};
 pub use notify::{Notifier, RecordingNotifier, SystemNotifier};
 pub use question::{PendingQuestion, TuiQuestionRouter};
 pub use run::{AskOutcome, DriverEnd, TuiConfig, TuiError, ask, run as run_tui, run_with_services};
-pub use state::{AppState, Entry, Header, UsageTotals, format_age, now_seconds};
+pub use state::{
+    AppState, DownView, Entry, Header, MemberView, PostView, SwarmView, UsageTotals, format_age,
+    now_seconds,
+};
 pub use terminal::TerminalGuard;
 pub use theme::Theme;
 pub use ui::{TranscriptLayout, render};

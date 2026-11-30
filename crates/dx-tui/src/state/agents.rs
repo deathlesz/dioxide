@@ -12,6 +12,9 @@ pub struct Agents {
     pub views: Vec<crate::bridge::AgentView>,
     /// The task graph.
     pub tasks: Vec<TaskView>,
+    /// The tool each working member is running right now, from its own events.
+    /// It is display detail for the status rows, never a transcript entry.
+    pub(crate) current: std::collections::BTreeMap<String, String>,
 }
 
 /// What a finished child agent reports about itself.
@@ -61,7 +64,12 @@ impl AppState {
         self.set_status(format!("{agent} started ({role})"));
         self.agents.views.push(crate::bridge::AgentView {
             id: agent.clone(),
+            name: None,
+            group: None,
             role: role.clone(),
+            model: self.header.model.clone(),
+            turns: 0,
+            queued: false,
             status: ChildStatus::Working,
             elapsed_ms: 0,
             steps: 0,
@@ -118,7 +126,12 @@ impl AppState {
         } else {
             self.agents.views.push(crate::bridge::AgentView {
                 id: agent.clone(),
+                name: None,
+                group: None,
                 role: role.clone(),
+                model: self.header.model.clone(),
+                turns: 1,
+                queued: false,
                 status,
                 elapsed_ms: u128::from(elapsed_ms),
                 steps,
@@ -147,6 +160,7 @@ impl AppState {
             entry_branch.clone_from(&branch);
         }
 
+        self.agents.current.remove(&agent);
         self.set_status(format!("{agent} {}", status.as_str()));
         self.transcript.generation = self.transcript.generation.wrapping_add(1);
     }
@@ -156,7 +170,10 @@ impl AppState {
     /// without pulling the child's output across.
     pub(super) fn agent_event(&mut self, agent: String, event: dx_core::event::AgentEvent) {
         if let dx_core::event::AgentEvent::ToolCallStarted { tool, .. } = event {
-            self.set_status(format!("{agent} running {}", friendly_tool_name(&tool)));
+            let label = friendly_tool_name(&tool).into_owned();
+
+            self.agents.current.insert(agent.clone(), label.clone());
+            self.set_status(format!("{agent} running {label}"));
         }
     }
 
@@ -170,6 +187,11 @@ impl AppState {
 
         if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
             view.status = status;
+            view.queued = queued;
+        }
+
+        if !status.is_working() {
+            self.agents.current.remove(&agent);
         }
 
         self.set_status(format!("{agent} {label}"));
@@ -180,7 +202,10 @@ impl AppState {
     pub(super) fn member_removed(&mut self, agent: String) {
         if let Some(view) = self.agents.views.iter_mut().find(|view| view.id == agent) {
             view.status = ChildStatus::Removed;
+            view.queued = false;
         }
+
+        self.agents.current.remove(&agent);
 
         self.set_status(format!("{agent} removed"));
     }

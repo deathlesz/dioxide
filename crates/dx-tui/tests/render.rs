@@ -2961,3 +2961,181 @@ fn a_cached_index_draws_the_same_frames_as_a_fresh_one() {
         assert_eq!(cached_buffer, fresh_buffer, "frame {index}");
     }
 }
+
+fn swarm_state(app: &mut AppState) {
+    app.apply_event(AgentEvent::SwarmStarted {
+        name: "audit".to_owned(),
+        budget_usd: "5".to_owned(),
+    });
+    app.apply_event(AgentEvent::BoardPosted {
+        swarm: "audit".to_owned(),
+        id: 1,
+        from: "coordinator".to_owned(),
+        to: vec!["parser".to_owned()],
+        text: "own the parser".to_owned(),
+        done: false,
+    });
+    app.apply_event(AgentEvent::BoardPosted {
+        swarm: "audit".to_owned(),
+        id: 2,
+        from: "parser".to_owned(),
+        to: vec!["coordinator".to_owned()],
+        text: "the parser compiles\nand the tests pass".to_owned(),
+        done: false,
+    });
+    app.apply_event(AgentEvent::SwarmBudget {
+        name: "audit".to_owned(),
+        budget_usd: "5".to_owned(),
+        spent_usd: "0.25".to_owned(),
+        exhausted: false,
+    });
+}
+
+fn working_member(app: &mut AppState) {
+    app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a1".to_owned(),
+        role: "worker".to_owned(),
+        task: None,
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+    app.apply_event(AgentEvent::AgentEvent {
+        agent: "a1".to_owned(),
+        event: Box::new(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: json!({ "command": "cargo test" }),
+        }),
+    });
+    app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a2".to_owned(),
+        role: "worker".to_owned(),
+        task: None,
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+}
+
+#[test]
+fn a_live_swarm_takes_the_row_under_the_composer() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+
+    let screen = draw(&mut app, 110, 24);
+
+    assert!(
+        screen.contains("swarm audit · #2 parser: the parser compiles · 2 posts · ↓ board"),
+        "{screen}"
+    );
+    assert!(screen.contains("@a1 · "), "{screen}");
+    assert!(screen.contains("· Bash"), "{screen}");
+    // One row per working member, and a member with no call yet is thinking.
+    assert!(screen.contains("@a2 · "), "{screen}");
+    assert!(screen.contains("· thinking"), "{screen}");
+    assert!(!screen.contains("agent working"), "{screen}");
+}
+
+#[test]
+fn a_usage_error_stays_visible_during_a_live_swarm() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    // `/agents foo` rejects its argument: that rejection is the only feedback
+    // the command gives, so a live swarm must not swallow it.
+    app.set_status("usage: /agents");
+
+    let screen = draw(&mut app, 110, 24);
+
+    assert!(screen.contains("usage: /agents"), "{screen}");
+    assert!(
+        screen.contains("swarm audit · "),
+        "the swarm row was dropped: {screen}"
+    );
+}
+
+#[test]
+fn a_narrow_status_row_is_elided() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+
+    let screen = draw(&mut app, 60, 24);
+
+    assert!(screen.contains("swarm audit · #2 parser"), "{screen}");
+    assert!(screen.contains('…'), "the row was not elided: {screen}");
+}
+
+#[test]
+fn the_board_drawer_shows_its_header_roster_and_feed() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+    dx_tui::open_board(&mut app);
+
+    let screen = draw(&mut app, 110, 30);
+
+    assert!(
+        screen.contains("swarm audit · live · 2 posts · $0.25 / $5"),
+        "{screen}"
+    );
+    assert!(screen.contains("roster"), "{screen}");
+    assert!(screen.contains("@coordinator"), "{screen}");
+    assert!(screen.contains("#2 @parser → @coordinator"), "{screen}");
+    assert!(screen.contains("the parser compiles"), "{screen}");
+}
+
+#[test]
+fn a_member_view_replaces_the_transcript_behind_a_banner() {
+    let mut app = state();
+
+    app.push_info("the session's own line");
+    app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a1".to_owned(),
+        role: "worker".to_owned(),
+        task: None,
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+    let view = app.agents.views[0].clone();
+    app.open_member(&view);
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        entries: vec![dx_core::event::HistoryEntry {
+            role: dx_core::event::HistoryRole::Assistant,
+            text: "the member's own answer".to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+        }],
+    });
+
+    let screen = draw(&mut app, 110, 24);
+
+    assert!(screen.contains("viewing @a1 · working"), "{screen}");
+    assert!(screen.contains("esc back"), "{screen}");
+    assert!(screen.contains("the member's own answer"), "{screen}");
+    assert!(
+        !screen.contains("the session's own line"),
+        "the session transcript stayed on screen: {screen}"
+    );
+}
+
+#[test]
+fn a_member_message_draws_a_card_in_the_transcript() {
+    let mut app = state();
+
+    app.apply_event(UiControl::MemberMessage {
+        target: "verifier".to_owned(),
+        text: "check the parser next".to_owned(),
+    });
+
+    let screen = draw(&mut app, 110, 24);
+
+    assert!(screen.contains("→ @verifier"), "{screen}");
+    assert!(screen.contains("check the parser next"), "{screen}");
+}

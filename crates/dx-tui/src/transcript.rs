@@ -321,6 +321,22 @@ struct StreamingBlock {
     width: usize,
 }
 
+/// One member's rendered conversation, with the identity that produced it.
+///
+/// The committed entries and the message still arriving are cached apart: a
+/// delta only re-renders the growing tail, and `lines` is the two concatenated.
+#[derive(Debug)]
+struct MemberBlock {
+    agent: String,
+    generation: u64,
+    width: usize,
+    expanded: bool,
+    /// Rows `lines` holds for the committed entries; the tail follows them.
+    committed: usize,
+    lines: Vec<Line<'static>>,
+    streaming: crate::markdown::StreamingRenderer,
+}
+
 /// Cached transcript layout. Committed entries and live blocks are rebuilt only
 /// when their generation, the width, or the palette changes; a display-only
 /// toggle rebuilds just the entries it affects, and tool bodies are wrapped
@@ -365,6 +381,8 @@ pub struct TranscriptLayout {
     /// The `/btw` answer, rendered incrementally. Rebuilt only when the panel
     /// width changes, so a delta costs the growing tail alone.
     btw: Option<(usize, crate::markdown::StreamingRenderer)>,
+    /// One member's conversation, as its own view draws it.
+    member: Option<MemberBlock>,
     /// Total lines from the previous render, for scroll anchoring.
     previous_total: usize,
     /// Revision of the cached committed entries. Bumped whenever an entry
@@ -381,6 +399,8 @@ pub struct TranscriptLayout {
     live_builds: usize,
     #[cfg(test)]
     index_builds: usize,
+    #[cfg(test)]
+    member_rebuilds: usize,
 }
 
 impl Default for TranscriptLayout {
@@ -408,6 +428,7 @@ impl Default for TranscriptLayout {
             reasoning_stream: None,
             thinking_header: Line::default(),
             btw: None,
+            member: None,
             previous_total: 0,
             entries_revision: 0,
             index_entries_revision: 0,
@@ -418,6 +439,8 @@ impl Default for TranscriptLayout {
             live_builds: 0,
             #[cfg(test)]
             index_builds: 0,
+            #[cfg(test)]
+            member_rebuilds: 0,
         }
     }
 }
@@ -446,6 +469,102 @@ impl TranscriptLayout {
         let (_, renderer) = self.btw.as_mut().expect("the cache was just built");
 
         renderer.render(&panel.answer)
+    }
+
+    /// Render one member's conversation for its own transcript view.
+    ///
+    /// The member's entries are not the session's, so they get a cache of their
+    /// own. Committed entries are rebuilt only when the conversation, the width,
+    /// or the expansion changes; the message still arriving is rendered by an
+    /// incremental renderer, so a delta costs the growing tail alone.
+    pub(crate) fn sync_member(
+        &mut self,
+        member: &crate::state::MemberView,
+        width: usize,
+        theme: &Theme,
+        expanded: bool,
+    ) -> &[Line<'static>] {
+        let width = width.max(1);
+        let content_width = width
+            .saturating_sub(CONTENT_GUTTER + usize::from(TRANSCRIPT_RIGHT_INSET))
+            .max(1);
+        let stale = self.member.as_ref().is_none_or(|cached| {
+            cached.agent != member.agent
+                || cached.generation != member.generation
+                || cached.width != width
+                || cached.expanded != expanded
+        });
+
+        if stale {
+            #[cfg(test)]
+            {
+                self.member_rebuilds += 1;
+            }
+
+            let mut lines: Vec<Line<'static>> = Vec::new();
+
+            for entry in &member.entries {
+                let (layout, _) = build_entry_with_images(
+                    entry,
+                    content_width,
+                    theme,
+                    false,
+                    expanded,
+                    &mut self.previews,
+                );
+
+                if !layout.lines.is_empty() && !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+
+                for (line, band) in layout.lines.into_iter().zip(layout.bands) {
+                    lines.push(match band {
+                        Some(band) => line.style(Style::default().bg(band)),
+                        None => line,
+                    });
+                }
+            }
+
+            self.member = Some(MemberBlock {
+                agent: member.agent.clone(),
+                generation: member.generation,
+                width,
+                expanded,
+                committed: lines.len(),
+                lines,
+                streaming: crate::markdown::StreamingRenderer::new(content_width, *theme),
+            });
+        }
+
+        let block = self.member.as_mut().expect("just cached");
+
+        // Drop the previous tail and render the one still arriving. The renderer
+        // keeps every finished block, so this costs the growing part only.
+        block.lines.truncate(block.committed);
+
+        if !member.streaming.trim().is_empty() {
+            if block.committed > 0 {
+                block.lines.push(Line::default());
+            }
+
+            let rows = block.streaming.render(&member.streaming);
+            let tail: Vec<Line<'static>> = rows
+                .iter()
+                .cloned()
+                .map(|row| {
+                    let (line, band) = assistant_row(row);
+
+                    match band {
+                        Some(band) => line.style(Style::default().bg(band)),
+                        None => line,
+                    }
+                })
+                .collect();
+
+            block.lines.extend(tail);
+        }
+
+        &self.member.as_ref().expect("just cached").lines
     }
 
     /// Bring the cached layout in line with the current state and width.
@@ -1581,6 +1700,9 @@ fn build_entry_with_images(
         Entry::Plan { body, mode, .. } => (plan_entry(body, *mode, width, theme), Vec::new()),
         Entry::ModeChange { from, to } => (mode_change_entry(*from, *to, width, theme), Vec::new()),
         Entry::Startup { version } => (startup_entry(version, width, theme), Vec::new()),
+        Entry::MemberCard { heading, body } => {
+            (member_card_entry(heading, body, width, theme), Vec::new())
+        }
         Entry::Agent {
             id,
             role,
@@ -1677,6 +1799,26 @@ fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool)
     }
 
     block_entry(lines, theme, border, expanded)
+}
+
+/// A message to or from a member is a card, the way a skill activation is: the
+/// heading names the address, and the body reads as markdown.
+fn member_card_entry(heading: &str, body: &str, width: usize, theme: &Theme) -> EntryLayout {
+    let mut lines = vec![Line::styled(
+        elide(heading, width),
+        Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    lines.extend(crate::markdown::render(body, width, theme).into_iter().map(
+        |row| match row.band {
+            Some(band) => Line::from(row.spans).style(Style::default().bg(band)),
+            None => Line::from(row.spans),
+        },
+    ));
+
+    block_entry(lines, theme, theme.accent, true)
 }
 
 fn assistant_row((line, band): StreamRow) -> (Line<'static>, Option<Color>) {
@@ -3132,6 +3274,50 @@ mod tests {
             "{:?}",
             lines[0].0.to_string()
         );
+    }
+
+    #[test]
+    fn a_member_delta_only_rebuilds_the_streaming_tail() {
+        let mut layout = TranscriptLayout::default();
+        let theme = crate::theme::Theme::fixed();
+        let mut member = crate::state::MemberView {
+            agent: "a1".to_owned(),
+            generation: 1,
+            entries: vec![Entry::Assistant("the first answer".to_owned())],
+            ..Default::default()
+        };
+
+        layout.sync_member(&member, 40, &theme, false);
+        assert_eq!(layout.member_rebuilds, 1, "the first frame built nothing");
+
+        // A streamed delta grows the tail only.
+        member.streaming.push_str("and the next");
+        layout.sync_member(&member, 40, &theme, false);
+        assert_eq!(
+            layout.member_rebuilds, 1,
+            "a delta rebuilt the committed entries"
+        );
+
+        // A completed message becomes an entry, which is a real change.
+        member
+            .entries
+            .push(Entry::Assistant("and the next".to_owned()));
+        member.generation = member.generation.wrapping_add(1);
+        member.streaming.clear();
+        let text: String = layout
+            .sync_member(&member, 40, &theme, false)
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_eq!(
+            layout.member_rebuilds, 2,
+            "a committed entry was not rebuilt"
+        );
+
+        assert!(text.contains("the first answer"), "{text}");
+        assert!(text.contains("and the next"), "{text}");
     }
 
     #[test]

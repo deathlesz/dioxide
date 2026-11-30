@@ -759,6 +759,11 @@ async fn handle_command(
 
             true
         }
+        TuiCommand::OpenMember { agent } => {
+            open_member(session, runtime, &agent, events);
+
+            true
+        }
         TuiCommand::ActivateSkill { name, prompt } => {
             turn::activate_skill_command(
                 session, runtime, discovery, command_rx, name, prompt, events,
@@ -768,6 +773,75 @@ async fn handle_command(
             true
         }
     }
+}
+
+/// Answer a member-view request with the conversation the member's own journal
+/// recorded.
+///
+/// The journal is the member's whole conversation, so the view shows the work
+/// it really did. A member the session never ran has nothing to show, and an
+/// unknown name is a mistake worth reporting rather than an empty screen.
+fn open_member(session: &Session, runtime: &Runtime, agent: &str, events: &Events) {
+    let known = session.agents.as_ref().is_some_and(|state| {
+        state
+            .registry
+            .snapshots_of(&[])
+            .iter()
+            .any(|snapshot| snapshot.id.to_string() == agent)
+    });
+    let session_id = session
+        .current_session
+        .lock()
+        .map(|id| id.clone())
+        .unwrap_or_else(|poison| poison.into_inner().clone());
+
+    match member_transcript(&runtime.paths, session_id.as_deref(), known, agent) {
+        Ok(entries) => events.control(dx_tui::bridge::UiControl::MemberHistory {
+            agent: agent.to_owned(),
+            entries,
+        }),
+        Err(message) => events.send(AgentEvent::Warning { message }),
+    }
+}
+
+/// The transcript of one member, or the warning that explains why there is none.
+///
+/// The three refusals are the ones a viewer would otherwise stare at an empty
+/// screen for: a name this session never ran, a session with no recorded
+/// journal, and a journal that cannot be rebuilt.
+fn member_transcript(
+    paths: &StatePaths,
+    session_id: Option<&str>,
+    known: bool,
+    agent: &str,
+) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
+    if !known {
+        return Err(format!("@{agent} is not a member of this session"));
+    }
+
+    let Some(session_id) = session_id else {
+        return Err(format!(
+            "@{agent} has no journal: this session was never recorded"
+        ));
+    };
+
+    member_history(paths, session_id, agent)
+        .map_err(|error| format!("cannot show @{agent}: {error}"))
+}
+
+/// The transcript of one member, rebuilt from the journal that member wrote.
+fn member_history(
+    paths: &StatePaths,
+    session_id: &str,
+    agent: &str,
+) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
+    let conversation = crate::child_journal::ChildJournal::load_conversation(
+        &paths.session_dir(session_id),
+        agent,
+    )
+    .map_err(|error| error.to_string())?;
+
+    Ok(frontend::history_entries(&conversation))
 }
 
 #[cfg(test)]
@@ -786,6 +860,8 @@ mod tests {
     use super::handoff::{HANDOFF_INSTRUCTION, handoff_brief, handoff_seed};
     use super::processes::{PROCESS_PROGRESS_PENDING_CAP, push_pending};
     use crate::session::{LoadedSession, QueuedInput, SessionJournal};
+    use crate::state::StatePaths;
+    use dx_core::AgentJournal;
     use dx_tui::bridge::{UiControl, UiEvent};
 
     /// A member runtime that starts a turn and never runs it.
@@ -1578,6 +1654,100 @@ mod tests {
         let written = std::fs::read_to_string(paths.journal_path(journal.id().as_str())).unwrap();
 
         assert!(written.contains("\"mode\":\"plan\""), "{written}");
+    }
+
+    #[tokio::test]
+    async fn a_member_view_rebuilds_the_conversation_the_member_journaled() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&Message::user_text("check the parser"))
+            .await
+            .unwrap();
+        journal
+            .record_message(&Message::new(
+                dx_core::message::Role::Assistant,
+                vec![dx_core::content::Content::text("the parser is clean")],
+            ))
+            .await
+            .unwrap();
+
+        let entries = super::member_history(&paths, "session-1", "a2").unwrap();
+
+        let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["check the parser", "the parser is clean"],
+            "{entries:?}"
+        );
+
+        // A member that never ran a turn answers with an empty transcript
+        // instead of failing the view.
+        assert!(
+            super::member_history(&paths, "session-1", "a9")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_view_reports_why_it_has_nothing_to_show() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&Message::user_text("check the parser"))
+            .await
+            .unwrap();
+
+        let entries = super::member_transcript(&paths, Some("session-1"), true, "a2").unwrap();
+        assert_eq!(entries.len(), 1);
+
+        // A member the session never gave a turn answers with an empty
+        // transcript, not a warning.
+        assert!(
+            super::member_transcript(&paths, Some("session-1"), true, "a1")
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            super::member_transcript(&paths, Some("session-1"), false, "a9").unwrap_err(),
+            "@a9 is not a member of this session"
+        );
+        assert_eq!(
+            super::member_transcript(&paths, None, true, "a2").unwrap_err(),
+            "@a2 has no journal: this session was never recorded"
+        );
+
+        // A journal that cannot be rebuilt names the member and the reason.
+        let path = crate::child_journal::ChildJournal::path_for(&dir, "a2");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not a record\n")
+            .unwrap();
+
+        let error = super::member_transcript(&paths, Some("session-1"), true, "a2").unwrap_err();
+        assert!(error.starts_with("cannot show @a2: "), "{error}");
     }
 
     #[tokio::test]

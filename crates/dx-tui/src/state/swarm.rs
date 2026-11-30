@@ -1,0 +1,423 @@
+//! The swarm, its board, and its budget as the dashboard shows them.
+//!
+//! Fed by the swarm events ([`dx_core::event::AgentEvent::SwarmStarted`],
+//! [`dx_core::event::AgentEvent::BoardPosted`], and the two lifecycle events)
+//! plus one wholesale replacement the driver publishes on resume and on a
+//! session switch. One swarm is active per session, so the state is one view,
+//! not a list.
+
+use dx_core::swarm::SwarmPhase;
+
+use super::{AppState, Entry};
+
+/// One board post, as the feed, the detail pane, and a status row draw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostView {
+    pub id: u64,
+    /// The sender's address without its `@`: a member name, an agent id, or one
+    /// of the keywords `coordinator` and `dx`.
+    pub from: String,
+    /// The addresses the post was delivered to, without a leading `@`.
+    pub to: Vec<String>,
+    pub text: String,
+    /// Unix milliseconds of arrival. The event carries no stamp, so the frontend
+    /// records the moment it saw the post.
+    pub at_ms: u64,
+    pub done: bool,
+}
+
+impl PostView {
+    /// The body up to its first line break: one feed row, or one status row.
+    pub fn summary(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+
+    /// The addresses as one string, `@a @group`.
+    pub fn addresses(&self) -> String {
+        self.to
+            .iter()
+            .map(|address| format!("@{address}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Whether the post was addressed to the user, who reads it as a card.
+    pub fn to_user(&self) -> bool {
+        self.to
+            .iter()
+            .any(|address| address == dx_core::board::USER)
+    }
+
+    /// Whether this post was sent by, or addressed to, one address.
+    pub fn mentions(&self, key: &str) -> bool {
+        self.from == key || self.to.iter().any(|address| address == key)
+    }
+
+    /// The sender and recipients of the feed row: `from → to`.
+    pub fn route(&self) -> String {
+        format!("@{} → {}", self.from, self.addresses())
+    }
+
+    /// The post's clock time as `hh:mm:ss`.
+    ///
+    /// The stamp is a wall-clock instant, and dx keeps no timezone data, so the
+    /// clock is UTC.
+    pub fn clock(&self) -> String {
+        let seconds = (self.at_ms / 1000) % 86_400;
+
+        format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60
+        )
+    }
+}
+
+/// The swarm on screen: its phase, its money, and its board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmView {
+    pub name: String,
+    pub phase: SwarmPhase,
+    /// The budget as the event spelled it, so a display never re-rounds it.
+    pub budget_usd: String,
+    pub spent_usd: String,
+    /// Posts in board order; the newest is last.
+    pub posts: Vec<PostView>,
+}
+
+impl SwarmView {
+    /// A live or done swarm owns the drawer and the status rows; a finished one
+    /// is read-only history.
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase, SwarmPhase::Live | SwarmPhase::Done)
+    }
+
+    /// The phase word the header and the status row print.
+    pub fn phase_label(&self) -> &'static str {
+        match self.phase {
+            SwarmPhase::Live => "live",
+            SwarmPhase::Done => "done",
+            SwarmPhase::Finished => "finished",
+        }
+    }
+
+    /// The newest post.
+    pub fn latest(&self) -> Option<&PostView> {
+        self.posts.last()
+    }
+
+    pub fn post_count(&self) -> usize {
+        self.posts.len()
+    }
+
+    /// The newest post one member sent: the board numbers posts in arrival
+    /// order, so this is also the highest number the member holds.
+    pub fn latest_post_of(&self, key: &str) -> Option<u64> {
+        self.posts
+            .iter()
+            .rev()
+            .find(|post| post.from == key)
+            .map(|post| post.id)
+    }
+
+    /// Whether one member sent or received a post, which is how the roster
+    /// knows the swarm it belongs to.
+    pub fn mentions(&self, key: &str) -> bool {
+        self.posts.iter().any(|post| post.mentions(key))
+    }
+
+    /// The header line: `swarm <name> · live · 3 posts · $0.42 / $5`.
+    pub fn header(&self) -> String {
+        format!(
+            "swarm {} · {} · {} post{} · ${} / ${}",
+            self.name,
+            self.phase_label(),
+            self.post_count(),
+            if self.post_count() == 1 { "" } else { "s" },
+            self.spent_usd,
+            self.budget_usd
+        )
+    }
+}
+
+impl AppState {
+    /// `/swarm` started: a new board replaces any previous one.
+    pub(super) fn swarm_started(&mut self, name: String, budget_usd: String) {
+        self.swarm = Some(SwarmView {
+            name,
+            phase: SwarmPhase::Live,
+            budget_usd,
+            spent_usd: "0".to_owned(),
+            posts: Vec::new(),
+        });
+        self.set_status("swarm started".to_owned());
+    }
+
+    /// The coordinator marked the swarm done; members may still be working.
+    pub(super) fn swarm_done(&mut self, name: String) {
+        if let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == name) {
+            swarm.phase = SwarmPhase::Done;
+            self.set_status("swarm done".to_owned());
+        }
+    }
+
+    /// The swarms finished: the board stays as read-only history.
+    pub(super) fn swarm_finished(&mut self, name: String, spent_usd: String) {
+        if let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == name) {
+            swarm.phase = SwarmPhase::Finished;
+            swarm.spent_usd = spent_usd;
+            self.set_status("swarm finished".to_owned());
+        }
+    }
+
+    /// Spend or budget changed under a running swarm.
+    pub(super) fn swarm_budget(&mut self, name: String, budget_usd: String, spent_usd: String) {
+        if let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == name) {
+            swarm.budget_usd = budget_usd;
+            swarm.spent_usd = spent_usd;
+        }
+    }
+
+    /// One board post landed: the feed grows by one row, and a post addressed
+    /// to the user is also a card in the transcript.
+    pub(super) fn board_post(&mut self, swarm_name: &str, post: PostView) {
+        let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == swarm_name) else {
+            return;
+        };
+
+        if post.to_user() {
+            self.transcript.entries.push(Entry::MemberCard {
+                heading: format!("#{} · {}", post.id, post.route()),
+                body: post.text.clone(),
+            });
+            self.transcript.generation = self.transcript.generation.wrapping_add(1);
+        }
+
+        // A post can mark the swarm done before its own event arrives.
+        if post.done && swarm.phase == SwarmPhase::Live {
+            swarm.phase = SwarmPhase::Done;
+        }
+
+        swarm.posts.push(post);
+    }
+
+    /// Replace the view wholesale, as a resume or a session switch publishes it.
+    pub(super) fn apply_swarm_snapshot(
+        &mut self,
+        name: String,
+        phase: SwarmPhase,
+        budget_usd: String,
+        spent_usd: String,
+        posts: Vec<PostView>,
+    ) {
+        self.swarm = Some(SwarmView {
+            name,
+            phase,
+            budget_usd,
+            spent_usd,
+            posts,
+        });
+    }
+
+    /// A different session has no swarm on screen.
+    pub(super) fn clear_swarm(&mut self) {
+        self.swarm = None;
+        self.board.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dx_core::policy::Mode;
+    use dx_core::swarm::SwarmPhase;
+
+    use super::{PostView, SwarmView};
+    use crate::bridge::UiControl;
+    use crate::state::{AppState, Entry, Header};
+
+    fn state() -> AppState {
+        AppState::new(Header {
+            model: "vendor/model".to_owned(),
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: PathBuf::from("/work/project"),
+            launch_dir: PathBuf::from("/work/project"),
+            version: "0.1.0".to_owned(),
+            branch: None,
+        })
+    }
+
+    fn post(id: u64, from: &str, to: &[&str], text: &str) -> PostView {
+        PostView {
+            id,
+            from: from.to_owned(),
+            to: to.iter().map(|address| (*address).to_owned()).collect(),
+            text: text.to_owned(),
+            at_ms: 1_700_000_000_000,
+            done: false,
+        }
+    }
+
+    fn started(state: &mut AppState) {
+        state.apply_event(dx_core::event::AgentEvent::SwarmStarted {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+        });
+    }
+
+    #[test]
+    fn the_swarm_events_build_one_view() {
+        let mut state = state();
+
+        started(&mut state);
+        state.apply_event(dx_core::event::AgentEvent::BoardPosted {
+            swarm: "audit".to_owned(),
+            id: 1,
+            from: "coordinator".to_owned(),
+            to: vec!["worker".to_owned()],
+            text: "own the parser".to_owned(),
+            done: false,
+        });
+        state.apply_event(dx_core::event::AgentEvent::SwarmBudget {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+            spent_usd: "0.25".to_owned(),
+            exhausted: false,
+        });
+
+        let swarm = state.swarm.as_ref().expect("the swarm view");
+        assert_eq!(swarm.phase, SwarmPhase::Live);
+        assert_eq!(swarm.header(), "swarm audit · live · 1 post · $0.25 / $5");
+        assert_eq!(swarm.posts[0].route(), "@coordinator → @worker");
+
+        state.apply_event(dx_core::event::AgentEvent::SwarmDone {
+            name: "audit".to_owned(),
+        });
+        state.apply_event(dx_core::event::AgentEvent::SwarmFinished {
+            name: "audit".to_owned(),
+            spent_usd: "0.5".to_owned(),
+            integration_branch: Some("dx/session/swarm-audit".to_owned()),
+        });
+
+        let swarm = state.swarm.as_ref().expect("the history stays");
+        assert_eq!(swarm.phase, SwarmPhase::Finished);
+        assert!(!swarm.is_active());
+        assert_eq!(swarm.spent_usd, "0.5");
+        assert_eq!(swarm.posts.len(), 1, "finishing keeps the board");
+    }
+
+    #[test]
+    fn a_snapshot_replaces_the_view_and_a_session_switch_clears_it() {
+        let mut state = state();
+        started(&mut state);
+        state.board.open = true;
+
+        let posts = vec![
+            post(1, "coordinator", &["all"], "briefs"),
+            post(2, "worker", &["coordinator"], "done"),
+        ];
+        state.apply_event(UiControl::SwarmSnapshot {
+            name: "audit".to_owned(),
+            phase: SwarmPhase::Done,
+            budget_usd: "2".to_owned(),
+            spent_usd: "1.5".to_owned(),
+            posts: posts.clone(),
+        });
+
+        let swarm = state.swarm.as_ref().expect("the snapshot");
+        assert_eq!(swarm.posts, posts);
+        assert_eq!(swarm.phase, SwarmPhase::Done);
+        assert_eq!(swarm.header(), "swarm audit · done · 2 posts · $1.5 / $2");
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(state.swarm.is_none(), "the old swarm stayed on screen");
+        assert!(!state.board.open, "the old board stayed open");
+    }
+
+    #[test]
+    fn a_post_to_the_user_is_also_a_transcript_card() {
+        let mut state = state();
+        started(&mut state);
+
+        state.apply_event(dx_core::event::AgentEvent::BoardPosted {
+            swarm: "audit".to_owned(),
+            id: 7,
+            from: "coordinator".to_owned(),
+            to: vec!["user".to_owned()],
+            text: "The parser is ready; the tests are next.".to_owned(),
+            done: true,
+        });
+
+        let Entry::MemberCard { heading, body } = state
+            .transcript
+            .entries
+            .last()
+            .expect("a card for the user")
+        else {
+            panic!("the post drew no card");
+        };
+
+        assert_eq!(heading, "#7 · @coordinator → @user");
+        assert_eq!(body, "The parser is ready; the tests are next.");
+
+        let swarm = state.swarm.as_ref().expect("the board");
+        assert_eq!(swarm.phase, SwarmPhase::Done, "a done post sets the phase");
+    }
+
+    #[test]
+    fn a_post_for_another_swarm_is_ignored() {
+        let mut state = state();
+        started(&mut state);
+
+        state.apply_event(dx_core::event::AgentEvent::BoardPosted {
+            swarm: "other".to_owned(),
+            id: 1,
+            from: "coordinator".to_owned(),
+            to: vec!["all".to_owned()],
+            text: "not this board".to_owned(),
+            done: false,
+        });
+
+        assert_eq!(state.swarm.as_ref().expect("the board").post_count(), 0);
+    }
+
+    #[test]
+    fn a_post_summary_is_its_first_line_and_its_clock_is_utc() {
+        let post = PostView {
+            at_ms: 1_700_000_000_000,
+            ..post(3, "worker", &["coordinator"], "first line\nsecond line")
+        };
+
+        assert_eq!(post.summary(), "first line");
+        assert_eq!(post.clock(), "22:13:20");
+    }
+
+    #[test]
+    fn the_latest_post_of_a_member_is_its_most_recent_one() {
+        let swarm = SwarmView {
+            name: "audit".to_owned(),
+            phase: SwarmPhase::Live,
+            budget_usd: "5".to_owned(),
+            spent_usd: "0".to_owned(),
+            posts: vec![
+                post(1, "worker", &["all"], "one"),
+                post(2, "verifier", &["all"], "two"),
+                post(3, "worker", &["all"], "three"),
+            ],
+        };
+
+        // The board numbers posts in arrival order, so the newest match also
+        // carries the highest number.
+        assert_eq!(swarm.latest_post_of("worker"), Some(3));
+        assert_eq!(swarm.latest_post_of("verifier"), Some(2));
+        assert_eq!(swarm.latest_post_of("missing"), None);
+        assert!(swarm.mentions("worker"));
+        assert!(!swarm.mentions("soundcheck"));
+    }
+}

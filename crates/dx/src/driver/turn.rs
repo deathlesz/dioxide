@@ -491,6 +491,11 @@ async fn handle_while_running(
             btw::ask_during_turn(session, runtime, id, question, journal.clone(), events).await;
         }
         TuiCommand::BtwCancel(id) => btw::cancel(runtime, id).await,
+        // Reading a member's journal only displays what it already recorded, so
+        // it is answered mid-turn instead of waiting for the boundary.
+        TuiCommand::OpenMember { agent } => {
+            super::open_member(session, runtime, &agent, events);
+        }
         TuiCommand::ListSessions => {
             runtime
                 .lifecycle

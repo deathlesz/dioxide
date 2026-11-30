@@ -75,12 +75,18 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // The rows above the composer share its horizontal bounds too, so they
     // elide and wrap at the width they are drawn into.
     let row_width = composer_bounds.width as usize;
-    let notice =
-        if state.status.starts_with("unknown command") || state.status.starts_with("usage:") {
-            Some(state.status.clone())
-        } else {
-            queue_notice(state, row_width)
-        };
+    // A live swarm owns the row under the composer: its latest post and the
+    // members that are working. Without one the old activity notice stands.
+    let status_rows = swarm_status_rows(state, row_width);
+    // A rejected command is the only feedback that command gives, so it gets a
+    // row of its own rather than being dropped while a swarm is on screen.
+    let notice = if status_command_error(state) {
+        Some(state.status.clone())
+    } else if status_rows.is_empty() {
+        queue_notice(state, row_width)
+    } else {
+        None
+    };
     let follow_ups = follow_up_lines(state, row_width);
     let attachments = attachment_tray_lines(state, row_width);
 
@@ -95,11 +101,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // Skip the cosmetic margin when it would displace the minimum composer,
     // transcript, or footer on very short terminals.
     let bottom_padding = u16::from(area.height >= 8);
-    let notice_height = u16::from(notice.is_some());
+    let notice_height = (status_rows.len() as u16).saturating_add(u16::from(notice.is_some()));
+    let banner_height = u16::from(state.member.is_some());
     let follow_up_height = follow_ups.len() as u16;
     let attachment_height = attachments.len() as u16;
     let reserved = 1_u16
         .saturating_add(busy_spacing)
+        .saturating_add(banner_height)
         .saturating_add(jump_height)
         .saturating_add(notice_height)
         .saturating_add(follow_up_height)
@@ -115,7 +123,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // The panel slot above the composer shares the composer's horizontal
     // bounds, so the whole column reads as one inset block.
     let panel_width = composer_bounds.width;
-    let menu = if state.activity.open && !menu_open {
+    let menu = if state.board.open && !menu_open {
+        Some(board_panel(state, panel_width, panel_max))
+    } else if state.activity.open && !menu_open {
         Some(activity_panel(state, panel_width, panel_max.min(14)))
     } else if let Some(progress) = &state.overlays.question {
         Some(question_panel(
@@ -136,7 +146,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         })
     };
     let panel_height = menu.as_ref().map(MenuPanel::height).unwrap_or(0);
-    let mut rows = [0; 9];
+    let mut rows = [0; 10];
     let mut remaining = area.height - bottom_padding;
     let mut allocate = |index, requested: u16| {
         let count = requested.min(remaining);
@@ -145,20 +155,21 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     };
 
     let active = if menu_open {
-        (5, panel_height)
+        (6, panel_height)
     } else {
-        (7, input_height)
+        (8, input_height)
     };
     allocate(active.0, 1);
-    allocate(8, footer_height);
+    allocate(9, footer_height);
     allocate(0, 1);
+    allocate(1, banner_height);
     allocate(active.0, active.1.saturating_sub(1));
-    allocate(1, jump_height);
-    allocate(5, if menu_open { 0 } else { panel_height });
-    allocate(6, completion_height);
-    allocate(2, notice_height);
-    allocate(4, attachment_height);
-    allocate(3, follow_up_height);
+    allocate(2, jump_height);
+    allocate(6, if menu_open { 0 } else { panel_height });
+    allocate(7, completion_height);
+    allocate(3, notice_height);
+    allocate(5, attachment_height);
+    allocate(4, follow_up_height);
     rows[0] += remaining;
 
     // Keep the spinner as the last transcript row, with a blank page row
@@ -166,7 +177,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let busy_spacing = busy_spacing.min(rows[0].saturating_sub(1));
     rows[0] -= busy_spacing;
     let mut y = area.y;
-    let chunks = std::array::from_fn::<_, 9, _>(|index| {
+    let chunks = std::array::from_fn::<_, 10, _>(|index| {
         let height = rows[index];
         let section = Rect { y, height, ..area };
         y += height;
@@ -176,11 +187,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         section
     });
 
-    render_transcript(frame, chunks[0], state, layout);
+    if state.member.is_some() {
+        render_member(frame, chunks[0], state, layout);
+    } else {
+        render_transcript(frame, chunks[0], state, layout);
+    }
+
+    render_member_banner(frame, composer_row(chunks[1]), state);
     state.transcript.jump_area = Rect::default();
     const JUMP: &str = "Jump to latest ↓";
     let jump_width = Span::raw(JUMP).width() as u16;
-    let divider = chunks[1];
+    let divider = chunks[2];
     let jump_row = composer_row(divider);
     if state.detached() && jump_row.height > 0 && jump_row.width >= jump_width {
         state.transcript.jump_area =
@@ -204,25 +221,29 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         );
     }
 
-    if let Some(notice) = notice {
-        render_notice(frame, composer_row(chunks[2]), state, &notice);
-    }
+    render_status_rows(
+        frame,
+        composer_row(chunks[3]),
+        state,
+        status_rows,
+        notice.as_deref(),
+    );
 
     if !follow_ups.is_empty() {
-        render_follow_ups(frame, composer_row(chunks[3]), state, &follow_ups);
+        render_follow_ups(frame, composer_row(chunks[4]), state, &follow_ups);
     }
 
     if !attachments.is_empty() {
-        render_attachment_tray(frame, composer_row(chunks[4]), &attachments);
+        render_attachment_tray(frame, composer_row(chunks[5]), &attachments);
     }
 
     if let Some(menu) = &menu {
-        render_menu_panel(frame, composer_row(chunks[5]), &state.theme, menu);
+        render_menu_panel(frame, composer_row(chunks[6]), &state.theme, menu);
     }
 
-    render_completions(frame, chunks[6], state);
-    render_composer(frame, composer_row(chunks[7]), state, &composer);
-    render_footer(frame, composer_row(chunks[8]), state);
+    render_completions(frame, chunks[7], state);
+    render_composer(frame, composer_row(chunks[8]), state, &composer);
+    render_footer(frame, composer_row(chunks[9]), state);
 
     let area = screen;
     if !menu_open && let Some(selected) = state.catalog.picker {
@@ -378,6 +399,291 @@ fn panel_style(theme: &Theme) -> Style {
     }
 }
 
+/// The row under the composer while a swarm is live.
+///
+/// One row names the swarm and its newest post; every working member gets a row
+/// of its own with the tool it is running. Without a swarm the caller falls back
+/// to the plain activity notice.
+fn swarm_status_rows(state: &AppState, width: usize) -> Vec<Line<'static>> {
+    let Some(swarm) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) else {
+        return Vec::new();
+    };
+
+    let theme = &state.theme;
+    let width = width.max(1);
+    let mut row = format!("swarm {}", swarm.name);
+
+    if let Some(post) = swarm.latest() {
+        row.push_str(&format!(
+            " · #{} {}: {}",
+            post.id,
+            post.from,
+            post.summary()
+        ));
+    }
+
+    row.push_str(&format!(" · {} posts · ↓ board", swarm.post_count()));
+
+    let mut rows = vec![Line::styled(
+        elide(&row, width),
+        Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    for agent in state
+        .agents
+        .views
+        .iter()
+        .filter(|agent| agent.status.is_working())
+    {
+        let name = agent.name.clone().unwrap_or_else(|| agent.id.clone());
+        let tool = state
+            .agents
+            .current
+            .get(&agent.id)
+            .map_or("thinking", String::as_str);
+        let row = format!(
+            "@{name} · {} · {tool}",
+            crate::state::format_elapsed(agent.elapsed_ms)
+        );
+
+        rows.push(Line::styled(
+            elide(&row, width),
+            Style::default().fg(theme.dim),
+        ));
+    }
+
+    rows
+}
+
+/// The member banner: `viewing @name · <state> · <elapsed> · esc back`.
+fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
+    if area.height == 0 {
+        return;
+    }
+
+    let Some(member) = state.member.as_ref() else {
+        return;
+    };
+
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            elide(&member.banner(), area.width as usize),
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        area,
+    );
+}
+
+/// Draw a member's own conversation in place of the session transcript.
+fn render_member(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    layout: &mut TranscriptLayout,
+) {
+    state.transcript.area = area;
+
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let theme = state.theme;
+    let expanded = state.transcript.expanded;
+    let Some(member) = state.member.as_ref() else {
+        return;
+    };
+
+    let lines = layout.sync_member(member, area.width as usize, &theme, expanded);
+    let height = area.height as usize;
+    let start = lines.len().saturating_sub(height);
+
+    frame.render_widget(
+        Paragraph::new(lines[start..].to_vec()),
+        Rect {
+            width: area.width.saturating_sub(TRANSCRIPT_RIGHT_INSET),
+            ..area
+        },
+    );
+}
+
+/// The swarm board drawer: header, roster, posts feed, and the selected post in
+/// full.
+fn board_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
+    let board = &state.board;
+    let theme = &state.theme;
+    let width = width.saturating_sub(1).max(1) as usize;
+    let max_rows = max_rows.max(3);
+
+    let Some(swarm) = state.swarm.as_ref() else {
+        return MenuPanel {
+            body: vec![Line::from("no swarm in this session")],
+            hint: hint_line(theme, "esc close"),
+            cursor: None,
+        }
+        .clipped(max_rows, theme);
+    };
+
+    let roster = crate::board::Board::roster(state);
+    let posts = board.posts(swarm);
+    let mut body = vec![Line::styled(
+        elide(&swarm.header(), width),
+        Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    // Roster, feed, and detail share what is left after the header and the
+    // hint. The roster keeps at most a third; the detail pane gives the selected
+    // post a few rows, and expands to half the drawer on `Enter`.
+    let available = max_rows.saturating_sub(2);
+    let detail_height = match (board.selected_post(&posts), available > 6) {
+        (Some(_), true) if board.detail => (available / 2).clamp(4, 12),
+        (Some(_), true) => (available / 3).clamp(2, 6),
+        _ => 0,
+    };
+    let roster_height = available
+        .saturating_sub(detail_height)
+        .min(roster.len())
+        .min((available / 3).max(2));
+    let feed_height = available.saturating_sub(roster_height + detail_height);
+
+    if board.confirm.is_some() {
+        let id = board.confirm.as_deref().unwrap_or_default();
+        body.push(Line::styled(
+            elide(&format!("Stop {id}?"), width),
+            Style::default().fg(theme.warning),
+        ));
+    }
+
+    let selected_row = board.roster_index(&roster);
+    let first = selected_row.saturating_sub(roster_height.saturating_sub(1));
+
+    body.push(pane_heading(
+        "roster",
+        board.pane == crate::board::Pane::Roster,
+        theme,
+        width,
+    ));
+    for (index, row) in roster.iter().enumerate().skip(first).take(roster_height) {
+        let selected = index == selected_row;
+        body.push(Line::styled(
+            elide(&format!("{} {}", row.glyph(), row.line()), width),
+            row_style(theme, selected),
+        ));
+    }
+
+    body.push(pane_heading(
+        &if board.filter.is_empty() {
+            "posts".to_owned()
+        } else {
+            format!("posts · filter {}", board.filter)
+        },
+        board.pane == crate::board::Pane::Feed,
+        theme,
+        width,
+    ));
+    let selected_post = board.post_index(&posts);
+    let first_post = selected_post.map_or(0, |index| {
+        index.saturating_add(1).saturating_sub(feed_height)
+    });
+
+    for (index, post) in posts.iter().enumerate().skip(first_post).take(feed_height) {
+        let row = format!(
+            "#{} {} · {} · {}",
+            post.id,
+            post.route(),
+            post.clock(),
+            post.summary()
+        );
+
+        body.push(Line::styled(
+            elide(&row, width),
+            row_style(theme, Some(index) == selected_post),
+        ));
+    }
+
+    if let Some(post) = board.selected_post(&posts) {
+        for line in detail_lines(post, detail_height, board.detail_scroll, width, theme) {
+            body.push(line);
+        }
+    }
+
+    let hint = if board.filtering {
+        format!("filter: {}▏ · enter keep · esc clear", board.filter)
+    } else if board.confirm.is_some() {
+        "enter stop · esc cancel".to_owned()
+    } else {
+        format!(
+            "{} · j/k move · tab panes · enter open · f follow · p filter · esc close",
+            board.pane.label()
+        )
+    };
+
+    MenuPanel {
+        body,
+        hint: hint_line(theme, &hint),
+        cursor: None,
+    }
+    .clipped(max_rows, theme)
+}
+
+/// Which pane the movement keys act in, marked when it has focus.
+fn pane_heading(label: &str, focused: bool, theme: &Theme, width: usize) -> Line<'static> {
+    let marker = if focused { "▸ " } else { "  " };
+    let style = if focused {
+        Style::default().fg(theme.accent).bold()
+    } else {
+        Style::default().fg(theme.dim)
+    };
+
+    Line::styled(elide(&format!("{marker}{label}"), width), style)
+}
+
+fn row_style(theme: &Theme, selected: bool) -> Style {
+    if selected {
+        Style::default().fg(theme.fg).bg(theme.element).bold()
+    } else {
+        Style::default().fg(theme.fg)
+    }
+}
+
+/// The selected post in full, rendered as markdown and windowed to `height`.
+fn detail_lines(
+    post: &crate::state::PostView,
+    height: usize,
+    scroll: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if height == 0 {
+        return Vec::new();
+    }
+
+    let mut lines = vec![Line::styled(
+        elide(&format!("#{} {}", post.id, post.route()), width),
+        Style::default().fg(theme.dim),
+    )];
+
+    for line in crate::markdown::render(&post.text, width, theme) {
+        let mut row = Line::from(line.spans);
+
+        if let Some(band) = line.band {
+            row = row.style(Style::default().bg(band));
+        }
+
+        lines.push(row);
+    }
+
+    let visible = height.saturating_sub(1);
+    let first = scroll.min(lines.len().saturating_sub(1));
+
+    lines.into_iter().skip(first).take(visible).collect()
+}
+
 fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
     let drawer = &state.activity;
     let theme = &state.theme;
@@ -443,7 +749,7 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
         if drawer.processes {
             "↑↓ select · ←→ tabs · Enter details · s stop · Esc close"
         } else {
-            "↑↓ select · ←→ tabs · Enter details · Esc close"
+            "↑↓ select · ←→ tabs · Enter open · m steer · Esc close"
         }
     };
     MenuPanel {
@@ -1697,6 +2003,44 @@ fn composer_identity(state: &AppState, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Draw the swarm rows and, under them, a command rejection when there is one.
+fn render_status_rows(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    rows: Vec<Line<'static>>,
+    notice: Option<&str>,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let rows_height = (rows.len() as u16).min(area.height);
+
+    if !rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(rows),
+            Rect {
+                height: rows_height,
+                ..area
+            },
+        );
+    }
+
+    if let Some(notice) = notice {
+        render_notice(
+            frame,
+            Rect {
+                y: area.y + rows_height,
+                height: area.height.saturating_sub(rows_height),
+                ..area
+            },
+            state,
+            notice,
+        );
+    }
+}
+
 fn render_notice(frame: &mut Frame, area: Rect, state: &AppState, notice: &str) {
     if area.height == 0 {
         return;
@@ -1709,6 +2053,14 @@ fn render_notice(frame: &mut Frame, area: Rect, state: &AppState, notice: &str) 
         ))),
         area,
     );
+}
+
+/// Whether the status line is a command rejection the user has to see.
+///
+/// These two prefixes are the only statuses that reach the screen, so they keep
+/// their row even when a swarm owns the others.
+fn status_command_error(state: &AppState) -> bool {
+    state.status.starts_with("unknown command") || state.status.starts_with("usage:")
 }
 
 /// The process notice is its own line above the queued follow-ups.

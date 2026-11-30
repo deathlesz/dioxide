@@ -196,9 +196,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/agents",
-        usage: "/agents [id]",
-        hint: "[id]",
-        description: "list child agents and their reports",
+        usage: "/agents",
+        hint: "",
+        description: "open the agent and process drawer",
         values: &[],
     },
     CommandSpec {

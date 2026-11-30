@@ -21,12 +21,14 @@ mod discovery;
 mod gates;
 mod history;
 mod login;
+mod member;
 mod overlays;
 mod processes;
 mod queue;
 mod reasoning;
 mod sessions;
 mod streams;
+mod swarm;
 mod tools;
 mod transcript;
 mod turn;
@@ -39,15 +41,27 @@ use discovery::Discovery;
 use gates::SessionGates;
 use history::PromptHistory;
 pub use login::{Login, LoginModal};
+pub use member::MemberView;
 pub use overlays::{Overlays, PlanAction, PlanChoice};
 use processes::Processes;
 use queue::Queue;
 pub use reasoning::{Reasoning, ReasoningSource};
 use sessions::SessionList;
 use streams::Streams;
+pub use swarm::{PostView, SwarmView};
 use tools::{ToolOutcome, ToolRuns};
 pub use transcript::{Point, Selection, Transcript};
 use turn::TurnState;
+
+/// What a `↓` press opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownView {
+    /// The small agents-and-processes menu.
+    Activity,
+    /// The swarm board drawer.
+    Board,
+}
+
 /// Static information shown in the header.
 #[derive(Debug, Clone)]
 pub struct Header {
@@ -293,6 +307,12 @@ pub enum Entry {
         /// The child's report, present once it stops.
         report: Option<String>,
     },
+    /// A message the user sent to a named member, or a board post addressed to
+    /// the user: both are user-visible cards rather than tool rows.
+    MemberCard {
+        heading: String,
+        body: String,
+    },
 }
 
 impl Entry {
@@ -311,6 +331,7 @@ impl Entry {
             Self::Plan { .. } => "plan",
             Self::ModeChange { .. } => "mode",
             Self::Agent { .. } => "agent",
+            Self::MemberCard { .. } => "message",
         }
     }
 
@@ -328,6 +349,7 @@ impl Entry {
             Self::Plan { body, .. } => body,
             Self::ModeChange { .. } => "",
             Self::Agent { prompt, report, .. } => report.as_deref().unwrap_or(prompt),
+            Self::MemberCard { body, .. } => body,
         }
     }
 
@@ -450,6 +472,12 @@ pub struct AppState {
     pub(crate) palette_filter: String,
     pub(crate) palette_index: usize,
     pub(crate) activity: crate::activity::Activity,
+    /// The swarm board drawer, and the rows it draws.
+    pub(crate) board: crate::board::Board,
+    /// The swarm on screen, if the session has one.
+    pub swarm: Option<SwarmView>,
+    /// The member whose conversation replaced the transcript.
+    pub member: Option<MemberView>,
     pub status: String,
     pub busy: bool,
     /// The current turn's timers, seed, and display-only telemetry.
@@ -501,6 +529,9 @@ impl AppState {
             palette_filter: String::new(),
             palette_index: 0,
             activity: Default::default(),
+            board: Default::default(),
+            swarm: None,
+            member: None,
             status: "ready".to_owned(),
             busy: false,
             turn: TurnState::default(),
@@ -529,6 +560,21 @@ impl AppState {
     /// only, so state changes never flash there.
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
+    }
+
+    /// The drawer `↓` opens for the state on screen: the board while a swarm is
+    /// live or done, the activity menu when anything ran or is running, and
+    /// nothing at all otherwise.
+    pub fn down_view(&self) -> Option<DownView> {
+        if self.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
+            return Some(DownView::Board);
+        }
+
+        let something = !self.agents.views.is_empty()
+            || !self.processes.views.is_empty()
+            || !self.processes.lines.is_empty();
+
+        something.then_some(DownView::Activity)
     }
 
     /// The status line for whichever discovery step is still pending.
@@ -758,6 +804,9 @@ impl AppState {
                 });
             }
             AgentEvent::AgentEvent { agent, event } => {
+                // A member's own stream is display detail for the drawer, and
+                // the viewed member's conversation when one is on screen.
+                self.member_event(&agent, &event);
                 self.agent_event(agent, *event);
             }
             AgentEvent::MemberState {
@@ -766,6 +815,7 @@ impl AppState {
                 queued,
                 ..
             } => {
+                self.member_status(&agent, status, queued);
                 self.member_state(agent, status, queued);
             }
             AgentEvent::MemberRemoved { agent } => {
@@ -790,14 +840,44 @@ impl AppState {
             } => {
                 self.task_changed(id, title, state, blocked, owner);
             }
-            // The swarm board and its budget are displayed by the swarm panel,
-            // which owns their screen state; no transcript entry is derived
-            // from them here.
-            AgentEvent::BoardPosted { .. }
-            | AgentEvent::SwarmStarted { .. }
-            | AgentEvent::SwarmDone { .. }
-            | AgentEvent::SwarmFinished { .. }
-            | AgentEvent::SwarmBudget { .. } => {}
+            // The swarm board and its budget own the drawer and the status
+            // rows; only a post addressed to the user also enters the
+            // transcript, as a card.
+            AgentEvent::BoardPosted {
+                swarm,
+                id,
+                from,
+                to,
+                text,
+                done,
+            } => {
+                // The event carries no stamp of its own, so the frontend records
+                // the moment it saw the post.
+                self.board_post(
+                    &swarm,
+                    PostView {
+                        id,
+                        from,
+                        to,
+                        text,
+                        at_ms: now_millis(),
+                        done,
+                    },
+                );
+            }
+            AgentEvent::SwarmStarted { name, budget_usd } => {
+                self.swarm_started(name, budget_usd);
+            }
+            AgentEvent::SwarmDone { name } => self.swarm_done(name),
+            AgentEvent::SwarmFinished {
+                name, spent_usd, ..
+            } => self.swarm_finished(name, spent_usd),
+            AgentEvent::SwarmBudget {
+                name,
+                budget_usd,
+                spent_usd,
+                ..
+            } => self.swarm_budget(name, budget_usd, spent_usd),
         }
     }
 
@@ -888,6 +968,8 @@ impl AppState {
                 if session_id != self.header.session_id {
                     self.reset_for_session();
                     self.activity.reset();
+                    self.close_member();
+                    self.clear_swarm();
                     self.sidebar_visible = true;
                     self.banner_pending = true;
                 }
@@ -908,6 +990,25 @@ impl AppState {
             UiControl::HistoryRestored { entries } => {
                 self.restore_history(entries);
             }
+            UiControl::MemberHistory { agent, entries } => {
+                self.apply_member_history(agent, entries);
+            }
+            UiControl::MemberMessage { target, text } => {
+                self.transcript.entries.push(Entry::MemberCard {
+                    heading: format!("→ @{target}"),
+                    body: text,
+                });
+                self.transcript.generation = self.transcript.generation.wrapping_add(1);
+            }
+            UiControl::SwarmSnapshot {
+                name,
+                phase,
+                budget_usd,
+                spent_usd,
+                posts,
+            } => {
+                self.apply_swarm_snapshot(name, phase, budget_usd, spent_usd, posts);
+            }
         }
     }
 
@@ -925,6 +1026,9 @@ impl AppState {
         self.clear_tool_runs();
         self.processes.buffers.clear();
         self.processes.exits.clear();
+        // Child ids restart per session, so a kept tool name would label the new
+        // session's member with the old one's work.
+        self.agents.current.clear();
         self.clear_steering();
         self.transcript.selection = None;
         self.jump_to_latest();
@@ -1024,100 +1128,7 @@ impl AppState {
         self.transcript.generation = self.transcript.generation.wrapping_add(1);
         self.jump_to_latest();
         let restored = entries.len();
-        let mode = self.header.mode;
-        self.transcript.entries = entries
-            .into_iter()
-            .flat_map(|entry| {
-                let role = entry.role;
-
-                if role == dx_core::event::HistoryRole::User {
-                    let mut restored = Vec::new();
-
-                    if !entry.text.is_empty() {
-                        restored.push(Entry::User(entry.text, mode));
-                    }
-
-                    if !entry.images.is_empty() {
-                        restored.push(Entry::Images(entry.images));
-                    }
-
-                    return restored;
-                }
-
-                vec![match role {
-                    dx_core::event::HistoryRole::Assistant => {
-                        if entry.text.trim().is_empty() {
-                            return Vec::new();
-                        }
-
-                        Entry::Assistant(entry.text)
-                    }
-                    dx_core::event::HistoryRole::Tool => {
-                        let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
-
-                        if name == "ask_user_question" {
-                            return vec![question_entry(
-                                String::new(),
-                                entry.status.unwrap_or(ToolStatus::Error),
-                                &entry.text,
-                                None,
-                            )];
-                        }
-
-                        // A restored plan looks like the live transcript:
-                        // the call arguments still carry the plan text.
-                        if name == "present_plan"
-                            && entry.status == Some(ToolStatus::Ok)
-                            && let Some(body) = entry
-                                .arguments
-                                .as_ref()
-                                .and_then(|arguments| arguments.get("plan"))
-                                .and_then(serde_json::Value::as_str)
-                        {
-                            return vec![Entry::Plan {
-                                body: body.to_owned(),
-                                mode,
-                                placement: CardPlacement::default(),
-                            }];
-                        }
-
-                        let status = entry
-                            .status
-                            .map(status_label)
-                            .unwrap_or_else(|| "ok".to_owned());
-                        let preview = entry
-                            .arguments
-                            .as_ref()
-                            .map(|arguments| {
-                                preview_from_restored(&name, arguments, entry.status, &entry.text)
-                            })
-                            .unwrap_or_default();
-                        let title = entry
-                            .arguments
-                            .as_ref()
-                            .map(|arguments| tool_title(&name, arguments))
-                            .unwrap_or_default();
-
-                        Entry::Tool {
-                            call_id: String::new(),
-                            name,
-                            status,
-                            content: entry.text,
-                            truncated: entry.truncated,
-                            title,
-                            preview,
-                            duration: None,
-                            placement: CardPlacement::default(),
-                            images: entry.images,
-                        }
-                    }
-                    dx_core::event::HistoryRole::User => unreachable!("handled above"),
-                    dx_core::event::HistoryRole::Info => {
-                        notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
-                    }
-                }]
-            })
-            .collect();
+        self.transcript.entries = entries_from_history(entries, self.header.mode);
 
         // Catalog discovery can fail before the driver's history event
         // reaches this channel. Keep that warning attached to the
@@ -1211,6 +1222,25 @@ pub fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// The wall clock in Unix milliseconds, for a stamp the events do not carry.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A short elapsed time: `4.0s`, `1m20s`, `1h05m`.
+pub fn format_elapsed(ms: u128) -> String {
+    let seconds = ms / 1000;
+
+    match seconds {
+        0..=59 => format!("{:.1}s", ms as f64 / 1000.0),
+        60..=3_599 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h{:02}m", seconds / 3_600, (seconds % 3_600) / 60),
+    }
+}
+
 /// Compact age of a unix-seconds stamp, used by the saved-session list.
 pub fn format_age(at: u64, now: u64) -> String {
     let elapsed = now.saturating_sub(at);
@@ -1262,6 +1292,109 @@ pub struct ToolRunResult {
 pub(crate) struct PendingProcessOutput {
     text: String,
     truncated: bool,
+}
+
+/// Turn a journal's history into transcript entries.
+///
+/// Shared by a restored session and by one member's rebuilt conversation, so a
+/// journal renders the same way whichever transcript shows it.
+fn entries_from_history(
+    entries: Vec<dx_core::event::HistoryEntry>,
+    mode: dx_core::policy::Mode,
+) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .flat_map(|entry| {
+            let role = entry.role;
+
+            if role == dx_core::event::HistoryRole::User {
+                let mut restored = Vec::new();
+
+                if !entry.text.is_empty() {
+                    restored.push(Entry::User(entry.text, mode));
+                }
+
+                if !entry.images.is_empty() {
+                    restored.push(Entry::Images(entry.images));
+                }
+
+                return restored;
+            }
+
+            vec![match role {
+                dx_core::event::HistoryRole::Assistant => {
+                    if entry.text.trim().is_empty() {
+                        return Vec::new();
+                    }
+
+                    Entry::Assistant(entry.text)
+                }
+                dx_core::event::HistoryRole::Tool => {
+                    let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
+
+                    if name == "ask_user_question" {
+                        return vec![question_entry(
+                            String::new(),
+                            entry.status.unwrap_or(ToolStatus::Error),
+                            &entry.text,
+                            None,
+                        )];
+                    }
+
+                    // A restored plan looks like the live transcript:
+                    // the call arguments still carry the plan text.
+                    if name == "present_plan"
+                        && entry.status == Some(ToolStatus::Ok)
+                        && let Some(body) = entry
+                            .arguments
+                            .as_ref()
+                            .and_then(|arguments| arguments.get("plan"))
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        return vec![Entry::Plan {
+                            body: body.to_owned(),
+                            mode,
+                            placement: CardPlacement::default(),
+                        }];
+                    }
+
+                    let status = entry
+                        .status
+                        .map(status_label)
+                        .unwrap_or_else(|| "ok".to_owned());
+                    let preview = entry
+                        .arguments
+                        .as_ref()
+                        .map(|arguments| {
+                            preview_from_restored(&name, arguments, entry.status, &entry.text)
+                        })
+                        .unwrap_or_default();
+                    let title = entry
+                        .arguments
+                        .as_ref()
+                        .map(|arguments| tool_title(&name, arguments))
+                        .unwrap_or_default();
+
+                    Entry::Tool {
+                        call_id: String::new(),
+                        name,
+                        status,
+                        content: entry.text,
+                        truncated: entry.truncated,
+                        title,
+                        preview,
+                        duration: None,
+                        placement: CardPlacement::default(),
+                        images: entry.images,
+                    }
+                }
+                dx_core::event::HistoryRole::User => unreachable!("handled above"),
+                dx_core::event::HistoryRole::Info => {
+                    notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
+                }
+            }]
+        })
+        .collect()
 }
 
 /// The short, human-facing tool label.
@@ -1323,6 +1456,39 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
         }
     }
 
+    // The swarm and member tools address other agents. The address, and the
+    // first line of what was posted or steered, is what tells two calls apart.
+    if matches!(tool, "board_post" | "agent_steer") {
+        let address = match tool {
+            "agent_steer" => member_address(arguments)
+                .map(|agent| format!("@{agent}"))
+                .unwrap_or_default(),
+            _ => arguments
+                .get("to")
+                .and_then(serde_json::Value::as_array)
+                .map(|to| {
+                    to.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(|address| format!("@{address}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default(),
+        };
+        let text = arguments
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default();
+        let title = format!("{address} {text}").trim().to_owned();
+
+        if !title.is_empty() {
+            return elide_chars(&title, 60);
+        }
+    }
+
     let raw = arguments
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -1332,6 +1498,7 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
                 .and_then(serde_json::Value::as_str)
                 .map(|command| command.lines().next().unwrap_or_default())
         })
+        .or_else(|| arguments.get("agent").and_then(serde_json::Value::as_str))
         .or_else(|| arguments.get("name").and_then(serde_json::Value::as_str))
         // The five process tools have no path or command; their id is the one
         // thing that tells five wait/status calls apart.
@@ -1344,6 +1511,29 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
         .trim();
 
     elide_chars(raw, 60)
+}
+
+/// The member a tool call addresses, from the argument names the delegation
+/// tools use.
+fn member_address(arguments: &serde_json::Value) -> Option<String> {
+    for key in ["agent", "target", "name"] {
+        if let Some(agent) = arguments.get(key).and_then(serde_json::Value::as_str) {
+            return Some(agent.to_owned());
+        }
+    }
+
+    arguments
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|agents| agents.first())
+        .and_then(|agent| {
+            agent.as_str().map(str::to_owned).or_else(|| {
+                agent
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+        })
 }
 
 fn tool_preview(tool: &str, arguments: &serde_json::Value) -> ToolPreview {
@@ -1767,6 +1957,61 @@ mod tests {
     }
 
     #[test]
+    fn a_session_switch_forgets_the_tool_each_member_was_running() {
+        let mut state = state();
+        state
+            .agents
+            .current
+            .insert("a1".to_owned(), "Bash".to_owned());
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(
+            state.agents.current.is_empty(),
+            "the old session's tool survived into the new one"
+        );
+    }
+
+    #[test]
+    fn a_refused_steer_shows_the_reason_on_its_card() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "call-1".to_owned(),
+            tool: "agent_steer".to_owned(),
+            arguments: serde_json::json!({ "agent": "a2", "text": "please rebase" }),
+        });
+        state.apply_event(AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            tool: "agent_steer".to_owned(),
+            status: ToolStatus::Error,
+            content: "@a2 was removed; it cannot be woken".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let Entry::MemberCard { heading, body } = state
+            .transcript
+            .entries
+            .last()
+            .expect("a card for the steer")
+        else {
+            panic!("the steer drew no card");
+        };
+
+        assert!(heading.contains("→ @a2"), "{heading}");
+        assert!(heading.contains("error"), "{heading}");
+        assert!(body.contains("please rebase"), "{body}");
+        assert!(
+            body.contains("@a2 was removed; it cannot be woken"),
+            "the refusal was dropped: {body}"
+        );
+    }
+
+    #[test]
     fn mcp_tool_names_render_as_a_server_and_tool() {
         for (id, expected) in [
             ("mcp__github__create_issue", "Github · create_issue"),
@@ -1868,7 +2113,12 @@ mod tests {
         let resumed_agents = AgentsSnapshot {
             agents: vec![crate::bridge::AgentView {
                 id: "child-1".to_owned(),
+                name: None,
+                group: None,
                 role: "worker".to_owned(),
+                model: "openrouter/test".to_owned(),
+                turns: 0,
+                queued: false,
                 status: ChildStatus::Working,
                 elapsed_ms: 0,
                 steps: 0,

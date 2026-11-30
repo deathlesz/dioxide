@@ -42,6 +42,11 @@ pub(super) fn handle_key(
         state.dismiss_plan_choice();
     }
 
+    if state.board.open {
+        crate::board::Board::key(state, key.code, commands);
+        return;
+    }
+
     if state.activity.open {
         crate::activity::Activity::key(state, key.code, commands);
         return;
@@ -117,6 +122,21 @@ pub(super) fn handle_key(
         if moved.is_some() {
             return;
         }
+    }
+
+    // ↓ that recall did not take opens the drawer for the state on screen: the
+    // swarm board while one is active, otherwise the small activity menu. A
+    // multi-line draft keeps the press, like the recall block above, so the only
+    // way down a line is not ctrl-n; with nothing to show, the editor keeps it
+    // too.
+    if key.code == KeyCode::Down
+        && !state.input().contains('\n')
+        && !state.completion_visible()
+        && let Some(view) = state.down_view()
+    {
+        super::commands::open_down_view(state, commands, view);
+
+        return;
     }
 
     if state.completion_visible() {
@@ -232,7 +252,9 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Esc => {
-            if state.transcript.selection.is_some() {
+            if state.member.is_some() && (state.input().is_empty() || state.member_prefill_only()) {
+                state.close_member();
+            } else if state.transcript.selection.is_some() {
                 state.transcript.selection = None;
                 state.set_status("selection cleared".to_owned());
             } else if state.busy {
@@ -245,8 +267,10 @@ pub(super) fn handle_key(
         KeyCode::Enter => {
             enter(state, commands);
         }
-        KeyCode::PageUp => state.scroll_up(state.page_step()),
-        KeyCode::PageDown => state.scroll_down(state.page_step()),
+        // A member view has no viewport of its own to page, and the session
+        // transcript behind it must keep the position it had.
+        KeyCode::PageUp if state.member.is_none() => state.scroll_up(state.page_step()),
+        KeyCode::PageDown if state.member.is_none() => state.scroll_down(state.page_step()),
         _ => {
             if let Some(edit) = crate::edit::binding(&key) {
                 state.edit_input(edit);
@@ -309,7 +333,7 @@ mod tests {
     use crate::bridge::{TuiCommand, UiControl};
     use crate::run::commands::run_command;
     use crate::run::test_support::{load_skills, press, press_with, row, skill, state, type_text};
-    use crate::state::Entry;
+    use crate::state::{AppState, Entry};
 
     #[test]
     fn escape_closes_the_side_panel_before_cancelling_the_turn() {
@@ -410,6 +434,200 @@ mod tests {
             Some("/resume"),
             "the popup selection did not move"
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Drawer {
+        None,
+        Activity,
+        Board,
+    }
+
+    /// Which drawer a `↓` press opened, if any.
+    fn drawer(state: &AppState) -> Drawer {
+        if state.board.open {
+            return Drawer::Board;
+        }
+
+        if state.activity.open {
+            return Drawer::Activity;
+        }
+
+        Drawer::None
+    }
+
+    fn sleeping_agent(state: &mut AppState) {
+        state.agents.views.push(crate::bridge::AgentView {
+            id: "a1".to_owned(),
+            name: Some("worker".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status: dx_core::subagent::ChildStatus::Sleeping,
+            elapsed_ms: 1_000,
+            steps: 1,
+            task: None,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+    }
+
+    fn swarm(state: &mut AppState, phase: dx_core::swarm::SwarmPhase) {
+        state.apply_event(AgentEvent::SwarmStarted {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+        });
+
+        if phase != dx_core::swarm::SwarmPhase::Live {
+            state.apply_event(AgentEvent::SwarmDone {
+                name: "audit".to_owned(),
+            });
+        }
+
+        if phase == dx_core::swarm::SwarmPhase::Finished {
+            state.apply_event(AgentEvent::SwarmFinished {
+                name: "audit".to_owned(),
+                spent_usd: "1".to_owned(),
+                integration_branch: None,
+            });
+        }
+    }
+
+    #[test]
+    fn the_down_press_opens_the_drawer_for_the_state_on_screen() {
+        for (label, agents, phase, expected) in [
+            ("nothing to show", false, None, Drawer::None),
+            ("an agent and no swarm", true, None, Drawer::Activity),
+            (
+                "a live swarm",
+                true,
+                Some(dx_core::swarm::SwarmPhase::Live),
+                Drawer::Board,
+            ),
+            (
+                "a done swarm",
+                true,
+                Some(dx_core::swarm::SwarmPhase::Done),
+                Drawer::Board,
+            ),
+            (
+                "a finished swarm",
+                true,
+                Some(dx_core::swarm::SwarmPhase::Finished),
+                Drawer::Activity,
+            ),
+        ] {
+            let mut state = state();
+            let (commands, _received) = mpsc::unbounded_channel();
+
+            if agents {
+                sleeping_agent(&mut state);
+            }
+
+            if let Some(phase) = phase {
+                swarm(&mut state, phase);
+            }
+
+            press(&mut state, &commands, KeyCode::Down);
+
+            assert_eq!(drawer(&state), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_down_press_moves_the_caret_on_a_multi_line_composer() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        // An agent is present, so the drawer would be reachable if ↓ claimed the
+        // press: a multi-line draft keeps it, like the recall block above.
+        sleeping_agent(&mut state);
+        state.input.set_text("line one\nline two");
+
+        // The caret starts at the end of the draft; one line up puts it where a
+        // second line down is a real move.
+        press(&mut state, &commands, KeyCode::Up);
+        let before = state.input_editor().cursor();
+
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(drawer(&state), Drawer::None, "a drawer took the caret move");
+        assert_eq!(state.input(), "line one\nline two");
+        assert!(
+            state.input_editor().cursor() > before,
+            "the caret stayed at {before}"
+        );
+    }
+
+    #[test]
+    fn page_keys_leave_the_session_transcript_alone_behind_a_member_view() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        for line in ["one", "two", "three", "four"] {
+            state.push_info(line.to_owned());
+        }
+
+        sleeping_agent(&mut state);
+        state.show_member("a1", &commands);
+        state.transcript.max_scroll = 4;
+        state.transcript.scroll = 1;
+        state.transcript.detached_at_tail = false;
+
+        press(&mut state, &commands, KeyCode::PageUp);
+        assert_eq!(state.transcript.scroll, 1, "PageUp scrolled the root");
+
+        press(&mut state, &commands, KeyCode::PageDown);
+        assert_eq!(state.transcript.scroll, 1, "PageDown scrolled the root");
+    }
+
+    #[test]
+    fn recall_and_the_completion_popup_keep_the_down_press() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        sleeping_agent(&mut state);
+
+        state.record_prompt("the first prompt");
+        state.record_prompt("the second prompt");
+
+        // ↓ that walks the ring back is a recall, not a drawer.
+        press(&mut state, &commands, KeyCode::Up);
+        press(&mut state, &commands, KeyCode::Up);
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(state.input(), "the second prompt");
+        assert_eq!(drawer(&state), Drawer::None, "recall opened a drawer");
+
+        state.clear_input();
+        type_text(&mut state, &commands, "/re");
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(
+            drawer(&state),
+            Drawer::None,
+            "the completion popup opened a drawer"
+        );
+    }
+
+    #[test]
+    fn escape_leaves_a_member_view_once_the_composer_is_back_to_the_prefill() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        state.show_member("a1", &commands);
+        assert!(state.member.is_some());
+
+        type_text(&mut state, &commands, "a draft");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.member.is_some(), "a draft was thrown away");
+        assert_eq!(state.input(), "");
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.member.is_none(), "the composer prefill stayed open");
     }
 
     #[test]

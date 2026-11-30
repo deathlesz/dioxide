@@ -8,7 +8,7 @@ use dx_core::provider::ReasoningEffort;
 use dx_core::route;
 
 use crate::bridge::{SkillsSnapshot, TuiCommand};
-use crate::state::AppState;
+use crate::state::{AppState, DownView};
 
 use super::modals::{open_palette, set_reasoning_effort};
 
@@ -45,14 +45,14 @@ pub(super) fn run_command(
     match command {
         "/plan" => set_mode(state, commands, Mode::Plan),
         "/code" | "/coding" => set_mode(state, commands, Mode::Coding),
-        "/agents" => report_agents(state, argument),
+        "/agents" => open_down_view(state, commands, down_view(state)),
         "/tasks" => report_tasks(state),
         "/mcp" => report_mcp(state),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
-        "/activity" => open_activity(state, commands),
+        "/activity" => open_down_view(state, commands, down_view(state)),
         "/sidebar" if argument.is_empty() => state.sidebar_visible = !state.sidebar_visible,
         "/latest" if argument.is_empty() => state.jump_to_latest(),
         "/model" => select_model(state, commands, argument),
@@ -71,52 +71,14 @@ pub(super) fn run_command(
 }
 
 /// Switch the coding mode, which the driver applies at the next turn boundary.
+/// Which drawer a command opens, with the activity menu as the containing case.
+fn down_view(state: &AppState) -> DownView {
+    state.down_view().unwrap_or(DownView::Activity)
+}
+
 fn set_mode(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, mode: Mode) {
     let _ = commands.send(TuiCommand::SetMode(mode));
     state.set_status(format!("{} mode requested", mode.label()));
-}
-
-fn report_agents(state: &mut AppState, argument: &str) {
-    if state.agents.views.is_empty() {
-        state.push_info("no child agents have been started in this session");
-    } else {
-        let wanted = argument.trim();
-
-        for agent in state.agents.views.clone() {
-            if !wanted.is_empty() && agent.id != wanted {
-                continue;
-            }
-
-            let mut line = format!(
-                "{} {} {} {}s {} step{}{}",
-                agent.id,
-                agent.status.as_str(),
-                agent.role,
-                agent.elapsed_ms / 1000,
-                agent.steps,
-                if agent.steps == 1 { "" } else { "s" },
-                agent
-                    .task
-                    .as_ref()
-                    .map(|task| format!(" task {task}"))
-                    .unwrap_or_default(),
-            );
-
-            if let Some(path) = &agent.worktree {
-                line.push_str(&format!(
-                    "\n  worktree {path} on {}",
-                    agent.branch.as_deref().unwrap_or("(detached)")
-                ));
-                line.push_str(&format!("\n  inspect with `git -C {path} diff`"));
-            }
-
-            if let Some(report) = &agent.report {
-                line.push_str(&format!("\n{report}"));
-            }
-
-            state.push_info(line);
-        }
-    }
 }
 
 fn report_tasks(state: &mut AppState) {
@@ -235,9 +197,25 @@ fn log_out(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, a
     }
 }
 
-fn open_activity(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
-    state.activity.open = true;
-    crate::activity::Activity::remember_selection(state);
+/// Open the drawer `↓` opens for the state on screen.
+///
+/// `/agents`, `/activity`, and the `↓` press are one door: a live or done swarm
+/// shows its board, and otherwise the small agents-and-processes menu does.
+pub(super) fn open_down_view(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    view: DownView,
+) {
+    match view {
+        DownView::Board => crate::board::open_board(state),
+        // An explicit command opens the drawer even when it is empty: the empty
+        // tab says why nothing is listed, which a status flash cannot.
+        DownView::Activity => {
+            state.activity.open = true;
+            crate::activity::Activity::remember_selection(state);
+        }
+    }
+
     let _ = commands.send(TuiCommand::ProcessList);
 }
 

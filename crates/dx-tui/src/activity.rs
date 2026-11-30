@@ -57,8 +57,8 @@ impl Activity {
                 .views
                 .iter()
                 .map(|a| Row {
-                    id: &a.id,
-                    status: a.status.as_str(),
+                    id: a.name.as_deref().unwrap_or(&a.id),
+                    status: a.status_label(),
                     running: a.status.is_working(),
                     elapsed_ms: a.elapsed_ms,
                     description: a
@@ -111,6 +111,10 @@ impl Activity {
 
     pub fn key(state: &mut AppState, key: KeyCode, commands: &mpsc::UnboundedSender<TuiCommand>) {
         let mut drawer = std::mem::take(&mut state.activity);
+        // The rows borrow the state, so the actions below are collected and
+        // applied once the drawer is back in place.
+        let mut open_member = None;
+        let mut prefill = None;
         let rows = drawer.rows(state);
         let index = drawer.selected(&rows);
         let selected = rows.get(index);
@@ -163,23 +167,23 @@ impl Activity {
                                 request: drawer.sequence,
                                 id: row.id.to_owned(),
                             });
-                        } else if let Some(agent) =
-                            state.agents.views.iter().find(|agent| agent.id == row.id)
+                        } else if let Some(agent) = state
+                            .agents
+                            .views
+                            .iter()
+                            .find(|agent| agent.address() == row.id)
+                            .map(|agent| agent.id.clone())
                         {
-                            let worktree =
-                                agent.worktree.as_ref().map_or_else(String::new, |path| {
-                                    format!(
-                                        "\nWorktree: {path} ({})",
-                                        agent.branch.as_deref().unwrap_or("detached")
-                                    )
-                                });
-                            drawer.output = Some(format!(
-                                "{} · {}{worktree}\n{}",
-                                agent.id,
-                                agent.status.as_str(),
-                                agent.report.as_deref().unwrap_or("No report yet")
-                            ));
+                            // An agent row opens the member's own conversation;
+                            // its report is already a card in the transcript.
+                            open_member = Some(agent);
                         }
+                    }
+                }
+                KeyCode::Char('m') if !drawer.processes => {
+                    if let Some(row) = selected {
+                        drawer.open = false;
+                        prefill = Some(row.id.to_owned());
                     }
                 }
                 KeyCode::Char('s') if drawer.processes && drawer.pending.is_none() => {
@@ -192,6 +196,21 @@ impl Activity {
             }
         }
         state.activity = drawer;
+
+        if let Some(agent) = open_member {
+            state.show_member(&agent, commands);
+
+            return;
+        }
+
+        if let Some(address) = prefill {
+            state.input.set_text(format!("@{address} "));
+            state.set_status(format!("steering @{address}"));
+            state.refresh_completions();
+
+            return;
+        }
+
         Self::remember_selection(state);
     }
 }

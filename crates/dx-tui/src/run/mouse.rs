@@ -16,7 +16,11 @@ pub(super) fn handle_mouse(
     layout: &TranscriptLayout,
     enqueue: &mut dyn FnMut(String),
 ) {
-    if state.catalog.picker.is_some()
+    // A member view draws another conversation in the transcript's place, and
+    // the layout here is the session's: selecting or scrolling through it would
+    // reach text that is not on screen.
+    if state.member.is_some()
+        || state.catalog.picker.is_some()
         || state.sessions.picker.is_some()
         || state.reasoning.picker.is_some()
         || state.overlays.question.is_some()
@@ -264,6 +268,74 @@ mod tests {
             prior.ordered()
         );
         assert!(clipboard.copied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_member_view_ignores_mouse_selection_and_scrolling() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "the session's own line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let clipboard = RecordingClipboard::default();
+        state.open_member(&crate::bridge::AgentView {
+            id: "a1".to_owned(),
+            name: Some("verifier".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status: dx_core::subagent::ChildStatus::Working,
+            elapsed_ms: 1_000,
+            steps: 1,
+            task: None,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+        state.transcript.max_scroll = 20;
+        state.scroll_up(2);
+        let before = state.transcript.scroll;
+        assert!(before > 0, "the fixture did not scroll");
+
+        // A drag over the member text must not select the session's text: the
+        // layout here is the session's, so a release would copy from it.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            handle_mouse(&mut state, mouse(kind, 5, 3), &layout, &mut |text| {
+                clipboard.enqueue(text)
+            });
+        }
+
+        assert!(
+            state.transcript.selection.is_none(),
+            "a selection landed on the session transcript"
+        );
+        assert!(
+            clipboard
+                .copied
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "member text landed on the clipboard from the session transcript"
+        );
+
+        // Each wheel direction is checked on its own: scrolling up and down in
+        // one pass would land back on the same offset.
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            state.transcript.scroll = before;
+            handle_mouse(&mut state, mouse(kind, 5, 3), &layout, &mut |text| {
+                clipboard.enqueue(text)
+            });
+
+            assert_eq!(
+                state.transcript.scroll, before,
+                "{kind:?} moved the session transcript"
+            );
+        }
     }
 
     #[test]

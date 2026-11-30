@@ -504,7 +504,12 @@ fn publish_agent_rows(
 
             dx_tui::bridge::AgentView {
                 id: snapshot.id.to_string(),
+                name: snapshot.name,
+                group: snapshot.group,
                 role: snapshot.role,
+                model: snapshot.model,
+                turns: snapshot.turns,
+                queued: snapshot.queued,
                 status: snapshot.status,
                 elapsed_ms: snapshot.elapsed.as_millis(),
                 steps: snapshot.steps,

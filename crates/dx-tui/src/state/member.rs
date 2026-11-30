@@ -1,0 +1,490 @@
+//! One member's conversation, drawn in place of the session transcript.
+//!
+//! A member runs its own agent loop with its own journal, so its conversation is
+//! rebuilt from that journal when the drawer opens it and then streams live from
+//! the nested events the driver forwards. It is deliberately a separate
+//! transcript: the session's own entries must survive viewing a member and
+//! return untouched.
+
+use dx_core::event::AgentEvent;
+use dx_core::subagent::ChildStatus;
+use tokio::sync::mpsc;
+
+use crate::bridge::TuiCommand;
+
+use super::{
+    AppState, CardPlacement, Entry, entries_from_history, format_elapsed, status_label,
+    tool_preview, tool_title,
+};
+
+/// The member whose conversation replaced the transcript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MemberView {
+    pub agent: String,
+    /// The member's public name, or its id when the spawn gave it none.
+    pub name: String,
+    pub status: Option<ChildStatus>,
+    pub elapsed_ms: u128,
+    pub queued: bool,
+    /// Set until the driver answers with the member's history.
+    pub loading: bool,
+    /// The member's conversation, oldest first.
+    pub entries: Vec<Entry>,
+    /// Bumped on every change, so the layout cache knows to rebuild.
+    pub generation: u64,
+    /// Assistant text still arriving, drawn after the committed entries.
+    pub streaming: String,
+    /// The composer text this view installed, so `Esc` can tell the prefill
+    /// from a draft the user typed.
+    pub prefill: String,
+}
+
+impl MemberView {
+    /// The one row above the transcript.
+    pub fn banner(&self) -> String {
+        let state = self.status.map_or("unknown", ChildStatus::as_str);
+        let queued = if self.queued && self.status == Some(ChildStatus::Sleeping) {
+            " (queued)"
+        } else {
+            ""
+        };
+
+        format!(
+            "viewing @{} · {state}{queued} · {} · esc back",
+            self.name,
+            format_elapsed(self.elapsed_ms)
+        )
+    }
+
+    /// The address the composer prefill and the board use.
+    pub fn address(&self) -> String {
+        format!("@{} ", self.name)
+    }
+}
+
+impl AppState {
+    /// Show one member's conversation and ask the driver for its history.
+    ///
+    /// The drawers that list members all open a member this way, so the report
+    /// text, the prefill, and the request for the member's journal never drift
+    /// apart.
+    pub fn show_member(&mut self, agent: &str, commands: &mpsc::UnboundedSender<TuiCommand>) {
+        let Some(view) = self
+            .agents
+            .views
+            .iter()
+            .find(|view| view.id == agent)
+            .cloned()
+        else {
+            self.set_status(format!("{agent} is not on the roster"));
+
+            return;
+        };
+
+        self.activity.open = false;
+        self.board.open = false;
+        self.open_member(&view);
+        let _ = commands.send(TuiCommand::OpenMember {
+            agent: view.id.clone(),
+        });
+    }
+
+    /// Open one member's conversation. The history arrives from the driver as
+    /// [`crate::bridge::UiControl::MemberHistory`].
+    pub fn open_member(&mut self, agent: &crate::bridge::AgentView) {
+        let name = agent.name.clone().unwrap_or_else(|| agent.id.clone());
+        let prefill = format!("@{name} ");
+
+        self.member = Some(MemberView {
+            agent: agent.id.clone(),
+            name,
+            status: Some(agent.status),
+            elapsed_ms: agent.elapsed_ms,
+            queued: agent.queued,
+            loading: true,
+            entries: Vec::new(),
+            generation: 0,
+            streaming: String::new(),
+            prefill: prefill.clone(),
+        });
+        self.input.set_text(prefill);
+        self.jump_to_latest();
+        self.set_status(format!("viewing @{}", agent.id));
+    }
+
+    /// The driver rebuilt the member's conversation from its journal.
+    pub(super) fn apply_member_history(
+        &mut self,
+        agent: String,
+        entries: Vec<dx_core::event::HistoryEntry>,
+    ) {
+        let mode = self.header.mode;
+        let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) else {
+            return;
+        };
+
+        member.entries = entries_from_history(entries, mode);
+        member.loading = false;
+        member.generation = member.generation.wrapping_add(1);
+        self.jump_to_latest();
+    }
+
+    /// Return to the session's transcript.
+    pub fn close_member(&mut self) {
+        let Some(member) = self.member.take() else {
+            return;
+        };
+
+        if self.input() == member.prefill {
+            self.clear_input();
+        }
+
+        self.jump_to_latest();
+        self.set_status("back to the session".to_owned());
+    }
+
+    /// Whether the member view is showing the prefill and nothing else, so
+    /// `Esc` closes it instead of clearing the composer.
+    pub fn member_prefill_only(&self) -> bool {
+        self.member
+            .as_ref()
+            .is_some_and(|member| self.input() == member.prefill)
+    }
+
+    /// A member's state changed; the banner follows it.
+    pub(super) fn member_status(&mut self, agent: &str, status: ChildStatus, queued: bool) {
+        if let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) {
+            member.status = Some(status);
+            member.queued = queued;
+        }
+    }
+
+    /// A member's own event. Only the viewed member's stream reaches its
+    /// transcript; every other member's stays a status line.
+    pub(super) fn member_event(&mut self, agent: &str, event: &AgentEvent) {
+        if self
+            .member
+            .as_ref()
+            .is_none_or(|member| member.agent != agent)
+        {
+            return;
+        }
+
+        let mode = self.header.mode;
+
+        let Some(member) = self.member.as_mut() else {
+            return;
+        };
+
+        match event {
+            // A delta grows the tail the view renders incrementally; it does not
+            // change the committed conversation, so the generation stays put.
+            AgentEvent::TextDelta { text } => {
+                member.streaming.push_str(text);
+
+                return;
+            }
+            AgentEvent::TextCompleted { text } => {
+                member.streaming.clear();
+                if !text.trim().is_empty() {
+                    member.entries.push(Entry::Assistant(text.clone()));
+                }
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                tool,
+                arguments,
+            } => member.entries.push(Entry::Tool {
+                title: tool_title(tool, arguments),
+                preview: tool_preview(tool, arguments),
+                call_id: call_id.clone(),
+                name: tool.clone(),
+                status: "running".to_owned(),
+                content: String::new(),
+                truncated: false,
+                duration: None,
+                placement: CardPlacement::default(),
+                images: Vec::new(),
+            }),
+            AgentEvent::ToolResult {
+                call_id,
+                tool,
+                status,
+                content,
+                truncated,
+                images,
+                ..
+            } => {
+                let status = status_label(*status);
+
+                match member
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| matches!(entry, Entry::Tool { call_id: id, .. } if id == call_id))
+                {
+                    Some(Entry::Tool {
+                        status: entry_status,
+                        content: entry_content,
+                        truncated: entry_truncated,
+                        images: entry_images,
+                        ..
+                    }) => {
+                        *entry_status = status;
+                        entry_content.clone_from(content);
+                        *entry_truncated = *truncated;
+                        entry_images.clone_from(images);
+                    }
+                    _ => member.entries.push(Entry::Tool {
+                        call_id: call_id.clone(),
+                        name: tool.clone(),
+                        status,
+                        content: content.clone(),
+                        truncated: *truncated,
+                        title: String::new(),
+                        preview: Default::default(),
+                        duration: None,
+                        placement: CardPlacement::default(),
+                        images: images.clone(),
+                    }),
+                }
+            }
+            AgentEvent::UserMessage { text, .. } => {
+                if !text.trim().is_empty() {
+                    member.entries.push(Entry::User(text.clone(), mode));
+                }
+            }
+            AgentEvent::Error { message } => member.entries.push(Entry::Error(message.clone())),
+            _ => {}
+        }
+
+        member.generation = member.generation.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dx_core::event::{AgentEvent, HistoryEntry, HistoryRole};
+    use dx_core::policy::Mode;
+    use dx_core::subagent::ChildStatus;
+
+    use crate::bridge::{AgentView, UiControl};
+    use crate::state::{AppState, Header};
+
+    fn state() -> AppState {
+        AppState::new(Header {
+            model: "vendor/model".to_owned(),
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            project_root: PathBuf::from("/work/project"),
+            launch_dir: PathBuf::from("/work/project"),
+            version: "0.1.0".to_owned(),
+            branch: None,
+        })
+    }
+
+    fn member(id: &str, name: Option<&str>, status: ChildStatus) -> AgentView {
+        AgentView {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status,
+            elapsed_ms: 4_000,
+            steps: 2,
+            task: None,
+            worktree: None,
+            branch: None,
+            report: None,
+        }
+    }
+
+    fn history(role: HistoryRole, text: &str) -> HistoryEntry {
+        HistoryEntry {
+            role,
+            text: text.to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+        }
+    }
+
+    fn nested(agent: &str, event: AgentEvent) -> AgentEvent {
+        AgentEvent::AgentEvent {
+            agent: agent.to_owned(),
+            event: Box::new(event),
+        }
+    }
+
+    #[test]
+    fn opening_a_member_shows_a_banner_prefills_the_composer_and_loads_history() {
+        let mut state = state();
+        state.push_info("the session's own transcript");
+
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+
+        assert_eq!(state.input(), "@verifier ");
+        assert_eq!(
+            state.member.as_ref().expect("a member view").banner(),
+            "viewing @verifier · working · 4.0s · esc back"
+        );
+        assert!(state.member.as_ref().expect("a member view").loading);
+
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![
+                history(HistoryRole::User, "check the parser"),
+                history(HistoryRole::Assistant, "on it"),
+            ],
+        });
+
+        let member = state.member.as_ref().expect("a member view");
+        assert!(!member.loading);
+        assert_eq!(member.entries.len(), 2);
+        assert_eq!(
+            state.transcript.entries.len(),
+            1,
+            "the root transcript was disturbed"
+        );
+    }
+
+    #[test]
+    fn nested_events_stream_into_the_viewed_member_only() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::TextCompleted {
+                text: "the parser is clean".to_owned(),
+            },
+        ));
+        state.apply_event(nested(
+            "a3",
+            AgentEvent::TextCompleted {
+                text: "not my transcript".to_owned(),
+            },
+        ));
+
+        let member = state.member.as_ref().expect("a member view");
+        assert_eq!(member.entries.len(), 1, "{:?}", member.entries);
+        assert!(
+            member
+                .entries
+                .iter()
+                .all(|entry| entry.body() != "not my transcript")
+        );
+    }
+
+    #[test]
+    fn a_members_tool_call_is_one_live_card_that_its_result_completes() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "read_file".to_owned(),
+                arguments: serde_json::json!({ "path": "src/main.rs" }),
+            },
+        ));
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: "read_file".to_owned(),
+                status: dx_core::tool::ToolStatus::Ok,
+                content: "fn main() {}".to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            },
+        ));
+
+        let member = state.member.as_ref().expect("a member view");
+        let cards: Vec<_> = member
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::state::Entry::Tool { status, name, .. } => {
+                    Some((name.clone(), status.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(cards, vec![("read_file".to_owned(), "ok".to_owned())]);
+        assert_eq!(
+            state.member.as_ref().expect("a member view").banner(),
+            "viewing @a2 · working · 4.0s · esc back",
+            "a member without a name is addressed by its id"
+        );
+    }
+
+    #[test]
+    fn escape_returns_to_the_untouched_root_transcript() {
+        let mut state = state();
+        state.push_info("root entry");
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Sleeping));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![history(HistoryRole::Assistant, "member entry")],
+        });
+
+        assert!(state.member_prefill_only(), "the composer holds a draft");
+
+        state.close_member();
+
+        assert!(state.member.is_none());
+        assert_eq!(state.input(), "", "the prefill stayed in the composer");
+        let entries = &state.transcript.entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].body(), "root entry");
+    }
+
+    #[test]
+    fn a_session_switch_closes_the_member_view() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(
+            state.member.is_none(),
+            "a member of the old session stayed on screen"
+        );
+        assert_eq!(state.input(), "", "the prefill survived the switch");
+    }
+
+    #[test]
+    fn a_member_state_change_moves_the_banner() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+
+        state.apply_event(AgentEvent::MemberState {
+            agent: "a2".to_owned(),
+            name: Some("verifier".to_owned()),
+            status: ChildStatus::Sleeping,
+            queued: true,
+        });
+
+        assert_eq!(
+            state.member.as_ref().expect("a member view").banner(),
+            "viewing @verifier · sleeping (queued) · 4.0s · esc back"
+        );
+    }
+}

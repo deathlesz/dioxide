@@ -10,6 +10,7 @@ use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::route;
 use dx_core::subagent::ChildStatus;
+use dx_core::swarm::SwarmPhase;
 use dx_core::task::TaskState;
 
 use crate::question::{PendingQuestion, TuiQuestionRouter};
@@ -90,6 +91,11 @@ pub enum TuiCommand {
     },
     /// Terminate one managed process.
     ProcessStop(String),
+    /// Show one member's conversation: the driver answers with
+    /// [`UiControl::MemberHistory`].
+    OpenMember {
+        agent: String,
+    },
     Quit,
 }
 
@@ -135,7 +141,17 @@ pub struct AgentsSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentView {
     pub id: String,
+    /// The member's public name, when the spawn gave it one.
+    pub name: Option<String>,
+    /// The group a numbered spawn belongs to.
+    pub group: Option<String>,
     pub role: String,
+    /// The model the member runs on.
+    pub model: String,
+    /// Turns the member has completed in this session.
+    pub turns: u64,
+    /// Waiting for a concurrency slot: `status` is `Sleeping` but a turn is owed.
+    pub queued: bool,
     /// The child's lifecycle state; the dashboard counts only running ones.
     pub status: ChildStatus,
     pub elapsed_ms: u128,
@@ -146,6 +162,24 @@ pub struct AgentView {
     pub branch: Option<String>,
     /// The child's report text once it stops.
     pub report: Option<String>,
+}
+
+impl AgentView {
+    /// The address the drawer and the composer use for this member: its public
+    /// name, or its id when the spawn gave it none.
+    pub fn address(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.id.clone())
+    }
+
+    /// The status a person reads, which distinguishes a queued turn from an idle
+    /// member.
+    pub fn status_label(&self) -> &'static str {
+        if self.queued && self.status == ChildStatus::Sleeping {
+            "sleeping (queued)"
+        } else {
+            self.status.as_str()
+        }
+    }
 }
 
 /// TUI-only task rows published by the driver.
@@ -653,6 +687,26 @@ pub enum UiControl {
     /// The restored transcript of the session just announced.
     HistoryRestored {
         entries: Vec<HistoryEntry>,
+    },
+    /// One member's conversation, rebuilt from its own journal.
+    MemberHistory {
+        agent: String,
+        entries: Vec<HistoryEntry>,
+    },
+    /// A user message dispatched at a named member. It is not the session's own
+    /// prompt, so it is drawn as a card instead of a user turn.
+    MemberMessage {
+        target: String,
+        text: String,
+    },
+    /// The whole swarm view, replacing whatever the events built: the driver
+    /// publishes it on resume and on a session switch.
+    SwarmSnapshot {
+        name: String,
+        phase: SwarmPhase,
+        budget_usd: String,
+        spent_usd: String,
+        posts: Vec<crate::state::PostView>,
     },
 }
 
