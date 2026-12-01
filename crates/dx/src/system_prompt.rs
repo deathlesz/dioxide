@@ -84,8 +84,8 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "board_post",
-        "Post a message to the swarm board, addressed to members, groups, all, the coordinator, \
-         or the user; an addressed member is woken with what it has not read",
+        "Post a message every swarm member reads; write `@name` (a member, a group, `@all`, \
+         `@coordinator`, `@user`) in it to wake that entity with what it has not read",
     ),
     (
         "board_read",

@@ -166,6 +166,20 @@ pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
         "present_plan" => Cow::Borrowed("Plan"),
         "skill" => Cow::Borrowed("Skill"),
         "recall" => Cow::Borrowed("Recall"),
+        // The delegation, board, and task tools say what they act on in their
+        // title, so the label only has to say which call it is.
+        "spawn_agents" => Cow::Borrowed("Spawn agents"),
+        "agent_wait" => Cow::Borrowed("Wait for agents"),
+        "agent_status" => Cow::Borrowed("Agent status"),
+        "agent_steer" => Cow::Borrowed("Message agent"),
+        "agent_update" => Cow::Borrowed("Update agent"),
+        "agent_remove" => Cow::Borrowed("Remove agents"),
+        "board_post" => Cow::Borrowed("Post"),
+        "board_read" => Cow::Borrowed("Read board"),
+        "swarm_land" => Cow::Borrowed("Land"),
+        "task_create" => Cow::Borrowed("Create task"),
+        "task_update" => Cow::Borrowed("Update task"),
+        "task_list" => Cow::Borrowed("Tasks"),
         other => match dx_core::mcp_name::split_model_name(other) {
             Some((server, tool)) => Cow::Owned(format!("{} · {}", title_case(server), tool)),
             None => Cow::Borrowed(other),
@@ -1384,6 +1398,17 @@ fn entries_from_history(
                         return Vec::new();
                     }
 
+                    // A steer, a post, and a landing are cards, live and after a
+                    // resume alike.
+                    if let Some(card) = tools::call_card(
+                        &name,
+                        entry.arguments.as_ref(),
+                        entry.status.unwrap_or(ToolStatus::Ok),
+                        &entry.text,
+                    ) {
+                        return vec![card];
+                    }
+
                     let status = entry
                         .status
                         .map(status_label)
@@ -1482,39 +1507,6 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
 
         if !query.is_empty() {
             return elide_chars(&format!("\"{query}\""), 60);
-        }
-    }
-
-    // The swarm and member tools address other agents. The address, and the
-    // first line of what was posted or steered, is what tells two calls apart.
-    if matches!(tool, "board_post" | "agent_steer") {
-        let address = match tool {
-            "agent_steer" => member_address(arguments)
-                .map(|agent| format!("@{agent}"))
-                .unwrap_or_default(),
-            _ => arguments
-                .get("to")
-                .and_then(serde_json::Value::as_array)
-                .map(|to| {
-                    to.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(|address| format!("@{address}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default(),
-        };
-        let text = arguments
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .lines()
-            .next()
-            .unwrap_or_default();
-        let title = format!("{address} {text}").trim().to_owned();
-
-        if !title.is_empty() {
-            return elide_chars(&title, 60);
         }
     }
 
@@ -1936,7 +1928,7 @@ pub(super) fn notice_entry(text: &str) -> Option<Entry> {
             let body = notice
                 .posts
                 .iter()
-                .map(|post| format!("#{} {} → {}: {}", post.id, post.from, post.to, post.text))
+                .map(|post| format!("#{} @{}: {}", post.id, post.from, post.text))
                 .collect::<Vec<_>>()
                 .join("\n\n");
 
@@ -2032,41 +2024,138 @@ mod tests {
         );
     }
 
+    /// A steer, a post, and a landing carry text a person wrote or wants to
+    /// read, so each reads as a card rather than a tool row. The live path and
+    /// the restored journal path share the card builder, so one table covers
+    /// both: live through `apply_event`, restored through the journal rows.
     #[test]
-    fn a_refused_steer_shows_the_reason_on_its_card() {
-        let mut state = state();
+    fn swarm_calls_draw_the_same_card_live_and_restored() {
+        struct Case {
+            tool: &'static str,
+            arguments: serde_json::Value,
+            status: ToolStatus,
+            content: &'static str,
+            heading: &'static str,
+            body: &'static [&'static str],
+        }
 
-        state.apply_event(AgentEvent::ToolCallStarted {
-            call_id: "call-1".to_owned(),
-            tool: "agent_steer".to_owned(),
-            arguments: serde_json::json!({ "agent": "a2", "text": "please rebase" }),
-        });
-        state.apply_event(AgentEvent::ToolResult {
-            call_id: "call-1".to_owned(),
-            tool: "agent_steer".to_owned(),
-            status: ToolStatus::Error,
-            content: "@a2 was removed; it cannot be woken".to_owned(),
-            truncated: false,
-            process_id: None,
-            images: Vec::new(),
-        });
+        for case in [
+            Case {
+                tool: "agent_steer",
+                arguments: serde_json::json!({ "agent": "a2", "message": "please rebase onto main" }),
+                status: ToolStatus::Ok,
+                content: "@a2 is working on your message.",
+                heading: "→ @a2",
+                body: &["please rebase onto main"],
+            },
+            Case {
+                tool: "agent_steer",
+                arguments: serde_json::json!({ "agent": "a2", "message": "please rebase" }),
+                status: ToolStatus::Error,
+                content: "@a2 was removed; it cannot be woken",
+                heading: "→ @a2 · error",
+                body: &["please rebase", "@a2 was removed; it cannot be woken"],
+            },
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "to": ["verifier"], "text": "the parser is green", "done": true }),
+                status: ToolStatus::Ok,
+                content: "posted #12 to @verifier.\nnot delivered: @verifier was removed",
+                heading: "Post #12 · done",
+                body: &[
+                    "the parser is green",
+                    "not delivered: @verifier was removed",
+                ],
+            },
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "to": ["all"], "text": "starting now" }),
+                status: ToolStatus::Error,
+                content: "no active swarm",
+                heading: "Post · error",
+                body: &["starting now", "no active swarm"],
+            },
+            Case {
+                tool: "swarm_land",
+                arguments: serde_json::json!({ "summary": "tighten the parser" }),
+                status: ToolStatus::Ok,
+                content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.",
+                heading: "Land",
+                body: &["tighten the parser", "landed abc123"],
+            },
+        ] {
+            let mut state = state();
 
-        let Entry::MemberCard { heading, body } = state
-            .transcript
-            .entries
-            .last()
-            .expect("a card for the steer")
-        else {
-            panic!("the steer drew no card");
-        };
+            state.apply_event(AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: case.tool.to_owned(),
+                arguments: case.arguments.clone(),
+            });
+            state.apply_event(AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: case.tool.to_owned(),
+                status: case.status,
+                content: case.content.to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            });
 
-        assert!(heading.contains("→ @a2"), "{heading}");
-        assert!(heading.contains("error"), "{heading}");
-        assert!(body.contains("please rebase"), "{body}");
-        assert!(
-            body.contains("@a2 was removed; it cannot be woken"),
-            "the refusal was dropped: {body}"
-        );
+            let live = state
+                .transcript
+                .entries
+                .last()
+                .unwrap_or_else(|| panic!("{} drew nothing", case.tool))
+                .clone();
+            let Entry::MemberCard { heading, body } = &live else {
+                panic!("{} drew a tool row, not a card", case.tool);
+            };
+
+            assert_eq!(heading, case.heading, "{}", case.tool);
+
+            for expected in case.body {
+                assert!(body.contains(expected), "{}: {body}", case.tool);
+            }
+
+            let restored = entries_from_history(
+                vec![HistoryEntry {
+                    role: HistoryRole::Tool,
+                    text: case.content.to_owned(),
+                    images: Vec::new(),
+                    tool: Some(case.tool.to_owned()),
+                    arguments: Some(case.arguments),
+                    status: Some(case.status),
+                    truncated: false,
+                    call_id: Some("call-1".to_owned()),
+                    running: false,
+                }],
+                dx_core::policy::Mode::Coding,
+            );
+
+            assert_eq!(restored, vec![live], "{} resumed differently", case.tool);
+        }
+    }
+
+    #[test]
+    fn every_delegation_board_and_task_tool_has_a_human_label() {
+        // A tool with no label falls back to its raw id, which is what put
+        // `agent_wait` and `board_post` in front of a person.
+        for (id, expected) in [
+            ("spawn_agents", "Spawn agents"),
+            ("agent_wait", "Wait for agents"),
+            ("agent_status", "Agent status"),
+            ("agent_steer", "Message agent"),
+            ("agent_update", "Update agent"),
+            ("agent_remove", "Remove agents"),
+            ("board_post", "Post"),
+            ("board_read", "Read board"),
+            ("swarm_land", "Land"),
+            ("task_create", "Create task"),
+            ("task_update", "Update task"),
+            ("task_list", "Tasks"),
+        ] {
+            assert_eq!(friendly_tool_name(id), expected, "{id}");
+        }
     }
 
     #[test]

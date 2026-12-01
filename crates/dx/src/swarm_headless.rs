@@ -183,7 +183,7 @@ pub fn ended_by_turn(outcome: &Result<TurnOutcome, AgentError>) -> Option<SwarmS
 ///
 /// The terminal driver owns an idle loop that delivers notices and wakes the
 /// coordinator; this is the same loop without a screen. It runs the coordinator's
-/// instructions, then keeps going while the swarm is live: a post addressed to
+/// instructions, then keeps going while the swarm is live: a post that mentions
 /// the coordinator earns it another turn, members are waited for while they work,
 /// and the run ends when the coordinator marks the swarm done, when the budget is
 /// spent, or when a quiet swarm has had the watchdog's one chase and still has

@@ -262,6 +262,29 @@ impl MemberView {
 
         let label = status_label(call.status);
         let start = self.tools.take(&call.call_id);
+        let existing = self.transcript.entries.iter().position(
+            |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &call.call_id),
+        );
+
+        // The member's own calls draw the same cards the root transcript does:
+        // one that has text worth reading is a block, live and restored alike.
+        if let Some(card) = super::tools::call_card(
+            &call.tool,
+            start.as_ref().map(|start| &start.arguments),
+            call.status,
+            &call.content,
+        ) {
+            match existing {
+                Some(index) => {
+                    self.transcript.entries[index] = card;
+                    self.transcript.mark_entry(index);
+                }
+                None => self.transcript.entries.push(card),
+            }
+
+            return;
+        }
+
         let placement = start
             .as_ref()
             .map(|start| start.placement)
@@ -279,9 +302,6 @@ impl MemberView {
             })
             .unwrap_or_default();
         let duration = start.as_ref().map(|start| start.started.elapsed());
-        let existing = self.transcript.entries.iter().position(
-            |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &call.call_id),
-        );
         let title = start
             .as_ref()
             .map(|start| start.title.clone())
@@ -694,6 +714,53 @@ mod tests {
                 images: Vec::new(),
             },
         )
+    }
+
+    /// A member's own post is the card the root transcript draws, not a tool
+    /// row: the post is the part a person reads.
+    #[test]
+    fn a_members_post_draws_the_same_card_as_the_root_transcript() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "board_post".to_owned(),
+                arguments: serde_json::json!({ "to": ["coordinator"], "text": "parser is green" }),
+            },
+        ));
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: "board_post".to_owned(),
+                status: ToolStatus::Ok,
+                content: "posted #7 to @coordinator.".to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            },
+        ));
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries,
+            vec![Entry::MemberCard {
+                heading: "Post #7".to_owned(),
+                body: "parser is green".to_owned(),
+            }]
+        );
+        assert!(tool_cards(&state).is_empty(), "the post drew a tool row");
     }
 
     #[test]

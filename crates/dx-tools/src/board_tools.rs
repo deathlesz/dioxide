@@ -5,6 +5,10 @@
 //! board, the journal, and the members' notice queues. Both tools are offered
 //! only while a swarm is active and only to its coordinator and members, and
 //! both are read-only: a post changes no file, so plan mode keeps them.
+//!
+//! A post is for everyone; the `@mentions` its text carries are what notify the
+//! members it concerns, and the runtime reads them with
+//! [`dx_core::board::mentions`] when it journals the post.
 
 use std::sync::Arc;
 
@@ -22,13 +26,17 @@ pub const DEFAULT_READ_LIMIT: usize = 20;
 /// The most posts one `board_read` returns.
 pub const MAX_READ_LIMIT: usize = 100;
 
-/// What posting did: the numbered post, and any delivery the runtime refused.
+/// What posting did: the numbered post, any delivery the runtime refused, and
+/// the mentions that named nobody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Posted {
     pub post: Post,
     /// One message per recipient that could not be woken (a removed or failed
     /// member). The post itself stays on the board for everyone else.
     pub errors: Vec<String>,
+    /// The mentions that named no member, group, or keyword. The post still
+    /// lands; the poster reads them back to catch a typo.
+    pub unmatched: Vec<String>,
 }
 
 /// The board of the active swarm, as the tools see it.
@@ -49,16 +57,11 @@ pub trait SwarmBoard: Send + Sync {
     /// root, the member's name or id otherwise.
     fn sender_of(&self, caller: &AgentId) -> String;
 
-    /// Journal a post, then deliver it. A refusal that happened before the
-    /// post was numbered is an `Err`; a delivery failure is in
-    /// [`Posted::errors`].
-    async fn post(
-        &self,
-        from: &str,
-        to: Vec<String>,
-        text: String,
-        done: bool,
-    ) -> Result<Posted, String>;
+    /// Journal a post, then deliver it to the entities its text mentions. A
+    /// refusal that happened before the post was numbered is an `Err`; a
+    /// delivery failure is in [`Posted::errors`], and a mention that names
+    /// nobody is in [`Posted::unmatched`].
+    async fn post(&self, from: &str, text: String, done: bool) -> Result<Posted, String>;
 
     /// The posts after `since`, sent by `from`, at most `limit`.
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post>;
@@ -72,7 +75,7 @@ pub trait SwarmBoard: Send + Sync {
     /// Wait until a post newer than `version` is on the board.
     async fn wait_for_post(&self, version: u64);
 
-    /// Take the posts addressed to the coordinator that it has not read, and
+    /// Take the posts mentioning the coordinator that it has not read, and
     /// move its read cursor past them.
     ///
     /// `agent_wait` hands these to the model, so the same posts must not also be
@@ -127,7 +130,6 @@ impl BoardPostTool {
 
 #[derive(Debug, Deserialize)]
 struct PostArgs {
-    to: Vec<String>,
     text: String,
     #[serde(default)]
     done: bool,
@@ -138,31 +140,27 @@ impl Tool for BoardPostTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "board_post".to_owned(),
-            description: "Post one message to the swarm board. Address it to members by name \
-                          (`@verifier`), to a whole group (`@worker`), to `all`, to `coordinator`, \
-                          or to `user`. A member that is addressed is woken with every post it has \
-                          not read and pays for a turn, so address only who must act; a post is \
-                          shared with the whole swarm, so there are no private messages. The coordinator marks the swarm done with done: true."
+            description: "Post one message to the swarm board. Every member sees every post, so \
+                          there are no private messages. Write `@name` in the text — a member, a \
+                          group, `@all`, `@coordinator`, or `@user` — to notify and wake that \
+                          entity with the posts it has not read; a woken member pays for a turn, so \
+                          mention only who must act. A post that mentions nobody is still on the \
+                          board for everyone to read. The coordinator marks the swarm done with \
+                          done: true."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "to": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": { "type": "string" },
-                        "description": "Who the post is for: member names, group names, `all`, `coordinator`, or `user`. An optional leading @ is accepted."
-                    },
                     "text": {
                         "type": "string",
-                        "description": "The post. Say what you did, what you need, or what you owe; a sleeping member wakes with the full text."
+                        "description": "The post. Say what you did, what you need, or what you owe, and name who must act with `@name`; a sleeping member wakes with the full text."
                     },
                     "done": {
                         "type": "boolean",
                         "description": "The coordinator only: mark the swarm done and awaiting /swarm finish. It does not retire members."
                     }
                 },
-                "required": ["to", "text"],
+                "required": ["text"],
                 "additionalProperties": false
             }),
         }
@@ -177,11 +175,12 @@ impl Tool for BoardPostTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        // `to` is deliberately absent: a call journaled by a build that still
+        // addressed a post is accepted and ignored rather than failing a
+        // resumed conversation.
         let args: PostArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
 
-        // The recipient rule is the board's: `resolve_recipients` refuses an
-        // empty list, and the runtime's refusal is what the model reads.
         if args.text.trim().is_empty() {
             return Err(ToolError::InvalidArguments(
                 "a board post needs text".to_owned(),
@@ -191,21 +190,33 @@ impl Tool for BoardPostTool {
         let from = self.board.sender_of(&ctx.agent);
         let posted = self
             .board
-            .post(&from, args.to, args.text, args.done)
+            .post(&from, args.text, args.done)
             .await
             .map_err(ToolError::Failed)?;
 
-        let recipients = posted
+        let mentioned = posted
             .post
             .to
             .iter()
             .map(|name| format!("@{name}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut content = format!("posted #{} to {recipients}.", posted.post.id);
+        let mut content = match mentioned.is_empty() {
+            true => format!(
+                "posted #{} with no mention: every member can read it and nobody was woken.",
+                posted.post.id
+            ),
+            false => format!("posted #{}, mentioning {mentioned}.", posted.post.id),
+        };
 
         if posted.post.done {
             content.push_str(" The swarm is done, awaiting /swarm finish.");
+        }
+
+        for name in posted.unmatched {
+            content.push_str(&format!(
+                "\n@{name} matches no member, group, or keyword; nothing was woken by it."
+            ));
         }
 
         for error in posted.errors {
@@ -327,10 +338,9 @@ impl Tool for BoardReadTool {
             .iter()
             .map(|post| {
                 format!(
-                    "#{} {} → {} ({}): {}",
+                    "#{} @{} ({}): {}",
                     post.id,
                     post.from,
-                    post.to.join(", "),
                     clock(post.at_ms),
                     post.text
                 )
@@ -403,13 +413,7 @@ mod tests {
             }
         }
 
-        async fn post(
-            &self,
-            from: &str,
-            to: Vec<String>,
-            text: String,
-            done: bool,
-        ) -> Result<Posted, String> {
+        async fn post(&self, from: &str, text: String, done: bool) -> Result<Posted, String> {
             if let Some(refusal) = self
                 .refusal
                 .lock()
@@ -419,11 +423,10 @@ mod tests {
                 return Err(refusal);
             }
 
-            if to.is_empty() {
-                // The board's own rule, not a second copy of it.
-                dx_core::board::resolve_recipients(&to, from, &[])?;
-            }
-
+            // The board's own rule, not a second copy of it: the fake has no
+            // roster, so every non-keyword mention names nobody.
+            let mentioned =
+                dx_core::board::resolve_mentions(&dx_core::board::mentions(&text), from, &[]);
             let mut posts = self
                 .posts
                 .lock()
@@ -432,7 +435,7 @@ mod tests {
                 id: posts.len() as u64 + 1,
                 at_ms: 1_000,
                 from: from.to_owned(),
-                to,
+                to: mentioned.named,
                 text,
                 done,
             };
@@ -446,6 +449,7 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .clone(),
+                unmatched: mentioned.unmatched,
             })
         }
 
@@ -563,13 +567,14 @@ mod tests {
         let call = ToolCall::new(
             "call-1",
             "board_post",
-            json!({ "to": ["coordinator"], "text": "half done" }),
+            json!({ "text": "half done; @coordinator the parser is next" }),
         );
         let output = tool.execute(&call, &context("a1")).await.expect("posted");
 
         assert_eq!(
             output.content,
-            "posted #1 to @coordinator.\nnot delivered: `a3` was removed; it cannot be woken"
+            "posted #1, mentioning @coordinator.\nnot delivered: `a3` was removed; it cannot be \
+             woken"
         );
 
         let posts = board
@@ -578,32 +583,86 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
 
         assert_eq!(posts[0].from, "a1", "a member's post carries its own id");
-        assert_eq!(posts[0].text, "half done");
+        assert_eq!(posts[0].to, vec!["coordinator".to_owned()]);
     }
 
-    /// The recipient rule belongs to the board, so the tool surfaces the board's
-    /// own refusal instead of phrasing one of its own.
+    /// A post that mentions nobody is still a post: every member can read it,
+    /// and nobody pays for a turn over it.
     #[tokio::test]
-    async fn a_post_with_no_recipient_surfaces_the_boards_refusal() {
+    async fn a_post_with_no_mention_lands_and_wakes_nobody() {
         let board = Arc::new(FakeBoard::active());
-        let tool = tool("board_post", board);
-
-        let error = tool
+        let tool = tool("board_post", Arc::clone(&board));
+        let output = tool
             .execute(
                 &ToolCall::new(
                     "call-1",
                     "board_post",
-                    json!({ "to": [], "text": "nobody in particular" }),
+                    json!({ "text": "nobody in particular" }),
                 ),
                 &context("root"),
             )
             .await
-            .expect_err("refused");
+            .expect("posted");
+
+        assert_eq!(
+            output.content,
+            "posted #1 with no mention: every member can read it and nobody was woken."
+        );
+        assert_eq!(board.posts.lock().unwrap().len(), 1);
+    }
+
+    /// A typo in a mention must not lose the post, and the poster has to hear
+    /// about it or it will never be fixed.
+    #[tokio::test]
+    async fn a_mention_that_names_nobody_is_reported_back() {
+        let board = Arc::new(FakeBoard::active());
+        let tool = tool("board_post", Arc::clone(&board));
+        let output = tool
+            .execute(
+                &ToolCall::new(
+                    "call-1",
+                    "board_post",
+                    json!({ "text": "@parsr the loader is done; @all read it" }),
+                ),
+                &context("root"),
+            )
+            .await
+            .expect("posted");
+
+        assert_eq!(
+            output.content,
+            "posted #1, mentioning @all.\n@parsr matches no member, group, or keyword; nothing was \
+             woken by it."
+        );
+    }
+
+    /// A conversation journaled by a build that still addressed its posts holds
+    /// calls carrying `to`; replaying one must post, not fail.
+    #[tokio::test]
+    async fn a_legacy_to_argument_is_accepted_and_ignored() {
+        let board = Arc::new(FakeBoard::active());
+        let tool = tool("board_post", Arc::clone(&board));
+        let output = tool
+            .execute(
+                &ToolCall::new(
+                    "call-1",
+                    "board_post",
+                    json!({ "to": ["coordinator"], "text": "half done" }),
+                ),
+                &context("a1"),
+            )
+            .await
+            .expect("posted");
 
         assert!(
-            matches!(&error, ToolError::Failed(message)
-                if message == "a post needs at least one recipient"),
-            "{error}"
+            output.content.contains("no mention"),
+            "the text is what notifies, and it mentions nobody: {}",
+            output.content
+        );
+        assert_eq!(
+            board.posts.lock().unwrap()[0].to,
+            Vec::<String>::new(),
+            "`to` no longer addresses anyone"
         );
     }
 
@@ -621,7 +680,7 @@ mod tests {
         let call = ToolCall::new(
             "call-1",
             "board_post",
-            json!({ "to": ["all"], "text": "nothing left", "done": true }),
+            json!({ "text": "@all nothing left", "done": true }),
         );
         let error = tool
             .execute(&call, &context("a1"))
@@ -645,7 +704,7 @@ mod tests {
 
         assert_eq!(
             output.content,
-            "posted #1 to @all. The swarm is done, awaiting /swarm finish."
+            "posted #1, mentioning @all. The swarm is done, awaiting /swarm finish."
         );
     }
 
@@ -677,7 +736,7 @@ mod tests {
                 &ToolCall::new(
                     format!("call-{call}"),
                     "board_post",
-                    json!({ "to": ["all"], "text": text }),
+                    json!({ "text": format!("@all {text}") }),
                 ),
                 &context("root"),
             )
@@ -731,7 +790,7 @@ mod tests {
         let call = ToolCall::new(
             "call-1",
             "board_post",
-            json!({ "to": ["all"], "text": "first line\nsecond line" }),
+            json!({ "text": "@all first line\nsecond line" }),
         );
 
         post_tool
@@ -750,7 +809,7 @@ mod tests {
 
         assert_eq!(
             output.content,
-            "#1 coordinator → all (00:00:01 UTC): first line\nsecond line"
+            "#1 @coordinator (00:00:01 UTC): @all first line\nsecond line"
         );
         assert_eq!(clock(3_661_000), "01:01:01 UTC");
     }

@@ -813,7 +813,7 @@ pub(super) async fn deliver_queued_notices(
             delivered = true;
         }
 
-        // Board posts addressed to the coordinator arrive the same way. A
+        // Board posts that mention the coordinator arrive the same way. A
         // shared helper delivers them for this loop and for a headless run.
         match super::swarm::deliver_board_notices(session, events.agent()).await {
             Ok(0) => {}

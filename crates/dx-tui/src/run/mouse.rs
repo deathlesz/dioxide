@@ -48,6 +48,17 @@ fn handle_active_view(
     }
 
     match mouse.kind {
+        // A drawer on screen owns the wheel over its own rows: scrolling the
+        // transcript behind a panel the pointer is over is never what the user
+        // meant. Anywhere else the wheel stays with the transcript.
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            if state.board.shown()
+                && state.board.area.is_some_and(|area| {
+                    area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                }) =>
+        {
+            crate::board::Board::wheel(state, mouse.kind == MouseEventKind::ScrollUp);
+        }
         MouseEventKind::ScrollUp => {
             state.active_transcript_mut().selection = None;
             state.scroll_up(MOUSE_SCROLL_STEP);
@@ -221,6 +232,7 @@ mod tests {
     use crate::run::commands::run_command;
     use crate::run::test_support::{press, state};
     use crate::state::{AppState, Entry};
+    use dx_core::event::AgentEvent;
 
     #[derive(Default)]
     struct RecordingClipboard {
@@ -466,6 +478,98 @@ mod tests {
             state.transcript.scroll, root_before,
             "jump to latest moved the session transcript"
         );
+    }
+
+    /// A live swarm with three posts and the drawer open over the transcript:
+    /// the wheel has a board to act on and a transcript it must leave alone.
+    fn board_state() -> (AppState, crate::ui::TranscriptLayout) {
+        let (mut state, layout) =
+            transcript_state(vec![Entry::Assistant("the session's own line".to_owned())]);
+
+        state.apply_event(AgentEvent::SwarmStarted {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+        });
+
+        for (id, from, text) in [
+            (1, "coordinator", "own the parser"),
+            (2, "parser", "the parser compiles"),
+            (3, "verifier", "looks good"),
+        ] {
+            state.apply_event(AgentEvent::BoardPosted {
+                swarm: "audit".to_owned(),
+                id,
+                at_ms: 1_000,
+                from: from.to_owned(),
+                to: vec!["coordinator".to_owned()],
+                text: text.to_owned(),
+                done: false,
+            });
+        }
+
+        crate::board::open_board(&mut state);
+        state.transcript.scroll = 4;
+        // The frame that last drew the drawer put it over rows 10..16.
+        state.board.area = Some(Rect::new(0, 10, 40, 6));
+
+        (state, layout)
+    }
+
+    /// The post number the feed has selected.
+    fn feed_selection(state: &AppState) -> Option<u64> {
+        let swarm = state.swarm.as_ref().expect("the swarm");
+
+        state
+            .board
+            .selected_post(&state.board.posts(swarm))
+            .map(|post| post.id)
+    }
+
+    #[test]
+    fn the_wheel_over_the_drawer_moves_the_feed_and_leaves_the_transcript_alone() {
+        let (mut state, layout) = board_state();
+        let clipboard = RecordingClipboard::default();
+        let scrolled = state.transcript.scroll;
+
+        assert_eq!(feed_selection(&state), Some(3));
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollUp, 5, 12),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            feed_selection(&state),
+            Some(2),
+            "the wheel did not move the feed"
+        );
+        assert_eq!(
+            state.transcript.scroll, scrolled,
+            "the transcript scrolled behind the drawer"
+        );
+    }
+
+    #[test]
+    fn the_wheel_above_the_drawer_still_scrolls_the_transcript() {
+        let (mut state, layout) = board_state();
+        let clipboard = RecordingClipboard::default();
+        let scrolled = state.transcript.scroll;
+
+        // Row 3 is the transcript; the drawer was drawn from row 10 down.
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollUp, 5, 3),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert!(
+            state.transcript.scroll > scrolled,
+            "the transcript did not scroll"
+        );
+        assert_eq!(feed_selection(&state), Some(3), "the feed moved");
     }
 
     #[test]

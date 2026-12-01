@@ -38,7 +38,10 @@ pub mod worktree;
 pub use agent::{
     Agent, AgentConfig, ConversationSnapshot, TurnFinish, TurnFinishReason, TurnOutcome,
 };
-pub use board::{Addressee, BOARD_NOTICE_POST_BYTES, Board, Post, Recipients, resolve_recipients};
+pub use board::{
+    Addressee, BOARD_NOTICE_POST_BYTES, Board, Mentioned, Post, Recipients, mentions,
+    resolve_mentions,
+};
 pub use compaction::{CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor};
 pub use content::{Content, ImageInput};
 pub use context::{

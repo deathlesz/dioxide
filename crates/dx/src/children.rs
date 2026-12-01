@@ -313,16 +313,18 @@ impl SessionChildFactory {
 
             system.push_str(&format!(
                 "\n\n<swarm name=\"{swarm}\">\nYou are @{name} in swarm `{swarm}`, coordinated by \
-                 @coordinator. Read your brief on the board with board_read. Coordinate only \
-                 through board_post: there are no private messages, and every member a post \
-                 addresses is woken and pays for a turn, so address only who must act — report to \
-                 @coordinator, never to @all. Post when you finish, block, or need someone; a \
-                 post that needs nothing from you needs no reply. When you are \
+                 @coordinator. Read your brief on the board with board_read. Every member reads \
+                 every post, so there are no private messages: coordinate through board_post, and \
+                 write @coordinator, another member, or @all in the post to wake them. A mention \
+                 pays for a turn, so name only who must act — report to @coordinator, never to \
+                 @all. Post when you finish, block, or need someone; a post that needs \
+                 nothing from you needs no reply. When you are \
                  blocked on another member, read the board first — the answer may already be \
                  there — then post the question to them and @coordinator and get on with whatever \
                  is not blocked, or end your turn: never poll or sleep in a shell loop waiting for \
                  another member. If you have a worktree of your own, land finished work with \
-                 swarm_land; then end your turn — you sleep until mentioned.\n\
+                 swarm_land: the landing posts itself to the board, so do not announce it again; \
+                 then end your turn — you sleep until mentioned.\n\
                  </swarm>"
             ));
         }
@@ -1705,6 +1707,16 @@ pub(crate) mod tests {
         assert!(system.contains("board_post"));
         assert!(system.contains("end your turn"));
         assert!(system.contains("never to @all"), "{system}");
+        // A post is for everyone; a mention is what wakes somebody.
+        assert!(
+            system.contains("Every member reads every post"),
+            "the member is told how the board reads: {system}"
+        );
+        // The landing already announced itself on the board.
+        assert!(
+            system.contains("do not announce it again"),
+            "a landing owes no second post: {system}"
+        );
         // A member blocked on another member reads the board before it asks,
         // and must not burn a turn in a shell loop waiting for it.
         assert!(
@@ -2192,12 +2204,7 @@ mod member_tests {
         for text in ["read the parser first", "then the lexer"] {
             runtime
                 .swarm
-                .post(
-                    dx_core::board::COORDINATOR,
-                    vec!["a1".to_owned()],
-                    text.to_owned(),
-                    false,
-                )
+                .post(dx_core::board::COORDINATOR, format!("@a1 {text}"), false)
                 .await
                 .expect("posted");
             wait_until_idle(&runtime, &id).await;

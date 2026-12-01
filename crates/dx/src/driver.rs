@@ -1811,12 +1811,7 @@ mod tests {
         // A member's post says the swarm moved: the hold comes off, and the
         // chase comes back once that quiet period is over.
         swarm
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "back on it".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator back on it".to_owned(), false)
             .await
             .expect("posted");
 

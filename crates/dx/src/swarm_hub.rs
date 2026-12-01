@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dx_core::board::{
-    self, ALL, Addressee, COORDINATOR, DX, Post, render_notice, resolve_recipients,
+    self, ALL, Addressee, COORDINATOR, DX, Post, render_notice, resolve_mentions,
 };
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::subagent::{
@@ -407,18 +407,30 @@ impl SwarmHub {
 
     /// Post to the board, journaling before delivering.
     ///
-    /// A post that addresses a member wakes it with every post it has not read; a
-    /// post that addresses the coordinator queues a notice for its next turn.
-    /// Delivery failures are collected, because one failed member must not stop
-    /// the others from reading.
+    /// The post notifies whatever its text mentions: a member is woken with every
+    /// post it has not read, and a mention of the coordinator queues a notice for
+    /// its next turn. Delivery failures are collected, because one failed member
+    /// must not stop the others from reading.
     pub async fn post(
         &self,
         from: &str,
-        to: Vec<String>,
         text: String,
         done: bool,
     ) -> Result<dx_tools::board_tools::Posted, String> {
-        self.publish(from, to, text, done, true).await
+        self.publish(from, text, done, true).await
+    }
+
+    /// Post a note that wakes nobody.
+    ///
+    /// For the board traffic dx writes on its own account after the work is
+    /// done: the frontend renders it, and no member pays for a turn over a
+    /// mention in it.
+    pub async fn note(
+        &self,
+        from: &str,
+        text: String,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
+        self.publish(from, text, false, false).await
     }
 
     /// The whole swarm, or `None` when this session never ran one.
@@ -565,8 +577,12 @@ impl SwarmHub {
             .unwrap_or_else(|| request.id.to_string());
 
         let brief = brief_for(request);
+
+        // The brief is the member's own, so it opens with the member's address:
+        // the post reads the way every other post does and notifies the one
+        // member it is for.
         let posted = self
-            .publish(COORDINATOR, vec![target.clone()], brief, false, false)
+            .publish(COORDINATOR, format!("@{target} {brief}"), false, false)
             .await?;
 
         // Its first turn already carries the prompt, so the brief is read, not
@@ -664,7 +680,7 @@ impl SwarmHub {
                 });
 
                 let text = format!(
-                    "budget of ${} exhausted (${} spent); working members pause after their \
+                    "@all budget of ${} exhausted (${} spent); working members pause after their \
                      current step; raise it with /swarm budget <usd>",
                     budget.render(),
                     spent.render()
@@ -672,9 +688,7 @@ impl SwarmHub {
 
                 // Nobody is woken by this one: at exhaustion a wake would be the
                 // next turn's spend.
-                let _ = self
-                    .publish(DX, vec![ALL.to_owned()], text, false, false)
-                    .await;
+                let _ = self.publish(DX, text, false, false).await;
 
                 let working: Vec<AgentId> = self
                     .working_members()
@@ -737,7 +751,7 @@ impl SwarmHub {
             })
             .collect::<Vec<_>>();
         let text = format!(
-            "budget raised to ${budget_usd}; paused: {}",
+            "@coordinator budget raised to ${budget_usd}; paused: {}",
             if paused.is_empty() {
                 "nobody".to_owned()
             } else {
@@ -747,8 +761,7 @@ impl SwarmHub {
 
         // Authored by dx, the system sender, so the coordinator reads it as a
         // note about the budget and not as one of its own posts.
-        self.publish(DX, vec![COORDINATOR.to_owned()], text, false, false)
-            .await?;
+        self.publish(DX, text, false, false).await?;
 
         Ok(())
     }
@@ -902,7 +915,7 @@ impl SwarmHub {
 
     /// Move a reader's cursor past the posts it has seen itself.
     ///
-    /// The cursor moves to the newest id seen only when every post addressed to
+    /// The cursor moves to the newest id seen only when every post that mentions
     /// the reader up to it has been seen: a read narrowed by `from`, paged past a
     /// gap with `since`, or cut off by `limit` shows part of the board, and
     /// marking the rest read would skip posts the reader never saw. The same rule
@@ -1048,7 +1061,7 @@ impl SwarmHub {
             .unwrap_or(0)
     }
 
-    /// The posts addressed to the coordinator that it has not read yet.
+    /// The posts mentioning the coordinator that it has not read yet.
     pub fn unread_for_coordinator(&self) -> Vec<Post> {
         self.lock_swarm()
             .as_ref()
@@ -1080,7 +1093,7 @@ impl SwarmHub {
         }
     }
 
-    /// Take the posts addressed to the coordinator that it has not read, and
+    /// Take the posts mentioning the coordinator that it has not read, and
     /// move its read cursor past them.
     ///
     /// This is `agent_wait`'s delivery: the tool hands the text to the model, so
@@ -1126,10 +1139,14 @@ impl SwarmHub {
     }
 
     /// Number, journal, announce, and deliver one post.
+    /// Number, journal, announce, and deliver one post.
+    ///
+    /// The text is the post's only addressing: every `@mention` in it is resolved
+    /// against the roster, so what the board stores, what wakes a member, and what
+    /// a reader sees are the same words.
     async fn publish(
         &self,
         from: &str,
-        to: Vec<String>,
         text: String,
         done: bool,
         wake_members: bool,
@@ -1148,17 +1165,19 @@ impl SwarmHub {
                 return Err("only the coordinator can mark the swarm done".to_owned());
             }
 
-            let recipients = resolve_recipients(&to, from, &roster)?;
-            let post = swarm.board_mut().post(from, to, text, done, now_ms());
+            let mentioned = resolve_mentions(&board::mentions(&text), from, &roster);
+            let post = swarm
+                .board_mut()
+                .post(from, mentioned.named.clone(), text, done, now_ms());
 
             // Only a member's post re-arms the watchdog: it says the swarm moved.
             if re_arms_watchdog(from) {
                 swarm.watchdog_mut().rearm();
             }
 
-            (swarm.name().to_owned(), post, recipients)
+            (swarm.name().to_owned(), post, mentioned)
         };
-        let (swarm, post, recipients) = name;
+        let (swarm, post, mentioned) = name;
 
         // Journaled before it is delivered, so a resumed session and a live one
         // see the same posts in the same order.
@@ -1186,7 +1205,7 @@ impl SwarmHub {
 
         if wake_members {
             for member in &roster {
-                if !recipients.members.contains(&member.id) {
+                if !mentioned.recipients.members.contains(&member.id) {
                     continue;
                 }
 
@@ -1210,7 +1229,7 @@ impl SwarmHub {
         // One queued notice is enough: the text is rendered from the persisted
         // cursor when it is drained, so a later post is already inside it and an
         // earlier post is never shown twice.
-        if recipients.coordinator {
+        if mentioned.recipients.coordinator {
             let queued = {
                 let mut notices = self
                     .notices
@@ -1235,7 +1254,11 @@ impl SwarmHub {
 
         self.changed.notify_one();
 
-        Ok(dx_tools::board_tools::Posted { post, errors })
+        Ok(dx_tools::board_tools::Posted {
+            post,
+            errors,
+            unmatched: mentioned.unmatched,
+        })
     }
 
     /// Wake the driver's idle loop, if it attached one.
@@ -1336,9 +1359,7 @@ impl SwarmHub {
 
         let text = watchdog_text(&owed);
 
-        self.publish(DX, vec![COORDINATOR.to_owned()], text, false, false)
-            .await
-            .is_ok()
+        self.publish(DX, text, false, false).await.is_ok()
     }
 
     async fn append(&self, record: JournalRecord) {
@@ -1388,11 +1409,10 @@ impl dx_tools::board_tools::SwarmBoard for SwarmHub {
     async fn post(
         &self,
         from: &str,
-        to: Vec<String>,
         text: String,
         done: bool,
     ) -> Result<dx_tools::board_tools::Posted, String> {
-        SwarmHub::post(self, from, to, text, done).await
+        SwarmHub::post(self, from, text, done).await
     }
 
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
@@ -1439,8 +1459,8 @@ fn reader_keys(reader: &Addressee) -> Vec<String> {
     keys
 }
 
-/// What each member was last told: the first line of the latest post addressed to
-/// it, or that it has none.
+/// What each member was last told: the first line of the latest post that
+/// mentions it, or that it has none.
 fn owed_by(board: &board::Board, roster: &[Addressee]) -> Vec<(String, String)> {
     roster
         .iter()
@@ -1462,14 +1482,37 @@ fn owed_by(board: &board::Board, roster: &[Addressee]) -> Vec<(String, String)> 
         .collect()
 }
 
-/// The first line of `text`, at most [`WATCHDOG_LINE_CHARS`] characters.
+/// The first line of what a member was told, without the address it opens with.
+///
+/// A post opens by mentioning who must act, and the chase already names the
+/// member it quotes: repeating the member's own address inside its owed line
+/// reads as a stutter.
 fn first_line(text: &str) -> String {
-    text.lines()
-        .next()
-        .unwrap_or_default()
+    strip_leading_address(text.lines().next().unwrap_or_default())
         .chars()
         .take(WATCHDOG_LINE_CHARS)
         .collect()
+}
+
+/// `line` without one leading `@address` and the punctuation that follows it.
+fn strip_leading_address(line: &str) -> &str {
+    let Some(rest) = line.strip_prefix('@') else {
+        return line;
+    };
+    let end = rest
+        .find(|character: char| {
+            !(character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-')
+        })
+        .unwrap_or(rest.len());
+    let address = &line[..end + 1];
+    let quoted = rest[end..].trim_start_matches(|character: char| {
+        character.is_whitespace() || matches!(character, ':' | ',' | ';' | '-')
+    });
+
+    match quoted.is_empty() {
+        true => address,
+        false => quoted,
+    }
 }
 
 /// The brief a joining member's post carries.
@@ -1639,7 +1682,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
-    use super::{ALL, COORDINATOR, DX, SwarmHub, derive_swarm_name};
+    use super::{COORDINATOR, DX, SwarmHub, derive_swarm_name};
     use crate::children::SessionBinding;
 
     fn dollars(value: &str) -> dx_core::usage::Decimal {
@@ -2033,12 +2076,7 @@ mod tests {
         // One name.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "one".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker-1 one".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2051,12 +2089,7 @@ mod tests {
         // A group name expands to every member in it.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["@worker".to_owned()],
-                "group".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker group".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2068,12 +2101,7 @@ mod tests {
         // `all` reaches everybody.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "everybody".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all everybody".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2081,6 +2109,70 @@ mod tests {
         assert_eq!(fixture.woken("a1").len(), 3);
         assert_eq!(fixture.woken("a2").len(), 2);
         assert_eq!(fixture.woken("a3").len(), 1);
+    }
+
+    /// A post that mentions nobody is still a post: it is on the board for every
+    /// member, and no member pays for a turn over it. A mention inside code is
+    /// prose about the board, not a notification.
+    #[tokio::test]
+    async fn a_post_that_mentions_nobody_is_readable_and_wakes_nobody() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", Some("verifier"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                "the parser lives in `@worker-1`'s crate; nothing to do yet".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert!(
+            fixture.woken("a1").is_empty(),
+            "a mention inside a code span wakes nobody"
+        );
+        assert!(fixture.woken("a2").is_empty());
+
+        let posts = fixture.posts();
+        let post = posts.last().expect("the post landed");
+
+        assert!(post.to.is_empty(), "it is stored without a mention");
+        assert!(
+            post.text.contains("@worker-1"),
+            "its text is kept as the poster wrote it: {}",
+            post.text
+        );
+    }
+
+    /// The mention list a post is stored with is what wakes a reader and what a
+    /// member's notice is built from, so a member that is named by its id in the
+    /// text hears about it as surely as one named by its address.
+    #[tokio::test]
+    async fn a_member_named_by_its_id_is_woken_too() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(COORDINATOR, "@a1 take the parser".to_owned(), false)
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a1").len(), 1);
+        assert!(fixture.woken("a1")[0].contains("take the parser"));
     }
 
     /// A post that arrives between a member's registration and its brief must
@@ -2098,12 +2190,7 @@ mod tests {
         // waits in its inbox.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "read the parser first".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all read the parser first".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2160,12 +2247,7 @@ mod tests {
         // next message only.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "next".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker-1 next".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2197,8 +2279,7 @@ mod tests {
             .hub
             .post(
                 COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "read the parser first".to_owned(),
+                "@worker-1 read the parser first".to_owned(),
                 false,
             )
             .await
@@ -2219,12 +2300,7 @@ mod tests {
         // and it is woken with every post it has not read.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "then the lexer".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker-1 then the lexer".to_owned(), false)
             .await
             .expect("posted");
         fixture.held(2).await;
@@ -2250,12 +2326,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "status?".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker-1 status?".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2297,12 +2368,7 @@ mod tests {
         for text in ["one", "two", "three"] {
             fixture
                 .hub
-                .post(
-                    COORDINATOR,
-                    vec!["worker-1".to_owned()],
-                    text.to_owned(),
-                    false,
-                )
+                .post(COORDINATOR, format!("@worker-1 {text}"), false)
                 .await
                 .expect("posted");
         }
@@ -2417,12 +2483,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "half done".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator half done".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2446,12 +2507,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "all done".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator all done".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2470,12 +2526,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "half done".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator half done".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2496,14 +2547,9 @@ mod tests {
         let hub = Arc::clone(&fixture.hub);
 
         tokio::spawn(async move {
-            hub.post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "the loader is fixed".to_owned(),
-                false,
-            )
-            .await
-            .expect("posted");
+            hub.post("a1", "@coordinator the loader is fixed".to_owned(), false)
+                .await
+                .expect("posted");
         });
 
         tokio::time::timeout(Duration::from_secs(1), fixture.hub.wait_for_post(version))
@@ -2525,19 +2571,14 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "half done".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator half done".to_owned(), false)
             .await
             .expect("posted");
 
         let posts = fixture.hub.take_coordinator_posts().await;
 
         assert_eq!(posts.len(), 1, "the unread post is taken");
-        assert_eq!(posts[0].text, "half done");
+        assert_eq!(posts[0].text, "@coordinator half done");
         assert!(
             fixture.hub.drain_notices().is_empty(),
             "the same post must not also start a paid turn"
@@ -2558,12 +2599,7 @@ mod tests {
         // behind to swallow it.
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "all done".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator all done".to_owned(), false)
             .await
             .expect("posted");
 
@@ -2587,12 +2623,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "build the login".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@worker-1 build the login".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2611,8 +2642,16 @@ mod tests {
             .find(|post| post.from == DX)
             .expect("a watchdog post");
 
-        assert_eq!(watchdog.to, vec![COORDINATOR.to_owned()]);
-        assert!(watchdog.text.contains("The swarm is quiet but not done"));
+        assert_eq!(
+            watchdog.to,
+            vec![
+                COORDINATOR.to_owned(),
+                "worker-1".to_owned(),
+                "verifier".to_owned(),
+            ],
+            "the chase names the coordinator it is for and the members that owe work"
+        );
+        assert!(watchdog.text.contains("the swarm is quiet but not done"));
         assert!(
             watchdog.text.contains("@worker-1: build the login"),
             "the watchdog names who owes what: {}",
@@ -2646,7 +2685,7 @@ mod tests {
         assert_eq!(
             raised.to,
             vec![COORDINATOR.to_owned()],
-            "and addressed to the coordinator"
+            "and it mentions the coordinator"
         );
 
         let notices = fixture.hub.drain_notices();
@@ -2661,12 +2700,7 @@ mod tests {
         // A member post does, with its own quiet period behind it.
         fixture
             .hub
-            .post(
-                "worker-1",
-                vec!["coordinator".to_owned()],
-                "login works".to_owned(),
-                false,
-            )
+            .post("worker-1", "@coordinator login works".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -2711,8 +2745,7 @@ mod tests {
             .hub
             .post(
                 COORDINATOR,
-                vec![ALL.to_owned()],
-                "carry on with the lexer".to_owned(),
+                "@all carry on with the lexer".to_owned(),
                 false,
             )
             .await
@@ -2896,12 +2929,7 @@ mod tests {
 
         let refused = fixture
             .hub
-            .post(
-                "a1",
-                vec!["all".to_owned()],
-                "nothing left".to_owned(),
-                true,
-            )
+            .post("a1", "@all nothing left".to_owned(), true)
             .await;
 
         assert_eq!(
@@ -2911,12 +2939,7 @@ mod tests {
 
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "nothing left".to_owned(),
-                true,
-            )
+            .post(COORDINATOR, "@all nothing left".to_owned(), true)
             .await
             .expect("the coordinator may");
 
@@ -2950,12 +2973,7 @@ mod tests {
 
         let posted = fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "status?".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all status?".to_owned(), false)
             .await
             .expect("the post is numbered and delivered to the rest");
 
@@ -2986,12 +3004,7 @@ mod tests {
 
         let refused = fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "late".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all late".to_owned(), false)
             .await;
 
         assert_eq!(refused.expect_err("history is read-only"), super::NO_SWARM);
@@ -3272,12 +3285,7 @@ mod tests {
         let swarm = fixture.start().await;
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "the brief".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all the brief".to_owned(), false)
             .await
             .expect("posted");
         fixture
@@ -3311,8 +3319,7 @@ mod tests {
             .hub
             .post(
                 "worker-1",
-                vec![COORDINATOR.to_owned()],
-                "the parser is done".to_owned(),
+                "@coordinator the parser is done".to_owned(),
                 false,
             )
             .await
@@ -3399,12 +3406,7 @@ mod tests {
         // A post that wakes a member records the member's read cursor.
         fixture
             .hub
-            .post(
-                COORDINATOR,
-                vec!["all".to_owned()],
-                "the brief".to_owned(),
-                false,
-            )
+            .post(COORDINATOR, "@all the brief".to_owned(), false)
             .await
             .expect("posted");
         fixture.quiet().await;
@@ -3423,12 +3425,7 @@ mod tests {
         // records the coordinator's cursor.
         fixture
             .hub
-            .post(
-                "worker-1",
-                vec!["coordinator".to_owned()],
-                "half done".to_owned(),
-                false,
-            )
+            .post("worker-1", "@coordinator half done".to_owned(), false)
             .await
             .expect("posted");
 
@@ -3474,12 +3471,7 @@ mod tests {
         fixture.start().await;
         fixture
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "for the old session".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator for the old session".to_owned(), false)
             .await
             .expect("posted");
 
@@ -3504,12 +3496,7 @@ mod tests {
 
         other
             .hub
-            .post(
-                "a1",
-                vec!["coordinator".to_owned()],
-                "for the other session".to_owned(),
-                false,
-            )
+            .post("a1", "@coordinator for the other session".to_owned(), false)
             .await
             .expect("posted");
         fixture.hub.restore(other.hub.lock_swarm().clone());
@@ -3545,7 +3532,7 @@ mod tests {
         for text in ["first report", "second report"] {
             fixture
                 .hub
-                .post("a1", vec!["coordinator".to_owned()], text.to_owned(), false)
+                .post("a1", format!("@coordinator {text}"), false)
                 .await
                 .expect("posted");
         }

@@ -50,8 +50,8 @@ pub struct BoardNoticeRow {
 pub struct BoardPostRow {
     pub id: u64,
     pub from: String,
-    /// The addresses as the post carried them, joined with `, `.
-    pub to: String,
+    /// The addresses the post mentions, as it carried them, joined with `, `.
+    pub mentions: String,
     pub at_ms: u64,
     pub text: String,
 }
@@ -244,7 +244,11 @@ fn parse_board(rest: &str) -> Option<NoticeRow> {
         posts.push(BoardPostRow {
             id: board_attribute(open, "id")?.parse().ok()?,
             from: unescape_board(board_attribute(open, "from")?),
-            to: unescape_board(board_attribute(open, "to")?),
+            // A notice written before posts mentioned anyone carries the same
+            // list under `to`, and a resumed conversation still holds it.
+            mentions: unescape_board(
+                board_attribute(open, "mentions").or_else(|| board_attribute(open, "to"))?,
+            ),
             at_ms: board_attribute(open, "at")?.parse().ok()?,
             text: unescape_board(text),
         });
@@ -585,13 +589,30 @@ mod tests {
         assert_eq!(row.posts[0].id, 3);
         assert_eq!(row.posts[0].at_ms, 1_000);
         assert_eq!(row.posts[0].from, "coordinator");
-        assert_eq!(row.posts[0].to, "a1, all");
+        assert_eq!(row.posts[0].mentions, "a1, all");
         assert_eq!(row.posts[0].text, post.text);
         assert_eq!(
             text.matches("</board_notice>").count(),
             1,
             "a post cannot close its own envelope"
         );
+    }
+
+    #[test]
+    fn a_notice_from_before_mentions_still_decodes_its_addresses() {
+        // A conversation journaled by a build whose posts were addressed holds
+        // the old attribute verbatim, and resume replays it unchanged.
+        let text = "<board_notice swarm=\"auth-fix\">\n\
+                    <post id=\"3\" from=\"a2\" to=\"a3, review\" at=\"30\">your turn</post>\n\
+                    Reply with board_post. Posts are shared with the whole swarm.\n\
+                    </board_notice>";
+        let row = parse_notice(text).expect("a parsed notice");
+        let NoticeRow::Board(row) = row else {
+            panic!("a board notice: {row:?}");
+        };
+
+        assert_eq!(row.posts[0].mentions, "a3, review");
+        assert_eq!(row.posts[0].text, "your turn");
     }
 
     #[test]

@@ -42,7 +42,19 @@ pub(super) fn handle_key(
         state.dismiss_plan_choice();
     }
 
-    if state.board.open {
+    // A login prompt is raised by the driver while the dashboard is up, so it can
+    // arrive over an open drawer: it takes the key, as it does over every other
+    // panel.
+    if state.login.modal.is_some() {
+        handle_login_key(state, key, commands);
+
+        return;
+    }
+
+    // The drawer takes the keyboard only while it is on screen. A drawer the
+    // layout clipped away on a short terminal leaves the keys to the dashboard,
+    // so `Tab` still reaches the mode switch the user can see it act on.
+    if state.board.shown() {
         crate::board::Board::key(state, key.code, commands);
         return;
     }
@@ -71,12 +83,6 @@ pub(super) fn handle_key(
 
     if let Some(selected) = state.reasoning.picker {
         handle_reasoning_picker_key(state, selected, key, commands);
-
-        return;
-    }
-
-    if state.login.modal.is_some() {
-        handle_login_key(state, key, commands);
 
         return;
     }
@@ -384,9 +390,11 @@ mod tests {
     use dx_core::event::AgentEvent;
     use dx_core::policy::Mode;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
     use tokio::sync::mpsc;
 
     use super::handle_key;
+    use crate::board::Pane;
     use crate::bridge::{TuiCommand, UiControl};
     use crate::run::commands::run_command;
     use crate::run::test_support::{load_skills, press, press_with, row, skill, state, type_text};
@@ -733,6 +741,89 @@ mod tests {
             state.history.live,
             vec!["steered prompt".to_owned(), "idle prompt".to_owned()]
         );
+    }
+
+    #[test]
+    fn tab_switches_the_board_pane_and_never_the_mode() {
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        for member_view in [false, true] {
+            let mut state = state();
+
+            sleeping_agent(&mut state);
+            swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+
+            if member_view {
+                state.show_member("a1", &commands);
+                let _ = received.try_recv();
+            }
+
+            crate::board::open_board(&mut state);
+            // The last frame drew the drawer under the composer.
+            state.board.area = Some(Rect::new(0, 10, 40, 6));
+
+            press(&mut state, &commands, KeyCode::Tab);
+            assert_eq!(state.board.pane, Pane::Roster, "member={member_view}");
+
+            press(&mut state, &commands, KeyCode::BackTab);
+            assert_eq!(state.board.pane, Pane::Feed, "member={member_view}");
+
+            assert_eq!(state.header.mode, Mode::Coding, "member={member_view}");
+            assert!(
+                received.try_recv().is_err(),
+                "member={member_view}: tab reached the dashboard"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drawer_the_layout_clipped_away_leaves_tab_to_the_mode() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        crate::board::open_board(&mut state);
+        // A short terminal gives the drawer no rows, so the user cannot see it.
+        state.board.area = Some(Rect::new(0, 10, 40, 0));
+
+        press(&mut state, &commands, KeyCode::Tab);
+
+        assert!(
+            matches!(received.try_recv(), Ok(TuiCommand::SetMode(Mode::Plan))),
+            "the invisible drawer swallowed tab"
+        );
+        assert_eq!(state.board.pane, Pane::Feed);
+    }
+
+    #[test]
+    fn a_login_prompt_over_the_drawer_takes_the_keys() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        crate::board::open_board(&mut state);
+        state.board.area = Some(Rect::new(0, 10, 40, 6));
+        state.login.modal = Some(crate::state::LoginModal {
+            buffer: dx_core::Secret::new(String::new()),
+            authorization_url: None,
+            api_key_provider: None,
+        });
+
+        type_text(&mut state, &commands, "sk-or-1");
+
+        assert_eq!(
+            state
+                .login
+                .modal
+                .as_ref()
+                .map(|modal| modal.buffer.expose().to_owned()),
+            Some("sk-or-1".to_owned()),
+            "the drawer kept the prompt's keys"
+        );
+        assert_eq!(state.board.pane, Pane::Feed);
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

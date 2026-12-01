@@ -301,19 +301,12 @@ impl SpawnerState {
 
         let summary = self.swarm_summary(&view);
 
-        // Posted while the board still accepts posts, and addressed to the user:
+        // Posted while the board still accepts posts, and mentioning the user:
         // finishing is the user's own command, so the note belongs in the
-        // transcript, not in a turn for the coordinator to spend money on.
-        if let Err(error) = self
-            .swarm
-            .post(
-                dx_core::board::DX,
-                vec![dx_core::board::USER.to_owned()],
-                summary.clone(),
-                false,
-            )
-            .await
-        {
+        // transcript. It wakes nobody — the members it names are about to be
+        // removed, and a turn for each of them is the last thing the user's
+        // money should buy.
+        if let Err(error) = self.swarm.note(dx_core::board::DX, summary.clone()).await {
             tracing::warn!(target: "dx::swarm", "cannot post the swarm summary: {error}");
         }
 
@@ -419,72 +412,58 @@ impl SpawnerState {
     }
 
     /// What `/swarm finish` tells the user, in one board post.
+    ///
+    /// The post renders as markdown, where a single newline is a soft break that
+    /// joins two lines into one paragraph. Every block below is therefore its own
+    /// paragraph, and each member is a table row, so the summary reads as a
+    /// report instead of one long line.
     fn swarm_summary(&self, view: &crate::swarm_hub::SwarmView) -> String {
-        let members = self
-            .swarm
-            .roster()
-            .into_iter()
-            .map(|member| format!("@{}", member.name))
-            .collect::<Vec<_>>();
-        let statuses = self
-            .swarm
-            .members_by_status()
-            .into_iter()
-            .map(|(name, status)| format!("@{name} {}", status.as_str()))
-            .collect::<Vec<_>>();
         let mut text = format!(
-            "swarm `{}` finished · {} post(s) · ${} of ${}",
+            "@user **swarm `{}` finished** · {} post{} · ${} of ${}",
             view.name,
             view.posts.len(),
+            if view.posts.len() == 1 { "" } else { "s" },
             view.spent_usd,
             view.budget_usd
         );
+        let statuses = self.swarm.members_by_status();
 
-        text.push_str(&format!(
-            "\nmembers: {}",
-            if members.is_empty() {
-                "none".to_owned()
-            } else {
-                members.join(", ")
-            }
-        ));
+        // One row per member: who it was, where it stopped, and where its work
+        // sits. A shared member has no branch of its own.
+        let mut rows = String::new();
 
-        if !statuses.is_empty() {
-            text.push_str(&format!("\nstate: {}", statuses.join(", ")));
+        for member in self.swarm.roster() {
+            let status = statuses
+                .iter()
+                .find(|(name, _)| name == &member.name)
+                .map_or("unknown", |(_, status)| status.as_str());
+            let branch = self
+                .swarm
+                .member_worktree(&member.id)
+                .and_then(|worktree| worktree.branch)
+                .unwrap_or_else(|| "the shared tree".to_owned());
+
+            rows.push_str(&format!("\n| `@{}` | {status} | `{branch}` |", member.name));
         }
 
-        // Where each member's work sits, so the user can read every branch before
-        // merging the integration one. A shared member has no branch of its own.
-        let branches = self
-            .swarm
-            .roster()
-            .into_iter()
-            .map(|member| {
-                let branch = self
-                    .swarm
-                    .member_worktree(&member.id)
-                    .and_then(|worktree| worktree.branch)
-                    .unwrap_or_else(|| "the shared tree".to_owned());
-
-                format!("  @{}: {branch}", member.name)
-            })
-            .collect::<Vec<_>>();
-
-        if !branches.is_empty() {
-            text.push_str(&format!("\nmember branches:\n{}", branches.join("\n")));
+        if rows.is_empty() {
+            text.push_str("\n\nThe swarm had no members left.");
+        } else {
+            text.push_str("\n\n| member | state | branch |\n| --- | --- | --- |");
+            text.push_str(&rows);
         }
 
         match &view.integration {
             Some(worktree) => text.push_str(&format!(
-                "\nintegration branch {} at {}",
+                "\n\nIntegration branch `{}` at `{}`.",
                 worktree.branch.as_deref().unwrap_or("(detached)"),
                 worktree.path.display()
             )),
-            None => text.push_str("\nno integration branch: no member needed a worktree"),
+            None => text.push_str("\n\nNo integration branch: no member needed a worktree."),
         }
 
         text.push_str(
-            "\nNothing was merged into your branch and nothing was deleted; the members are \
+            "\n\nNothing was merged into your branch and nothing was deleted; the members are \
              removed and keep what they made.",
         );
 
@@ -3032,8 +3011,7 @@ mod member_tests {
             .swarm
             .post(
                 dx_core::board::COORDINATOR,
-                vec!["worker-1".to_owned()],
-                "read the parser first".to_owned(),
+                "@worker-1 read the parser first".to_owned(),
                 false,
             )
             .await
@@ -3347,7 +3325,7 @@ mod member_tests {
                     Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
                         "call-post",
                         "board_post",
-                        serde_json::json!({ "to": ["watcher"], "text": "the parser is done" }),
+                        serde_json::json!({ "text": "@watcher the parser is done" }),
                     ))),
                     Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
                 ]
@@ -3497,15 +3475,14 @@ mod member_tests {
             .swarm
             .post(
                 "coordinator",
-                vec!["poster".to_owned()],
-                "post to the watcher now".to_owned(),
+                "@poster post to the watcher now".to_owned(),
                 false,
             )
             .await
             .expect("the coordinator wakes the poster");
 
         // The watcher's next request carries the post: member A posted, and only
-        // member B was addressed.
+        // member B was mentioned.
         let noticed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let found = requests
@@ -4123,12 +4100,40 @@ mod member_tests {
         assert!(summary.contains(&branch), "{summary}");
         assert!(summary.contains("nothing was deleted"), "{summary}");
         assert!(
-            summary.contains("@worker-a: dx/s1/a1"),
-            "each member's branch is named: {summary}"
-        );
-        assert!(
             summary.contains(&integration.path.display().to_string()),
             "the worktree the user reviews is named: {summary}"
+        );
+
+        // The post renders as markdown, where one newline is a soft break: the
+        // report only reads as a report if every block is its own paragraph and
+        // each member sits on a row of its own.
+        let lines = summary.lines().collect::<Vec<_>>();
+
+        assert!(
+            lines[0].starts_with("**swarm `") && lines[0].contains(&swarm_name),
+            "the headline is its own line: {summary}"
+        );
+        assert!(
+            lines.contains(&"| member | state | branch |"),
+            "the members are a table: {summary}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("`@worker-a`") && line.contains("`dx/s1/a1`")),
+            "each member's state and branch share one row: {summary}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Integration branch")),
+            "the integration branch is its own paragraph: {summary}"
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.starts_with("Nothing was merged")),
+            "the closing sentence is its own paragraph: {summary}"
         );
 
         let member = state
@@ -4189,7 +4194,7 @@ mod member_tests {
             "the member branch stays"
         );
 
-        // The user reviews the summary on the board, addressed to them.
+        // The user reviews the summary on the board, which mentions them.
         let posted = state
             .swarm
             .read(None, None, None)
@@ -4198,7 +4203,17 @@ mod member_tests {
             .expect("the summary post");
 
         assert_eq!(posted.from, dx_core::board::DX);
-        assert_eq!(posted.to, vec![dx_core::board::USER.to_owned()]);
-        assert!(posted.text.contains(&swarm_name), "{}", posted.text);
+        assert!(
+            posted.to.contains(&dx_core::board::USER.to_owned()),
+            "the summary mentions the user, who reads it as a card: {:?}",
+            posted.to
+        );
+        assert!(
+            posted
+                .text
+                .starts_with(&format!("@user swarm `{swarm_name}` finished")),
+            "{}",
+            posted.text
+        );
     }
 }

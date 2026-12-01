@@ -8,7 +8,7 @@
 //! ask for.
 
 use async_trait::async_trait;
-use dx_core::board::{ALL, USER};
+use dx_core::board::USER;
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::notice::Notice;
 use dx_core::subagent::{AgentId, AgentRegistry, WakeOutcome};
@@ -155,7 +155,7 @@ pub(crate) async fn deliver_board_notices(
         return Ok(0);
     };
 
-    // Board posts addressed to the coordinator arrive one notice per turn, and
+    // Board posts that mention the coordinator arrive one notice per turn, and
     // the read cursor moves with each delivery rather than after the batch: a
     // notice that reached the conversation is never injected twice, and one that
     // failed stays on the board for the next attempt.
@@ -275,7 +275,7 @@ pub(super) async fn finish(session: &Session, events: &Events) {
 /// One composer message addressed to a member, a group, or the whole swarm.
 ///
 /// Inside a swarm the message is a board post from `user`, so it lands on the
-/// board and wakes what it addresses with the standard notice. Without a swarm
+/// board and notifies what it mentions with the standard notice. Without a swarm
 /// it wakes the members it names directly. The session's own agent never runs:
 /// the user was writing to someone else.
 pub(super) async fn message_member(session: &Session, target: &str, text: &str, events: &Events) {
@@ -316,18 +316,14 @@ pub(super) async fn message_member(session: &Session, target: &str, text: &str, 
     }
 }
 
-/// Post from the user to the board, which wakes what it addresses.
+/// Post from the user to the board, which notifies what the post mentions.
+///
+/// The address the composer read leads the post, so the board shows the same
+/// words the user typed and the member it names is the one that wakes.
 async fn post_to_board(agents: &SpawnerState, target: &str, text: &str, events: &Events) {
-    let recipients = match target {
-        ALL => vec![ALL.to_owned()],
-        other => vec![other.to_owned()],
-    };
+    let post = format!("@{target} {text}");
 
-    match agents
-        .swarm
-        .post(USER, recipients, text.to_owned(), false)
-        .await
-    {
+    match agents.swarm.post(USER, post, false).await {
         Ok(posted) => {
             events.control(UiControl::MemberMessage {
                 target: target.to_owned(),
@@ -451,19 +447,19 @@ their checkout is cut from the integration branch and they land finished work wi
 assembled; other read-only roles stay \"shared\". Add a verifier per two to four workers, and spawn it once \
 work has landed (each landing posts to you), not with the writers: with nothing landed it has \
 nothing to check.\n\
-3. Coordinate only through board_post; there are no private messages. Every member a post \
-addresses is woken and pays for a turn, so address only the members who must act, and use @all \
-only when every member must; an acknowledgement or a status note to a finished member is not a \
-post.\n\
+3. Coordinate only through board_post: every member reads every post, so there are no private \
+notes. Write `@name` in the post to wake that member, `@all` only when every member must act, \
+and `@user` for the user; a member you mention pays for a turn, so mention only who must act, \
+and never mention anyone for an acknowledgement or a status note.\n\
 4. Members land finished work on the integration branch themselves with swarm_land. Nothing is \
 merged into the user's branch for them.\n\
-5. After you spawn and post, end your turn instead of blocking in agent_wait: a post to \
-@coordinator or a member's report wakes you. Answer a member's question immediately and \
+5. After you spawn and post, end your turn instead of blocking in agent_wait: a post that \
+mentions @coordinator or a member's report wakes you. Answer a member's question immediately and \
 decisively; a swarm waiting on you is a swarm not working.\n\
 6. Keep the board honest: when a member is quiet, ask it for status; when a piece is blocked, say \
 so there.\n\
 7. When everything is verified, post to @user with done: true, then stop posting: a closing note \
-wakes every member it names. The user then reviews the integration branch and merges it by hand.\n\
+wakes every member it mentions. The user then reviews the integration branch and merges it by hand.\n\
 </swarm_start>"
     )
 }
@@ -514,8 +510,10 @@ mod tests {
         assert!(prompt.contains("done: true"), "{prompt}");
         assert!(prompt.contains("spawn it once work has landed"), "{prompt}");
         assert!(prompt.contains("then stop posting"), "{prompt}");
+        assert!(prompt.contains("every member reads every post"), "{prompt}");
+        assert!(prompt.contains("mention only who must act"), "{prompt}");
         assert!(
-            prompt.contains("address only the members who must act"),
+            prompt.contains("a post that mentions @coordinator"),
             "{prompt}"
         );
         assert!(prompt.contains("merges it by hand"), "{prompt}");

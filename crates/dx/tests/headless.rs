@@ -4087,7 +4087,7 @@ async fn a_headless_swarm_runs_until_the_coordinator_marks_it_done() {
         Reply::body(tool_stream(
             "call-done",
             "board_post",
-            &json!({ "to": ["user"], "text": "everything landed", "done": true }),
+            &json!({ "text": "@user everything landed", "done": true }),
         ))
         .for_parent()
         .with_gate(std::sync::Arc::clone(&gate)),
@@ -4097,13 +4097,13 @@ async fn a_headless_swarm_runs_until_the_coordinator_marks_it_done() {
         Reply::body(tool_stream(
             "call-writer",
             "board_post",
-            &json!({ "to": ["coordinator"], "text": "the lexer is done\nand it parses" }),
+            &json!({ "text": "@coordinator the lexer is done\nand it parses" }),
         ))
         .for_child_agent(),
         Reply::body(tool_stream(
             "call-checker",
             "board_post",
-            &json!({ "to": ["coordinator"], "text": "the lexer checks out" }),
+            &json!({ "text": "@coordinator the lexer checks out" }),
         ))
         .for_child_agent(),
         Reply::body(text_stream("reported"))
@@ -4187,11 +4187,13 @@ async fn a_headless_swarm_runs_until_the_coordinator_marks_it_done() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "the lexer is done\nand it parses"),
+            .any(|text| text == "@coordinator the lexer is done\nand it parses"),
         "a board post keeps its newline inside one JSON object: {texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text == "the lexer checks out"),
+        texts
+            .iter()
+            .any(|text| text == "@coordinator the lexer checks out"),
         "{texts:?}"
     );
 

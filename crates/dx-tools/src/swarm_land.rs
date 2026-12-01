@@ -25,6 +25,28 @@ use serde_json::json;
 /// How many characters of a landed commit the report shows.
 const SHORT_COMMIT_CHARS: usize = 12;
 
+/// What a member asks the runtime to land.
+///
+/// The commit message and the summary line are the same words; the summary is
+/// kept apart so the board post that announces the landing can quote it without
+/// the member's own signature repeated inside its own post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingRequest {
+    /// The commit message: the member's signature and its summary.
+    pub message: String,
+    /// The summary on its own, as the member wrote it.
+    pub summary: String,
+}
+
+/// A landing that happened, and the board post the runtime made of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landed {
+    pub landing: Landing,
+    /// The post announcing the landing, when the board took one. It already
+    /// mentions `@coordinator`, so the member owes no announcement of its own.
+    pub post: Option<u64>,
+}
+
 /// The swarm's integration branch, as the land tool sees it.
 ///
 /// Implemented by the runtime in dx. Every method answers from live state: a
@@ -42,9 +64,10 @@ pub trait SwarmLanding: Send + Sync {
     /// The branch landings fast-forward, when the swarm has one.
     fn integration_branch(&self) -> Option<String>;
 
-    /// Commit what the caller's worktree holds as `message`, replay it on the
-    /// integration tip, and fast-forward the integration branch.
-    async fn land(&self, caller: &AgentId, message: String) -> Result<Landing, LandError>;
+    /// Commit what the caller's worktree holds, replay it on the integration
+    /// tip, fast-forward the integration branch, and post the landing to the
+    /// board.
+    async fn land(&self, caller: &AgentId, request: LandingRequest) -> Result<Landed, LandError>;
 }
 
 /// Put a member's finished work on the swarm's integration branch.
@@ -79,8 +102,8 @@ impl Tool for SwarmLandTool {
                           included, so delete build artifacts (`__pycache__`, `target/`) or \
                           ignore them first. It is replayed on top \
                           of the integration branch, and fast-forwarded onto it, so the other \
-                          members and the verifier see it. The user's checkout and branch are \
-                          never touched, and nothing is merged into them. Land when a piece is \
+                          members and the verifier see it. The landing posts itself to the board, \
+                          mentioning @coordinator, so do not announce it again. Land when a piece is \
                           finished and worth reviewing, not after every edit: a conflicted landing \
                           leaves your branch exactly as it was, tells you which files clashed, and \
                           you can fix them and land again."
@@ -90,7 +113,7 @@ impl Tool for SwarmLandTool {
                 "properties": {
                     "summary": {
                         "type": "string",
-                        "description": "One line saying what the landing does, used as the commit message: what changed and why."
+                        "description": "One line saying what the landing does: what changed and why. It is the commit message and the line the board post quotes, so it should say enough that the coordinator needs no explanation of it."
                     }
                 },
                 "required": ["summary"],
@@ -130,12 +153,20 @@ impl Tool for SwarmLandTool {
         }
 
         let name = self.landing.member_name(&ctx.agent);
-        let message = format!("@{name}: {}", unsigned(summary, &name));
+        let summary = unsigned(summary, &name);
+        let request = LandingRequest {
+            message: format!("@{name}: {summary}"),
+            summary: summary.to_owned(),
+        };
 
-        match self.landing.land(&ctx.agent, message).await {
-            Ok(landing) => Ok(ToolOutput::text(render_landing(
-                &landing,
-                self.landing.integration_branch().as_deref(),
+        match self.landing.land(&ctx.agent, request).await {
+            Ok(landed) => Ok(ToolOutput::text(format!(
+                "{}{}",
+                render_landing(
+                    &landed.landing,
+                    self.landing.integration_branch().as_deref()
+                ),
+                announced(landed.post),
             ))),
             Err(LandError::Failed(message)) => Err(ToolError::Failed(message)),
             Err(other) => Ok(ToolOutput::text(render_refusal(&other))),
@@ -143,10 +174,20 @@ impl Tool for SwarmLandTool {
     }
 }
 
-/// What a successful landing says: the commit, the branch, and what changed.
+/// What a landed commit the runtime already posted owes its member: nothing.
 ///
-/// One renderer serves the member's tool result and the board post the runtime
-/// makes of it, so the coordinator and the member read the same summary.
+/// The announcement is the landing's own, so a member that posted it again would
+/// wake the coordinator a second time for one commit.
+fn announced(post: Option<u64>) -> String {
+    match post {
+        Some(id) => format!(
+            "\n\nThis landing is already on the board as post #{id}, mentioning @coordinator. Do \
+             not announce it again: post only if you have something the summary does not say."
+        ),
+        None => String::new(),
+    }
+}
+
 /// The summary without the member's own signature, when the model already
 /// signed it (`@tests: …`, `tests: …`, `@tests …`), so the commit carries one.
 ///
@@ -171,23 +212,17 @@ fn unsigned<'a>(summary: &'a str, name: &str) -> &'a str {
     }
 }
 
+/// What a successful landing says to the member that made it: the commit, the
+/// branch, and what changed.
 pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
-    let commit = landing
-        .commit
-        .chars()
-        .take(SHORT_COMMIT_CHARS)
-        .collect::<String>();
+    let commit = short_commit(landing);
     let branch = branch.unwrap_or("the integration branch");
     let untouched = "The user's checkout is untouched; the integration branch is what they review \
                      and merge.";
 
     // A summary that could not be read is said, not printed as a real, empty
     // landing: `0 file(s) changed` would read like a landing of nothing.
-    if landing.stat.trim().is_empty()
-        && landing.files_changed == 0
-        && landing.insertions == 0
-        && landing.deletions == 0
-    {
+    if unreadable(landing) {
         return format!("landed {commit} on {branch} (summary unavailable). {untouched}");
     }
 
@@ -203,6 +238,51 @@ pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
     text.push_str(&format!("\n{untouched}"));
 
     text
+}
+
+/// The board post a landing makes: the member's announcement that its work is on
+/// the integration branch.
+///
+/// It carries the summary the member passed to `swarm_land`, so one landing is
+/// one post: the coordinator reads what landed and why without the member
+/// posting a second, explanatory message on top of it.
+pub fn render_landing_post(landing: &Landing, branch: Option<&str>, summary: &str) -> String {
+    let commit = short_commit(landing);
+    let branch = branch.unwrap_or("the integration branch");
+    let untouched = "The user's checkout is untouched; the integration branch is what they review \
+                     and merge.";
+
+    if unreadable(landing) {
+        return format!(
+            "@coordinator landed {commit} on {branch}: {summary} (summary unavailable). {untouched}"
+        );
+    }
+
+    let mut text = format!(
+        "@coordinator landed {commit} on {branch}: {summary}; {} file(s) changed, +{} -{}.",
+        landing.files_changed, landing.insertions, landing.deletions
+    );
+
+    if !landing.stat.trim().is_empty() {
+        text.push_str(&format!("\n{}", landing.stat.trim_end()));
+    }
+
+    text.push_str(&format!("\n{untouched}"));
+
+    text
+}
+
+/// The commit as a report shows it.
+fn short_commit(landing: &Landing) -> String {
+    landing.commit.chars().take(SHORT_COMMIT_CHARS).collect()
+}
+
+/// Whether the landing's diff summary could not be read.
+fn unreadable(landing: &Landing) -> bool {
+    landing.stat.trim().is_empty()
+        && landing.files_changed == 0
+        && landing.insertions == 0
+        && landing.deletions == 0
 }
 
 /// What the model reads when the landing did not happen.
@@ -236,15 +316,18 @@ mod tests {
     use dx_core::worktree::{LandError, Landing};
     use serde_json::json;
 
-    use super::{SwarmLandTool, SwarmLanding};
+    use super::{Landed, LandingRequest, SwarmLandTool, SwarmLanding};
 
-    /// A landing that answers from a canned outcome and records its commits.
+    /// A landing that answers from a canned outcome and records what it was
+    /// asked to land.
     struct FakeLanding {
         refusal: Option<String>,
         name: &'static str,
         branch: Option<&'static str>,
         outcome: Result<Landing, LandError>,
-        messages: Mutex<Vec<String>>,
+        /// The board post the runtime made, as the fake runtime reports it.
+        post: Option<u64>,
+        asks: Mutex<Vec<LandingRequest>>,
     }
 
     impl FakeLanding {
@@ -254,15 +337,20 @@ mod tests {
                 name: "worker-1",
                 branch: Some("dx/s1/swarm-audit"),
                 outcome,
-                messages: Mutex::new(Vec::new()),
+                post: Some(12),
+                asks: Mutex::new(Vec::new()),
             }
         }
 
-        fn messages(&self) -> Vec<String> {
-            self.messages
+        fn asks(&self) -> Vec<LandingRequest> {
+            self.asks
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clone()
+        }
+
+        fn messages(&self) -> Vec<String> {
+            self.asks().into_iter().map(|ask| ask.message).collect()
         }
     }
 
@@ -280,13 +368,20 @@ mod tests {
             self.branch.map(str::to_owned)
         }
 
-        async fn land(&self, _caller: &AgentId, message: String) -> Result<Landing, LandError> {
-            self.messages
+        async fn land(
+            &self,
+            _caller: &AgentId,
+            request: LandingRequest,
+        ) -> Result<Landed, LandError> {
+            self.asks
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .push(message);
+                .push(request);
 
-            self.outcome.clone()
+            self.outcome.clone().map(|landing| Landed {
+                landing,
+                post: self.post,
+            })
         }
     }
 
@@ -467,6 +562,87 @@ mod tests {
 
             assert_eq!(landing.messages(), vec![expected.to_owned()], "{summary}");
         }
+    }
+
+    /// The landing is its own announcement: the runtime posts it, so the result
+    /// has to tell the member the post exists and that a second one would wake
+    /// the coordinator for nothing.
+    #[tokio::test]
+    async fn a_landed_commit_tells_the_member_the_board_already_has_it() {
+        let output = run(FakeLanding::new(Ok(landed())), "add the guard")
+            .await
+            .expect("landed");
+
+        assert!(
+            output.content.contains(
+                "already on the board as post #12, mentioning @coordinator. Do not announce it \
+                 again"
+            ),
+            "{}",
+            output.content
+        );
+    }
+
+    /// A landing whose board post failed has nothing to point the member at, and
+    /// ``no number is invented for it``.
+    #[tokio::test]
+    async fn a_landing_the_board_did_not_take_promises_no_post() {
+        let mut landing = FakeLanding::new(Ok(landed()));
+
+        landing.post = None;
+
+        let output = run(landing, "add the guard").await.expect("landed");
+
+        assert!(
+            !output.content.contains("board"),
+            "no post is named when none was made: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("landed 0123456789ab"),
+            "{}",
+            output.content
+        );
+    }
+
+    /// The board post is the member's announcement and quotes the summary the
+    /// member passed, so one landing is one post.
+    #[test]
+    fn the_board_post_mentions_the_coordinator_and_quotes_the_summary() {
+        let post = super::render_landing_post(
+            &landed(),
+            Some("dx/s1/swarm-audit"),
+            "add the parser guard",
+        );
+
+        assert!(
+            post.starts_with(
+                "@coordinator landed 0123456789ab on dx/s1/swarm-audit: add the parser \
+                             guard;"
+            ),
+            "{post}"
+        );
+        assert!(post.contains("2 file(s) changed, +7 -1"), "{post}");
+        assert!(post.contains("src/parser.rs"), "{post}");
+        assert!(post.contains("The user's checkout is untouched"), "{post}");
+
+        // A landing whose diff could not be read still says what it was.
+        let unreadable = Landing {
+            commit: "0123456789abcdef".to_owned(),
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            stat: String::new(),
+        };
+        let post = super::render_landing_post(&unreadable, None, "add the guard");
+
+        assert!(
+            post.starts_with(
+                "@coordinator landed 0123456789ab on the integration branch: add the \
+                              guard (summary unavailable)"
+            ),
+            "{post}"
+        );
     }
 
     #[tokio::test]

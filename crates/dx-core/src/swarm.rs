@@ -286,8 +286,12 @@ pub fn re_arms_watchdog(from: &str) -> bool {
 }
 
 /// The body of the watchdog's post from `@dx`.
+///
+/// It opens by mentioning the coordinator, which is the only entity the chase is
+/// for: it is the coordinator's turn that has to happen next.
 pub fn watchdog_text(owed: &[(String, String)]) -> String {
-    let mut text = String::from("The swarm is quiet but not done. These members still owe work:");
+    let mut text =
+        String::from("@coordinator the swarm is quiet but not done. These members still owe work:");
 
     for (name, what) in owed {
         text.push_str(&format!("\n- @{name}: {what}"));
@@ -592,6 +596,7 @@ mod tests {
 
         let text = watchdog_text(&owed);
 
+        assert!(text.starts_with("@coordinator "), "{text}");
         assert!(text.contains("- @verifier: review board.rs"), "{text}");
         assert!(text.contains("- @a3: finish the loader"), "{text}");
         assert!(text.contains("not done"), "{text}");

@@ -9,10 +9,9 @@
 //! own worktree and fast-forwards the integration branch in its own worktree.
 
 use async_trait::async_trait;
-use dx_core::board::COORDINATOR;
 use dx_core::subagent::{AgentId, AgentRegistry};
-use dx_core::worktree::{LandError, Landing, Worktrees};
-use dx_tools::swarm_land::{SwarmLanding, render_landing};
+use dx_core::worktree::{LandError, Worktrees};
+use dx_tools::swarm_land::{Landed, LandingRequest, SwarmLanding, render_landing_post};
 
 use crate::swarm_hub::SwarmHub;
 use crate::worktrees::SessionWorktrees;
@@ -114,7 +113,7 @@ impl SwarmLanding for SessionLanding {
             .and_then(|worktree| worktree.branch)
     }
 
-    async fn land(&self, caller: &AgentId, message: String) -> Result<Landing, LandError> {
+    async fn land(&self, caller: &AgentId, request: LandingRequest) -> Result<Landed, LandError> {
         let member = self.own_worktree(caller).ok_or_else(|| {
             LandError::Failed("you have no worktree of your own to land".to_owned())
         })?;
@@ -122,27 +121,29 @@ impl SwarmLanding for SessionLanding {
             LandError::Failed("the swarm has no integration branch yet".to_owned())
         })?;
 
-        let landing = self.worktrees.land(&member, &integration, &message).await?;
+        let landing = self
+            .worktrees
+            .land(&member, &integration, &request.message)
+            .await?;
         let branch = self.integration_branch();
-        let summary = render_landing(&landing, branch.as_deref());
+        let announcement = render_landing_post(&landing, branch.as_deref(), &request.summary);
 
-        // The whole swarm learns what landed, not just the member that landed
-        // it: the coordinator is woken with the standard notice. Best effort —
-        // a landing that happened is not undone because the board is gone.
-        if let Err(error) = self
-            .swarm
-            .post(
-                &self.address(caller),
-                vec![COORDINATOR.to_owned()],
-                summary,
-                false,
-            )
-            .await
-        {
-            tracing::warn!(target: "dx::swarm", "cannot post the landing: {error}");
-        }
+        // The landing is the member's announcement: the whole swarm learns what
+        // landed, and the coordinator is woken with the standard notice, without
+        // the member spending a second turn to say the same thing again. Best
+        // effort — a landing that happened is not undone because the board is
+        // gone.
+        let address = self.address(caller);
+        let post = match self.swarm.post(&address, announcement, false).await {
+            Ok(posted) => Some(posted.post.id),
+            Err(error) => {
+                tracing::warn!(target: "dx::swarm", "cannot post the landing: {error}");
 
-        Ok(landing)
+                None
+            }
+        };
+
+        Ok(Landed { landing, post })
     }
 }
 
@@ -419,9 +420,13 @@ mod tests {
             ))
             .await;
 
+        let request = dx_tools::swarm_land::LandingRequest {
+            message: "@writer: work".to_owned(),
+            summary: "work".to_owned(),
+        };
         let error = fixture
             .landing
-            .land(&AgentId::new("a1"), "@writer: work".to_owned())
+            .land(&AgentId::new("a1"), request)
             .await
             .expect_err("no Git source");
 

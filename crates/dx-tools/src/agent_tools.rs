@@ -1000,7 +1000,7 @@ fn member_label(registry: &AgentRegistry, agent: &AgentId) -> String {
 /// Block until a named child reports, or a board post arrives for the caller.
 pub struct AgentWaitTool {
     spawner: Arc<dyn AgentSpawner>,
-    /// The swarm's board, when the session has one. A post addressed to the
+    /// The swarm's board, when the session has one. A post mentioning the
     /// coordinator ends the wait exactly like a member's report does: otherwise
     /// a coordinator that blocks here cannot be reached by the question it is
     /// waiting for.
@@ -1027,8 +1027,8 @@ impl AgentWaitTool {
         }
     }
 
-    /// Also wait on the swarm's board, so a post addressed to the coordinator
-    /// ends the wait with the members still working.
+    /// Also wait on the swarm's board, so a post mentioning the coordinator ends
+    /// the wait with the members still working.
     pub fn with_board(mut self, board: Arc<dyn SwarmBoard>) -> Self {
         self.board = Some(board);
 
@@ -1071,7 +1071,7 @@ impl Tool for AgentWaitTool {
                           listed, so you can go back to your own work. A member that is already \
                           idle returns its latest report immediately, and a report is never \
                           returned twice. In a swarm the wait also ends when a board post \
-                          addressed to you arrives, and those posts are returned with it."
+                          mentioning @coordinator arrives, and those posts are returned with it."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -2242,7 +2242,7 @@ mod tests {
                 .clone()
         }
 
-        fn post(&self, to: &[&str], text: &str) {
+        fn post(&self, text: &str) {
             let mut state = self
                 .state
                 .lock()
@@ -2253,7 +2253,7 @@ mod tests {
                 id,
                 at_ms: 1_000,
                 from: "worker-1".to_owned(),
-                to: to.iter().map(|target| (*target).to_owned()).collect(),
+                to: dx_core::board::mentions(text),
                 text: text.to_owned(),
                 done: false,
             });
@@ -2300,7 +2300,6 @@ mod tests {
         async fn post(
             &self,
             from: &str,
-            to: Vec<String>,
             text: String,
             done: bool,
         ) -> Result<crate::board_tools::Posted, String> {
@@ -2312,7 +2311,7 @@ mod tests {
                 id: state.posts.len() as u64 + 1,
                 at_ms: 1_000,
                 from: from.to_owned(),
-                to,
+                to: dx_core::board::mentions(&text),
                 text,
                 done,
             };
@@ -2322,6 +2321,7 @@ mod tests {
             Ok(crate::board_tools::Posted {
                 post,
                 errors: Vec::new(),
+                unmatched: Vec::new(),
             })
         }
 
@@ -2371,7 +2371,7 @@ mod tests {
                 .take();
 
             if let Some(text) = landed {
-                self.post(&["coordinator"], &text);
+                self.post(&text);
 
                 return Vec::new();
             }
@@ -3496,7 +3496,7 @@ mod tests {
         );
     }
 
-    /// A post addressed to the coordinator is a reason to stop waiting: the
+    /// A post mentioning the coordinator is a reason to stop waiting: the
     /// report of a member that is still working is not the only news, and a
     /// coordinator blocked in `agent_wait` cannot be reached any other way.
     #[tokio::test]
@@ -3516,7 +3516,7 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            posting.post(&["coordinator"], "the loader is fixed");
+            posting.post("@coordinator the loader is fixed");
         });
 
         let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
@@ -3560,7 +3560,7 @@ mod tests {
         let a2 = spawner.start_member(Some("worker-2"));
 
         spawner.finish(&a2, ChildStatus::Sleeping, "the lexer is clean", 2);
-        board.post(&["coordinator"], "the loader is fixed");
+        board.post("@coordinator the loader is fixed");
 
         let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
         let output = AgentWaitTool::new(spawner.clone())
@@ -3609,7 +3609,7 @@ mod tests {
     /// A member's post is news for its author, not for the coordinator: the
     /// wait goes back to waiting instead of ending on it.
     #[tokio::test]
-    async fn waiting_ignores_a_board_post_that_is_not_addressed_to_the_coordinator() {
+    async fn waiting_ignores_a_board_post_that_does_not_mention_the_coordinator() {
         let spawner = FakeSpawner::new();
         let board = WaitBoard::active("audit");
 
@@ -3625,7 +3625,7 @@ mod tests {
 
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            posting.post(&["verifier"], "please check the loader");
+            posting.post("@verifier please check the loader");
         });
 
         let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
@@ -3668,7 +3668,7 @@ mod tests {
         let spawner = FakeSpawner::new();
         let board = WaitBoard::active("audit");
 
-        board.land_a_post_in_the_first_take("the loader is fixed");
+        board.land_a_post_in_the_first_take("@coordinator the loader is fixed");
 
         SpawnAgentsTool::new(spawner.clone())
             .execute(

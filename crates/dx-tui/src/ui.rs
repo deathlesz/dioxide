@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use dx_core::question::Question;
 use dx_core::task::TaskState;
@@ -94,6 +94,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let follow_ups = follow_up_lines(state, row_width);
     let attachments = attachment_tray_lines(state, row_width);
 
+    // The member banner and the swarm rows are chrome under the transcript, not
+    // its last line, so they keep one blank row between themselves and it. The
+    // busy line already reserves that gap for itself; whichever applies is drawn
+    // once, never twice.
+    let status_spacing = u16::from(!status_rows.is_empty() || state.member.is_some());
+    let gap = busy_spacing.max(status_spacing);
+
     // Wrap the draft and locate the cursor once per frame.
     let composer = composer_layout(
         state.input(),
@@ -110,7 +117,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let follow_up_height = follow_ups.len() as u16;
     let attachment_height = attachments.len() as u16;
     let reserved = 1_u16
-        .saturating_add(busy_spacing)
+        .saturating_add(gap)
         .saturating_add(banner_height)
         .saturating_add(jump_height)
         .saturating_add(notice_height)
@@ -189,15 +196,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
 
     // Keep the spinner as the last transcript row, with a blank page row
     // beneath it when following the tail. Don't squeeze out a focused panel.
-    let busy_spacing = busy_spacing.min(rows[0].saturating_sub(1));
-    rows[0] -= busy_spacing;
+    let gap = gap.min(rows[0].saturating_sub(1));
+    rows[0] -= gap;
     let mut y = area.y;
     let chunks = std::array::from_fn::<_, 11, _>(|index| {
         let height = rows[index];
         let section = Rect { y, height, ..area };
         y += height;
         if index == 0 {
-            y += busy_spacing;
+            y += gap;
         }
         section
     });
@@ -277,7 +284,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     render_composer(frame, composer_row(chunks[8]), state, &composer);
 
     if let Some(drawer) = &drawer {
-        render_menu_panel(frame, composer_row(chunks[9]), &state.theme, drawer);
+        let area = composer_row(chunks[9]);
+
+        // The keys follow what is drawn, so the frame records where the drawer
+        // landed (empty when the layout clipped it away) for the key and mouse
+        // handlers.
+        state.board.area = Some(area);
+        render_menu_panel(frame, area, &state.theme, drawer);
+    } else {
+        state.board.area = None;
     }
 
     render_footer(frame, composer_row(chunks[10]), state);
@@ -438,7 +453,7 @@ fn panel_style(theme: &Theme) -> Style {
 
 /// The row under the composer while a swarm is live.
 ///
-/// One row names the swarm and its newest post; every working member gets a row
+/// One row names the swarm and counts its posts; every working member gets a row
 /// of its own with the tool it is running. Without a swarm the caller falls back
 /// to the plain activity notice.
 fn swarm_status_rows(state: &AppState, width: usize) -> Vec<Line<'static>> {
@@ -448,18 +463,11 @@ fn swarm_status_rows(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     let theme = &state.theme;
     let width = width.max(1);
-    let mut row = format!("swarm {}", swarm.name);
-
-    if let Some(post) = swarm.latest() {
-        row.push_str(&format!(
-            " · #{} {}: {}",
-            post.id,
-            post.from,
-            post.summary()
-        ));
-    }
-
-    row.push_str(&format!(" · {} posts · ↓ board", swarm.post_count()));
+    let row = format!(
+        "swarm {} · {} posts · ↓ board",
+        swarm.name,
+        swarm.post_count()
+    );
 
     let mut rows = vec![Line::styled(
         elide(&row, width),
@@ -606,7 +614,7 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         let row = format!(
             "#{} {} · {} · {}",
             post.id,
-            post.route(),
+            post.sender(),
             post.clock(),
             post.summary()
         );
@@ -630,6 +638,10 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             board.pane.label()
         )
     };
+
+    // The pane's window is also what a page key and a wheel notch move by, so the
+    // height is kept for them.
+    state.board.detail_rows = detail_height.saturating_sub(1);
 
     // Last, because the cache is the one part of the drawer that needs the board
     // mutably. The height is the detail pane's share; the rows themselves are the
@@ -712,7 +724,7 @@ fn detail_lines(
 /// One post's header and markdown, as the detail pane draws it.
 fn render_detail(post: &crate::state::PostView, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(
-        elide(&format!("#{} {}", post.id, post.route()), width),
+        elide(&format!("#{} {}", post.id, post.sender()), width),
         Style::default().fg(theme.dim),
     )];
 
@@ -1164,8 +1176,11 @@ impl MenuPanel {
 fn panel_frame(frame: &mut Frame, area: Rect, theme: &Theme, background: Color) -> Rect {
     let mut block = Block::default().style(Style::default().bg(background).fg(theme.fg));
     if area.width > 1 {
+        // The heavy rail the composer draws down its own left edge, so the two
+        // bars line up as one column instead of a thin line beside a thick one.
         block = block
             .borders(Borders::LEFT)
+            .border_type(BorderType::Thick)
             .border_style(Style::default().fg(theme.accent));
     }
     let inner = block.inner(area);
@@ -2777,6 +2792,47 @@ mod tests {
         }
 
         screen
+    }
+
+    #[test]
+    fn a_status_row_names_the_swarm_and_counts_its_posts() {
+        let mut state = state();
+
+        state.swarm.as_mut().expect("a swarm").posts =
+            vec![post(1, "own the parser"), post(2, "the parser compiles")];
+
+        let rows = swarm_status_rows(&state, 80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+
+        // The posts themselves are the drawer's job: this row only counts them.
+        assert_eq!(rows, vec!["swarm auth-fix · 2 posts · ↓ board"]);
+    }
+
+    #[test]
+    fn the_drawer_rail_is_the_same_heavy_bar_the_composer_draws() {
+        let mut state = state();
+        crate::board::open_board(&mut state);
+
+        let screen = draw_board(&mut state, 100, 30);
+        let rows: Vec<_> = screen.lines().collect();
+        let rail = |index: usize| rows[index].chars().position(|glyph| glyph == '┃');
+        let drawer = rows
+            .iter()
+            .position(|row| row.contains("swarm auth-fix · live"))
+            .expect("the drawer header");
+        let composer = rows
+            .iter()
+            .position(|row| row.contains("Coding ·"))
+            .expect("the composer identity");
+
+        assert!(rail(drawer).is_some(), "the drawer has no rail: {screen}");
+        assert_eq!(
+            rail(drawer),
+            rail(composer),
+            "the two rails are not one column: {screen}"
+        );
     }
 
     /// The drawer follows a live swarm, so it is drawn at least once a second:

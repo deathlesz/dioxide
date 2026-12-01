@@ -31,15 +31,6 @@ impl PostView {
         self.text.lines().next().unwrap_or_default()
     }
 
-    /// The addresses as one string, `@a @group`.
-    pub fn addresses(&self) -> String {
-        self.to
-            .iter()
-            .map(|address| format!("@{address}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     /// Whether the post was addressed to the user, who reads it as a card.
     pub fn to_user(&self) -> bool {
         self.to
@@ -52,9 +43,12 @@ impl PostView {
         self.from == key || self.to.iter().any(|address| address == key)
     }
 
-    /// The sender and recipients of the feed row: `from → to`.
-    pub fn route(&self) -> String {
-        format!("@{} → {}", self.from, self.addresses())
+    /// The sender of the feed row: `@from`.
+    ///
+    /// A post is for everyone, so who it went to is not part of its heading: a
+    /// reader who has to know the sender only has to look at the first column.
+    pub fn sender(&self) -> String {
+        format!("@{}", self.from)
     }
 
     /// The post's clock time as `hh:mm:ss`.
@@ -214,8 +208,8 @@ impl AppState {
         }
     }
 
-    /// One board post landed: the feed grows by one row, and a post addressed
-    /// to the user is also a card in the transcript.
+    /// One board post landed: the feed grows by one row, and a post that mentions
+    /// the user is also a card in the transcript.
     pub(super) fn board_post(&mut self, swarm_name: &str, post: PostView) {
         let Some(swarm) = self.swarm.as_mut().filter(|swarm| swarm.name == swarm_name) else {
             return;
@@ -223,7 +217,7 @@ impl AppState {
 
         if post.to_user() {
             self.transcript.entries.push(Entry::MemberCard {
-                heading: format!("#{} · {}", post.id, post.route()),
+                heading: format!("#{} · {}", post.id, post.sender()),
                 body: post.text.clone(),
             });
         }
@@ -328,7 +322,7 @@ mod tests {
         let swarm = state.swarm.as_ref().expect("the swarm view");
         assert_eq!(swarm.phase, SwarmPhase::Live);
         assert_eq!(swarm.header(), "swarm audit · live · 1 post · $0.25 / $5");
-        assert_eq!(swarm.posts[0].route(), "@coordinator → @worker");
+        assert_eq!(swarm.posts[0].sender(), "@coordinator");
 
         state.apply_event(dx_core::event::AgentEvent::SwarmDone {
             name: "audit".to_owned(),
@@ -440,7 +434,7 @@ mod tests {
             panic!("the post drew no card");
         };
 
-        assert_eq!(heading, "#7 · @coordinator → @user");
+        assert_eq!(heading, "#7 · @coordinator");
         assert_eq!(body, "The parser is ready; the tests are next.");
 
         let swarm = state.swarm.as_ref().expect("the board");

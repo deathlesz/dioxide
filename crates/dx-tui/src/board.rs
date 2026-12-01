@@ -9,12 +9,17 @@
 use dx_core::event::ProcessState;
 use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 
 use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::{AppState, PostView, SwarmView, format_elapsed};
 use crate::theme::Theme;
+
+/// Rows one mouse wheel notch scrolls the detail pane, matching the transcript's
+/// own scroll step so the two draw at the same speed.
+const DETAIL_WHEEL_ROWS: usize = 3;
 
 /// The pane the board's movement keys act in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,8 +76,6 @@ pub struct RosterRow {
     pub process: bool,
     pub elapsed_ms: Option<u128>,
     pub model: String,
-    /// The member's latest board post number.
-    pub post: Option<u64>,
     /// The role and task, or the process command.
     pub description: String,
 }
@@ -105,7 +108,7 @@ impl RosterRow {
         }
     }
 
-    /// One roster line: status, address, elapsed, model, latest post.
+    /// One roster line: status, address, elapsed, model.
     ///
     /// A process has no model, so its command takes that column: it is what
     /// tells two processes apart.
@@ -120,10 +123,6 @@ impl RosterRow {
             parts.push(self.model.clone());
         } else if self.process {
             parts.push(self.description.clone());
-        }
-
-        if let Some(post) = self.post {
-            parts.push(format!("#{post}"));
         }
 
         parts.join(" · ")
@@ -147,6 +146,14 @@ pub struct Board {
     pub detail: bool,
     /// Rows the detail pane is scrolled past, for a long post.
     pub detail_scroll: usize,
+    /// Rows the detail pane showed in the last frame, which is what a page key
+    /// and the wheel move by.
+    pub detail_rows: usize,
+    /// The drawer's screen rect as the last frame drew it, so the mouse can tell
+    /// a wheel notch over the drawer from one over the transcript. `None` while
+    /// the last frame drew no drawer at all, and empty when the layout clipped it
+    /// away.
+    pub area: Option<Rect>,
     /// Selected roster address.
     selected: Option<String>,
     /// Selected post number.
@@ -180,8 +187,11 @@ pub fn open_board(state: &mut AppState) {
 
     board.open = true;
     board.filtering = false;
-    board.pane = Pane::Feed;
+    // The pane the user left the drawer in comes back, so reopening the board is a
+    // return to where they were rather than a reset; the feed reattaches to the
+    // newest post while the roster keeps its row.
     board.follow = true;
+    board.area = None;
     state.set_status("swarm board".to_owned());
 }
 
@@ -189,6 +199,15 @@ impl Board {
     /// A different session has no board, and no selection in it.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the drawer is on screen, which is what takes the keyboard.
+    ///
+    /// A drawer the layout clipped away (a terminal too short to give it a row)
+    /// must not swallow keys the user cannot see it use, so a not-yet-drawn board
+    /// counts as shown and a clipped one does not.
+    pub fn shown(&self) -> bool {
+        self.open && self.area.is_none_or(|area| !area.is_empty())
     }
 
     /// Close the drawer and drop the display state a closing key clears, so a
@@ -214,7 +233,6 @@ impl Board {
             process: false,
             elapsed_ms: None,
             model: state.header.model.clone(),
-            post: swarm.and_then(|swarm| swarm.latest_post_of("coordinator")),
             description: "coordinator".to_owned(),
         }];
 
@@ -243,7 +261,6 @@ impl Board {
                 process: false,
                 elapsed_ms: Some(state.agent_elapsed(agent).as_millis()),
                 model: agent.model.clone(),
-                post: swarm.and_then(|swarm| swarm.latest_post_of(&key)),
                 description: agent.task.clone().unwrap_or_else(|| agent.role.clone()),
             });
         }
@@ -257,7 +274,6 @@ impl Board {
                 process: true,
                 elapsed_ms: Some(process.elapsed_ms),
                 model: String::new(),
-                post: None,
                 description: process.command.clone(),
             });
         }
@@ -368,6 +384,37 @@ impl Board {
         state.board = board;
     }
 
+    /// Apply one mouse wheel notch over the drawer.
+    ///
+    /// The wheel reads what is under the pointer: with the detail pane expanded
+    /// it scrolls the post a few rows at a time, and otherwise it moves the feed
+    /// selection one post, because a post is a row rather than a page.
+    pub fn wheel(state: &mut AppState, up: bool) {
+        let mut board = std::mem::take(&mut state.board);
+
+        if board.detail && board.detail_rows > 0 {
+            board.scroll_detail(if up {
+                -(DETAIL_WHEEL_ROWS as isize)
+            } else {
+                DETAIL_WHEEL_ROWS as isize
+            });
+        } else {
+            board.move_by(state, if up { -1 } else { 1 });
+        }
+
+        state.board = board;
+    }
+
+    /// Scroll the detail pane by `rows`, clamped so it cannot run past the end of
+    /// the post the pane is showing.
+    fn scroll_detail(&mut self, rows: isize) {
+        let last = self.detail_lines.as_ref().map_or(0, |cache| {
+            cache.lines.len().saturating_sub(self.detail_rows.max(1))
+        });
+
+        self.detail_scroll = self.detail_scroll.saturating_add_signed(rows).min(last);
+    }
+
     fn handle(
         &mut self,
         state: &mut AppState,
@@ -437,8 +484,8 @@ impl Board {
             KeyCode::Char('k') | KeyCode::Up => self.move_by(state, -1),
             KeyCode::Char('g') => self.select_first(state),
             KeyCode::Char('G') => self.select_last(state),
-            KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(1),
-            KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+            KeyCode::PageDown => self.scroll_detail(self.detail_rows.max(1) as isize),
+            KeyCode::PageUp => self.scroll_detail(-(self.detail_rows.max(1) as isize)),
             KeyCode::Enter => self.enter(state, commands),
             KeyCode::Char('s') => self.stop(state),
             _ => {}
@@ -517,6 +564,17 @@ impl Board {
                     return;
                 };
 
+                // The coordinator row is the session's own conversation, which is
+                // what `esc back` in the member banner returns to: Enter on it is
+                // that same door, and on the coordinator's own view it only closes
+                // the drawer.
+                if row.group == Group::Coordinator {
+                    self.open = false;
+                    state.close_member();
+
+                    return;
+                }
+
                 let Some(agent) = row.agent.clone() else {
                     return;
                 };
@@ -572,6 +630,7 @@ mod tests {
     use dx_core::policy::Mode;
     use dx_core::subagent::ChildStatus;
     use ratatui::crossterm::event::KeyCode;
+    use ratatui::text::Line;
     use tokio::sync::mpsc;
 
     use super::{Board, Group, Pane, open_board};
@@ -719,16 +778,13 @@ mod tests {
     }
 
     #[test]
-    fn a_roster_row_shows_status_address_elapsed_model_and_latest_post() {
+    fn a_roster_row_shows_status_address_elapsed_and_model() {
         let state = swarm_state();
         let rows = Board::roster(&state);
 
-        assert_eq!(
-            rows[1].line(),
-            "working · @verifier · 12.0s · vendor/model · #3"
-        );
+        assert_eq!(rows[1].line(), "working · @verifier · 12.0s · vendor/model");
         // The coordinator has no start time of its own to measure.
-        assert_eq!(rows[0].line(), "idle · @coordinator · vendor/model · #1");
+        assert_eq!(rows[0].line(), "idle · @coordinator · vendor/model");
         // A process has no model, so its command takes that column.
         assert_eq!(rows[3].line(), "running · p1 · 3.0s · cargo test");
     }
@@ -807,9 +863,149 @@ mod tests {
         assert!(!state.board.follow);
         assert_eq!(selected(&state), Some(3));
 
+        // `↑` is the same move, and it leaves the newest post too.
+        press(&mut state, &commands, KeyCode::Char('G'));
+        press(&mut state, &commands, KeyCode::Up);
+        assert!(!state.board.follow);
+        assert_eq!(selected(&state), Some(3));
+
         press(&mut state, &commands, KeyCode::Char('f'));
         assert!(state.board.follow);
         assert_eq!(selected(&state), Some(4), "follow keeps the newest");
+    }
+
+    /// The detail pane as a frame leaves it: the selected post's markdown cached,
+    /// and the rows the pane showed measured.
+    fn detail_pane(state: &mut AppState, lines: usize, rows: usize) {
+        state.board.detail = true;
+        state.board.detail_rows = rows;
+        state
+            .board
+            .cache_detail(3, 40, state.theme, vec![Line::default(); lines]);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_feed_selection_while_the_detail_pane_is_closed() {
+        let mut state = swarm_state();
+
+        Board::wheel(&mut state, true);
+        assert_eq!(selected(&state), Some(2));
+        assert!(!state.board.follow, "the wheel left follow mode on");
+
+        Board::wheel(&mut state, false);
+        assert_eq!(selected(&state), Some(3));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_open_detail_pane_and_stops_at_the_end_of_the_post() {
+        let mut state = swarm_state();
+        // Twelve lines in a four-row window: the furthest start is row eight.
+        detail_pane(&mut state, 12, 4);
+
+        for _ in 0..10 {
+            Board::wheel(&mut state, false);
+        }
+        assert_eq!(state.board.detail_scroll, 8);
+        assert_eq!(selected(&state), Some(3), "the wheel moved the feed");
+
+        Board::wheel(&mut state, true);
+        assert_eq!(state.board.detail_scroll, 5, "a notch is three rows");
+
+        for _ in 0..10 {
+            Board::wheel(&mut state, true);
+        }
+        assert_eq!(state.board.detail_scroll, 0);
+    }
+
+    #[test]
+    fn a_page_key_moves_the_detail_pane_by_its_height_and_clamps_at_the_end() {
+        let mut state = swarm_state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        detail_pane(&mut state, 12, 4);
+
+        press(&mut state, &commands, KeyCode::PageDown);
+        assert_eq!(state.board.detail_scroll, 4, "a page is the pane's height");
+
+        for _ in 0..5 {
+            press(&mut state, &commands, KeyCode::PageDown);
+        }
+        assert_eq!(
+            state.board.detail_scroll, 8,
+            "the pane scrolled past the post"
+        );
+
+        press(&mut state, &commands, KeyCode::PageUp);
+        assert_eq!(state.board.detail_scroll, 4);
+    }
+
+    #[test]
+    fn closing_and_reopening_the_drawer_keeps_the_pane_and_the_roster_selection() {
+        let mut state = swarm_state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        press(&mut state, &commands, KeyCode::Tab);
+        press(&mut state, &commands, KeyCode::Char('j'));
+        assert_eq!(
+            state
+                .board
+                .selected_row(&Board::roster(&state))
+                .map(|row| row.key.clone()),
+            Some("verifier".to_owned())
+        );
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(!state.board.open);
+
+        open_board(&mut state);
+        assert_eq!(state.board.pane, Pane::Roster, "the drawer forgot its pane");
+        assert_eq!(
+            state
+                .board
+                .selected_row(&Board::roster(&state))
+                .map(|row| row.key.clone()),
+            Some("verifier".to_owned()),
+            "the drawer forgot its roster row"
+        );
+
+        // A different session starts from the feed and the coordinator row.
+        state.board.reset();
+        assert_eq!(state.board.pane, Pane::Feed);
+        assert_eq!(
+            state
+                .board
+                .selected_row(&Board::roster(&state))
+                .map(|row| row.key.clone()),
+            Some("coordinator".to_owned())
+        );
+    }
+
+    #[test]
+    fn enter_on_the_coordinator_returns_to_the_session_view() {
+        let mut state = swarm_state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        press(&mut state, &commands, KeyCode::Tab);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(
+            !state.board.open,
+            "enter on the coordinator left the drawer"
+        );
+        assert!(state.member.is_none());
+        assert!(received.try_recv().is_err(), "the coordinator was opened");
+
+        // Viewing a member, with the drawer reopened over that view: the
+        // coordinator row is the way back, the same door `esc back` is.
+        state.show_member("a2", &commands);
+        assert!(state.member.is_some());
+        let _ = received.try_recv();
+        open_board(&mut state);
+        assert_eq!(state.board.pane, Pane::Roster, "the drawer forgot its pane");
+
+        press(&mut state, &commands, KeyCode::Char('g'));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(state.member.is_none(), "the member view stayed on screen");
+        assert!(!state.board.open, "the drawer stayed over the session");
     }
 
     #[test]
@@ -942,16 +1138,17 @@ mod tests {
         open_board(&mut state);
         assert!(state.board.open);
 
-        for key in [
-            KeyCode::Char('j'),
-            KeyCode::Char('s'),
-            KeyCode::Tab,
-            KeyCode::Enter,
-        ] {
+        for key in [KeyCode::Char('j'), KeyCode::Char('s'), KeyCode::Tab] {
             press(&mut state, &commands, key);
             assert!(state.board.open, "{key:?} closed an empty board");
         }
 
+        // The one row it lists is the coordinator, and Enter on it closes.
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(!state.board.open, "enter on the coordinator left the board");
+        assert!(state.member.is_none());
+
+        open_board(&mut state);
         press(&mut state, &commands, KeyCode::Esc);
         assert!(!state.board.open, "escape left the empty board open");
     }

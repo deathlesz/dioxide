@@ -1344,6 +1344,23 @@ mod tests {
         );
         assert_eq!(swarm.board().posts()[2].text, "your turn");
         assert_eq!(swarm.board().last_read("a2"), 2);
+        // A journal written when posts were addressed still says who they woke:
+        // `to` is the mention list, so the board's delivery is unchanged.
+        assert_eq!(
+            swarm.board().posts()[1].to,
+            vec!["coordinator".to_owned()],
+            "an old record's recipients are its mentions"
+        );
+        assert_eq!(
+            swarm
+                .board()
+                .unread_for("coordinator", &["coordinator"])
+                .iter()
+                .map(|post| post.id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "the restored mention list still wakes the reader it names"
+        );
         assert_eq!(loaded.conversation.messages().len(), 0);
     }
 

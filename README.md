@@ -121,7 +121,7 @@ The coordinator posts each member's brief to the board and delegates over it. Ev
 
 - **Addressing.** `@name` and `@group` message a member from the composer, and `@all` addresses everyone while a swarm is live. `↓` with a one-line draft (when prompt history does not take it) opens the board: roster, posts, and the selected post in full, with `Enter` opening a member's live conversation.
 - **Budget.** `[swarm] budget_usd` (default `5`) or `/swarm --budget <usd>` caps the coordinator's and the members' spend. `/swarm budget <usd>` raises it; on exhaustion dx posts once and every member pauses after its current step.
-- **Landing.** Worktree members are cut from the swarm's own integration branch (`dx/<session>/swarm-<name>`) and land on it with `swarm_land`, which commits, rebases, and fast-forwards. A conflict aborts with the files named; the user's checkout, branch, and index are never touched, and no worktree or branch is ever deleted.
+- **Landing.** Worktree members are cut from the swarm's own integration branch (`dx/<session>/swarm-<name>`) and land on it with `swarm_land`, which commits, rebases, fast-forwards, and posts the landing to the board for `@coordinator`. A conflict aborts with the files named; the user's checkout, branch, and index are never touched, and no worktree or branch is ever deleted.
 - **Ending.** `/swarm finish` marks the members removed, keeps their worktrees and branches, and reports where the integration branch is so you can review and merge it yourself.
 
 ## Development

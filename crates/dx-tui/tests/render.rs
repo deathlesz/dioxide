@@ -1593,12 +1593,12 @@ fn a_single_select_preview_sits_beside_the_options() {
     );
     assert!(wide.contains("Preview"), "{wide}");
     assert!(wide.contains("the option details"), "{wide}");
-    assert!(wide.contains('│'), "{wide}");
+    assert!(wide.contains('┃'), "{wide}");
 
     let narrow = draw(&mut app, 134, 30);
 
     assert!(!narrow.contains("Preview"), "{narrow}");
-    assert!(narrow.contains("│Which file?"), "{narrow}");
+    assert!(narrow.contains("┃Which file?"), "{narrow}");
 }
 
 #[test]
@@ -2737,10 +2737,10 @@ fn the_side_panel_shares_the_composer_horizontal_bounds() {
         let buffer = draw_buffer(&mut app, width, 30);
         let panel = row_with(&buffer, "⚑ btw");
 
-        // The panel draws ratatui's plain left border; the composer draws its
-        // own heavier rail. Both must sit on the shared left column.
+        // The panel draws the composer's own heavy rail on the shared left
+        // column, so the two bars read as one line.
         assert_eq!(
-            symbol_column(&buffer, panel, "│"),
+            symbol_column(&buffer, panel, "┃"),
             rail,
             "panel left rail: {context}\n{}",
             screen_text(&buffer)
@@ -3035,10 +3035,13 @@ fn a_live_swarm_takes_the_row_under_the_composer() {
 
     let screen = draw(&mut app, 110, 24);
 
+    // The row names the swarm and counts its posts; the posts themselves belong
+    // to the drawer the row points at.
     assert!(
-        screen.contains("swarm audit · #2 parser: the parser compiles · 2 posts · ↓ board"),
+        screen.contains("swarm audit · 2 posts · ↓ board"),
         "{screen}"
     );
+    assert!(!screen.contains("the parser compiles"), "{screen}");
     assert!(screen.contains("@a1 · "), "{screen}");
     assert!(screen.contains("· Bash"), "{screen}");
     // One row per working member, and a member with no call yet is thinking.
@@ -3071,10 +3074,83 @@ fn a_narrow_status_row_is_elided() {
 
     swarm_state(&mut app);
 
-    let screen = draw(&mut app, 60, 24);
+    let screen = draw(&mut app, 24, 24);
 
-    assert!(screen.contains("swarm audit · #2 parser"), "{screen}");
+    assert!(screen.contains("swarm audit"), "{screen}");
     assert!(screen.contains('…'), "the row was not elided: {screen}");
+}
+
+/// The transcript's last line is the conversation; the sorted rows under it are
+/// chrome, so exactly one blank row separates them.
+fn assert_one_blank_row_above(screen: &str, marker: &str) {
+    let rows: Vec<_> = screen.lines().collect();
+    let row = rows
+        .iter()
+        .position(|row| row.contains(marker))
+        .unwrap_or_else(|| panic!("no {marker:?} row: {screen}"));
+
+    assert!(row > 0, "{marker:?} is the first row: {screen}");
+    assert!(
+        rows[row - 1].trim().is_empty(),
+        "no blank row above {marker:?}: {screen}"
+    );
+    assert!(
+        !rows[row - 2].trim().is_empty(),
+        "two blank rows above {marker:?}: {screen}"
+    );
+}
+
+#[test]
+fn one_blank_row_separates_the_transcript_from_the_swarm_row() {
+    for busy in [false, true] {
+        let mut app = state();
+
+        app.transcript.entries = (0..30)
+            .map(|i| Entry::Assistant(format!("answer {i}")))
+            .collect();
+        swarm_state(&mut app);
+        working_member(&mut app);
+
+        if busy {
+            app.apply_event(AgentEvent::TurnStarted { turn: 1 });
+        }
+
+        let screen = draw(&mut app, 80, 24);
+
+        assert_one_blank_row_above(&screen, "swarm audit ·");
+    }
+}
+
+#[test]
+fn one_blank_row_separates_the_transcript_from_the_member_banner() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+
+    let view = app.agents.views[0].clone();
+
+    app.open_member(&view);
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        entries: (0..30)
+            .map(|i| dx_core::event::HistoryEntry {
+                role: dx_core::event::HistoryRole::Assistant,
+                text: format!("member answer {i}"),
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+                call_id: None,
+                running: false,
+            })
+            .collect(),
+    });
+
+    let screen = draw(&mut app, 80, 24);
+
+    assert_one_blank_row_above(&screen, "viewing @a1");
 }
 
 #[test]
@@ -3093,7 +3169,9 @@ fn the_board_drawer_shows_its_header_roster_and_feed() {
     );
     assert!(screen.contains("roster"), "{screen}");
     assert!(screen.contains("@coordinator"), "{screen}");
-    assert!(screen.contains("#2 @parser → @coordinator"), "{screen}");
+    // A post's row is its sender and its time: every member reads every post,
+    // so a route would name the whole swarm.
+    assert!(screen.contains("#2 @parser · "), "{screen}");
     assert!(screen.contains("the parser compiles"), "{screen}");
 }
 
@@ -3167,7 +3245,7 @@ fn the_drawer_takes_a_third_of_the_screen_and_leaves_the_transcript_readable() {
     assert!(screen.contains("swarm audit · live"), "{screen}");
     assert!(screen.contains("? commands"), "{screen}");
     assert!(
-        app.transcript.area.height >= 6,
+        app.transcript.area.height >= 5,
         "the drawer starved the transcript: {} rows",
         app.transcript.area.height
     );

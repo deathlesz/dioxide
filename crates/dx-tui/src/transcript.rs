@@ -4034,6 +4034,53 @@ héllo → wörld supercalifragilisticexpialidocious\n";
     }
 
     #[test]
+    fn the_swarm_finish_summary_renders_as_a_report_not_one_line() {
+        // `/swarm finish` posts this body and the board notice draws it as
+        // markdown, where a single newline is a soft break that joins the lines
+        // into one paragraph. The summary now separates its blocks, so each
+        // one gets its own rows.
+        let state = state(Vec::new());
+        let body = "**swarm `audit` finished** · 12 posts · $0.42 of $5\n\n\
+                    | member | state | branch |\n\
+                    | --- | --- | --- |\n\
+                    | `@core-model` | sleeping | `dx/s1/a1` |\n\
+                    | `@verifier` | removed | `dx/s1/a2` |\n\n\
+                    Integration branch `dx/s1/swarm-audit` at `/work/swarm`.\n\n\
+                    Nothing was merged into your branch and nothing was deleted; the members \
+                    are removed and keep what they made.";
+        let rendered = super::member_card_entry("#9 · @dx → @user", body, 72, &state.theme)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let line_with = |needle: &str| {
+            rendered
+                .iter()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} drew no row: {rendered:#?}"))
+                .clone()
+        };
+
+        assert!(line_with("finished").contains("$0.42"), "{rendered:#?}");
+        assert!(
+            line_with("@core-model").contains("dx/s1/a1"),
+            "a member's state and branch share one row: {rendered:#?}"
+        );
+        assert!(line_with("@verifier").contains("dx/s1/a2"), "{rendered:#?}");
+        assert!(
+            line_with("Integration branch").contains("/work/swarm"),
+            "{rendered:#?}"
+        );
+
+        // The closing sentence stands alone: the run-on this replaced had it on
+        // the same row as the headline.
+        let closing = line_with("Nothing was merged");
+
+        assert!(!closing.contains("finished"), "{closing}");
+        assert!(!closing.contains("@core-model"), "{closing}");
+    }
+
+    #[test]
     fn a_card_whose_long_lines_wrap_can_still_be_expanded() {
         // Exa answers with a couple of short lines and one long JSON line, so
         // the source has three lines but the card wraps far past its window.

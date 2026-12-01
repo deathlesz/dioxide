@@ -245,38 +245,16 @@ impl AppState {
 
         let start = self.take_tool_run(&call_id);
 
-        // A steer carries text for one member, so it reads as a card the way a
-        // message to that member does, not as a one-line tool row.
-        if tool == "agent_steer" {
-            let arguments = start.as_ref().map(|start| &start.arguments);
-            let target = arguments
-                .and_then(super::member_address)
-                .unwrap_or_else(|| "member".to_owned());
-            let mut body = arguments
-                .and_then(|arguments| arguments.get("text"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let heading = match status {
-                ToolStatus::Ok => format!("→ @{target}"),
-                other => {
-                    // A refused steer never reaches the member, so the tool's
-                    // own text is the only thing that says why.
-                    if !content.trim().is_empty() {
-                        if !body.is_empty() {
-                            body.push_str("\n\n");
-                        }
-
-                        body.push_str(content.trim());
-                    }
-
-                    format!("→ @{target} · {}", status_label(other))
-                }
-            };
-
-            self.transcript
-                .entries
-                .push(Entry::MemberCard { heading, body });
+        // A steer, a board post, and a landing carry text a person wrote or
+        // wants to read, so each is drawn as a card instead of a one-line tool
+        // row.
+        if let Some(card) = call_card(
+            &tool,
+            start.as_ref().map(|start| &start.arguments),
+            status,
+            &content,
+        ) {
+            self.transcript.entries.push(card);
 
             return;
         }
@@ -362,4 +340,125 @@ impl AppState {
             self.set_status(format!("skill {name} loaded"));
         }
     }
+}
+
+/// The card a call reads as, when its own text is what a person wants to read
+/// rather than the tool's one-line row.
+///
+/// The live path and the restored journal path share this, so a resume draws the
+/// same cards the session showed.
+pub(super) fn call_card(
+    tool: &str,
+    arguments: Option<&serde_json::Value>,
+    status: ToolStatus,
+    content: &str,
+) -> Option<Entry> {
+    let (heading, body) = match tool {
+        // A steer is a message to one member, so it reads the way a message
+        // to that member does. The argument is `message`: the model that
+        // posted one always sent it under that name.
+        "agent_steer" => {
+            let target = arguments
+                .and_then(super::member_address)
+                .unwrap_or_else(|| "member".to_owned());
+            let mut body = argument_text(arguments, "message");
+
+            // A refused steer never reaches the member, so the tool's own
+            // text is the only thing that says why.
+            if status != ToolStatus::Ok {
+                push_paragraph(&mut body, content);
+            }
+
+            (heading_with_status(format!("→ @{target}"), status), body)
+        }
+        "board_post" => {
+            let mut body = argument_text(arguments, "text");
+            let mut heading = "Post".to_owned();
+
+            if status == ToolStatus::Ok {
+                // The receipt is the one thing the post itself does not say.
+                if let Some(id) = posted_id(content) {
+                    heading = format!("Post #{id}");
+                }
+
+                if argument_flag(arguments, "done") {
+                    heading.push_str(" · done");
+                }
+
+                // A delivery the runtime refused is reported under the
+                // receipt, and the heading cannot show it.
+                if let Some((_, undelivered)) = content.split_once('\n') {
+                    push_paragraph(&mut body, undelivered);
+                }
+            } else {
+                push_paragraph(&mut body, content);
+            }
+
+            (heading_with_status(heading, status), body)
+        }
+        // A landing reads as what it says it does, then the commit and
+        // diffstat the runtime reported. A refusal is that text alone.
+        "swarm_land" => {
+            let mut body = argument_text(arguments, "summary");
+
+            push_paragraph(&mut body, content);
+
+            (heading_with_status("Land".to_owned(), status), body)
+        }
+        _ => return None,
+    };
+
+    Some(Entry::MemberCard { heading, body })
+}
+
+/// A heading with the call's status appended when it did not succeed: a refused
+/// call never did what its heading says, so the heading has to say so.
+fn heading_with_status(heading: String, status: ToolStatus) -> String {
+    match status {
+        ToolStatus::Ok => heading,
+        other => format!("{heading} · {}", status_label(other)),
+    }
+}
+
+/// One string argument of a call, empty when the call carried none.
+fn argument_text(arguments: Option<&serde_json::Value>, key: &str) -> String {
+    arguments
+        .and_then(|arguments| arguments.get(key))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One boolean argument of a call, `false` when the call carried none.
+fn argument_flag(arguments: Option<&serde_json::Value>, key: &str) -> bool {
+    arguments
+        .and_then(|arguments| arguments.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Put `text` under `body` as its own paragraph, trimmed, and skipped when there
+/// is nothing to say.
+fn push_paragraph(body: &mut String, text: &str) {
+    let text = text.trim();
+
+    if text.is_empty() {
+        return;
+    }
+
+    if !body.trim().is_empty() {
+        body.push_str("\n\n");
+    }
+
+    body.push_str(text);
+}
+
+/// The post id a successful `board_post` reports: `posted #12 to @verifier.`
+fn posted_id(content: &str) -> Option<&str> {
+    let rest = content.trim_start().strip_prefix("posted #")?;
+    let end = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+
+    (end > 0).then(|| &rest[..end])
 }
