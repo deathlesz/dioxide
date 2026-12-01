@@ -551,7 +551,11 @@ impl AppState {
                 images: images.clone(),
             }),
             AgentEvent::UserMessage { text, .. } => {
-                if !text.trim().is_empty() {
+                // Board posts steered into a working member are a notice, not
+                // something anyone typed.
+                if let Some(notice) = super::notice_entry(text) {
+                    member.push(notice);
+                } else if !text.trim().is_empty() {
                     member.push(Entry::User(text.clone(), mode));
                 }
             }
@@ -722,6 +726,74 @@ mod tests {
             1,
             "the root transcript was disturbed"
         );
+    }
+
+    /// A member is woken, and steered, with board posts. A live run drew that
+    /// envelope as a user prompt full of `&quot;` entities; it is a notice and
+    /// draws as the decoded board card, whether it came from the member's
+    /// history or arrived live as steered input, in the member view and in the
+    /// session's own transcript alike.
+    #[test]
+    fn a_board_notice_draws_as_a_board_card_not_a_user_prompt() {
+        const NOTICE: &str = "<board_notice swarm=\"calc\">\n<post id=\"7\" from=\"coordinator\" to=\"lexer\" at=\"1\">run &quot;tests&quot; -&gt; green</post>\nReply with board_post. Posts are shared with the whole swarm.\n</board_notice>";
+
+        let steered = || AgentEvent::UserMessage {
+            text: NOTICE.to_owned(),
+            source: dx_core::event::UserMessageSource::Steered,
+            images: Vec::new(),
+        };
+
+        let mut history_view = state();
+        history_view.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        history_view.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![history(HistoryRole::Info, NOTICE)],
+        });
+
+        let mut live_view = state();
+        live_view.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        live_view.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
+        live_view.apply_event(nested("a2", steered()));
+
+        let mut root = state();
+        root.apply_event(steered());
+
+        let entries = [
+            (
+                "member history",
+                history_view.member.expect("a view").transcript.entries,
+            ),
+            (
+                "member live",
+                live_view.member.expect("a view").transcript.entries,
+            ),
+            ("root live", root.transcript.entries),
+        ];
+
+        for (label, entries) in entries {
+            assert!(
+                !entries.iter().any(|entry| matches!(entry, Entry::User(..))),
+                "{label}: drawn as a user prompt: {entries:?}"
+            );
+
+            let card = entries
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::Notice { title, body, .. } => Some((title.clone(), body.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label}: no board card: {entries:?}"));
+
+            assert_eq!(card.0, "Swarm calc · board", "{label}");
+            assert!(
+                card.1.contains("run \"tests\" -> green"),
+                "{label}: {}",
+                card.1
+            );
+        }
     }
 
     #[test]

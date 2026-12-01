@@ -435,10 +435,10 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                 let text = message.text();
                 let images = message.images().cloned().collect::<Vec<_>>();
 
-                // A child report or process notice is an informational
-                // injection, not something the user typed. Resume must not
-                // present it as a user prompt.
-                if text.starts_with("<agent_notice ") || text.starts_with("<process_notice ") {
+                // A child report, process notice, or board notice is an
+                // informational injection, not something the user typed.
+                // Resume and the member view must not present it as a prompt.
+                if dx_core::notice::is_notice(&text) {
                     entries.push(HistoryEntry {
                         role: HistoryRole::Info,
                         text,

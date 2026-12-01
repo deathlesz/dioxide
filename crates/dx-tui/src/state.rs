@@ -1866,13 +1866,14 @@ fn catalog_warning_entry(message: &str) -> Entry {
     ))
 }
 
-/// A restored notice, rebuilt as a card header and body.
+/// A delivered notice, rebuilt as a card header and body.
 ///
-/// Resume replays the conversation, and a notice arrives there as one message
+/// Resume replays the conversation, and a notice arrives there (or live, as a
+/// steered message) as one message
 /// carrying its wire envelope. Showing that text verbatim puts escaped tags and
 /// `&amp;&amp;` in front of a person, so the envelope is decoded once here and the
 /// plain `Info` row stays the fallback for anything this does not recognise.
-fn notice_entry(text: &str) -> Option<Entry> {
+pub(super) fn notice_entry(text: &str) -> Option<Entry> {
     let row = dx_core::notice::parse_notice(text)?;
 
     Some(match row {

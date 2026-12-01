@@ -30,9 +30,11 @@ impl AppState {
         // the user typed: the driver publishes a card for them instead, and the
         // full block lives only in the journal and the conversation.
         if source != dx_core::event::UserMessageSource::Swarm && !text.is_empty() {
-            self.transcript
-                .entries
-                .push(Entry::User(text, self.header.mode));
+            // Board posts steered into the coordinator's turn are a notice,
+            // drawn as the decoded card rather than the raw envelope.
+            let entry = super::notice_entry(&text).unwrap_or(Entry::User(text, self.header.mode));
+
+            self.transcript.entries.push(entry);
         }
 
         if !images.is_empty() {

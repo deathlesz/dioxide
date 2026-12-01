@@ -2945,13 +2945,19 @@ mod tests {
             "<process_notice id=\"process-1\" state=\"exited\">\noutput\n</process_notice>",
         ));
         conversation.push(Message::user_text("hello"));
+        // A swarm member and the coordinator are woken with board posts; a
+        // live run showed them restored as a user prompt with raw entities.
+        conversation.push(Message::user_text(
+            "<board_notice swarm=\"calc\">\n<post id=\"1\" from=\"coordinator\" to=\"lexer\" at=\"1\">a &quot;b&quot;</post>\nReply with board_post. Posts are shared with the whole swarm.\n</board_notice>",
+        ));
 
         let entries = history_entries(&conversation);
 
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].role, HistoryRole::Info);
         assert_eq!(entries[1].role, HistoryRole::Info);
         assert_eq!(entries[2].role, HistoryRole::User);
+        assert_eq!(entries[3].role, HistoryRole::Info);
         // The envelope reaches the frontend intact: the TUI decodes it back
         // into a notice card, and a reworded copy here would defeat that.
         assert!(entries[0].text.starts_with("<agent_notice agent=\"a1\""));

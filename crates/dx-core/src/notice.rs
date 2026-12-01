@@ -97,6 +97,16 @@ impl AgentNoticeRow {
 
 /// Read one notice back out of its wire text.
 ///
+/// Whether a user-role message is a delivered notice rather than user input.
+///
+/// Only the opening tag is checked: this decides who a message came from, and
+/// [`parse_notice`] still falls back to a plain row for a body it cannot read.
+pub fn is_notice(text: &str) -> bool {
+    [PROCESS_OPEN, AGENT_OPEN, BOARD_OPEN]
+        .iter()
+        .any(|open| text.starts_with(open))
+}
+
 /// Strict by construction: the text has to start with a notice opening tag and
 /// end with the matching closing tag, or this returns `None` and the caller keeps
 /// today's plain informational row. That keeps a genuine info line — anything
