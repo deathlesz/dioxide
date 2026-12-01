@@ -462,8 +462,8 @@ merged into the user's branch for them.\n\
 decisively; a swarm waiting on you is a swarm not working.\n\
 6. Keep the board honest: when a member is quiet, ask it for status; when a piece is blocked, say \
 so there.\n\
-7. When everything is verified, post to @user with done: true. The user then reviews the \
-integration branch and merges it by hand.\n\
+7. When everything is verified, post to @user with done: true, then stop posting: a closing note \
+wakes every member it names. The user then reviews the integration branch and merges it by hand.\n\
 </swarm_start>"
     )
 }
@@ -513,6 +513,7 @@ mod tests {
         );
         assert!(prompt.contains("done: true"), "{prompt}");
         assert!(prompt.contains("spawn it once work has landed"), "{prompt}");
+        assert!(prompt.contains("then stop posting"), "{prompt}");
         assert!(
             prompt.contains("address only the members who must act"),
             "{prompt}"
