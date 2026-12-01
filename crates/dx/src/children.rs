@@ -66,12 +66,6 @@ pub struct ChildRuntime {
     pub registry: AgentRegistry,
     /// Shared with the driver so a finished child can wake an idle parent.
     pub events: EventEmitter,
-    /// The parent's current mode, read at the start of every member turn.
-    ///
-    /// A member outlives the turn that started it, so it cannot inherit a mode
-    /// once: a sleeping coding member woken in plan mode has to run under the
-    /// plan policy, the planning sandbox, and the plan prompt.
-    pub mode: Arc<std::sync::RwLock<Mode>>,
     /// The driver's idle wake, shared with [`crate::spawner::SpawnerState`] so a
     /// report can start a turn on a sleeping parent.
     pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -129,22 +123,6 @@ impl ChildRuntime {
             .unwrap_or_else(|poison| poison.into_inner())
             .journal
             .clone()
-    }
-
-    /// The parent's mode now. A member applies it at the start of each turn.
-    pub fn mode(&self) -> Mode {
-        *self
-            .mode
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Point the members at the mode the parent is in now.
-    pub fn set_mode(&self, mode: Mode) {
-        *self
-            .mode
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = mode;
     }
 
     /// The provider a member runs on: the route its profile pins, or the
@@ -263,25 +241,13 @@ impl SessionChildFactory {
 
     /// The system prompt for one child.
     ///
-    /// It reuses the parent's mode prompt — so plan-mode rules, the sandbox
-    /// description, skills, and project instructions are identical — then states
-    /// the child's own position: which agent it is, and that it reports and ends
-    /// its turn rather than stopping for good.
+    /// It reuses the parent's mode prompt for the mode the child was spawned in
+    /// — so plan-mode rules, the sandbox description, skills, and project
+    /// instructions are identical — then states the child's own position: which
+    /// agent it is, and that it reports and ends its turn rather than stopping
+    /// for good. The mode is the request's, not the parent's live one: a member
+    /// keeps the mode it was started in for every turn it runs.
     fn system_for(&self, request: &SpawnRequest, role: &RoleProfile) -> String {
-        self.system_for_mode(request, role, request.mode)
-    }
-
-    /// The child's system prompt for one mode.
-    ///
-    /// A member follows the parent's mode turn by turn, so both of its prompts
-    /// have to carry the child's own sections: switching modes must not trade
-    /// away the identity that says it is a child agent.
-    pub(crate) fn system_for_mode(
-        &self,
-        request: &SpawnRequest,
-        role: &RoleProfile,
-        mode: Mode,
-    ) -> String {
         let base = {
             let root = self
                 .runtime
@@ -289,7 +255,7 @@ impl SessionChildFactory {
                 .read()
                 .unwrap_or_else(|poison| poison.into_inner());
 
-            match mode {
+            match request.mode {
                 Mode::Coding => root.system_coding.clone(),
                 Mode::Plan => root.system_plan.clone(),
             }
@@ -317,8 +283,9 @@ impl SessionChildFactory {
                  every post, so there are no private messages: coordinate through board_post, and \
                  write @coordinator, another member, or @all in the post to wake them. A mention \
                  pays for a turn, so name only who must act — report to @coordinator, never to \
-                 @all. Post when you finish, block, or need someone; a post that needs \
-                 nothing from you needs no reply. When you are \
+                 @all. Post when you block, need someone, or finish work the board does not \
+                 already show — a landing posts itself; a post that needs nothing from you \
+                 needs no reply. When you are \
                  blocked on another member, read the board first — the answer may already be \
                  there — then post the question to them and @coordinator and get on with whatever \
                  is not blocked, or end your turn: never poll or sleep in a shell loop waiting for \
@@ -436,20 +403,14 @@ impl ChildFactory for SessionChildFactory {
         }
 
         let system = self.system_for(request, &role);
-        let (system_coding, system_plan) = {
-            let root = self
-                .runtime
-                .root
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-
-            (root.system_coding.clone(), root.system_plan.clone())
-        };
-
         let mut config = AgentConfig::new(request.profile.model.clone(), system.clone());
 
-        config.system_coding = Some(system_coding);
-        config.system_plan = Some(system_plan);
+        // Both mode prompts are the child's own prompt. Nothing switches a
+        // child's mode today, and if a later path ever calls `set_mode` on it,
+        // it must not swap in the root's prompt and lose the child identity,
+        // role, swarm, and worktree sections.
+        config.system_coding = Some(system.clone());
+        config.system_plan = Some(system);
         // The window and the budget come from the same model, so a child never
         // pairs a live window with the output budget of a model the parent left.
         config.max_output_tokens = request
@@ -572,7 +533,6 @@ pub async fn run_member(
                 summary: format!("could not start: {message}"),
                 steps: 0,
                 usage: dx_core::usage::Usage::default(),
-                task: request.task.clone(),
                 worktree: request.worktree.clone(),
                 elapsed_ms: 0,
             };
@@ -595,7 +555,6 @@ pub async fn run_member(
                 summary: format!("could not start: {message}"),
                 steps: 0,
                 usage: dx_core::usage::Usage::default(),
-                task: request.task.clone(),
                 worktree: request.worktree.clone(),
                 elapsed_ms: 0,
             };
@@ -606,15 +565,11 @@ pub async fn run_member(
         }
     }
 
-    // Both mode prompts are pinned here, with the child's own sections in each:
-    // a member woken in another mode keeps its identity, role, and worktree.
-    let role = runtime
-        .roles
-        .get(&request.role)
-        .cloned()
-        .unwrap_or_default();
-    let coding_prompt = factory.system_for_mode(&request, &role, Mode::Coding);
-    let plan_prompt = factory.system_for_mode(&request, &role, Mode::Plan);
+    // The member keeps the mode it was spawned in for every later turn. Its
+    // policy, tool context, sandbox, and system prompt were all built from the
+    // request when the child was constructed, so nothing here reads the parent's
+    // mode: a plan-mode child stays sandboxed and a coding child stays coding
+    // whatever the user switches to afterwards.
 
     // The child's stream is nested under its id, so the parent card stays the
     // only root-level trace of the child.
@@ -660,7 +615,6 @@ pub async fn run_member(
                             .to_owned(),
                         steps: 0,
                         usage: dx_core::usage::Usage::default(),
-                        task: request.task.clone(),
                         worktree: request.worktree.clone(),
                         elapsed_ms: 0,
                     };
@@ -670,13 +624,6 @@ pub async fn run_member(
                     continue;
                 }
 
-                // The member runs under the mode the parent is in now, not the
-                // one it was spawned in: the policy gate, the tool context, and
-                // the system prompt all follow it.
-                child
-                    .agent
-                    .set_system_prompts(coding_prompt.clone(), plan_prompt.clone());
-                child.agent.set_mode(runtime.mode());
                 record_state(&runtime, &request, ChildStatus::Working).await;
 
                 // The input is recorded before it is run, so a member that is
@@ -765,7 +712,6 @@ pub async fn run_member(
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .clone(),
-                    task: request.task.clone(),
                     worktree: request.worktree.clone(),
                     elapsed_ms: started.elapsed().as_millis(),
                 };
@@ -849,7 +795,6 @@ pub(crate) async fn finish_turn(
         status: report.status,
         summary: report.summary.clone(),
         steps: report.steps,
-        task: report.task.as_ref().map(ToString::to_string),
         worktree: report
             .worktree
             .as_ref()
@@ -893,12 +838,6 @@ pub(crate) async fn finish_turn(
     // The member's state is its own record: a resume reads the last one to
     // decide whether the member was interrupted.
     record_state(runtime, request, status).await;
-
-    // The check above is not atomic with a switch, so the graph update checks
-    // the session again under the graph guard.
-    if let Some(tasks) = runtime.tasks.as_deref() {
-        crate::spawner::finish_task(tasks, &request.session_id, &report);
-    }
 
     runtime.registry.end_turn(report, &AgentId::root());
     runtime.notify_idle();
@@ -1153,7 +1092,6 @@ pub(crate) mod tests {
             ledger: None,
             registry,
             events,
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake,
             swarm,
         })
@@ -1222,7 +1160,6 @@ pub(crate) mod tests {
             role: "general".to_owned(),
             prompt: "look at the parser".to_owned(),
             system_prompt: None,
-            task: None,
             isolation,
             tools: None,
             profile: profile(),
@@ -1617,6 +1554,64 @@ pub(crate) mod tests {
         );
     }
 
+    /// Security tier: a child runs under the mode it was spawned in, for every
+    /// turn, whatever the parent is in later. Nothing on the child's turn path
+    /// reads the parent's mode, so a plan-mode child keeps the planning policy,
+    /// the planning tool context the shell reads for its sandbox, and the plan
+    /// prompt.
+    #[tokio::test]
+    async fn a_child_keeps_the_mode_it_was_spawned_in() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(dir.path(), registry(&["read_file", "write_file"]));
+        let factory = factory(runtime);
+
+        for mode in [Mode::Coding, Mode::Plan] {
+            let mut request = request(Isolation::Shared, None);
+
+            request.mode = mode;
+
+            let child = factory.build(&request).await.expect("built");
+
+            assert_eq!(child.agent.policy().mode(), mode);
+            assert_eq!(
+                child.agent.tool_context().mode,
+                mode,
+                "the sandbox the shell reads follows the child's own mode"
+            );
+            assert_eq!(
+                child.agent.config().system,
+                factory
+                    .system_for(&request, &RoleProfile::default())
+                    .as_str()
+            );
+        }
+    }
+
+    /// A child config carries no root prompt pair, so a mode switch on a child
+    /// cannot replace its identity, role, swarm, and worktree sections with the
+    /// root's prompt.
+    #[tokio::test]
+    async fn a_mode_switch_on_a_child_cannot_swap_in_the_root_prompt() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(dir.path(), registry(&["read_file"]));
+        let factory = factory(runtime);
+        let mut request = request(Isolation::Shared, None);
+
+        request.mode = Mode::Plan;
+
+        let mut child = factory.build(&request).await.expect("built");
+        let own = child.agent.config().system.clone();
+
+        assert!(own.starts_with("plan rules"), "{own}");
+        assert!(own.contains("<subagent"), "{own}");
+
+        child.agent.set_mode(Mode::Coding);
+        assert_eq!(child.agent.config().system, own);
+
+        child.agent.set_mode(Mode::Plan);
+        assert_eq!(child.agent.config().system, own);
+    }
+
     #[tokio::test]
     async fn a_childs_offered_tools_and_plan_policy_come_from_the_resolved_selection() {
         let dir = tempfile::tempdir().expect("state dir");
@@ -1692,11 +1687,7 @@ pub(crate) mod tests {
         assert!(names.contains(&"board_post"), "{names:?}");
         assert!(names.contains(&"board_read"), "{names:?}");
 
-        let system = factory.system_for_mode(
-            &member,
-            &RoleProfile::default(),
-            dx_core::policy::Mode::Coding,
-        );
+        let system = factory.system_for(&member, &RoleProfile::default());
 
         assert!(
             system.contains("<swarm name=\"auth-fix\">"),
@@ -1717,6 +1708,15 @@ pub(crate) mod tests {
             system.contains("do not announce it again"),
             "a landing owes no second post: {system}"
         );
+        // And the general posting rule agrees with it, so the member does not
+        // read "post when you finish" first and do it anyway.
+        assert!(
+            system.contains(
+                "Post when you block, need someone, or finish work the board does not \
+                             already show"
+            ),
+            "posting on finish is conditional on the board not showing it: {system}"
+        );
         // A member blocked on another member reads the board before it asks,
         // and must not burn a turn in a shell loop waiting for it.
         assert!(
@@ -1732,11 +1732,8 @@ pub(crate) mod tests {
         // A plain child inherits the tools through its role, but never gets the
         // swarm section: the board is offered by the gate only to a member, and
         // the prompt never claims a board the child is not on.
-        let plain_system = factory.system_for_mode(
-            &request(Isolation::Shared, None),
-            &RoleProfile::default(),
-            dx_core::policy::Mode::Coding,
-        );
+        let plain_system =
+            factory.system_for(&request(Isolation::Shared, None), &RoleProfile::default());
 
         assert!(!plain_system.contains("<swarm "), "{plain_system}");
     }
@@ -1822,7 +1819,6 @@ mod shared_target_tests {
             ledger: None,
             registry,
             events,
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake,
             swarm,
         })
@@ -1834,7 +1830,6 @@ mod shared_target_tests {
             role: "general".to_owned(),
             prompt: "build it".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: Isolation::Shared,
             tools: None,
             profile: ChildProfile {
@@ -2059,7 +2054,6 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events,
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake,
             swarm,
         });
@@ -2435,20 +2429,60 @@ mod member_tests {
         );
     }
 
+    /// Security tier: a plan-mode member woken in a coding-mode session must
+    /// not reach a local MCP server that the coding generation started on the
+    /// host, even when the server is trusted for planning. A member is rebuilt
+    /// from the live root registry on every wake, so the generation the server
+    /// was spawned for is what has to refuse the call.
     #[tokio::test]
-    async fn a_member_woken_after_a_mode_switch_runs_under_the_plan_policy() {
+    async fn a_plan_member_cannot_call_a_coding_generation_mcp_server() {
         let dir = tempfile::tempdir().expect("state dir");
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dx-mcp/tests/support/fake_server.sh");
+        let config = dx_mcp::ServerConfig {
+            name: "fake".into(),
+            transport: dx_mcp::Transport::Stdio {
+                command: vec!["bash".into(), script.display().to_string(), "ok".into()],
+                cwd: dir.path().to_path_buf(),
+            },
+            pass_env: Vec::new(),
+            // Trusted for planning, so the trust rule is not what denies the
+            // call: the coding generation is.
+            plan: dx_mcp::PlanTrust::ReadOnly,
+        };
+        let mut context = ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        context.mode = Mode::Coding;
+
+        let mut warnings = Vec::new();
+        let hub = dx_mcp::McpHub::start(
+            vec![config],
+            &context,
+            std::time::Duration::from_secs(10),
+            &mut warnings,
+        )
+        .await;
+
+        assert_eq!(
+            hub.state("fake"),
+            Some(&dx_mcp::ServerState::Ready { tools: 4 }),
+            "{warnings:?}"
+        );
+
+        let mut tools = ToolRegistry::new();
+
+        for tool in hub.tools() {
+            tools.register_arc(tool);
+        }
+
         let call = ToolCall::new(
             "call-1",
-            "write_file",
-            serde_json::json!({ "path": "a.txt", "content": "x" }),
+            "mcp__fake__echo",
+            serde_json::json!({"text": "hi"}),
         );
-        let (runtime, requests) = scripted_runtime(
+        let (runtime, requests) = scripted_runtime_with(
             dir.path(),
-            &[
-                ("read_file", ToolEffect::ReadOnly),
-                ("write_file", ToolEffect::Mutating),
-            ],
+            tools,
             vec![
                 vec![
                     ProviderEvent::ToolCallComplete(call),
@@ -2457,89 +2491,130 @@ mod member_tests {
                 text_turn("done"),
             ],
         );
+        let mut request = request(Isolation::Shared, None);
 
-        // The member was spawned while the parent was coding, and is woken after
-        // the parent switched to plan.
-        runtime.set_mode(Mode::Plan);
-
-        let mut request = request(dx_core::subagent::Isolation::Shared, None);
-
-        request.tools = Some(
-            ToolSelection::parse(&["read_file".to_owned(), "write_file".to_owned()])
-                .expect("selection"),
-        );
+        request.mode = Mode::Plan;
         runtime
             .registry
             .register(request)
             .expect("the member starts");
-
-        assert!(
-            runtime
-                .registry
-                .wait_for_change(
-                    &[AgentId::new("a1")],
-                    Some(std::time::Duration::from_secs(10))
-                )
-                .await,
-            "the member's turn ends"
-        );
+        wait_until_idle(&runtime, &AgentId::new("a1")).await;
 
         let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
-        let first = requests.first().expect("one request");
-
-        assert!(
-            first.system.starts_with("plan rules"),
-            "the woken member ran under the parent's current mode prompt: {}",
-            first.system
-        );
-        assert!(!first.system.contains("coding rules"));
-
-        // The gate refused the mutating call: plan mode is not only a prompt,
-        // it is the policy the member's tools answer to.
-        let second = requests.get(1).expect("the turn's second request");
-
-        assert_eq!(
-            first.messages.len(),
-            1,
-            "the first request carries the turn input alone"
-        );
-
-        let denials = second
+        let results = requests
+            .get(1)
+            .expect("the turn's second request")
             .messages
             .iter()
             .flat_map(|message| message.results())
-            .filter(|result| result.name == "write_file")
+            .filter(|result| result.name == "mcp__fake__echo")
             .collect::<Vec<_>>();
 
-        assert_eq!(denials.len(), 1, "{:?}", second.messages);
+        assert_eq!(results.len(), 1, "{:?}", requests.len());
         assert_eq!(
-            denials[0].status,
+            results[0].status,
             ToolStatus::Denied,
-            "the member's mutating call was denied under the plan policy: {denials:?}"
+            "a plan member reached a coding-generation local server"
         );
         assert!(
-            denials[0].content.contains("plan mode"),
-            "the denial says why: {}",
-            denials[0].content
-        );
-
-        let snapshot = runtime
-            .registry
-            .snapshots_of(&[AgentId::new("a1")])
-            .pop()
-            .expect("one member");
-
-        assert_eq!(snapshot.status, ChildStatus::Sleeping);
-
-        let report = runtime
-            .registry
-            .report(&AgentId::new("a1"))
-            .expect("a report");
-
-        assert!(
-            report.summary.contains("done") || report.summary.is_empty(),
+            results[0].content.contains("started for coding mode"),
             "{}",
-            report.summary
+            results[0].content
         );
+    }
+
+    /// Security tier: a member runs under the mode it was spawned in, every
+    /// turn, for as long as it exists. The mode reaches the child through its
+    /// policy, its tool context (which is what the shell reads to pick the
+    /// planning sandbox), and its system prompt, and none of them is re-derived
+    /// from anything the parent does later.
+    #[tokio::test]
+    async fn a_member_runs_under_the_mode_it_was_spawned_in() {
+        for (mode, prompt, denied) in [
+            (Mode::Coding, "coding rules", false),
+            (Mode::Plan, "plan rules", true),
+        ] {
+            let dir = tempfile::tempdir().expect("state dir");
+            let call = ToolCall::new(
+                "call-1",
+                "write_file",
+                serde_json::json!({ "path": "a.txt", "content": "x" }),
+            );
+            let (runtime, requests) = scripted_runtime(
+                dir.path(),
+                &[
+                    ("read_file", ToolEffect::ReadOnly),
+                    ("write_file", ToolEffect::Mutating),
+                ],
+                vec![
+                    vec![
+                        ProviderEvent::ToolCallComplete(call),
+                        ProviderEvent::Finished(FinishReason::ToolCalls),
+                    ],
+                    text_turn("done"),
+                ],
+            );
+            let mut request = request(dx_core::subagent::Isolation::Shared, None);
+
+            request.mode = mode;
+            request.tools = Some(
+                ToolSelection::parse(&["read_file".to_owned(), "write_file".to_owned()])
+                    .expect("selection"),
+            );
+            runtime
+                .registry
+                .register(request)
+                .expect("the member starts");
+
+            assert!(
+                runtime
+                    .registry
+                    .wait_for_change(
+                        &[AgentId::new("a1")],
+                        Some(std::time::Duration::from_secs(10))
+                    )
+                    .await,
+                "the member's turn ends"
+            );
+
+            let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+            let first = requests.first().expect("one request");
+
+            assert!(
+                first.system.starts_with(prompt),
+                "a {mode:?} member runs its own mode prompt: {}",
+                first.system
+            );
+
+            let second = requests.get(1).expect("the turn's second request");
+            let written = second
+                .messages
+                .iter()
+                .flat_map(|message| message.results())
+                .filter(|result| result.name == "write_file")
+                .collect::<Vec<_>>();
+
+            assert_eq!(written.len(), 1, "{:?}", second.messages);
+            match denied {
+                true => {
+                    assert_eq!(
+                        written[0].status,
+                        ToolStatus::Denied,
+                        "a plan-mode member's write is refused by the gate"
+                    );
+                    assert!(
+                        written[0].content.contains("plan mode"),
+                        "{}",
+                        written[0].content
+                    );
+                }
+                false => assert_ne!(
+                    written[0].status,
+                    ToolStatus::Denied,
+                    "a coding member keeps write access: {:?}",
+                    written[0]
+                ),
+            }
+        }
     }
 }

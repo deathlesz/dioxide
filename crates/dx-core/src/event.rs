@@ -276,8 +276,6 @@ pub enum AgentEvent {
     AgentSpawned {
         agent: String,
         role: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task: Option<String>,
         isolation: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
@@ -295,8 +293,6 @@ pub enum AgentEvent {
         status: ChildStatus,
         summary: String,
         steps: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,8 +338,6 @@ pub enum AgentEvent {
         title: String,
         state: TaskState,
         blocked: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        owner: Option<String>,
     },
     ProcessStarted {
         process_id: String,

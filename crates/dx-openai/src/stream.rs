@@ -568,8 +568,9 @@ struct UsagePayload {
 
 impl UsagePayload {
     /// Read the standard fields, then let the provider fill in what only its own
-    /// block reports. A known value is never overwritten, so a provider that
-    /// sends both spellings cannot be double-counted.
+    /// block reports. A known token count is never overwritten, so a provider
+    /// that sends both spellings cannot be double-counted; a provider charge
+    /// replaces only an absent or zero standard cost, never a non-zero one.
     fn into_usage(self, hooks: WireHooks) -> Result<Usage, dx_core::ProviderError> {
         let mut usage = Usage {
             input_tokens: self.prompt_tokens,

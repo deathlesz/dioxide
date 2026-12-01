@@ -149,7 +149,6 @@ impl AppState {
         &mut self,
         agent: String,
         role: String,
-        task: Option<String>,
         isolation: String,
         worktree: Option<String>,
     ) {
@@ -167,7 +166,6 @@ impl AppState {
             status: ChildStatus::Working,
             elapsed_ms: 0,
             steps: 0,
-            task: task.clone(),
             swarm: false,
             worktree: worktree.clone(),
             branch: None,
@@ -178,7 +176,6 @@ impl AppState {
             role,
             status: ChildStatus::Working,
             isolation,
-            task,
             worktree,
             branch: None,
             prompt: String::new(),
@@ -232,7 +229,6 @@ impl AppState {
                 status,
                 elapsed_ms: u128::from(elapsed_ms),
                 steps,
-                task: None,
                 swarm: false,
                 worktree: worktree.clone(),
                 branch: branch.clone(),
@@ -339,14 +335,12 @@ impl AppState {
         title: String,
         state: dx_core::task::TaskState,
         blocked: bool,
-        owner: Option<String>,
     ) {
         let view = TaskView {
             id: id.clone(),
             title,
             state,
             blocked,
-            owner,
             deps: Vec::new(),
         };
 
@@ -392,7 +386,6 @@ mod tests {
             status,
             elapsed_ms,
             steps: 2,
-            task: None,
             swarm: true,
             worktree: None,
             branch: None,
@@ -471,7 +464,6 @@ mod tests {
         state.apply_event(AgentEvent::AgentSpawned {
             agent: "a2".to_owned(),
             role: "worker".to_owned(),
-            task: None,
             isolation: "shared".to_owned(),
             worktree: None,
         });

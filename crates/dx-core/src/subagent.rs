@@ -35,7 +35,6 @@ use crate::journal::AgentJournal;
 use crate::message::Conversation;
 use crate::policy::Mode;
 use crate::provider::{ReasoningEffort, ReasoningProfile};
-use crate::task::TaskId;
 use crate::usage::Usage;
 
 /// Identifier of one agent in a session tree.
@@ -558,7 +557,6 @@ pub struct SpawnRequest {
     /// as the parent's mode prompt, the child identity, the role instructions,
     /// and the worktree notice built it.
     pub system_prompt: Option<String>,
-    pub task: Option<TaskId>,
     pub isolation: Isolation,
     /// How this spawn's tools combine with the role's effective list.
     ///
@@ -567,7 +565,15 @@ pub struct SpawnRequest {
     pub tools: Option<ToolSelection>,
     /// The model selection pinned for this child before it started.
     pub profile: ChildProfile,
-    /// The parent's mode, which bounds the child whatever its role says.
+    /// The parent's mode at spawn, which the child keeps for every turn and
+    /// every resume after it.
+    ///
+    /// A child never follows a later switch: its policy, tool context, sandbox,
+    /// and prompt are built from this value, and a plan-mode child stays under
+    /// the plan boundary for its whole life. A record that predates the field
+    /// restores as plan, the stricter mode, so a missing mode can never hand a
+    /// restored member more than it may have had.
+    #[serde(default = "restored_mode")]
     pub mode: Mode,
     /// The session whose journal, task graph, and child directory this spawn
     /// belongs to. Pinned by the spawner before the child task starts, so a
@@ -575,6 +581,11 @@ pub struct SpawnRequest {
     pub session_id: String,
     /// Set when the child runs in its own worktree.
     pub worktree: Option<Worktree>,
+}
+
+/// The mode a spawn record with no recorded mode restores as.
+fn restored_mode() -> Mode {
+    Mode::Plan
 }
 
 /// Limits that bound the whole tree.
@@ -818,7 +829,6 @@ pub struct AgentReport {
     pub summary: String,
     pub steps: u32,
     pub usage: Usage,
-    pub task: Option<TaskId>,
     pub worktree: Option<Worktree>,
     /// Elapsed milliseconds from start to finish.
     pub elapsed_ms: u128,
@@ -836,10 +846,6 @@ impl AgentReport {
             if self.steps == 1 { "" } else { "s" },
             self.elapsed_ms,
         )];
-
-        if let Some(task) = &self.task {
-            lines.push(format!("task: {}", escape_inline(&task.to_string())));
-        }
 
         if let Some(worktree) = &self.worktree {
             let branch = escape_inline(worktree.branch.as_deref().unwrap_or("(detached)"));
@@ -981,7 +987,6 @@ pub struct ChildSnapshot {
     /// The swarm this member is part of, when it joined one at spawn.
     pub swarm: Option<String>,
     pub role: String,
-    pub task: Option<TaskId>,
     pub isolation: Isolation,
     pub worktree: Option<Worktree>,
     pub status: ChildStatus,
@@ -2280,6 +2285,18 @@ impl AgentRegistry {
         self.snapshots_of(&[])
     }
 
+    /// The request a member was started from, when it is still registered.
+    ///
+    /// The request is what the member was pinned to at spawn: its role, its
+    /// profile, its isolation, and its mode. A resumed session restores it from
+    /// the journal, so this is also the mode a restored member runs under.
+    pub fn request(&self, id: &AgentId) -> Option<SpawnRequest> {
+        self.lock_inner()
+            .children
+            .get(id)
+            .map(|entry| entry.request.clone())
+    }
+
     pub fn snapshots_of(&self, agents: &[AgentId]) -> Vec<ChildSnapshot> {
         let inner = self.lock_inner();
         let now = Instant::now();
@@ -2296,7 +2313,6 @@ impl AgentRegistry {
                 group: entry.request.group.clone(),
                 swarm: entry.request.swarm.clone(),
                 role: entry.request.role.clone(),
-                task: entry.request.task.clone(),
                 isolation: entry.request.isolation,
                 worktree: entry.request.worktree.clone(),
                 status: entry.status,
@@ -2502,7 +2518,6 @@ mod tests {
         SpawnRequest, ToolEdit, ToolSelection, WakeOutcome, Worktree, escape_inline,
         unescape_inline, validate_member_name,
     };
-    use crate::task::TaskId;
     use crate::usage::Usage;
 
     /// The member loop a runtime would run, kept inside the test.
@@ -2646,7 +2661,6 @@ mod tests {
             role: "researcher".to_owned(),
             prompt: prompt.to_owned(),
             system_prompt: None,
-            task: Some(TaskId::new("task-1")),
             isolation: Isolation::Shared,
             tools: None,
             profile: profile("test/model"),
@@ -2689,7 +2703,6 @@ mod tests {
                 output_tokens: Some(30),
                 ..Usage::default()
             },
-            task: Some(TaskId::new("task-1")),
             worktree: None,
             elapsed_ms: 1_500,
         }
@@ -2957,10 +2970,6 @@ mod tests {
         assert_eq!(snapshots[0].model, "test/model");
         assert_eq!(snapshots[0].turns, 0);
         assert_eq!(snapshots[0].name, None);
-        assert_eq!(
-            snapshots[0].task.as_ref().map(TaskId::as_str),
-            Some("task-1")
-        );
     }
 
     #[test]
@@ -3439,6 +3448,49 @@ mod tests {
                 .wake(&AgentId::new("a1"), "again".to_owned())
                 .is_err()
         );
+    }
+
+    /// A member keeps the mode it was spawned in across a resume: the mode is
+    /// part of the journaled request, not the session's live setting.
+    #[test]
+    fn a_restored_member_keeps_the_mode_it_was_spawned_in() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let mut plan = request("a1");
+
+        plan.mode = Mode::Plan;
+
+        registry.restore(vec![RestoredMember {
+            request: plan,
+            status: ChildStatus::Sleeping,
+            report: None,
+            turns: 1,
+        }]);
+
+        assert_eq!(
+            registry
+                .request(&AgentId::new("a1"))
+                .map(|request| request.mode),
+            Some(Mode::Plan)
+        );
+    }
+
+    /// A request written before the mode was journaled has none: it restores as
+    /// the stricter mode rather than as coding, so a missing field can never
+    /// widen what a restored member may do.
+    #[test]
+    fn a_request_without_a_recorded_mode_restores_as_plan() {
+        let request = request("a1");
+        let mut value = serde_json::to_value(&request).expect("serializes");
+
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("mode")
+            .expect("the key was written");
+
+        let older: SpawnRequest = serde_json::from_value(value).expect("deserialized");
+
+        assert_eq!(older.mode, Mode::Plan);
     }
 
     #[test]
@@ -4381,7 +4433,6 @@ mod tests {
             group: None,
             swarm: None,
             role: "tester".to_owned(),
-            task: None,
             isolation: Isolation::Worktree,
             worktree: None,
             status: ChildStatus::Working,

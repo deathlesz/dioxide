@@ -173,6 +173,64 @@ async fn a_plan_mode_local_server_runs_in_the_sandbox() {
     );
 }
 
+/// A local server started by the plan generation is already inside the
+/// sandbox with credentials withheld, so the coding-generation refusal does
+/// not fire for it: its tools stay usable while planning.
+#[tokio::test]
+async fn a_plan_generation_server_tool_is_allowed_in_plan_mode() {
+    let Some(sandbox) = backend().await else {
+        return;
+    };
+
+    let project = TempDir::new().expect("project");
+    let context = plan_context(sandbox, project.path().to_path_buf());
+    let config = ServerConfig {
+        name: "fake".to_owned(),
+        transport: Transport::Stdio {
+            command: vec![bash(), script().display().to_string(), "ok".to_owned()],
+            cwd: project.path().to_path_buf(),
+        },
+        pass_env: Vec::new(),
+        plan: PlanTrust::ReadOnly,
+    };
+
+    let mut warnings = Vec::new();
+    let hub = McpHub::start(
+        vec![config],
+        &context,
+        Duration::from_secs(20),
+        &mut warnings,
+    )
+    .await;
+
+    let Some(ServerState::Ready { .. }) = hub.state("fake") else {
+        return;
+    };
+
+    let tool = hub
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "mcp__fake__echo")
+        .expect("the echo tool exists");
+    let call = ToolCall::new(
+        "call-1",
+        "mcp__fake__echo",
+        serde_json::json!({"text": "hi"}),
+    );
+
+    assert!(
+        tool.plan_mode_denial(&call).is_none(),
+        "a plan-generation server is the one plan mode may use"
+    );
+
+    let output = tool
+        .execute(&call, &context)
+        .await
+        .expect("the sandboxed call succeeds");
+
+    assert_eq!(output.content, "echoed");
+}
+
 #[tokio::test]
 async fn a_plan_mode_local_server_cannot_read_a_withheld_credential() {
     let Some(sandbox) = backend().await else {

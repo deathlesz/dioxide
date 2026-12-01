@@ -245,6 +245,13 @@ impl AppState {
 
         let start = self.take_tool_run(&call_id);
 
+        // A result with no matching start event has no dispatch
+        // position, so it belongs where it arrived.
+        let placement = start
+            .as_ref()
+            .map(|start| start.placement)
+            .unwrap_or_else(|| self.next_card_placement());
+
         // A steer, a board post, and a landing carry text a person wrote or
         // wants to read, so each is drawn as a card instead of a one-line tool
         // row.
@@ -253,18 +260,12 @@ impl AppState {
             start.as_ref().map(|start| &start.arguments),
             status,
             &content,
+            placement,
         ) {
             self.transcript.entries.push(card);
 
             return;
         }
-
-        // A result with no matching start event has no dispatch
-        // position, so it belongs where it arrived.
-        let placement = start
-            .as_ref()
-            .map(|start| start.placement)
-            .unwrap_or_else(|| self.next_card_placement());
 
         // A successful plan is a document, not a tool card: the plan
         // text from the call's own arguments renders as one block.
@@ -346,12 +347,14 @@ impl AppState {
 /// rather than the tool's one-line row.
 ///
 /// The live path and the restored journal path share this, so a resume draws the
-/// same cards the session showed.
+/// same cards the session showed. `placement` is where the card belongs: two
+/// parallel messages keep their dispatch order the way two tool cards do.
 pub(super) fn call_card(
     tool: &str,
     arguments: Option<&serde_json::Value>,
     status: ToolStatus,
     content: &str,
+    placement: CardPlacement,
 ) -> Option<Entry> {
     let (heading, body) = match tool {
         // A steer is a message to one member, so it reads the way a message
@@ -408,7 +411,11 @@ pub(super) fn call_card(
         _ => return None,
     };
 
-    Some(Entry::MemberCard { heading, body })
+    Some(Entry::MemberCard {
+        heading,
+        body,
+        placement,
+    })
 }
 
 /// A heading with the call's status appended when it did not succeed: a refused
@@ -453,7 +460,8 @@ fn push_paragraph(body: &mut String, text: &str) {
     body.push_str(text);
 }
 
-/// The post id a successful `board_post` reports: `posted #12 to @verifier.`
+/// The post id a successful `board_post` reports: `posted #12, mentioning
+/// @coordinator.` or `posted #12 with no mention: …`.
 fn posted_id(content: &str) -> Option<&str> {
     let rest = content.trim_start().strip_prefix("posted #")?;
     let end = rest

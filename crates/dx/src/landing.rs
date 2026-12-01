@@ -130,11 +130,14 @@ impl SwarmLanding for SessionLanding {
 
         // The landing is the member's announcement: the whole swarm learns what
         // landed, and the coordinator is woken with the standard notice, without
-        // the member spending a second turn to say the same thing again. Best
+        // the member spending a second turn to say the same thing again. It is
+        // addressed to the coordinator however its summary reads: a summary that
+        // names another member is a report about it, not a turn for it. Best
         // effort — a landing that happened is not undone because the board is
         // gone.
         let address = self.address(caller);
-        let post = match self.swarm.post(&address, announcement, false).await {
+        let to = vec![dx_core::board::COORDINATOR.to_owned()];
+        let post = match self.swarm.post_to(&address, to, announcement, false).await {
             Ok(posted) => Some(posted.post.id),
             Err(error) => {
                 tracing::warn!(target: "dx::swarm", "cannot post the landing: {error}");
@@ -233,7 +236,6 @@ mod tests {
             role: "general".to_owned(),
             prompt: "work".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: match tree.is_some() {
                 true => Isolation::Worktree,
                 false => Isolation::Shared,

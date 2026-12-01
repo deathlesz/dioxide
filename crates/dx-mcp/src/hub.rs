@@ -37,6 +37,10 @@ struct Running {
     client: Option<Client>,
     handle: ClientHandle,
     child: Option<Child>,
+    /// How this generation was started. Every tool it contributes records the
+    /// value, so a plan-mode agent can refuse a local server that a coding
+    /// generation started on the host.
+    spawn: SpawnMode,
 }
 
 impl Running {
@@ -254,6 +258,7 @@ impl McpHub {
                 config,
                 &definition,
                 running.handle.clone(),
+                running.spawn,
             );
 
             self.remote_names
@@ -561,6 +566,7 @@ async fn start_one(
                         client,
                         handle,
                         child,
+                        spawn: mode,
                     },
                     definitions,
                 )),

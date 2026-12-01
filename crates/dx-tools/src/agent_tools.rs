@@ -19,7 +19,6 @@ use dx_core::subagent::{
     AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation, RoleProfile,
     SpawnRequest, ToolSelection, WakeOutcome, Worktree, validate_member_name,
 };
-use dx_core::task::TaskId;
 use dx_core::tool::{
     Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,
     ToolSpec,
@@ -34,7 +33,7 @@ use crate::board_tools::SwarmBoard;
 ///
 /// The tool hands this to [`AgentSpawner::preflight`], which resolves the
 /// effective route, model, limits, capabilities, and reasoning profile without
-/// touching the registry, the task graph, or the worktree source.
+/// touching the registry or the worktree source.
 #[derive(Debug, Clone)]
 pub struct SpawnSelection {
     /// The canonical `route:model-id` pin the caller asked for, if any.
@@ -57,8 +56,8 @@ pub trait AgentSpawner: Send + Sync {
     /// Resolve one spec's model selection.
     ///
     /// Side-effect free: `spawn_agents` resolves every entry of a batch before
-    /// it allocates an id, creates a task or worktree, journals a spawn, or
-    /// starts a child, so a refused selection leaves nothing behind.
+    /// it allocates an id, creates a worktree, journals a spawn, or starts a
+    /// child, so a refused selection leaves nothing behind.
     fn preflight(&self, selection: &SpawnSelection) -> Result<ChildProfile, String>;
 
     /// The registry every child in this session belongs to.
@@ -110,18 +109,6 @@ pub trait AgentSpawner: Send + Sync {
         model: Option<String>,
         reasoning_effort: Option<String>,
     ) -> Result<ChildProfile, String>;
-
-    /// Record a task for a child and return its id.
-    ///
-    /// Separate from the task tools because a spawn creates its task with the
-    /// role and prompt already known.
-    fn task_for(&self, title: &str) -> Option<TaskId>;
-
-    /// Whether an existing task id is present in the session graph.
-    fn task_exists(&self, id: &TaskId) -> bool;
-
-    /// Mark a task cancelled after its spawn or worktree could not start.
-    fn cancel_task(&self, id: &TaskId);
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,9 +123,6 @@ struct SpawnSpec {
     prompt: String,
     #[serde(default)]
     isolation: Option<String>,
-    /// An existing task to work on instead of creating one.
-    #[serde(default)]
-    task: Option<String>,
     /// A canonical `route:model-id` pin. Omitted inherits the parent's live
     /// model and billing route.
     #[serde(default)]
@@ -205,8 +189,7 @@ struct ExpandedSpec<'a> {
 /// Read the batch's `name` and `count` into the members it starts.
 ///
 /// Every name is validated here, before any side effect: a spawn that would
-/// take a malformed or reserved name must not create a task or a worktree
-/// first.
+/// take a malformed or reserved name must not create a worktree first.
 fn expand_specs(specs: &[SpawnSpec]) -> Result<Vec<ExpandedSpec<'_>>, ToolError> {
     let mut expanded = Vec::new();
 
@@ -318,7 +301,6 @@ fn isolation_for(
 struct StartedChild {
     id: AgentId,
     name: Option<String>,
-    task: Option<TaskId>,
     worktree: Option<Worktree>,
     isolation: Isolation,
     role: String,
@@ -397,10 +379,6 @@ impl Tool for SpawnAgentsTool {
                                     "type": "string",
                                     "enum": ["shared", "worktree", "integration"],
                                     "description": "shared (default) edits the real tree; worktree gives the child its own checkout, cut from the swarm's integration branch while the child is a swarm member and from HEAD otherwise; integration runs the member inside the swarm's integration worktree itself, for a read-only checker that must see the assembled branch, and only works while a swarm is active"
-                                },
-                                "task": {
-                                    "type": "string",
-                                    "description": "An existing task id for this child instead of creating one"
                                 },
                                 "model": {
                                     "type": "string",
@@ -565,7 +543,7 @@ impl Tool for SpawnAgentsTool {
         }
 
         // Validate the whole batch before any side effect: a refused spec must
-        // not leave a worktree, a task, or a half-started batch behind.
+        // not leave a worktree or a half-started batch behind.
         let mut prepared = Vec::with_capacity(expanded.len());
 
         // Membership is decided once per batch: every entry that does not opt
@@ -593,8 +571,8 @@ impl Tool for SpawnAgentsTool {
             let isolation = isolation_for(spec, &role_profile, active_swarm.is_some())?;
 
             // An integration member lands on the swarm's branch, so there has to
-            // be one: the spawn is refused here, before any id, task, or
-            // worktree exists.
+            // be one: the spawn is refused here, before any id or worktree
+            // exists.
             if isolation == Isolation::Integration
                 && (!spec.swarm.unwrap_or(true) || active_swarm.is_none())
             {
@@ -610,28 +588,6 @@ impl Tool for SpawnAgentsTool {
                     ToolSelection::parse(entries)
                         .map_err(|error| ToolError::InvalidArguments(format!("tools: {error}")))?,
                 ),
-                None => None,
-            };
-
-            let task = match &spec.task {
-                Some(raw) => {
-                    let id = TaskId::new(raw.trim());
-
-                    if id.as_str().is_empty() {
-                        return Err(ToolError::InvalidArguments(
-                            "an existing task id cannot be empty".to_owned(),
-                        ));
-                    }
-
-                    if !self.spawner.task_exists(&id) {
-                        return Err(ToolError::Failed(format!(
-                            "unknown task `{id}`; create it with task_create or omit `task` to \
-                             create one"
-                        )));
-                    }
-
-                    Some(id)
-                }
                 None => None,
             };
 
@@ -654,7 +610,6 @@ impl Tool for SpawnAgentsTool {
                 entry.name.clone(),
                 entry.group.clone(),
                 isolation,
-                task,
                 profile,
                 system_prompt,
                 tools,
@@ -670,7 +625,7 @@ impl Tool for SpawnAgentsTool {
         let mut started: Vec<StartedChild> = Vec::new();
         let mut failure = None;
 
-        for (entry, (name, group, isolation, existing_task, profile, system_prompt, tools)) in
+        for (entry, (name, group, isolation, profile, system_prompt, tools)) in
             expanded.iter().zip(prepared)
         {
             let spec = entry.spec;
@@ -703,10 +658,6 @@ impl Tool for SpawnAgentsTool {
                 // itself, which the spawner hands over.
                 Isolation::Integration => None,
             };
-            let task = match existing_task {
-                Some(task) => Some(task),
-                None => self.spawner.task_for(&task_title(&spec.prompt)),
-            };
             // The profile was pinned by the preflight, so a child keeps the
             // model, window, budget, capabilities, and reasoning level the
             // batch resolved even if the parent switches later.
@@ -718,7 +669,6 @@ impl Tool for SpawnAgentsTool {
                 swarm: active_swarm.clone().filter(|_| joins),
                 brief: spec.brief.clone().filter(|_| joins),
                 system_prompt,
-                task: task.clone(),
                 isolation,
                 tools,
                 profile,
@@ -732,10 +682,6 @@ impl Tool for SpawnAgentsTool {
             };
 
             if let Err(message) = self.spawner.start(request).await {
-                if let Some(task) = &task {
-                    self.spawner.cancel_task(task);
-                }
-
                 failure = Some(format!("could not start {id}: {message}"));
                 break;
             }
@@ -759,7 +705,6 @@ impl Tool for SpawnAgentsTool {
             started.push(StartedChild {
                 id,
                 name: entry.name.clone(),
-                task,
                 worktree,
                 isolation,
                 role: spec.role.clone(),
@@ -781,7 +726,6 @@ impl Tool for SpawnAgentsTool {
                 let StartedChild {
                     id,
                     name,
-                    task,
                     worktree,
                     isolation,
                     role,
@@ -802,12 +746,6 @@ impl Tool for SpawnAgentsTool {
 
                 if let Some(route) = route {
                     line.push_str(&format!(" on {route}"));
-                }
-
-                if let Some(task) = task {
-                    line.push_str(&format!(", task {task}"));
-                } else {
-                    line.push_str(", no task");
                 }
 
                 if let Some(worktree) = worktree {
@@ -874,23 +812,6 @@ fn summarize(paths: &[String], limit: usize) -> String {
         0 => shown,
         extra => format!("{shown} and {extra} more"),
     }
-}
-
-/// The first line of a prompt, short enough to be a task title.
-fn task_title(prompt: &str) -> String {
-    let first = prompt
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("delegated work");
-
-    if first.chars().count() <= 80 {
-        return first.to_owned();
-    }
-
-    let cut = first.chars().take(79).collect::<String>();
-
-    format!("{cut}…")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1363,7 +1284,7 @@ impl Tool for AgentStatusTool {
                     None => String::new(),
                 };
                 let mut line = format!(
-                    "{}{name} {} {} {} turns {} {:.1}s {} step{}{}",
+                    "{}{name} {} {} {} turns {} {:.1}s {} step{}",
                     snapshot.id,
                     snapshot.status_label(),
                     snapshot.role,
@@ -1372,11 +1293,6 @@ impl Tool for AgentStatusTool {
                     snapshot.elapsed.as_secs_f64(),
                     snapshot.steps,
                     if snapshot.steps == 1 { "" } else { "s" },
-                    snapshot
-                        .task
-                        .as_ref()
-                        .map(|task| format!(" task {task}"))
-                        .unwrap_or_default(),
                 );
 
                 if let Some(worktree) = &snapshot.worktree {
@@ -1760,7 +1676,6 @@ mod tests {
         AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
         RoleProfile, SpawnRequest, WakeOutcome, Worktree,
     };
-    use dx_core::task::{TaskGraph, TaskId};
     use dx_core::tool::{
         Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError,
     };
@@ -1770,9 +1685,8 @@ mod tests {
 
     use super::{
         AgentRemoveTool, AgentSpawner, AgentStatusTool, AgentSteerTool, AgentUpdateTool,
-        AgentWaitTool, SpawnAgentsTool, SpawnSelection, task_title,
+        AgentWaitTool, SpawnAgentsTool, SpawnSelection,
     };
-    use crate::task_tools::{NullTaskSink, SharedTasks};
 
     /// The launcher a registry needs to start a member.
     ///
@@ -1794,12 +1708,10 @@ mod tests {
 
     struct FakeSpawner {
         registry: AgentRegistry,
-        tasks: Arc<SharedTasks>,
         roles: Vec<String>,
         /// Default isolation of a role that names one.
         role_isolation: std::sync::Mutex<std::collections::BTreeMap<String, Isolation>>,
         worktrees: Arc<dyn Worktrees>,
-        next_task: std::sync::Mutex<u64>,
         started: std::sync::Mutex<Vec<SpawnRequest>>,
         /// The selections the tool asked this spawner to resolve.
         selections: std::sync::Mutex<Vec<SpawnSelection>>,
@@ -1832,11 +1744,6 @@ mod tests {
 
             Arc::new(Self {
                 registry,
-                tasks: Arc::new(SharedTasks::new(
-                    TaskGraph::new(),
-                    "run",
-                    Arc::new(NullTaskSink),
-                )),
                 roles: vec![
                     "general".to_owned(),
                     "researcher".to_owned(),
@@ -1844,7 +1751,6 @@ mod tests {
                 ],
                 role_isolation: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 worktrees: Arc::new(NoWorktrees),
-                next_task: std::sync::Mutex::new(0),
                 started: std::sync::Mutex::new(Vec::new()),
                 selections: std::sync::Mutex::new(Vec::new()),
                 refused: std::sync::Mutex::new(None),
@@ -1889,7 +1795,6 @@ mod tests {
                 role: "general".to_owned(),
                 prompt: "work".to_owned(),
                 system_prompt: None,
-                task: None,
                 isolation: Isolation::Shared,
                 tools: None,
                 profile: inherited_profile(&live_spawn_context().spawn),
@@ -1913,7 +1818,6 @@ mod tests {
                     summary: summary.to_owned(),
                     steps,
                     usage: Usage::default(),
-                    task: None,
                     worktree: None,
                     elapsed_ms: 100,
                 },
@@ -1969,7 +1873,6 @@ mod tests {
                     summary: "read the parser and found three call sites".to_owned(),
                     steps: 5,
                     usage: Usage::default(),
-                    task: request.task.clone(),
                     worktree: request.worktree.clone(),
                     elapsed_ms: 900,
                 },
@@ -2086,27 +1989,6 @@ mod tests {
                 .push(request);
 
             Ok(())
-        }
-
-        fn task_exists(&self, id: &TaskId) -> bool {
-            self.tasks.graph().get(id).is_some()
-        }
-
-        fn cancel_task(&self, id: &TaskId) {
-            let mut graph = self.tasks.graph();
-
-            let _ = graph.set_state(id, dx_core::task::TaskState::Cancelled);
-        }
-
-        fn task_for(&self, title: &str) -> Option<TaskId> {
-            let mut next = self
-                .next_task
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-
-            *next += 1;
-
-            self.tasks.graph().create(title, []).ok().filter(|_| true)
         }
 
         async fn steer(&self, agent: &AgentId, message: String) -> Result<WakeOutcome, String> {
@@ -2909,11 +2791,13 @@ mod tests {
         );
     }
 
+    /// A spawn starts an agent, not a task: the two are separate things, and the
+    /// reported line names no task id.
     #[tokio::test]
-    async fn a_spawn_creates_a_task_and_links_it() {
+    async fn a_spawn_reports_no_task() {
         let spawner = FakeSpawner::new();
 
-        SpawnAgentsTool::new(spawner.clone())
+        let output = SpawnAgentsTool::new(spawner.clone())
             .execute(
                 &call(json!({ "agents": [{ "prompt": "read the parser" }] })),
                 &context(),
@@ -2921,14 +2805,8 @@ mod tests {
             .await
             .expect("spawned");
 
-        let started = spawner.started();
-
-        assert_eq!(
-            started[0].task.as_ref().map(TaskId::as_str),
-            Some("task-1"),
-            "the child is attached to a task"
-        );
-        assert!(!spawner.tasks.graph().is_empty());
+        assert!(output.content.contains("a1 started"), "{}", output.content);
+        assert!(!output.content.contains("task"), "{}", output.content);
     }
 
     #[tokio::test]
@@ -3143,10 +3021,6 @@ mod tests {
         }
 
         assert!(spawner.started().is_empty(), "nothing started");
-        assert!(
-            spawner.tasks.graph().is_empty(),
-            "a refused batch creates no task"
-        );
         assert_eq!(
             worktrees.created(),
             0,
@@ -3155,7 +3029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_selection_starts_nothing_and_creates_no_task() {
+    async fn a_refused_selection_starts_nothing_and_creates_no_worktree() {
         let mut spawner = FakeSpawner::new();
         let worktrees = Arc::new(CountingWorktrees::default());
 
@@ -3182,10 +3056,6 @@ mod tests {
             "{error}"
         );
         assert!(spawner.started().is_empty(), "nothing started");
-        assert!(
-            spawner.tasks.graph().is_empty(),
-            "a refused batch creates no task"
-        );
         assert_eq!(
             worktrees.created(),
             0,
@@ -3225,7 +3095,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_that_fails_after_one_started_returns_the_started_id_and_cancels_the_task() {
+    async fn a_batch_that_fails_after_one_started_returns_the_started_id() {
         let spawner = FakeSpawner::new();
 
         spawner.fail_start_after(1);
@@ -3250,38 +3120,27 @@ mod tests {
             output.content
         );
         assert_eq!(spawner.started().len(), 1);
-
-        let graph = spawner.tasks.graph();
-
-        assert_eq!(
-            graph
-                .get(&TaskId::new("task-2"))
-                .expect("the failed spec's task exists")
-                .state,
-            dx_core::task::TaskState::Cancelled
-        );
     }
 
+    /// A spawn spec that still carries the removed `task` field starts the
+    /// member and links nothing: tasks and agents are separate.
     #[tokio::test]
-    async fn an_unknown_existing_task_is_rejected_before_anything_starts() {
+    async fn a_spawn_spec_naming_a_task_links_no_task() {
         let spawner = FakeSpawner::new();
 
-        let error = SpawnAgentsTool::new(spawner.clone())
+        let output = SpawnAgentsTool::new(spawner.clone())
             .execute(
                 &call(json!({
-                    "agents": [
-                        { "prompt": "read the parser" },
-                        { "prompt": "read the lexer", "task": "task-99" }
-                    ]
+                    "agents": [{ "prompt": "read the parser", "task": "task-1" }]
                 })),
                 &context(),
             )
             .await
-            .expect_err("the second spec names a missing task");
+            .expect("the member starts; a task is not a spawn field any more");
 
-        assert!(error.to_string().contains("unknown task `task-99`"));
-        assert!(spawner.started().is_empty());
-        assert!(spawner.tasks.graph().is_empty());
+        assert!(output.content.contains("a1 started"), "{}", output.content);
+        assert!(!output.content.contains("task"), "{}", output.content);
+        assert_eq!(spawner.started().len(), 1);
     }
 
     #[test]
@@ -3362,7 +3221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_worktree_creates_no_task() {
+    async fn a_failed_worktree_starts_nothing() {
         let spawner = FakeSpawner::new();
 
         SpawnAgentsTool::new(spawner.clone())
@@ -3376,7 +3235,6 @@ mod tests {
             .expect_err("no worktree source");
 
         assert!(spawner.started().is_empty());
-        assert!(spawner.tasks.graph().is_empty(), "no orphan pending task");
     }
 
     #[tokio::test]
@@ -3404,11 +3262,6 @@ mod tests {
         );
         assert!(
             output.content.contains("three call sites"),
-            "{}",
-            output.content
-        );
-        assert!(
-            output.content.contains("task: task-1"),
             "{}",
             output.content
         );
@@ -3854,17 +3707,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_task_title_is_the_first_line_and_is_bounded() {
-        assert_eq!(task_title("read the parser\nand more"), "read the parser");
-
-        let long = "x".repeat(200);
-
-        assert!(task_title(&long).chars().count() <= 80);
-        assert!(task_title(&long).ends_with('…'));
-        assert_eq!(task_title("\n\n  real work  \n"), "real work");
-    }
-
     #[tokio::test]
     async fn a_failed_start_reports_which_agent_failed() {
         #[derive(Debug)]
@@ -3888,18 +3730,8 @@ mod tests {
                 Arc::new(NoWorktrees)
             }
 
-            fn task_exists(&self, _id: &TaskId) -> bool {
-                false
-            }
-
-            fn cancel_task(&self, _id: &TaskId) {}
-
             async fn start(&self, _request: SpawnRequest) -> Result<(), String> {
                 Err("provider is unavailable".to_owned())
-            }
-
-            fn task_for(&self, _title: &str) -> Option<TaskId> {
-                None
             }
 
             async fn steer(

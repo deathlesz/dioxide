@@ -254,8 +254,15 @@ pub(super) fn handle_key(
                 dx_core::policy::Mode::Plan => dx_core::policy::Mode::Coding,
             };
 
-            let _ = commands.send(TuiCommand::SetMode(next));
-            state.set_status(format!("{} mode requested", next.label()));
+            // A live swarm locks the mode in the driver. Saying so here keeps
+            // the request from stopping the coordinator's running turn for a
+            // switch that would be refused.
+            if let Some(message) = state.swarm_mode_lock() {
+                state.set_status(message);
+            } else {
+                let _ = commands.send(TuiCommand::SetMode(next));
+                state.set_status(format!("{} mode requested", next.label()));
+            }
         }
         KeyCode::Char('?') if !control && !alt => {
             if state.input().is_empty() {
@@ -390,14 +397,15 @@ mod tests {
     use dx_core::event::AgentEvent;
     use dx_core::policy::Mode;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::layout::Rect;
     use tokio::sync::mpsc;
 
     use super::handle_key;
     use crate::board::Pane;
     use crate::bridge::{TuiCommand, UiControl};
     use crate::run::commands::run_command;
-    use crate::run::test_support::{load_skills, press, press_with, row, skill, state, type_text};
+    use crate::run::test_support::{
+        draw, live_swarm, load_skills, press, press_with, row, skill, state, type_text,
+    };
     use crate::state::{AppState, Entry};
 
     #[test]
@@ -437,6 +445,24 @@ mod tests {
             state.btw.panel.as_ref().map(|panel| panel.answer.as_str()),
             Some("No — coding mode is unsandboxed.")
         );
+    }
+
+    /// A live swarm locks the mode in the driver, and a request for a switch
+    /// stops the coordinator's running turn before that refusal arrives. The
+    /// interface keeps the turn and says why nothing changed.
+    #[test]
+    fn tab_does_not_ask_for_a_mode_change_while_a_swarm_is_active() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        live_swarm(&mut state);
+        press(&mut state, &commands, KeyCode::Tab);
+
+        assert!(
+            received.try_recv().is_err(),
+            "a mode change was requested while the mode was locked"
+        );
+        assert!(state.status.contains("mode is locked"), "{}", state.status);
     }
 
     #[test]
@@ -533,8 +559,28 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Sleeping,
             elapsed_ms: 1_000,
             steps: 1,
-            task: None,
             swarm: false,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+    }
+
+    /// A second member that is working: its row is chrome under the transcript,
+    /// which is what a short terminal runs out of room for first.
+    fn working_agent(state: &mut AppState, id: &str) {
+        state.agents.views.push(crate::bridge::AgentView {
+            id: id.to_owned(),
+            name: Some(id.to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status: dx_core::subagent::ChildStatus::Working,
+            elapsed_ms: 1_000,
+            steps: 1,
+            swarm: true,
             worktree: None,
             branch: None,
             report: None,
@@ -759,8 +805,10 @@ mod tests {
             }
 
             crate::board::open_board(&mut state);
-            // The last frame drew the drawer under the composer.
-            state.board.area = Some(Rect::new(0, 10, 40, 6));
+            // The frame draws the drawer and publishes where it landed; the keys
+            // read that, so the test never hands the drawer a rect itself.
+            draw(&mut state, 110, 30);
+            assert!(state.board.shown(), "member={member_view}: no drawer");
 
             press(&mut state, &commands, KeyCode::Tab);
             assert_eq!(state.board.pane, Pane::Roster, "member={member_view}");
@@ -784,15 +832,28 @@ mod tests {
         sleeping_agent(&mut state);
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
         crate::board::open_board(&mut state);
-        // A short terminal gives the drawer no rows, so the user cannot see it.
-        state.board.area = Some(Rect::new(0, 10, 40, 0));
+        // A short terminal gives the drawer no rows, so the user cannot see it:
+        // the swarm row, two working members, and the composer take them all.
+        working_agent(&mut state, "a2");
+        working_agent(&mut state, "a3");
+        draw(&mut state, 100, 11);
+        assert!(
+            state.board.area.is_some_and(|area| area.is_empty()),
+            "the frame claimed rows for a clipped drawer: {:?}",
+            state.board.area
+        );
+        assert!(!state.board.shown());
 
         press(&mut state, &commands, KeyCode::Tab);
 
+        // Tab reached the mode toggle, which a live swarm locks: it answers with
+        // the lock instead of asking the driver, and the drawer pane never moved.
         assert!(
-            matches!(received.try_recv(), Ok(TuiCommand::SetMode(Mode::Plan))),
-            "the invisible drawer swallowed tab"
+            state.status.contains("mode is locked"),
+            "the invisible drawer swallowed tab: {}",
+            state.status
         );
+        assert!(received.try_recv().is_err());
         assert_eq!(state.board.pane, Pane::Feed);
     }
 
@@ -804,7 +865,7 @@ mod tests {
         sleeping_agent(&mut state);
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
         crate::board::open_board(&mut state);
-        state.board.area = Some(Rect::new(0, 10, 40, 6));
+        draw(&mut state, 110, 30);
         state.login.modal = Some(crate::state::LoginModal {
             buffer: dx_core::Secret::new(String::new()),
             authorization_url: None,

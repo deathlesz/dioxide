@@ -602,7 +602,6 @@ fn publish_agent_rows(
                 status: snapshot.status,
                 elapsed_ms: snapshot.elapsed.as_millis(),
                 steps: snapshot.steps,
-                task: snapshot.task.as_ref().map(ToString::to_string),
                 swarm: snapshot.swarm.is_some(),
                 worktree: snapshot
                     .worktree
@@ -637,7 +636,6 @@ fn publish_task_rows(
             title: row.title,
             state: row.state,
             blocked: row.blocked,
-            owner: row.owner,
             deps: row.deps.iter().map(ToString::to_string).collect(),
         })
         .collect();

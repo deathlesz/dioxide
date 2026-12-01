@@ -397,7 +397,6 @@ mod tests {
             summary: "found three call sites".to_owned(),
             steps: 4,
             usage: crate::usage::Usage::default(),
-            task: None,
             worktree: None,
             elapsed_ms: 1_500,
         }

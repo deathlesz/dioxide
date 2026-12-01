@@ -203,9 +203,6 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
         state
             .rebind(Some(Arc::clone(&journal)), &tasks, members, swarm)
             .await;
-
-        // Members follow the mode of the session they now belong to.
-        state.runtime.set_mode(session.mode);
     }
 
     session.conversation = conversation;
@@ -299,12 +296,6 @@ pub(super) async fn commit_mode(session: &mut Session, mode: Mode, events: &Even
     let previous = session.mode;
     session.agent.switch_mode(mode);
     session.mode = mode;
-
-    // A member woken after this switch runs under the new mode, so it has to
-    // know about it before the next turn can start.
-    if let Some(state) = &session.agents {
-        state.runtime.set_mode(mode);
-    }
 
     // Announce before recording. The first record of a fresh session
     // materializes the journal — its directories, its owner-only lock, its

@@ -48,7 +48,10 @@ pub(super) async fn new_session(
     seed: Option<String>,
 ) {
     let mode = mode.unwrap_or(session.mode);
-    if mode == Mode::Plan && mode::blocked_for_session(session, mode, false, events) {
+
+    // The target mode may differ for any reason (`/plan`'s hand-off, a future
+    // caller), and a live swarm locks it in both directions.
+    if mode != session.mode && mode::blocked_for_session(session, mode, false, events) {
         return;
     }
 
@@ -215,8 +218,20 @@ async fn resume_session(
                     return;
                 }
             };
-            // Resume may tighten the mode, but cannot bypass the Plan boundary.
-            let mode = session.mode.most_restrictive(loaded.mode);
+            // Resume may tighten the mode, but cannot bypass the Plan boundary
+            // or a live swarm recorded in the journal it is opening.
+            let mode = match mode::resume_target(
+                loaded.mode,
+                loaded.swarm.as_ref(),
+                &loaded.members,
+                session.mode,
+            ) {
+                Ok(mode) => mode,
+                Err(message) => {
+                    events.send(AgentEvent::Warning { message });
+                    return;
+                }
+            };
             if mode::blocked_for_session(session, mode, false, events) {
                 return;
             }

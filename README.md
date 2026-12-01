@@ -67,7 +67,7 @@ In the TUI:
 | `/handoff` | Summarize and continue in a fresh session |
 | `/activity`, `/agents`, `↓` | Open the activity menu, or the swarm board while a swarm is live |
 | `/swarm <task>` | Start a swarm of coordinated members |
-| `/tasks`, `/mcp` | Inspect the task graph and MCP servers |
+| `/tasks`, `/mcp` | Inspect your task list and MCP servers |
 | `/login`, `/logout` | Manage credentials |
 | `↑` / `↓` | Recall earlier prompts |
 
@@ -107,11 +107,11 @@ The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). S
 
 - **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`.
 - **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`.
-- **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
+- **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. A child keeps the mode it was started in, so switching modes later never changes what a running or sleeping child may do. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
 
 ## Swarms
 
-`/swarm <task>` makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board.
+`/swarm <task>` makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board. A live swarm locks the mode: `/swarm finish` first, then switch.
 
 ```text
 /swarm audit the retry path and fix what it finds

@@ -176,6 +176,15 @@ fn apply_plan_action(
 
     state.dismiss_plan_choice();
 
+    // A plan hand-off changes the mode, and a live swarm locks it. Sending
+    // `SetMode` would be refused and the follow-up submit would start a plan
+    // turn that cannot implement anything; a new session would silently
+    // abandon the members. Refuse both with the lock message instead.
+    if let Some(message) = state.swarm_mode_lock() {
+        state.set_status(message);
+        return;
+    }
+
     match action {
         crate::state::PlanAction::ImplementHere => {
             let _ = commands.send(TuiCommand::SetMode(dx_core::policy::Mode::Coding));
@@ -320,7 +329,8 @@ mod tests {
     use crate::run::commands::run_command;
     use crate::run::keys::handle_key;
     use crate::run::test_support::{
-        key, load_sessions, press, press_with, question_request, row, session, state, type_text,
+        key, live_swarm, load_sessions, press, press_with, question_request, row, session, state,
+        type_text,
     };
 
     #[test]
@@ -412,6 +422,45 @@ mod tests {
 
         assert!(state.overlays.plan_choice.is_none());
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_plan_hand_off_is_refused_while_a_swarm_is_active() {
+        for (choice, label) in [
+            (KeyCode::Char('1'), "implement here"),
+            (KeyCode::Char('2'), "implement in a new session"),
+        ] {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+            let mut question = None;
+
+            live_swarm(&mut state);
+            state.overlays.plan_choice = Some(crate::state::PlanChoice {
+                plan: "# Ship it".to_owned(),
+                highlight: 0,
+            });
+
+            handle_key(&mut state, key(choice), &commands, &mut question);
+
+            assert!(
+                state.overlays.plan_choice.is_none(),
+                "{label}: the choice stayed open"
+            );
+            assert!(
+                received.try_recv().is_err(),
+                "{label}: a command was sent while the mode was locked"
+            );
+            assert!(
+                state.status.contains("mode is locked"),
+                "{label}: {}",
+                state.status
+            );
+            assert!(
+                state.status.contains("/swarm finish"),
+                "{label}: {}",
+                state.status
+            );
+        }
     }
 
     #[test]

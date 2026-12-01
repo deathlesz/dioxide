@@ -104,10 +104,12 @@ pub fn resolve_mentions(mentions: &[String], sender: &str, roster: &[Addressee])
             }
             USER => {
                 mentioned.recipients.user = true;
+
                 mentioned.named.push(USER.to_owned());
             }
             COORDINATOR => {
                 mentioned.recipients.coordinator = true;
+
                 mentioned.named.push(COORDINATOR.to_owned());
             }
             // The system sender is not addressable: naming it notifies
@@ -162,15 +164,22 @@ pub fn resolve_mentions(mentions: &[String], sender: &str, roster: &[Addressee])
 /// character that is not part of a word, so `someone@example.com` mentions
 /// nobody. The token ends at the first character that cannot belong to one, so
 /// `@parser,` and `@parser.` both mention `parser` and `@Parser` mentions
-/// nobody. Code is prose about the board rather than a notification, so mentions
-/// inside an inline code span or a fenced code block are ignored.
+/// nobody. An address is a whole word, so a token that a letter or digit runs on
+/// from — `@allé`, `@allX` — mentions nobody either.
+///
+/// Code is prose about the board rather than a notification, so mentions inside
+/// an inline code span or a fenced code block are ignored. A span may cross a
+/// newline inside a paragraph, the way Markdown reads it, and a run that never
+/// closes makes the rest of its paragraph code.
 pub fn mentions(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut fenced = false;
+    let mut code: Option<usize> = None;
 
     for line in text.split_inclusive('\n') {
         if opens_fence(line) {
             fenced = !fenced;
+            code = None;
 
             continue;
         }
@@ -179,7 +188,14 @@ pub fn mentions(text: &str) -> Vec<String> {
             continue;
         }
 
-        scan_mentions(line, &mut found);
+        // A blank line ends the paragraph, and a code span cannot cross one.
+        if line.trim().is_empty() {
+            code = None;
+
+            continue;
+        }
+
+        scan_mentions(line, &mut code, &mut found);
     }
 
     found
@@ -195,11 +211,12 @@ fn opens_fence(line: &str) -> bool {
 /// Collect the mentions of one line of prose, skipping inline code spans.
 ///
 /// A span opens with a run of backticks and closes with a run of the same length,
-/// so ` ``@x`` ` is code and ` `` ` inside a span is not its end.
-fn scan_mentions(line: &str, found: &mut Vec<String>) {
+/// so ` ``@x`` ` is code and ` `` ` inside a span is not its end. The span state
+/// is the caller's, because a span may run on into the next line of the
+/// paragraph.
+fn scan_mentions(line: &str, code: &mut Option<usize>, found: &mut Vec<String>) {
     let characters: Vec<char> = line.chars().collect();
     let mut index = 0;
-    let mut code: Option<usize> = None;
 
     while index < characters.len() {
         if characters[index] == '`' {
@@ -208,11 +225,12 @@ fn scan_mentions(line: &str, found: &mut Vec<String>) {
                 .take_while(|character| **character == '`')
                 .count();
 
-            code = match code {
+            *code = match *code {
                 Some(open) if open == run => None,
                 Some(open) => Some(open),
                 None => Some(run),
             };
+
             index += run;
 
             continue;
@@ -233,14 +251,46 @@ fn scan_mentions(line: &str, found: &mut Vec<String>) {
             end += 1;
         }
 
+        index = end.max(start);
+
+        // A word that runs on past the token is not an address: `@allé` names
+        // nobody, because the whole word is longer than the token.
+        if end < characters.len() && is_word(characters[end]) {
+            continue;
+        }
+
         let token: String = characters[start..end].iter().collect();
 
         if is_address_shaped(&token) && !found.iter().any(|known| known == &token) {
             found.push(token);
         }
-
-        index = end.max(start);
     }
+}
+
+/// The address `text` opens with, and what follows it.
+///
+/// The token is read with the rule [`mentions`] uses, so a composer that routes
+/// a submitted prompt with it addresses `@worker-1, please rebase` to
+/// `worker-1` exactly as the board would notify it. The rest comes back with the
+/// punctuation that separated it from the address trimmed off.
+pub fn leading_address(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('@')?;
+    let end = rest
+        .find(|character: char| !is_address_char(character))
+        .unwrap_or(rest.len());
+    let token = &rest[..end];
+
+    if !is_address_shaped(token) || rest[end..].starts_with(is_word) {
+        return None;
+    }
+
+    Some((token, rest[end..].trim_start_matches(is_address_separator)))
+}
+
+/// The punctuation a post or a prompt may put between an address and what it
+/// says.
+fn is_address_separator(character: char) -> bool {
+    character.is_whitespace() || matches!(character, ':' | ',' | ';' | '-')
 }
 
 /// Whether `character` belongs to a word, which a mention cannot follow.
@@ -694,6 +744,41 @@ mod tests {
                 &["verifier"],
             ),
             (
+                "an unterminated fence makes the rest of the post code",
+                "```\n@parser\n@verifier",
+                &[],
+            ),
+            (
+                "a code span crosses a line inside a paragraph",
+                "see `@parser\nand @verifier` in the loader",
+                &[],
+            ),
+            (
+                "a span that closed after a newline ends there",
+                "see `@parser\nand @verifier` then @scribe",
+                &["scribe"],
+            ),
+            (
+                "a blank line ends the paragraph and the span with it",
+                "`@parser\n\n@verifier",
+                &["verifier"],
+            ),
+            (
+                "a non-ASCII letter after the token names nobody",
+                "@all\u{e9} and @all\u{e9}s",
+                &[],
+            ),
+            (
+                "an uppercase letter after the token names nobody",
+                "@allX and @parserY",
+                &[],
+            ),
+            (
+                "trailing punctuation still names the member",
+                "@worker-1, please rebase",
+                &["worker-1"],
+            ),
+            (
                 "repeats collapse in first-seen order",
                 "@a3 @a2 @a3",
                 &["a3", "a2"],
@@ -702,6 +787,55 @@ mod tests {
 
         for (described, text, expected) in cases {
             assert_eq!(mentions(text), addresses(expected), "{described}: {text:?}");
+        }
+    }
+
+    /// The composer routes a prompt with this, so it reads the leading token
+    /// the way the board reads a mention: a comma ends the address instead of
+    /// swallowing it, and a word or a path that runs on stays prose.
+    #[test]
+    fn a_leading_address_is_read_with_the_grammar_a_post_uses() {
+        type Case = (
+            &'static str,
+            &'static str,
+            Option<(&'static str, &'static str)>,
+        );
+
+        let cases: Vec<Case> = vec![
+            (
+                "a comma separates the address from the message",
+                "@worker-1, please rebase",
+                Some(("worker-1", "please rebase")),
+            ),
+            (
+                "a colon separates it too",
+                "@parser: check it",
+                Some(("parser", "check it")),
+            ),
+            ("an address and nothing else", "@a3", Some(("a3", ""))),
+            (
+                "a keyword is an address",
+                "@all stand down",
+                Some(("all", "stand down")),
+            ),
+            (
+                "a path mention stops at the token",
+                "@src/main.rs read this",
+                Some(("src", "/main.rs read this")),
+            ),
+            ("a word that runs on names nobody", "@all\u{e9} now", None),
+            ("an uppercase token names nobody", "@Parser now", None),
+            ("a lone @ names nobody", "@ this", None),
+            (
+                "an over-long token names nobody",
+                "@abcdefghijklmnopqrstuvwxyz",
+                None,
+            ),
+            ("prose opens with no address", "a post to @parser", None),
+        ];
+
+        for (described, text, expected) in cases {
+            assert_eq!(leading_address(text), expected, "{described}: {text:?}");
         }
     }
 

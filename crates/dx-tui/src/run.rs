@@ -608,7 +608,8 @@ fn handle_input_event(
             if state.overlays.question.is_none()
                 && !state.help
                 && state.catalog.picker.is_none()
-                && !state.activity.open =>
+                && !state.activity.open
+                && !state.board.shown() =>
         {
             state.paste_input(&value);
             Handled::Redraw
@@ -835,6 +836,18 @@ mod test_support {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Draw one frame through the production renderer, so what a frame publishes
+    /// (the drawer's rect, the panes' heights) is what the keys then read.
+    pub(crate) fn draw(state: &mut AppState, width: u16, height: u16) {
+        let mut layout = crate::ui::TranscriptLayout::default();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| crate::ui::render(frame, state, &mut layout))
+            .expect("draw succeeds");
+    }
+
     /// A catalog row with no provider, as a single-provider build produces.
     pub(crate) fn row(id: &str) -> crate::bridge::ModelRow {
         crate::bridge::ModelRow::new(id, None)
@@ -852,6 +865,18 @@ mod test_support {
 
     pub(crate) fn load_sessions(state: &mut AppState, sessions: Vec<SessionSummary>) {
         state.apply_sessions(SessionSnapshot::Loaded { sessions });
+    }
+
+    /// Put a live swarm on screen, which is what locks the session's mode.
+    pub(crate) fn live_swarm(state: &mut AppState) {
+        state.swarm = Some(crate::state::SwarmView {
+            name: "audit".to_owned(),
+            phase: dx_core::swarm::SwarmPhase::Live,
+            budget_usd: "5.00".to_owned(),
+            spent_usd: "0".to_owned(),
+            posts: Vec::new(),
+            integration_branch: None,
+        });
     }
 
     pub(crate) fn skill(name: &str, description: &str, commit: Option<&str>) -> SkillView {
@@ -976,12 +1001,50 @@ mod tests {
             status,
             elapsed_ms: 780_000,
             steps: 2,
-            task: None,
             swarm: true,
             worktree: None,
             branch: None,
             report: None,
         }
+    }
+
+    #[test]
+    fn a_paste_while_the_board_drawer_is_shown_never_reaches_the_composer() {
+        let mut state = super::test_support::state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        let layout = TranscriptLayout::default();
+        let mut copies =
+            crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
+        let mut question = None;
+
+        crate::board::open_board(&mut state);
+
+        let handled = super::handle_input_event(
+            &mut state,
+            Event::Paste("text for the hidden composer".to_owned()),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+
+        // The drawer covers the composer, so a paste must not edit what the user
+        // cannot see.
+        assert_eq!(state.input(), "");
+        assert_eq!(handled, super::Handled::Ignored);
+
+        // With the drawer closed the composer takes the paste again.
+        state.board.open = false;
+        super::handle_input_event(
+            &mut state,
+            Event::Paste("a draft".to_owned()),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+
+        assert_eq!(state.input(), "a draft");
     }
 
     #[test]

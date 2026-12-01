@@ -408,7 +408,6 @@ fn sidebar_keeps_tasks_in_the_conversation_layout_only_at_wide_and_tall_sizes() 
                 TaskState::Pending
             },
             blocked: false,
-            owner: None,
             deps: Vec::new(),
         })
         .collect();
@@ -422,7 +421,7 @@ fn sidebar_keeps_tasks_in_the_conversation_layout_only_at_wide_and_tall_sizes() 
     ] {
         let screen = draw(&mut app, width, height);
         if expected {
-            assert!(screen.contains("pending · Task 1 測"), "{screen}");
+            assert!(screen.contains("○ Task 1 測"), "{screen}");
             assert!(!screen.contains("Task 0"), "{screen}");
             assert!(screen.contains(" more"), "{screen}");
         }
@@ -2015,7 +2014,6 @@ fn a_working_child_agent_draws_one_card_with_its_role_and_isolation() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "researcher".to_owned(),
-        task: Some("task-1".to_owned()),
         isolation: "worktree".to_owned(),
         worktree: Some("/state/worktrees/a1".to_owned()),
     });
@@ -2025,7 +2023,10 @@ fn a_working_child_agent_draws_one_card_with_its_role_and_isolation() {
     assert!(screen.contains("Agent a1 · researcher"), "{screen}");
     assert!(screen.contains("working"), "{screen}");
     assert!(screen.contains("worktree"), "{screen}");
-    assert!(screen.contains("task-1"), "{screen}");
+    assert!(
+        !screen.contains("task"),
+        "a child is not a task, so its card names none: {screen}"
+    );
 }
 
 #[test]
@@ -2035,7 +2036,6 @@ fn a_finished_child_agent_draws_its_report_and_the_inspect_command() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "implementer".to_owned(),
-        task: None,
         isolation: "worktree".to_owned(),
         worktree: Some("/state/worktrees/a1".to_owned()),
     });
@@ -2045,7 +2045,6 @@ fn a_finished_child_agent_draws_its_report_and_the_inspect_command() {
         status: ChildStatus::Sleeping,
         summary: "added the parser and its tests".to_owned(),
         steps: 7,
-        task: None,
         worktree: Some("/state/worktrees/a1".to_owned()),
         branch: Some("dx/s1/a1".to_owned()),
         elapsed_ms: 4_200,
@@ -2078,7 +2077,6 @@ fn the_notice_counts_running_agents() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "general".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });
@@ -2087,14 +2085,12 @@ fn the_notice_counts_running_agents() {
         title: "schema".to_owned(),
         state: TaskState::Completed,
         blocked: false,
-        owner: None,
     });
     app.apply_event(AgentEvent::TaskChanged {
         id: "task-2".to_owned(),
         title: "parser".to_owned(),
         state: TaskState::InProgress,
         blocked: false,
-        owner: None,
     });
 
     let screen = draw(&mut app, 100, 24);
@@ -2110,7 +2106,6 @@ fn the_notice_is_absent_when_no_agent_and_no_process_is_running() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "general".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });
@@ -2120,7 +2115,6 @@ fn the_notice_is_absent_when_no_agent_and_no_process_is_running() {
         status: ChildStatus::Sleeping,
         summary: "done".to_owned(),
         steps: 1,
-        task: None,
         worktree: None,
         branch: None,
         elapsed_ms: 10,
@@ -2139,7 +2133,6 @@ fn a_child_event_does_not_add_transcript_entries_to_the_parent() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "general".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });
@@ -2193,18 +2186,54 @@ fn the_sidebar_lists_task_states_in_open_then_completed_order() {
             title: title.to_owned(),
             state: task_state,
             blocked: false,
-            owner: None,
         });
     }
 
     let screen = draw(&mut app, 110, 34);
-    let active = screen.find("in progress · Generate").expect("active task");
-    let pending = screen
-        .find("pending · Write the reports")
-        .expect("pending task");
-    let completed = screen.find("completed · Set up").expect("completed task");
+    let active = screen.find("● Generate seed data").expect("active task");
+    let pending = screen.find("○ Write the reports").expect("pending task");
+    let completed = screen
+        .find("✓ Set up the toolchain")
+        .expect("completed task");
 
     assert!(active < pending && pending < completed, "{screen}");
+    assert!(
+        !screen.contains("in progress") && !screen.contains("pending ·"),
+        "the sidebar shows an icon instead of the state word: {screen}"
+    );
+}
+
+/// Every task state has one glyph, and a blocked task says so by itself.
+#[test]
+fn the_sidebar_draws_one_icon_per_task_state() {
+    let mut app = state();
+
+    for (id, title, task_state, blocked) in [
+        ("task-1", "Read the schema", TaskState::Pending, false),
+        ("task-2", "Write the parser", TaskState::InProgress, false),
+        ("task-3", "Ship it", TaskState::Completed, false),
+        ("task-4", "Rewrite the lexer", TaskState::Cancelled, false),
+        ("task-5", "Wait on the parser", TaskState::Pending, true),
+    ] {
+        app.apply_event(AgentEvent::TaskChanged {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            state: task_state,
+            blocked,
+        });
+    }
+
+    let screen = draw(&mut app, 110, 40);
+
+    for expected in [
+        "○ Read the schema",
+        "● Write the parser",
+        "✓ Ship it",
+        "✗ Rewrite the lexer",
+        "⊘ Wait on the parser",
+    ] {
+        assert!(screen.contains(expected), "{expected} missing: {screen}");
+    }
 }
 
 #[test]
@@ -2216,7 +2245,6 @@ fn narrow_layout_keeps_task_titles_out_of_the_composer() {
         title: "the only task".to_owned(),
         state: TaskState::Completed,
         blocked: false,
-        owner: None,
     });
 
     let screen = draw(&mut app, 100, 30);
@@ -3005,7 +3033,6 @@ fn working_member(app: &mut AppState) {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "worker".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });
@@ -3020,7 +3047,6 @@ fn working_member(app: &mut AppState) {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a2".to_owned(),
         role: "worker".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });
@@ -3259,7 +3285,6 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
     app.apply_event(AgentEvent::AgentSpawned {
         agent: "a1".to_owned(),
         role: "worker".to_owned(),
-        task: None,
         isolation: "shared".to_owned(),
         worktree: None,
     });

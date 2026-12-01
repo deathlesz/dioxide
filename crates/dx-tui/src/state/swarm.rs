@@ -6,9 +6,11 @@
 //! session switch. One swarm is active per session, so the state is one view,
 //! not a list.
 
+use std::borrow::Cow;
+
 use dx_core::swarm::SwarmPhase;
 
-use super::{AppState, Entry};
+use super::{AppState, CardPlacement, Entry};
 
 /// One board post, as the feed, the detail pane, and a status row draw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,9 +28,17 @@ pub struct PostView {
 }
 
 impl PostView {
-    /// The body up to its first line break: one feed row, or one status row.
-    pub fn summary(&self) -> &str {
-        self.text.lines().next().unwrap_or_default()
+    /// The body up to its first line break, with inline markdown markers
+    /// removed: one feed row, or one status row.
+    ///
+    /// The feed row is plain text in a fixed-width terminal, so a post written
+    /// as markdown would otherwise print its own markers there (`**swarm
+    /// `audit` finished**` reads as stars and backticks), while the detail pane
+    /// renders it properly.
+    pub fn summary(&self) -> Cow<'_, str> {
+        let line = self.text.lines().next().unwrap_or_default();
+
+        strip_inline_markdown(line)
     }
 
     /// Whether the post was addressed to the user, who reads it as a card.
@@ -65,6 +75,42 @@ impl PostView {
             seconds % 60
         )
     }
+}
+
+/// One line of a post with its inline markdown markers removed.
+///
+/// Only backticks and runs of two or more asterisks go: a lone `*` and `_`
+/// occur inside real text (`2 * 3`, `swarm_hub.rs`) and cannot be told apart
+/// from an emphasis marker, so a feed row keeps them.
+fn strip_inline_markdown(line: &str) -> Cow<'_, str> {
+    if !line.contains(['`', '*']) {
+        return Cow::Borrowed(line);
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut stars = 0;
+
+    for character in line.chars() {
+        match character {
+            '`' => {}
+            '*' => stars += 1,
+            other => {
+                // A lone asterisk is text; a pair or a run of them is a marker.
+                if stars == 1 {
+                    out.push('*');
+                }
+
+                stars = 0;
+                out.push(other);
+            }
+        }
+    }
+
+    if stars == 1 {
+        out.push('*');
+    }
+
+    Cow::Owned(out)
 }
 
 /// The swarm on screen: its phase, its money, and its board.
@@ -105,16 +151,6 @@ impl SwarmView {
 
     pub fn post_count(&self) -> usize {
         self.posts.len()
-    }
-
-    /// The newest post one member sent: the board numbers posts in arrival
-    /// order, so this is also the highest number the member holds.
-    pub fn latest_post_of(&self, key: &str) -> Option<u64> {
-        self.posts
-            .iter()
-            .rev()
-            .find(|post| post.from == key)
-            .map(|post| post.id)
     }
 
     /// Whether one member sent or received a post, which is how the roster
@@ -219,6 +255,7 @@ impl AppState {
             self.transcript.entries.push(Entry::MemberCard {
                 heading: format!("#{} · {}", post.id, post.sender()),
                 body: post.text.clone(),
+                placement: CardPlacement::default(),
             });
         }
 
@@ -266,7 +303,7 @@ mod tests {
 
     use super::{PostView, SwarmView};
     use crate::bridge::UiControl;
-    use crate::state::{AppState, Entry, Header};
+    use crate::state::{AppState, CardPlacement, Entry, Header};
 
     fn state() -> AppState {
         AppState::new(Header {
@@ -374,6 +411,7 @@ mod tests {
             vec![Entry::MemberCard {
                 heading: "▸ swarm audit".to_owned(),
                 body: "audit the parser".to_owned(),
+                placement: CardPlacement::default(),
             }]
         );
     }
@@ -425,7 +463,7 @@ mod tests {
             done: true,
         });
 
-        let Entry::MemberCard { heading, body } = state
+        let Entry::MemberCard { heading, body, .. } = state
             .transcript
             .entries
             .last()
@@ -470,8 +508,29 @@ mod tests {
         assert_eq!(post.clock(), "22:13:20");
     }
 
+    /// The feed row is plain text, so the markdown a post is written in must not
+    /// reach it: the summary headline is `**swarm `audit` finished**`.
     #[test]
-    fn the_latest_post_of_a_member_is_its_most_recent_one() {
+    fn a_post_summary_drops_inline_markdown_markers() {
+        for (text, expected) in [
+            (
+                "**swarm `audit` finished** · 3 posts",
+                "swarm audit finished · 3 posts",
+            ),
+            ("`code` only", "code only"),
+            // A lone asterisk and an underscore are text, not markers.
+            ("2 * 3 and swarm_hub.rs", "2 * 3 and swarm_hub.rs"),
+            ("trailing **", "trailing "),
+            ("plain text", "plain text"),
+        ] {
+            let post = post(1, "dx", &["user"], text);
+
+            assert_eq!(post.summary(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_member_is_mentioned_when_it_sent_or_was_named_in_a_post() {
         let swarm = SwarmView {
             name: "audit".to_owned(),
             phase: SwarmPhase::Live,
@@ -485,11 +544,6 @@ mod tests {
             integration_branch: None,
         };
 
-        // The board numbers posts in arrival order, so the newest match also
-        // carries the highest number.
-        assert_eq!(swarm.latest_post_of("worker"), Some(3));
-        assert_eq!(swarm.latest_post_of("verifier"), Some(2));
-        assert_eq!(swarm.latest_post_of("missing"), None);
         assert!(swarm.mentions("worker"));
         assert!(!swarm.mentions("soundcheck"));
     }

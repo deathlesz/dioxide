@@ -434,7 +434,6 @@ impl JournalScan {
                         summary,
                         steps,
                         usage: dx_core::usage::Usage::default(),
-                        task: member.request.task.clone(),
                         worktree: worktree.map(|path| dx_core::subagent::Worktree {
                             path: std::path::PathBuf::from(path),
                             branch: None,
@@ -1435,7 +1434,6 @@ mod tests {
             role: "general".to_owned(),
             prompt: "count the files".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: dx_core::subagent::Isolation::Shared,
             tools: None,
             profile: child_profile("vendor/model", None),
@@ -1539,6 +1537,25 @@ mod tests {
         assert_eq!(second.request.id.as_str(), "a2");
         assert_eq!(second.status, ChildStatus::Removed);
         assert_eq!(second.turns, 0);
+    }
+
+    /// A roster record written before spawns stopped carrying a task id still
+    /// restores: the removed `task` field is ignored, not a corrupt line.
+    #[test]
+    fn an_old_member_added_record_with_a_task_still_restores() {
+        let record: serde_json::Value =
+            serde_json::from_str(member_added("a1", Some("worker-1")).trim())
+                .expect("a serialized member record");
+        let mut old = record;
+
+        old["request"]["task"] = serde_json::json!("t1");
+
+        let body = format!("{}{}{}", line(HEADER), line(&old.to_string()), line(USER));
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("an old-shape journal");
+
+        assert_eq!(loaded.members.len(), 1, "{:?}", loaded.members);
+        assert_eq!(loaded.members[0].request.id.as_str(), "a1");
+        assert_eq!(loaded.members[0].request.name.as_deref(), Some("worker-1"));
     }
 
     #[test]

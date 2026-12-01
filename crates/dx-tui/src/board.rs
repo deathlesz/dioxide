@@ -76,7 +76,7 @@ pub struct RosterRow {
     pub process: bool,
     pub elapsed_ms: Option<u128>,
     pub model: String,
-    /// The role and task, or the process command.
+    /// The member's role, or the process command.
     pub description: String,
 }
 
@@ -147,12 +147,13 @@ pub struct Board {
     /// Rows the detail pane is scrolled past, for a long post.
     pub detail_scroll: usize,
     /// Rows the detail pane showed in the last frame, which is what a page key
-    /// and the wheel move by.
+    /// moves by.
     pub detail_rows: usize,
     /// The drawer's screen rect as the last frame drew it, so the mouse can tell
-    /// a wheel notch over the drawer from one over the transcript. `None` while
-    /// the last frame drew no drawer at all, and empty when the layout clipped it
-    /// away.
+    /// a wheel notch over the drawer from one over the transcript, and a page
+    /// key moves by the rows that were really on screen. It is `None` until a
+    /// frame has drawn the drawer since it opened, one frame stale after it
+    /// closes, and empty when the layout clipped the drawer away.
     pub area: Option<Rect>,
     /// Selected roster address.
     selected: Option<String>,
@@ -210,7 +211,7 @@ impl Board {
         self.open && self.area.is_none_or(|area| !area.is_empty())
     }
 
-    /// Close the drawer and drop the display state a closing key clears, so a
+    /// Close the drawer and drop the display state that closing clears, so a
     /// reopened board starts from the whole feed again.
     fn close(&mut self) {
         self.open = false;
@@ -261,7 +262,7 @@ impl Board {
                 process: false,
                 elapsed_ms: Some(state.agent_elapsed(agent).as_millis()),
                 model: agent.model.clone(),
-                description: agent.task.clone().unwrap_or_else(|| agent.role.clone()),
+                description: agent.role.clone(),
             });
         }
 
@@ -569,7 +570,9 @@ impl Board {
                 // that same door, and on the coordinator's own view it only closes
                 // the drawer.
                 if row.group == Group::Coordinator {
-                    self.open = false;
+                    // The close is the same door `q` and `esc` are, so a filter
+                    // and a scroll do not outlive it.
+                    self.close();
                     state.close_member();
 
                     return;
@@ -581,7 +584,7 @@ impl Board {
 
                 // The member view takes the screen, so the drawer closes; the
                 // local copy carries that, because it is written back below.
-                self.open = false;
+                self.close();
                 state.show_member(&agent, commands);
             }
             Pane::Feed => self.detail = !self.detail,
@@ -661,7 +664,6 @@ mod tests {
             status,
             elapsed_ms: 12_000,
             steps: 3,
-            task: None,
             swarm: false,
             worktree: None,
             branch: None,
@@ -1006,6 +1008,49 @@ mod tests {
 
         assert!(state.member.is_none(), "the member view stayed on screen");
         assert!(!state.board.open, "the drawer stayed over the session");
+    }
+
+    #[test]
+    fn enter_closes_the_drawer_as_thoroughly_as_q() {
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        // The coordinator row and a member row both leave through Enter, and both
+        // are the close `q` and Esc are: the filter and the scroll go with them.
+        for (target, keys) in [
+            ("coordinator", Vec::new()),
+            ("verifier", vec![KeyCode::Char('j')]),
+        ] {
+            let mut state = swarm_state();
+
+            press(&mut state, &commands, KeyCode::Char('p'));
+            for character in "verifier".chars() {
+                press(&mut state, &commands, KeyCode::Char(character));
+            }
+            press(&mut state, &commands, KeyCode::Enter);
+            // Twelve lines in a four-row window, scrolled off its first row.
+            detail_pane(&mut state, 12, 4);
+            press(&mut state, &commands, KeyCode::PageDown);
+
+            assert_eq!(state.board.filter, "verifier", "{target}");
+            assert_eq!(state.board.detail_scroll, 4, "{target}");
+
+            press(&mut state, &commands, KeyCode::Tab);
+            press(&mut state, &commands, KeyCode::Char('g'));
+            for key in keys {
+                press(&mut state, &commands, key);
+            }
+            press(&mut state, &commands, KeyCode::Enter);
+
+            assert!(!state.board.open, "{target}: the drawer stayed open");
+            assert!(
+                state.board.filter.is_empty(),
+                "{target}: the filter outlived the drawer"
+            );
+            assert_eq!(
+                state.board.detail_scroll, 0,
+                "{target}: the scroll outlived the drawer"
+            );
+        }
     }
 
     #[test]

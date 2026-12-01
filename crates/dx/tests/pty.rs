@@ -110,6 +110,11 @@ impl TuiFixture {
         command.env("OPENROUTER_API_KEY", "test-key");
         command.env_remove("GOOGLE_API_KEY");
         command.env_remove("GEMINI_API_KEY");
+        // A run over SSH or Mosh skips the native clipboard helpers, which
+        // would copy to the wrong machine. A developer's own SSH session must
+        // not decide which clipboard path a test takes.
+        command.env_remove("SSH_CONNECTION");
+        command.env_remove("MOSH_CONNECTION");
         // The loopback fake server is the only endpoint; a proxy from the
         // developer shell would intercept it.
         for variable in [
@@ -378,6 +383,40 @@ impl Session {
     /// The visible terminal contents, with styling and cursor updates applied.
     fn text(&self) -> &str {
         &self.visible
+    }
+
+    /// The visible rows joined into one line of prose: rails and padding are
+    /// dropped and whitespace collapsed, so a sentence the layout wrapped still
+    /// reads as written. Where it wraps depends on the width and on paths such
+    /// as the temporary directory, which differ between machines.
+    fn prose(&self) -> String {
+        self.visible
+            .lines()
+            .map(|line| line.trim().trim_start_matches('┃').trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Wait until `needle` appears in the visible screen read as prose.
+    fn wait_for_prose(&mut self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+
+        while !self.prose().contains(needle) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+
+            match self.receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(chunk) => self.feed(&chunk),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+
+        true
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -4947,8 +4986,6 @@ async fn dragging_over_the_transcript_copies_the_selection() {
     command.env_remove("WAYLAND_DISPLAY");
     command.env_remove("XDG_SESSION_TYPE");
     command.env_remove("DISPLAY");
-    command.env_remove("SSH_CONNECTION");
-    command.env_remove("MOSH_CONNECTION");
 
     let mut session = Session::start_command(command);
 
@@ -5167,6 +5204,13 @@ async fn a_stalled_helper_keeps_the_tui_usable_and_falls_back() {
     );
     session.send(b"\x1b");
 
+    // A bare Escape followed at once by another byte reads as an Alt chord, so
+    // the palette must be seen closed before the quit key may follow it.
+    assert!(
+        session.wait_for_gone("Command palette", Duration::from_secs(5)),
+        "Escape did not close the palette: {:?}",
+        session.visible
+    );
     assert!(
         session.wait_for_raw("\u{1b}]52;", Duration::from_secs(15)),
         "a stalled helper never fell back to the terminal: {:?}",
@@ -6733,7 +6777,7 @@ async fn approval_applies_the_project_snapshot_presented_at_the_prompt() {
     );
 
     let mut second = start();
-    assert!(second.wait_for("has changed since you trusted it", Duration::from_secs(20)));
+    assert!(second.wait_for_prose("has changed since you trusted it", Duration::from_secs(20)));
     assert!(second.wait_for("Do not start the session", Duration::from_secs(20)));
     second.send(b"3");
     assert!(
@@ -6776,7 +6820,7 @@ async fn a_changed_project_configuration_prompts_again() {
     let mut second = Session::start(&fixture);
 
     assert!(
-        second.wait_for("has changed since you trusted it", Duration::from_secs(20)),
+        second.wait_for_prose("has changed since you trusted it", Duration::from_secs(20)),
         "a changed configuration did not ask again: {:?}",
         second.screen
     );

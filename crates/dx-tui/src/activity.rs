@@ -61,10 +61,7 @@ impl Activity {
                     status: a.status_label(),
                     running: a.status.is_working(),
                     elapsed_ms: state.agent_elapsed(a).as_millis(),
-                    description: a
-                        .task
-                        .as_ref()
-                        .map_or_else(|| a.role.clone(), |task| format!("{} · {task}", a.role)),
+                    description: a.role.clone(),
                 })
                 .collect()
         };

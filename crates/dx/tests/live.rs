@@ -406,9 +406,14 @@ impl LiveProject {
         let dir = TempDir::new().expect("project dir");
         let home = TempDir::new().expect("home dir");
 
-        std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
+        // The output cap lives in the user layer: a project layer is untrusted
+        // here, and an untrusted project's output budget is dropped with a
+        // warning, which would leave the live runs uncapped.
+        let user_config = home.path().join("config/dx");
+
+        std::fs::create_dir_all(&user_config).expect("config dir");
         std::fs::write(
-            dir.path().join(".dx/config.toml"),
+            user_config.join("config.toml"),
             "[agent]\nmax_output_tokens = 512\n",
         )
         .expect("write config");
@@ -462,7 +467,8 @@ impl LiveProject {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("DX_LOG", "off")
             .env_remove("DX_MODEL")
-            .env_remove("DX_MODE");
+            .env_remove("DX_MODE")
+            .env_remove("DX_BASE_URL");
 
         command
     }

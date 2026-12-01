@@ -78,6 +78,12 @@ fn down_view(state: &AppState) -> DownView {
 }
 
 fn set_mode(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, mode: Mode) {
+    // A live swarm locks the mode in the driver; the interface does not ask.
+    if let Some(message) = state.swarm_mode_lock() {
+        state.set_status(message);
+        return;
+    }
+
     let _ = commands.send(TuiCommand::SetMode(mode));
     state.set_status(format!("{} mode requested", mode.label()));
 }
@@ -91,11 +97,7 @@ fn report_tasks(state: &mut AppState) {
             .tasks
             .iter()
             .map(|task| {
-                let owner = task
-                    .owner
-                    .as_ref()
-                    .map(|owner| format!(" ({owner})"))
-                    .unwrap_or_default();
+                let (icon, _) = crate::ui::task_icon(task, &state.theme);
                 let blocked = if task.blocked { " [blocked]" } else { "" };
                 let deps = if task.deps.is_empty() {
                     String::new()
@@ -103,15 +105,7 @@ fn report_tasks(state: &mut AppState) {
                     format!(" after {}", task.deps.join(", "))
                 };
 
-                format!(
-                    "{} {} {}{}{}{}",
-                    task.id,
-                    task.state.as_str(),
-                    task.title,
-                    owner,
-                    deps,
-                    blocked
-                )
+                format!("{icon} {} {}{}{}", task.id, task.title, deps, blocked)
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -581,7 +575,7 @@ mod tests {
 
     use super::{apply_skill_snapshot, run_command};
     use crate::bridge::{SkillsSnapshot, TuiCommand};
-    use crate::run::test_support::{load_sessions, load_skills, session, skill, state};
+    use crate::run::test_support::{live_swarm, load_sessions, load_skills, session, skill, state};
     use crate::state::Entry;
 
     #[test]
@@ -602,6 +596,28 @@ mod tests {
             received.try_recv(),
             Ok(TuiCommand::SelectModel(model)) if model.id == "vendor/other"
         ));
+    }
+
+    #[test]
+    fn plan_and_code_are_refused_while_a_swarm_is_active() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        live_swarm(&mut state);
+
+        for command in ["/plan", "/code"] {
+            run_command(&mut state, &commands, command);
+
+            assert!(
+                received.try_recv().is_err(),
+                "{command} requested a mode change while the mode was locked"
+            );
+            assert!(
+                state.status.contains("mode is locked"),
+                "{command}: {}",
+                state.status
+            );
+        }
     }
 
     #[test]

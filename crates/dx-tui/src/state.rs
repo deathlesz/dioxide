@@ -316,7 +316,6 @@ pub enum Entry {
         role: String,
         status: ChildStatus,
         isolation: String,
-        task: Option<String>,
         worktree: Option<String>,
         branch: Option<String>,
         /// The child's prompt, shown collapsed.
@@ -329,6 +328,9 @@ pub enum Entry {
     MemberCard {
         heading: String,
         body: String,
+        /// The call's position, so two parallel messages keep dispatch order
+        /// the way two parallel tool cards do.
+        placement: CardPlacement,
     },
 }
 
@@ -370,10 +372,12 @@ impl Entry {
         }
     }
 
-    /// Where this entry belongs when it is a tool card.
+    /// Where this entry belongs when it is a card of a dispatched call.
     pub fn placement(&self) -> Option<CardPlacement> {
         match self {
-            Self::Tool { placement, .. } | Self::Plan { placement, .. } => Some(*placement),
+            Self::Tool { placement, .. }
+            | Self::Plan { placement, .. }
+            | Self::MemberCard { placement, .. } => Some(*placement),
             _ => None,
         }
     }
@@ -594,6 +598,23 @@ impl AppState {
         something.then_some(DownView::Activity)
     }
 
+    /// The lock status a live swarm gives a mode change, if one is active.
+    ///
+    /// The driver re-checks every switch and is the authority; this keeps the
+    /// interface from asking for one that cannot happen, which would end the
+    /// coordinator's turn before the refusal.
+    pub fn swarm_mode_lock(&self) -> Option<String> {
+        self.swarm
+            .as_ref()
+            .filter(|swarm| swarm.is_active())
+            .map(|swarm| {
+                format!(
+                    "mode is locked while swarm `{}` is active; finish it with /swarm finish",
+                    swarm.name
+                )
+            })
+    }
+
     /// The status line for whichever discovery step is still pending.
     ///
     /// The catalog comes first because it is also the gate that selects the
@@ -792,11 +813,10 @@ impl AppState {
             AgentEvent::AgentSpawned {
                 agent,
                 role,
-                task,
                 isolation,
                 worktree,
             } => {
-                self.agent_spawned(agent, role, task, isolation, worktree);
+                self.agent_spawned(agent, role, isolation, worktree);
             }
             AgentEvent::AgentFinished {
                 agent,
@@ -853,9 +873,8 @@ impl AppState {
                 title,
                 state,
                 blocked,
-                owner,
             } => {
-                self.task_changed(id, title, state, blocked, owner);
+                self.task_changed(id, title, state, blocked);
             }
             // The swarm board and its budget own the drawer and the status
             // rows; only a post addressed to the user also enters the
@@ -1021,12 +1040,14 @@ impl AppState {
                 self.transcript.entries.push(Entry::MemberCard {
                     heading: format!("→ @{target}"),
                     body: text,
+                    placement: CardPlacement::default(),
                 });
             }
             UiControl::SwarmCard { name, task } => {
                 self.transcript.entries.push(Entry::MemberCard {
                     heading: format!("▸ swarm {name}"),
                     body: task,
+                    placement: CardPlacement::default(),
                 });
             }
             UiControl::SwarmSnapshot {
@@ -1393,9 +1414,21 @@ fn entries_from_history(
 
                     // A call the journal dispatched and never answered has no
                     // outcome to render: the member view draws it as a live card
-                    // from its own tool runs and skips the row here.
+                    // from its own tool runs and skips the row here. A steer, a
+                    // post, and a landing are the exception — the text the
+                    // person wrote is still worth reading after a crash — so
+                    // each resumes as the card it was dispatched as, marked
+                    // indeterminate rather than silently dropped.
                     if entry.running {
-                        return Vec::new();
+                        return tools::call_card(
+                            &name,
+                            entry.arguments.as_ref(),
+                            ToolStatus::Indeterminate,
+                            &entry.text,
+                            CardPlacement::default(),
+                        )
+                        .into_iter()
+                        .collect();
                     }
 
                     // A steer, a post, and a landing are cards, live and after a
@@ -1405,6 +1438,7 @@ fn entries_from_history(
                         entry.arguments.as_ref(),
                         entry.status.unwrap_or(ToolStatus::Ok),
                         &entry.text,
+                        CardPlacement::default(),
                     ) {
                         return vec![card];
                     }
@@ -1507,6 +1541,28 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
 
         if !query.is_empty() {
             return elide_chars(&format!("\"{query}\""), 60);
+        }
+    }
+
+    // A post and a landing read as cards once they finish, but the row is live
+    // for as long as the runtime takes and a reader waiting on one wants to see
+    // what it says. The row shows the first line; the card shows all of it.
+    if let Some(key) = match tool {
+        "board_post" => Some("text"),
+        "swarm_land" => Some("summary"),
+        _ => None,
+    } {
+        let first = arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim();
+
+        if !first.is_empty() {
+            return elide_chars(first, 60);
         }
     }
 
@@ -2067,6 +2123,32 @@ mod tests {
                     "not delivered: @verifier was removed",
                 ],
             },
+            // A post no longer takes a recipient list: who it reaches is who
+            // its text mentions, and two mentions read as a list.
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "text": "the parser is green" }),
+                status: ToolStatus::Ok,
+                content: "posted #12, mentioning @coordinator.",
+                heading: "Post #12",
+                body: &["the parser is green"],
+            },
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "text": "quietly noted" }),
+                status: ToolStatus::Ok,
+                content: "posted #12 with no mention: every member can read it and nobody was woken.",
+                heading: "Post #12",
+                body: &["quietly noted"],
+            },
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "text": "that is everything", "done": true }),
+                status: ToolStatus::Ok,
+                content: "posted #12, mentioning @coordinator. The swarm is done, awaiting /swarm finish.",
+                heading: "Post #12 · done",
+                body: &["that is everything"],
+            },
             Case {
                 tool: "board_post",
                 arguments: serde_json::json!({ "to": ["all"], "text": "starting now" }),
@@ -2082,6 +2164,20 @@ mod tests {
                 content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.",
                 heading: "Land",
                 body: &["tighten the parser", "landed abc123"],
+            },
+            // A landing announces itself, so its result ends by saying the post
+            // already exists and the member must not announce it again.
+            Case {
+                tool: "swarm_land",
+                arguments: serde_json::json!({ "summary": "tighten the parser" }),
+                status: ToolStatus::Ok,
+                content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.\nThe user's checkout is untouched; the integration branch is what they review and merge.\n\nThis landing is already on the board as post #7, mentioning @coordinator. Do not announce it again: post only if you have something the summary does not say.",
+                heading: "Land",
+                body: &[
+                    "tighten the parser",
+                    "landed abc123",
+                    "already on the board as post #7",
+                ],
             },
         ] {
             let mut state = state();
@@ -2107,7 +2203,7 @@ mod tests {
                 .last()
                 .unwrap_or_else(|| panic!("{} drew nothing", case.tool))
                 .clone();
-            let Entry::MemberCard { heading, body } = &live else {
+            let Entry::MemberCard { heading, body, .. } = &live else {
                 panic!("{} drew a tool row, not a card", case.tool);
             };
 
@@ -2132,8 +2228,175 @@ mod tests {
                 dx_core::policy::Mode::Coding,
             );
 
-            assert_eq!(restored, vec![live], "{} resumed differently", case.tool);
+            assert_eq!(restored.len(), 1, "{} resumed as nothing", case.tool);
+
+            // A restored card sits where the journal recorded it; the dispatch
+            // position it had live is not in the journal.
+            let Entry::MemberCard {
+                heading: restored_heading,
+                body: restored_body,
+                ..
+            } = &restored[0]
+            else {
+                panic!("{} resumed as a tool row", case.tool);
+            };
+
+            assert_eq!(
+                (restored_heading, restored_body),
+                (heading, body),
+                "{} resumed differently",
+                case.tool
+            );
         }
+    }
+
+    /// A message call the journal dispatched and never answered still carries
+    /// the text the person wrote, so a resume draws it as the card it was
+    /// dispatched as, marked indeterminate. Every other tool waits for the
+    /// outcome it does not have.
+    #[test]
+    fn an_interrupted_message_survives_a_resume_as_an_indeterminate_card() {
+        struct Case {
+            tool: &'static str,
+            arguments: serde_json::Value,
+            heading: &'static str,
+            body: &'static str,
+        }
+
+        for case in [
+            Case {
+                tool: "agent_steer",
+                arguments: serde_json::json!({ "agent": "a2", "message": "please rebase onto main" }),
+                heading: "→ @a2 · indeterminate",
+                body: "please rebase onto main",
+            },
+            Case {
+                tool: "board_post",
+                arguments: serde_json::json!({ "text": "the parser is green" }),
+                heading: "Post · indeterminate",
+                body: "the parser is green",
+            },
+            Case {
+                tool: "swarm_land",
+                arguments: serde_json::json!({ "summary": "tighten the parser" }),
+                heading: "Land · indeterminate",
+                body: "tighten the parser",
+            },
+        ] {
+            let restored = entries_from_history(
+                vec![HistoryEntry {
+                    role: HistoryRole::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool: Some(case.tool.to_owned()),
+                    arguments: Some(case.arguments),
+                    status: None,
+                    truncated: false,
+                    call_id: Some("call-1".to_owned()),
+                    running: true,
+                }],
+                dx_core::policy::Mode::Coding,
+            );
+
+            assert_eq!(
+                restored,
+                vec![Entry::MemberCard {
+                    heading: case.heading.to_owned(),
+                    body: case.body.to_owned(),
+                    placement: CardPlacement::default(),
+                }],
+                "{}",
+                case.tool
+            );
+        }
+
+        assert!(
+            entries_from_history(
+                vec![HistoryEntry {
+                    role: HistoryRole::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool: Some("read_file".to_owned()),
+                    arguments: Some(serde_json::json!({ "path": "src/lib.rs" })),
+                    status: None,
+                    truncated: false,
+                    call_id: Some("call-1".to_owned()),
+                    running: true,
+                }],
+                dx_core::policy::Mode::Coding,
+            )
+            .is_empty(),
+            "a tool with no text to read has no card without its outcome"
+        );
+    }
+
+    /// While a post or a landing runs, the live row says what it is about; the
+    /// card that replaces it carries the whole text. A post takes no recipient
+    /// list, so the title is the text's first line and nothing else.
+    #[test]
+    fn an_in_flight_post_or_landing_shows_its_first_line() {
+        for (tool, arguments, expected) in [
+            (
+                "board_post",
+                serde_json::json!({ "text": "the parser is green\nand the tests pass", "done": false }),
+                "the parser is green",
+            ),
+            (
+                "swarm_land",
+                serde_json::json!({ "summary": "tighten the parser\nrebased first" }),
+                "tighten the parser",
+            ),
+            (
+                "board_post",
+                serde_json::json!({ "to": ["all", "verifier"], "text": "starting now" }),
+                "starting now",
+            ),
+            ("board_post", serde_json::json!({}), ""),
+        ] {
+            assert_eq!(super::tool_title(tool, &arguments), expected, "{tool}");
+        }
+    }
+
+    /// Two posts sent at once keep the order they were dispatched in, however
+    /// their results interleave.
+    #[test]
+    fn parallel_posts_keep_their_dispatch_order_when_they_finish_out_of_order() {
+        let mut state = state();
+
+        for (call_id, text) in [("call-1", "first"), ("call-2", "second")] {
+            state.apply_event(AgentEvent::ToolCallStarted {
+                call_id: call_id.to_owned(),
+                tool: "board_post".to_owned(),
+                arguments: serde_json::json!({ "text": text }),
+            });
+        }
+
+        for (call_id, id) in [("call-2", 8), ("call-1", 7)] {
+            state.apply_event(AgentEvent::ToolResult {
+                call_id: call_id.to_owned(),
+                tool: "board_post".to_owned(),
+                status: ToolStatus::Ok,
+                content: format!("posted #{id} with no mention: every member can read it."),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            });
+        }
+
+        let cards = state
+            .transcript
+            .entries
+            .iter()
+            .map(|entry| (entry.placement().expect("a card"), entry.body()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(cards.len(), 2, "{:?}", state.transcript.entries);
+        assert_eq!(cards[0].0.anchor, cards[1].0.anchor);
+        assert_eq!(
+            cards[0].0.seq, 1,
+            "the post that finished first still has the later dispatch"
+        );
+        assert_eq!(cards[1].0.seq, 0);
     }
 
     #[test]
@@ -2269,7 +2532,6 @@ mod tests {
                 status: ChildStatus::Working,
                 elapsed_ms: 0,
                 steps: 0,
-                task: None,
                 swarm: false,
                 worktree: None,
                 branch: None,
@@ -2312,7 +2574,6 @@ mod tests {
             title: id.to_owned(),
             state: dx_core::task::TaskState::Pending,
             blocked: false,
-            owner: None,
             deps: Vec::new(),
         }
     }

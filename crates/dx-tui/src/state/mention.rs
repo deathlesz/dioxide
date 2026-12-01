@@ -6,11 +6,15 @@
 //! token that is not shaped like a member name — `@src/main.rs` — is never
 //! routed, so the syntax the user already types for paths is untouched.
 //!
+//! The token is read by [`dx_core::board::leading_address`], the grammar a board
+//! mention uses, so `@worker-1, please rebase` addresses `worker-1` here exactly
+//! as it notifies it there.
+//!
 //! Unknown names are refused rather than sent: a prompt that begins with a
 //! member-shaped address and reaches nobody must not reach the model instead,
 //! because the user was not writing to it.
 
-use dx_core::board::ALL;
+use dx_core::board::{ALL, leading_address};
 
 use crate::bridge::AgentView;
 
@@ -34,25 +38,26 @@ pub enum PromptRoute {
 /// same word is an ordinary prompt then.
 pub fn route_prompt(input: &str, members: &[AgentView], swarm_live: bool) -> PromptRoute {
     let input = input.trim_start();
-    let Some(rest) = input.strip_prefix('@') else {
-        return PromptRoute::Prompt;
-    };
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let token = &rest[..end];
-
     // A token that cannot be a member name is a file mention, whatever the
     // roster holds: `@src/main.rs` keeps its meaning.
-    if !is_member_shaped(token) {
+    let Some((token, rest)) = leading_address(input) else {
         return PromptRoute::Prompt;
-    }
+    };
 
-    let text = rest[end..].trim();
     let addressed = (swarm_live && token == ALL)
         || members.iter().any(|member| {
             member.id == token
                 || member.name.as_deref() == Some(token)
                 || member.group.as_deref() == Some(token)
         });
+
+    // A token nobody answers to that runs on into a path is that path and not a
+    // mistyped name: `@src/main.rs` is a file mention, `@nobody look` a mistake.
+    if !addressed && rest.starts_with(['/', '.']) {
+        return PromptRoute::Prompt;
+    }
+
+    let text = rest.trim();
 
     if !addressed {
         // Without any member to address there is no member syntax at all, so the
@@ -79,34 +84,6 @@ pub fn route_prompt(input: &str, members: &[AgentView], swarm_live: bool) -> Pro
     }
 }
 
-/// The longest member address, in bytes: `validate_member_name`'s 24-character
-/// cap, which a name and a group share.
-const ADDRESS_BYTES: usize = 24;
-
-/// Whether `token` has the shape of a member address: a leading lowercase
-/// letter, then lowercase letters, digits, or dashes, at most 24 bytes.
-///
-/// This is deliberately the shape `validate_member_name` accepts, so a token it
-/// cannot produce is never intercepted: `@TODO fix this`, `@Makefile`, and
-/// `@src/main.rs` stay ordinary prompts even while members exist. An id (`a7`)
-/// fits the same shape, which is how an unnamed member is addressed.
-fn is_member_shaped(token: &str) -> bool {
-    if token.len() > ADDRESS_BYTES {
-        return false;
-    }
-
-    let mut characters = token.chars();
-
-    match characters.next() {
-        Some(first) if first.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-
-    characters.all(|character| {
-        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use dx_core::subagent::ChildStatus;
@@ -126,7 +103,6 @@ mod tests {
             status: ChildStatus::Sleeping,
             elapsed_ms: 0,
             steps: 0,
-            task: None,
             swarm: true,
             worktree: None,
             branch: None,
@@ -218,6 +194,24 @@ mod tests {
             },
             "a name-shaped token at the limit is an address that misses"
         );
+    }
+
+    /// The address is read with the board's grammar, so what the composer
+    /// delivers to a member is what the same words would notify on the board.
+    #[test]
+    fn the_address_is_read_with_the_grammar_the_board_uses() {
+        assert_eq!(
+            sent("@parser, check the loader", false),
+            Some(("parser".to_owned(), "check the loader".to_owned()))
+        );
+        assert_eq!(
+            sent("@worker-2: rebase", false),
+            Some(("worker-2".to_owned(), "rebase".to_owned()))
+        );
+
+        // A word that runs on past the token is prose here as it is there.
+        assert_eq!(route("@allé stand down", true), PromptRoute::Prompt);
+        assert_eq!(route("@parserX check", true), PromptRoute::Prompt);
     }
 
     #[test]

@@ -6,8 +6,9 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool as Mcp
 use serde_json::{Map, Value};
 
 use crate::client::ClientHandle;
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, Transport};
 use crate::render;
+use crate::transport::SpawnMode;
 
 /// One model-visible tool backed by an MCP server.
 ///
@@ -23,6 +24,14 @@ pub struct McpTool {
     server: String,
     spec: ToolSpec,
     plan: crate::config::PlanTrust,
+    /// Whether the server is a local child, and how that child was spawned.
+    ///
+    /// A local server started for a coding generation runs on the host with
+    /// its credentials; a plan-mode agent must not call it, even when the
+    /// server is trusted for planning, because plan mode would have started
+    /// the same server inside the sandbox with no credentials.
+    local: bool,
+    spawn: SpawnMode,
     client: ClientHandle,
 }
 
@@ -32,6 +41,7 @@ impl McpTool {
         server: &ServerConfig,
         definition: &McpToolDef,
         client: ClientHandle,
+        spawn: SpawnMode,
     ) -> Self {
         let remote_name = definition.name.to_string();
         let parameters = schema_of(definition);
@@ -48,6 +58,8 @@ impl McpTool {
             server: server.name.clone(),
             spec,
             plan: server.plan,
+            local: matches!(server.transport, Transport::Stdio { .. }),
+            spawn,
             client,
         }
     }
@@ -123,6 +135,10 @@ impl Tool for McpTool {
         Some(crate::hub::untrusted_message(&self.server))
     }
 
+    fn plan_mode_denial(&self, _call: &ToolCall) -> Option<String> {
+        coding_generation_denial(&self.server, self.local, self.spawn)
+    }
+
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let arguments = arguments_object(&call.arguments)?;
         let client = self.client.current().ok_or_else(|| {
@@ -144,6 +160,27 @@ impl Tool for McpTool {
 
         finish(result, ctx.max_output_bytes)
     }
+}
+
+/// Why plan mode refuses a tool whose local server was started outside the
+/// planning sandbox.
+///
+/// Plan mode starts a trusted local server `Sandboxed`, with credentials
+/// withheld. A child keeps the mode it was spawned in, so a plan-mode child can
+/// outlive a plan-to-coding switch and be rebuilt from the coding generation's
+/// tools: without this check it would reach the host process, its credentials,
+/// and its write access. Remote servers have no local generation to leak, so
+/// their existing `plan` trust rules stand.
+fn coding_generation_denial(server: &str, local: bool, spawn: SpawnMode) -> Option<String> {
+    if !local || spawn != SpawnMode::Direct {
+        return None;
+    }
+
+    Some(format!(
+        "this MCP server (`{server}`) was started for coding mode; a plan-mode agent cannot use \
+         it, because plan mode starts a trusted local server inside the planning sandbox without \
+         credentials"
+    ))
 }
 
 /// MCP arguments must be a JSON object; deeper validation is the server's job.
@@ -184,12 +221,39 @@ fn finish(result: CallToolResult, limit: usize) -> Result<ToolOutput, ToolError>
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments_object, finish};
+    use super::{arguments_object, coding_generation_denial, finish};
+    use crate::transport::SpawnMode;
     use rmcp::model::{CallToolResult, ContentBlock};
     use serde_json::json;
 
     fn text_result(body: &str) -> CallToolResult {
         CallToolResult::success(vec![ContentBlock::text(body)])
+    }
+
+    #[test]
+    fn only_a_direct_local_generation_is_refused_in_plan_mode() {
+        // (local, spawn, refused)
+        let cases = [
+            (true, SpawnMode::Direct, true),
+            (true, SpawnMode::Sandboxed, false),
+            (false, SpawnMode::Direct, false),
+            (false, SpawnMode::Sandboxed, false),
+        ];
+
+        for (local, spawn, refused) in cases {
+            let reason = coding_generation_denial("fake", local, spawn);
+
+            assert_eq!(
+                reason.is_some(),
+                refused,
+                "local={local}, spawn={spawn:?}: {reason:?}"
+            );
+
+            if let Some(reason) = reason {
+                assert!(reason.contains("started for coding mode"), "{reason}");
+                assert!(reason.contains("planning sandbox"), "{reason}");
+            }
+        }
     }
 
     #[test]

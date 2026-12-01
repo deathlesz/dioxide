@@ -343,7 +343,6 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Working,
             elapsed_ms: 1_000,
             steps: 1,
-            task: None,
             swarm: false,
             worktree: None,
             branch: None,

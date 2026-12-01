@@ -2137,6 +2137,106 @@ async fn resume_never_widens_a_plan_mode_from_the_environment_or_configuration()
     }
 }
 
+/// Security tier: a journal whose swarm is still live locks the mode, so a
+/// headless resume cannot lift it. A coding swarm resumed under a plan request
+/// would otherwise put a plan root over members that keep coding, which is the
+/// bypass the runtime lock does not see because it checks the session being
+/// left. A finished swarm is history and locks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swarm_refuses_a_headless_resume_that_lifts_the_mode_lock() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
+    let mut project = Project::new(&server);
+
+    project.command().args(["run", "start"]).assert().success();
+
+    let id = session_id(&project);
+    let journal = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+
+    assert!(journal.is_file(), "{}", journal.display());
+
+    append_journal(
+        &journal,
+        r#"{"v":1,"at":10,"kind":"swarm_started","name":"audit-the-parser","task":"audit the parser","budget_usd":"5","at_ms":1000}"#,
+    );
+
+    // The explicit flag and the environment form are both requests to lift the
+    // lock, and both are refused before any provider request.
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+
+    project.base_url = server.base_url();
+
+    for (label, env) in [("--mode plan", None), ("DX_MODE=plan", Some("plan"))] {
+        let mut command = project.command();
+        let mut args = vec!["run", "--resume", id.as_str(), "continue"];
+
+        match env {
+            Some(mode) => {
+                command.env("DX_MODE", mode);
+            }
+            None => args.extend(["--mode", "plan"]),
+        }
+
+        let output = command.args(&args).output().expect("the locked resume");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success(), "{label}: the locked resume ran");
+        assert!(
+            stderr.contains("mode is locked while swarm `audit-the-parser` is active"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr.contains("cannot start in plan mode"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            server.requests().is_empty(),
+            "{label}: a refused resume reached the model"
+        );
+    }
+
+    // A finished swarm is history: the same resume now restores plan mode.
+    append_journal(
+        &journal,
+        r#"{"v":1,"at":11,"kind":"swarm_finished","name":"audit-the-parser","spent_usd":"0"}"#,
+    );
+
+    let server = FakeServer::start(vec![Reply::body(text_stream("plan answer"))]).await;
+
+    project.base_url = server.base_url();
+
+    let output = project
+        .command()
+        .args([
+            "run", "--resume", &id, "continue", "--mode", "plan", "--format", "json",
+        ])
+        .output()
+        .expect("the finished resume");
+
+    assert!(
+        output.status.success(),
+        "status: {:?}, stderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 1, "{requests:?}");
+
+    let system = requests[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+
+    assert!(
+        system.contains("You are in plan mode"),
+        "a finished swarm still locked the mode: {system}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_mode_denies_edits_and_presents_a_plan_without_switching_modes() {
     let server = FakeServer::start(vec![
@@ -3953,6 +4053,18 @@ fn wait_for_journal(project: &Project) -> std::path::PathBuf {
 
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Append one raw journal record, as the build that wrote it would have.
+fn append_journal(path: &std::path::Path, record: &str) {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open the journal");
+
+    writeln!(file, "{record}").expect("append the record");
 }
 
 /// Whether a request came from a child agent rather than the root.

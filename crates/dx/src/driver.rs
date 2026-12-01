@@ -31,7 +31,7 @@ mod frontend;
 mod handoff;
 mod lifecycle;
 mod mcp;
-mod mode;
+pub(crate) mod mode;
 mod model;
 mod processes;
 mod queue;
@@ -1687,7 +1687,6 @@ mod tests {
                 role: "worker".into(),
                 prompt: "work".into(),
                 system_prompt: None,
-                task: None,
                 isolation: Isolation::Shared,
                 tools: None,
                 profile: dx_core::subagent::ChildProfile {
@@ -1853,7 +1852,6 @@ mod tests {
                 summary: "landed the parser".to_owned(),
                 steps: 1,
                 usage: Default::default(),
-                task: None,
                 worktree: None,
                 elapsed_ms: 1,
             },
@@ -2221,7 +2219,6 @@ mod tests {
                 role: "worker".into(),
                 prompt: "run the tests".into(),
                 system_prompt: None,
-                task: None,
                 isolation: Isolation::Shared,
                 tools: None,
                 profile: dx_core::subagent::ChildProfile {
@@ -2289,70 +2286,389 @@ mod tests {
         );
     }
 
+    /// A member keeps the mode it was spawned in, so a working child no longer
+    /// holds the mode switch: it changes the parent and nothing else. Only work
+    /// the new mode could not govern — a running managed process, a shared MCP
+    /// server a child's turn holds — blocks a cutover.
     #[tokio::test]
-    async fn a_cancelled_but_unfinished_child_blocks_mode_cutover() {
-        use dx_core::subagent::{AgentId, Isolation, SpawnRequest};
+    async fn a_working_child_does_not_block_a_mode_cutover() {
+        use dx_core::{EventEmitter, Mode};
+
+        for (current, target) in [(Mode::Coding, Mode::Plan), (Mode::Plan, Mode::Coding)] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut session, id) = session_with_a_working_member(temp.path(), false).await;
+
+            session.mode = current;
+            session.agent.set_mode(current);
+            session.agent.request_mode(target);
+
+            // No MCP generation to replace: this session configures none, so
+            // the working child is the only thing that could block.
+            let (tx, _snapshot) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+            let mut mcp = super::mcp::McpRun::new(tx);
+            let (emitter, mut rx) = EventEmitter::channel();
+            let events = test_events(&emitter);
+            super::mode::switch(&mut session, target, &mut mcp, &events).await;
+
+            assert_eq!(session.mode, target, "the parent switched");
+            assert!(!session.agent.has_pending_mode_request());
+            assert_eq!(session.agent.tool_context().mode, target);
+            assert!(rx.try_recv().is_err(), "the switch was not refused");
+
+            // The member was started in the mode it was registered with, and
+            // nothing in the cutover rewrote that: the fixture registers it as
+            // coding, whatever mode the parent was in or switches to.
+            let state = session.agents.as_ref().unwrap();
+            let held = state.registry.snapshots_of(std::slice::from_ref(&id));
+
+            assert_eq!(held.len(), 1, "the member is still registered");
+            assert_eq!(
+                state.registry.request(&id).map(|request| request.mode),
+                Some(dx_core::Mode::Coding),
+                "the member keeps the mode it was spawned in"
+            );
+            assert!(mcp.retire_startup().await.is_empty());
+        }
+    }
+
+    /// The one thing a working child still blocks: a switch that replaces the
+    /// MCP generation. A child holds the parent's tool objects, so the servers
+    /// behind them are shared and cannot be retired under a turn in flight.
+    #[tokio::test]
+    async fn a_working_child_refuses_a_switch_that_replaces_the_mcp_servers() {
+        use dx_core::{AgentEvent, EventEmitter, Mode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut session, _id) = session_with_a_working_member(temp.path(), false).await;
+        let (mut mcp, snapshot) = pending_mcp();
+
+        let (emitter, mut rx) = EventEmitter::channel();
+        let events = test_events(&emitter);
+        super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+
+        assert_eq!(session.mode, Mode::Coding);
+        assert!(!session.agent.has_pending_mode_request());
+        assert!(
+            matches!(
+                rx.try_recv().unwrap().event,
+                AgentEvent::Warning { message } if message.contains("MCP servers they share")
+            ),
+            "the refusal says what the switch would take from the child"
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(*snapshot.borrow(), dx_tui::bridge::McpSnapshot::Pending);
+        assert!(mcp.retire_startup().await.is_empty());
+    }
+
+    /// An active swarm locks the mode in both directions, whatever the switch
+    /// path: the members were started in the swarm's mode and the swarm is
+    /// finished before the mode may change.
+    #[tokio::test]
+    async fn an_active_swarm_refuses_a_mode_switch_both_ways() {
         use dx_core::{AgentEvent, EventEmitter, Mode};
 
         for (current, target) in [(Mode::Coding, Mode::Plan), (Mode::Plan, Mode::Coding)] {
             let temp = tempfile::tempdir().unwrap();
-            let mut session = mode_test_session(temp.path()).await;
+            let (mut session, _id) = session_with_a_working_member(temp.path(), true).await;
+
             session.mode = current;
             session.agent.set_mode(current);
             session.agent.request_mode(target);
-            // A member that is started and never runs keeps its turn in flight,
-            // which is exactly the state a mode cutover has to wait for.
-            session
-                .agents
-                .as_ref()
-                .unwrap()
-                .registry
-                .set_launcher(Arc::new(HoldingMembers::default()));
-
-            let registry = session.agents.as_ref().unwrap().registry.clone();
-
-            registry
-                .register(SpawnRequest {
-                    id: AgentId::new("child"),
-                    role: "worker".into(),
-                    prompt: "test".into(),
-                    system_prompt: None,
-                    task: None,
-                    isolation: Isolation::Shared,
-                    tools: None,
-                    profile: dx_core::subagent::ChildProfile {
-                        route: None,
-                        model: "test/model".into(),
-                        context_limit: 4096,
-                        max_output_tokens: None,
-                        supports_images: None,
-                        supports_reasoning: None,
-                        reasoning_effort: Default::default(),
-                        reasoning_profile: Default::default(),
-                    },
-                    mode: current,
-                    session_id: "test".into(),
-                    worktree: None,
-                    name: None,
-                    group: None,
-                    swarm: None,
-                    brief: None,
-                })
-                .unwrap();
 
             let (mut mcp, snapshot) = pending_mcp();
             let (emitter, mut rx) = EventEmitter::channel();
             let events = test_events(&emitter);
             super::mode::switch(&mut session, target, &mut mcp, &events).await;
-            assert_eq!(session.mode, current);
+
+            assert_eq!(
+                session.mode, current,
+                "{current:?} → {target:?} was refused"
+            );
             assert!(!session.agent.has_pending_mode_request());
             assert!(
-                matches!(rx.try_recv().unwrap().event, AgentEvent::Warning { message } if message.contains("child agents"))
+                matches!(
+                    rx.try_recv().unwrap().event,
+                    AgentEvent::Warning { message }
+                        if message.contains("mode is locked while swarm")
+                            && message.contains("/swarm finish")
+                ),
+                "the refusal names the swarm and the way out"
             );
             assert!(rx.try_recv().is_err());
             assert_eq!(*snapshot.borrow(), dx_tui::bridge::McpSnapshot::Pending);
             assert!(mcp.retire_startup().await.is_empty());
         }
+    }
+
+    /// The lock belongs to the live swarm: finishing it lifts the lock at once,
+    /// even while a member is still working, because the member keeps the mode
+    /// it was spawned in either way.
+    #[tokio::test]
+    async fn finishing_the_swarm_lifts_the_mode_lock() {
+        use dx_core::{EventEmitter, Mode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut session, _id) = session_with_a_working_member(temp.path(), true).await;
+        let state = session.agents.as_ref().unwrap().clone();
+
+        assert!(
+            state.swarm.finish().await.is_some(),
+            "the fixture's swarm is live"
+        );
+
+        // No MCP generation to replace: the finished swarm is the only thing
+        // that could have blocked the switch.
+        let (tx, _snapshot) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let (emitter, mut rx) = EventEmitter::channel();
+        let events = test_events(&emitter);
+        super::mode::switch(&mut session, Mode::Plan, &mut mcp, &events).await;
+
+        assert_eq!(session.mode, Mode::Plan, "the finished swarm locks nothing");
+        assert!(
+            rx.try_recv().is_err(),
+            "a finished swarm refused the switch"
+        );
+    }
+
+    /// One text answer as a chat-completions SSE response.
+    fn text_reply(text: &str) -> dx_openai::test_support::Reply {
+        use dx_openai::test_support::{Reply, sse_frame};
+
+        let delta = serde_json::json!({
+            "id": "gen-1",
+            "choices": [{ "index": 0, "delta": { "content": text } }]
+        });
+        let finish = serde_json::json!({
+            "id": "gen-1",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        });
+        let body = format!(
+            "{}{}{}",
+            sse_frame(&delta.to_string()),
+            sse_frame(&finish.to_string()),
+            sse_frame("[DONE]")
+        );
+
+        Reply::sse(vec![body.into_bytes()])
+    }
+
+    /// One tool call as a chat-completions SSE response.
+    fn tool_reply(
+        call_id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> dx_openai::test_support::Reply {
+        use dx_openai::test_support::{Reply, sse_frame};
+
+        let call = serde_json::json!({
+            "id": "gen-1",
+            "choices": [{ "index": 0, "delta": { "tool_calls": [{
+                "index": 0,
+                "id": call_id,
+                "function": { "name": name, "arguments": arguments.to_string() }
+            }] } }]
+        });
+        let finish = serde_json::json!({
+            "id": "gen-1",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+        });
+        let body = format!(
+            "{}{}{}",
+            sse_frame(&call.to_string()),
+            sse_frame(&finish.to_string()),
+            sse_frame("[DONE]")
+        );
+
+        Reply::sse(vec![body.into_bytes()])
+    }
+
+    async fn wait_for_member(
+        state: &crate::spawner::SpawnerState,
+        id: &dx_core::subagent::AgentId,
+        want: dx_core::subagent::ChildStatus,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+        loop {
+            let status = state
+                .registry
+                .snapshots_of(std::slice::from_ref(id))
+                .into_iter()
+                .next()
+                .map(|view| view.status);
+
+            if status == Some(want) {
+                return;
+            }
+
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the member did not reach {want:?}: {status:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Security tier: a plain member spawned while the parent is planning keeps
+    /// the plan policy and prompt on a turn that starts after a real parent
+    /// switch to coding. The runtime around the wake is coding, so a regression
+    /// that reads the parent's mode per turn fails here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_woken_after_a_parent_mode_switch_runs_its_spawn_mode() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use dx_core::Mode;
+        use dx_core::event::EventEmitter;
+        use dx_core::message::Conversation;
+        use dx_core::provider::{ReasoningEffort, ReasoningProfile};
+        use dx_core::subagent::{AgentId, ChildProfile, ChildStatus, Isolation, SpawnRequest};
+        use serde_json::json;
+
+        use crate::{config, root, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+
+        std::fs::create_dir(&project).unwrap();
+
+        let server = dx_openai::test_support::FakeServer::start(vec![
+            text_reply("first look"),
+            tool_reply(
+                "call-write",
+                "write_file",
+                &json!({"path": "a.txt", "content": "x"}),
+            ),
+            text_reply("done"),
+        ])
+        .await;
+        let env = config::EnvSource::Map(BTreeMap::from([
+            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
+            ("DX_BASE_URL".to_owned(), server.base_url()),
+        ]));
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &env,
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let (emitter, _event_rx) = EventEmitter::channel();
+        let mut session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: &settings,
+            instructions: &crate::instructions::Instructions::default(),
+            questions: None,
+            model: Some("openrouter:test/model".to_owned()),
+            mode: Mode::Plan,
+            conversation: Conversation::new(),
+            projection: None,
+            journal: None,
+            recall: None,
+            agents: Some(crate::compose::AgentEnv {
+                paths,
+                ledger: Some(Arc::clone(&ledger)),
+                events: emitter.clone(),
+                tasks: Vec::new(),
+                members: Vec::new(),
+                swarm: None,
+            }),
+        })
+        .await
+        .unwrap();
+        let state = session.agents.as_ref().expect("agents are enabled").clone();
+        let id = AgentId::new("a1");
+
+        state
+            .registry
+            .register(SpawnRequest {
+                id: id.clone(),
+                role: "worker".to_owned(),
+                name: Some("worker-1".to_owned()),
+                group: None,
+                prompt: "look at the parser".to_owned(),
+                swarm: None,
+                brief: None,
+                system_prompt: None,
+                isolation: Isolation::Shared,
+                tools: None,
+                profile: ChildProfile {
+                    route: None,
+                    model: "test/model".to_owned(),
+                    context_limit: 128_000,
+                    max_output_tokens: None,
+                    supports_images: None,
+                    supports_reasoning: None,
+                    reasoning_effort: ReasoningEffort::Default,
+                    reasoning_profile: ReasoningProfile::unknown(),
+                },
+                mode: Mode::Plan,
+                session_id: state.runtime.session_id(),
+                worktree: None,
+            })
+            .expect("the member starts");
+
+        wait_for_member(&state, &id, ChildStatus::Sleeping).await;
+
+        // The parent switches for real, with the member idle on its roster.
+        let (tx, _snapshot) = tokio::sync::watch::channel(dx_tui::bridge::McpSnapshot::Pending);
+        let mut mcp = super::mcp::McpRun::new(tx);
+        let events = test_events(&emitter);
+
+        super::mode::switch(&mut session, Mode::Coding, &mut mcp, &events).await;
+
+        assert_eq!(session.mode, Mode::Coding, "the parent switched");
+
+        state
+            .registry
+            .wake(&id, "write the file now".to_owned())
+            .expect("the member wakes");
+
+        wait_for_member(&state, &id, ChildStatus::Sleeping).await;
+
+        let requests = server.requests();
+
+        assert_eq!(requests.len(), 3, "{requests:?}");
+
+        for (turn, request) in requests.iter().take(2).enumerate() {
+            let system = request.body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default();
+
+            assert!(
+                system.contains("You are in plan mode"),
+                "turn {turn} lost the plan prompt: {system}"
+            );
+        }
+
+        let body = requests[2].body.to_string();
+
+        assert!(
+            body.contains("plan mode does not allow file modification"),
+            "the plan member's write was not denied: {body}"
+        );
     }
 
     #[tokio::test]
@@ -2972,7 +3288,7 @@ mod tests {
         // A swarm member and the coordinator are woken with board posts; a
         // live run showed them restored as a user prompt with raw entities.
         conversation.push(Message::user_text(
-            "<board_notice swarm=\"calc\">\n<post id=\"1\" from=\"coordinator\" to=\"lexer\" at=\"1\">a &quot;b&quot;</post>\nReply with board_post. Posts are shared with the whole swarm.\n</board_notice>",
+            "<board_notice swarm=\"calc\">\n<post id=\"1\" from=\"coordinator\" mentions=\"lexer\" at=\"1\">a &quot;b&quot;</post>\nReply with board_post. Posts are shared with the whole swarm.\n</board_notice>",
         ));
 
         let entries = history_entries(&conversation);

@@ -79,8 +79,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // The rows above the composer share its horizontal bounds too, so they
     // elide and wrap at the width they are drawn into.
     let row_width = composer_bounds.width as usize;
-    // A live swarm owns the row under the composer: its latest post and the
-    // members that are working. Without one the old activity notice stands.
+    // A live swarm owns the row under the composer: its name and its post count,
+    // plus the members that are working. Without one the old activity notice
+    // stands.
     let status_rows = swarm_status_rows(state, row_width);
     // A rejected command is the only feedback that command gives, so it gets a
     // row of its own rather than being dropped while a swarm is on screen.
@@ -395,17 +396,13 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         .filter(|task| task.state == TaskState::Completed);
 
     for task in open.chain(completed).take(shown) {
-        let status = if task.blocked {
-            "blocked"
-        } else if task.state == TaskState::InProgress {
-            "in progress"
-        } else {
-            task.state.as_str()
-        };
-        lines.push(Line::from(elide(
-            &format!("{status} · {}", task.title),
-            width,
-        )));
+        let (icon, color) = task_icon(task, theme);
+
+        lines.push(Line::from(vec![
+            Span::styled(icon, Style::default().fg(color)),
+            Span::raw(" "),
+            Span::raw(elide(&task.title, width.saturating_sub(2))),
+        ]));
     }
     if shown < state.agents.tasks.len() && budget > shown {
         lines.push(Line::styled(
@@ -415,6 +412,21 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The icon and colour a task leads with, wherever the interface lists tasks.
+///
+/// The glyphs are the ones the rest of the interface already uses for the same
+/// states: done, failed, blocked, working, waiting. A blocked task is the one
+/// thing a person has to act on, so it wins over the state it is waiting in.
+pub(crate) fn task_icon(task: &crate::bridge::TaskView, theme: &Theme) -> (&'static str, Color) {
+    match (task.state, task.blocked) {
+        (TaskState::Completed, _) => ("✓", theme.success),
+        (TaskState::Cancelled, _) => ("✗", theme.dim),
+        (_, true) => ("⊘", theme.warning),
+        (TaskState::InProgress, false) => ("●", theme.accent),
+        (TaskState::Pending, false) => ("○", theme.dim),
+    }
 }
 
 fn context_percent(state: &AppState) -> Option<f64> {
@@ -555,10 +567,14 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             .add_modifier(Modifier::BOLD),
     )];
 
-    // Roster, feed, and detail share what is left after the header and the
-    // hint. The roster keeps at most a third; the detail pane gives the selected
-    // post a few rows, and expands to half the drawer on `Enter`.
-    let available = max_rows.saturating_sub(2);
+    // Roster, feed, and detail share what is left after the header, the two pane
+    // headings, the pending stop prompt, and the hint. Reserving them all is what
+    // keeps the detail pane the height `detail_rows` reports: a body even one row
+    // over would lose the detail's tail to the ellipsis, and a page key would
+    // then step past lines the pane never showed.
+    let available = max_rows.saturating_sub(4 + usize::from(board.confirm.is_some()));
+    // The roster keeps at most a third of that; the detail pane gives the
+    // selected post a few rows, and expands to half the drawer on `Enter`.
     let detail_height = match (board.selected_post(&posts), available > 6) {
         (Some(_), true) if board.detail => (available / 2).clamp(4, 12),
         (Some(_), true) => (available / 3).clamp(2, 6),
@@ -639,9 +655,9 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         )
     };
 
-    // The pane's window is also what a page key and a wheel notch move by, so the
-    // height is kept for them.
-    state.board.detail_rows = detail_height.saturating_sub(1);
+    // The pane's window is also the step one page key takes, so the height is kept
+    // for it; the reservation above is what makes it the rows actually drawn.
+    state.board.detail_rows = detail_height;
 
     // Last, because the cache is the one part of the drawer that needs the board
     // mutably. The height is the detail pane's share; the rows themselves are the
@@ -685,12 +701,13 @@ fn row_style(theme: &Theme, selected: bool) -> Style {
     }
 }
 
-/// The selected post in full, windowed to `height`.
+/// The selected post in full, `height` rows of it, from `scroll` down.
 ///
 /// The markdown is cached on the board by post, width, and theme: the drawer
 /// redraws at least once a second while members work, and re-parsing a post of a
 /// few kilobytes for the few rows that fit is the most expensive part of that
-/// frame. The height and the scroll only window the cached lines.
+/// frame. The height and the scroll only window the cached lines; the layout
+/// reserves every other row, so `height` is exactly what the pane shows.
 fn detail_lines(
     board: &mut crate::board::Board,
     post: &crate::state::PostView,
@@ -715,10 +732,9 @@ fn detail_lines(
     let lines = board
         .cached_detail(post.id, width, *theme)
         .expect("the detail was just cached");
-    let visible = height.saturating_sub(1);
     let first = scroll.min(lines.len().saturating_sub(1));
 
-    lines.iter().skip(first).take(visible).cloned().collect()
+    lines.iter().skip(first).take(height).cloned().collect()
 }
 
 /// One post's header and markdown, as the detail pane draws it.
@@ -2597,6 +2613,7 @@ mod tests {
     use dx_core::policy::Mode;
     use dx_core::subagent::ChildStatus;
     use dx_core::swarm::SwarmPhase;
+    use ratatui::crossterm::event::KeyCode;
 
     use super::{
         composer_layout, composer_lines, composer_rows, cursor_offset, cursor_offset_at,
@@ -2696,7 +2713,6 @@ mod tests {
             status,
             elapsed_ms,
             steps: 2,
-            task: None,
             swarm: true,
             worktree: None,
             branch: None,
@@ -2894,6 +2910,101 @@ mod tests {
             "the newly selected post was served from the previous post's cache"
         );
         assert!(screen.contains("another post"), "{screen}");
+    }
+
+    /// A post whose drawn rows are numbered, so the rows a page key moves past can
+    /// be read back off the screen.
+    fn numbered_post(lines: usize) -> String {
+        let mut text = String::from("```\n");
+
+        for line in 1..=lines {
+            text.push_str(&format!("line {line:02}\n"));
+        }
+
+        text.push_str("```");
+
+        text
+    }
+
+    /// The numbers of the numbered post's rows the drawer is showing, in screen
+    /// order.
+    fn shown_lines(screen: &str) -> Vec<usize> {
+        screen
+            .lines()
+            .filter_map(|row| row.split_once("line "))
+            .filter_map(|(_, number)| number.get(..2))
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    }
+
+    /// A page key steps by the rows the detail pane showed, so a drawer whose body
+    /// fills the frame never skips a line of a long post.
+    #[test]
+    fn a_page_key_shows_the_next_line_of_a_long_post() {
+        let mut state = state();
+        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+
+        // A full drawer: enough roster rows and posts to fill both panes, and a
+        // selected post far longer than the detail pane.
+        state.agents.views = vec![
+            member("a1", "parser", ChildStatus::Sleeping, 1_000),
+            member("a2", "verifier", ChildStatus::Working, 1_000),
+        ];
+        state.swarm.as_mut().expect("a swarm").posts = (1..=6u64)
+            .map(|id| post(id, "a short post"))
+            .chain(std::iter::once(post(7, &numbered_post(40))))
+            .collect();
+        crate::board::open_board(&mut state);
+        // `Enter` on the feed: the detail pane takes half the drawer.
+        state.board.detail = true;
+
+        let mut screen = draw_board(&mut state, 100, 40);
+        let before = shown_lines(&screen);
+
+        assert_eq!(before.first(), Some(&1), "{screen}");
+        assert!(before.len() > 1, "the pane is too small to page: {screen}");
+
+        crate::board::Board::key(&mut state, KeyCode::PageDown, &commands);
+        screen = draw_board(&mut state, 100, 40);
+        let after = shown_lines(&screen);
+
+        assert_eq!(
+            after.first().copied(),
+            before.last().map(|line| line + 1),
+            "a page skipped the lines after the pane: {screen}"
+        );
+    }
+
+    /// The keys act on the rect the frame drew, not on the slot the layout asked
+    /// for, so the frame publishes it and the first key after `↓` finds it.
+    #[test]
+    fn the_frame_publishes_the_drawer_rect_the_keys_act_on() {
+        let mut state = state();
+        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+
+        state.agents.views = vec![member("a2", "verifier", ChildStatus::Working, 1_000)];
+        state.swarm.as_mut().expect("a swarm").posts = vec![post(1, "own the parser")];
+        crate::board::open_board(&mut state);
+        assert!(state.board.area.is_none(), "an undrawn drawer held a rect");
+
+        let screen = draw_board(&mut state, 100, 40);
+        let area = state.board.area.expect("the frame drew the drawer");
+        let rows: Vec<_> = screen.lines().collect();
+        let drawer = &rows[area.y as usize..(area.y + area.height) as usize];
+
+        // The rect is exactly the block on screen: the drawer header is its first
+        // row and its hint the last.
+        assert!(drawer[0].contains("swarm auth-fix · live"), "{screen}");
+        assert!(drawer[drawer.len() - 1].contains("j/k move"), "{screen}");
+        assert!(state.board.shown(), "the drawn drawer took no keys");
+
+        crate::board::Board::key(&mut state, KeyCode::Tab, &commands);
+
+        // The focus marker moved to the roster pane, which is the key the frame
+        // published the rect for.
+        let screen = draw_board(&mut state, 100, 40);
+        assert!(screen.contains("▸ roster"), "{screen}");
+        assert!(!screen.contains("▸ posts"), "{screen}");
     }
 
     #[test]

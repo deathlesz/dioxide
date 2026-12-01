@@ -210,10 +210,6 @@ pub fn render_rows(graph: &TaskGraph) -> String {
         .into_iter()
         .map(|row| {
             let blocked = if row.blocked { " [blocked]" } else { "" };
-            let owner = row
-                .owner
-                .map(|owner| format!(" ({owner})"))
-                .unwrap_or_default();
             let deps = if row.deps.is_empty() {
                 String::new()
             } else {
@@ -228,11 +224,10 @@ pub fn render_rows(graph: &TaskGraph) -> String {
             };
 
             format!(
-                "{} {} {}{}{}{}",
+                "{} {} {}{}{}",
                 row.id,
                 row.state.as_str(),
                 row.title,
-                owner,
                 deps,
                 blocked
             )
@@ -253,8 +248,6 @@ struct UpdateArgs {
     id: String,
     #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
-    owner: Option<String>,
     #[serde(default)]
     add_deps: Vec<String>,
 }
@@ -286,10 +279,11 @@ impl Tool for TaskCreateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task_create".to_owned(),
-            description: "Record a task in this session's task graph. Use it to plan work you \
-                          will do across several steps, including work you delegate to agents. It \
-                          never starts anything; a task is a checklist entry you and the user can \
-                          both see."
+            description: "Add an item to your own todo list for this session. Use it to plan \
+                          work you will do across several steps. Tasks are independent of child \
+                          agents: starting an agent creates no task, and a task names no agent. \
+                          It never starts anything; a task is a checklist entry you and the user \
+                          can both see."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -346,7 +340,7 @@ impl Tool for TaskCreateTool {
     }
 }
 
-/// Change a task's state, owner, or dependencies.
+/// Change a task's state or dependencies.
 pub struct TaskUpdateTool {
     access: TaskAccess,
 }
@@ -367,9 +361,9 @@ impl Tool for TaskUpdateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task_update".to_owned(),
-            description: "Change a task's state, owner, or dependencies. Mark your own work \
-                          in_progress when you start it and completed only when it is actually \
-                          done; a task that is not completed keeps its dependents blocked."
+            description: "Change a task's state or dependencies. Mark your own work in_progress \
+                          when you start it and completed only when it is actually done; a task \
+                          that is not completed keeps its dependents blocked."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -379,10 +373,6 @@ impl Tool for TaskUpdateTool {
                         "type": "string",
                         "enum": ["pending", "in_progress", "completed", "cancelled"],
                         "description": "New state"
-                    },
-                    "owner": {
-                        "type": "string",
-                        "description": "Agent working on the task, such as root or a1"
                     },
                     "add_deps": {
                         "type": "array",
@@ -424,10 +414,10 @@ impl Tool for TaskUpdateTool {
             let sink = self.access.tasks.sink();
 
             // Validate the target and every dependency before anything else is
-            // applied. A rejected dependency used to return after the state and
-            // owner had already changed, leaving the live graph with a change
-            // that the journal never recorded, so the model and a resumed
-            // session disagreed about what happened.
+            // applied. A rejected dependency used to return after the state had
+            // already changed, leaving the live graph with a change that the
+            // journal never recorded, so the model and a resumed session
+            // disagreed about what happened.
             if graph.get(&id).is_none() {
                 return Err(ToolError::Failed(
                     TaskError::Unknown(id.to_string()).to_string(),
@@ -443,14 +433,6 @@ impl Tool for TaskUpdateTool {
             if let Some(state) = state {
                 graph
                     .set_state(&id, state)
-                    .map_err(|error| ToolError::Failed(error.to_string()))?;
-            }
-
-            if let Some(owner) = args.owner {
-                let owner = owner.trim();
-
-                graph
-                    .set_owner(&id, (!owner.is_empty()).then(|| owner.to_owned()))
                     .map_err(|error| ToolError::Failed(error.to_string()))?;
             }
 
@@ -496,8 +478,8 @@ impl Tool for TaskListTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task_list".to_owned(),
-            description: "Show this session's task graph with each task's state and whether it is \
-                          blocked by an incomplete dependency."
+            description: "Show your todo list for this session with each task's state and whether \
+                          it is blocked by an incomplete dependency."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -529,10 +511,9 @@ impl Tool for TaskListTool {
                     .ok_or_else(|| ToolError::Failed(format!("unknown task `{id}`")))?;
 
                 format!(
-                    "{id} {}\nblocked: {}\nowner: {}\ndeps: {}",
+                    "{id} {}\nblocked: {}\ndeps: {}",
                     task.state.as_str(),
                     graph.blocked(&id),
-                    task.owner.as_deref().unwrap_or("none"),
                     if task.deps.is_empty() {
                         "none".to_owned()
                     } else {
@@ -762,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owner_of_empty_string_clears_the_owner() {
+    async fn an_update_changes_only_what_it_was_given() {
         let tasks = Arc::new(SharedTasks::new(
             TaskGraph::new(),
             "run",
@@ -775,38 +756,48 @@ mod tests {
             .expect("created");
         TaskUpdateTool::new(Arc::clone(&tasks))
             .execute(
+                &call(
+                    "task_update",
+                    json!({ "id": "task-1", "state": "in_progress" }),
+                ),
+                &context(),
+            )
+            .await
+            .expect("updated");
+
+        let state = tasks
+            .graph()
+            .get(&TaskId::new("task-1"))
+            .expect("task")
+            .state;
+
+        assert_eq!(state.as_str(), "in_progress");
+    }
+
+    /// A task carries no agent: an older call that still sends an owner must
+    /// not be refused, and must not attach one to the task.
+    #[tokio::test]
+    async fn an_owner_is_not_part_of_a_task_any_more() {
+        let tasks = Arc::new(SharedTasks::new(
+            TaskGraph::new(),
+            "run",
+            Arc::new(NullTaskSink),
+        ));
+
+        TaskCreateTool::new(Arc::clone(&tasks))
+            .execute(&call("task_create", json!({ "title": "work" })), &context())
+            .await
+            .expect("created");
+
+        let output = TaskUpdateTool::new(Arc::clone(&tasks))
+            .execute(
                 &call("task_update", json!({ "id": "task-1", "owner": "a1" })),
                 &context(),
             )
             .await
-            .expect("claimed");
+            .expect("the extra field is ignored, not an error");
 
-        assert_eq!(
-            tasks
-                .graph()
-                .get(&TaskId::new("task-1"))
-                .expect("task")
-                .owner
-                .as_deref(),
-            Some("a1")
-        );
-
-        TaskUpdateTool::new(Arc::clone(&tasks))
-            .execute(
-                &call("task_update", json!({ "id": "task-1", "owner": "" })),
-                &context(),
-            )
-            .await
-            .expect("released");
-
-        assert!(
-            tasks
-                .graph()
-                .get(&TaskId::new("task-1"))
-                .expect("task")
-                .owner
-                .is_none()
-        );
+        assert_eq!(output.content, "task-1 updated\ntask-1 pending work");
     }
 
     #[tokio::test]
@@ -835,10 +826,9 @@ mod tests {
 
     /// A rejected update must not leave anything behind.
     ///
-    /// Regression: the state and owner were applied before `add_deps` was
-    /// validated, and the error returned before the sink journaled anything, so
-    /// the live graph showed a completed task that a resumed session saw as
-    /// pending.
+    /// Regression: the state was applied before `add_deps` was validated, and
+    /// the error returned before the sink journaled anything, so the live graph
+    /// showed a completed task that a resumed session saw as pending.
     #[tokio::test]
     async fn a_rejected_dependency_leaves_the_graph_and_journal_untouched() {
         let sink = Arc::new(RecordingSink::default());
@@ -870,7 +860,6 @@ mod tests {
                     json!({
                         "id": "task-1",
                         "state": "completed",
-                        "owner": "a1",
                         "add_deps": ["task-9"],
                     }),
                 ),
@@ -885,7 +874,6 @@ mod tests {
         let task = graph.get(&TaskId::new("task-1")).expect("task");
 
         assert_eq!(task.state.as_str(), "pending");
-        assert!(task.owner.is_none());
         assert!(task.deps.is_empty());
 
         drop(graph);
@@ -958,7 +946,6 @@ mod tests {
             "{}",
             output.content
         );
-        assert!(output.content.contains("owner: none"), "{}", output.content);
     }
 
     #[test]

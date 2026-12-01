@@ -192,7 +192,6 @@ pub struct AgentView {
     pub status: ChildStatus,
     pub elapsed_ms: u128,
     pub steps: u32,
-    pub task: Option<String>,
     /// Whether the child belongs to the active swarm.
     pub swarm: bool,
     /// Worktree path when the agent is isolated.
@@ -233,7 +232,6 @@ pub struct TaskView {
     pub title: String,
     pub state: TaskState,
     pub blocked: bool,
-    pub owner: Option<String>,
     pub deps: Vec<String>,
 }
 

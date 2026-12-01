@@ -1267,18 +1267,17 @@ async fn a_batch_that_fails_after_starting_reports_the_started_child_and_creates
         .expect("task_list ran");
     let tasks = listed["event"]["content"].as_str().expect("content");
 
-    assert!(tasks.contains("task-1"), "{tasks}");
-    assert!(
-        !tasks.contains("task-2"),
-        "the failed spec left no task behind: {tasks}"
+    assert_eq!(
+        tasks, "no tasks",
+        "a spawn is an agent, not a task: neither the started child nor the \
+         failed one leaves a task behind: {tasks}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_spawned_task_is_visible_to_task_list() {
-    // Regression: the spawn path and the task tools once kept separate graphs, so
-    // a task created by a spawn was invisible to `task_list` and a child's
-    // completion never updated the task the model could see.
+async fn a_spawn_creates_no_task() {
+    // Tasks are the model's own todo list: spawning a child creates no task, so
+    // `task_list` still reports an empty list after a spawn.
     let server = FakeServer::start(vec![
         Reply::sse(chunked(
             tool_stream(
@@ -1293,11 +1292,6 @@ async fn a_spawned_task_is_visible_to_task_list() {
         Reply::sse(chunked(
             tool_stream("call-list", "task_list", &json!({})),
             5,
-        ))
-        .for_parent(),
-        Reply::sse(chunked(
-            tool_stream("call-wait", "agent_wait", &json!({})),
-            6,
         ))
         .for_parent(),
         Reply::sse(chunked(text_stream("done"), 4)).for_parent(),
@@ -1319,26 +1313,53 @@ async fn a_spawned_task_is_visible_to_task_list() {
     );
 
     let events = json_lines(&output.stdout);
+    let spawned = events_of(&events, "agent_spawned");
+
+    assert_eq!(spawned.len(), 1, "{spawned:?}");
+    assert!(
+        spawned[0]["event"].get("task").is_none(),
+        "a spawned agent names no task: {:?}",
+        spawned[0]
+    );
+
     let results = events_of(&events, "tool_result");
+    let spawned_line = results
+        .iter()
+        .find(|result| result["event"]["call_id"] == json!("call-spawn"))
+        .expect("the spawn has a result");
+    let content = spawned_line["event"]["content"].as_str().expect("content");
+
+    assert!(content.contains("a1 started"), "{content}");
+    assert!(
+        !content.contains("task"),
+        "the spawn's report line names no task: {content}"
+    );
+
     let listed = results
         .iter()
         .find(|result| result["event"]["call_id"] == json!("call-list"))
-        .expect("task_list produced a result");
-    let content = listed["event"]["content"].as_str().expect("content");
+        .expect("task_list ran");
+    let tasks = listed["event"]["content"].as_str().expect("content");
 
-    assert_ne!(
-        content, "no tasks",
-        "a task created by a spawn must be visible to task_list: {content}"
-    );
+    assert_eq!(tasks, "no tasks", "a spawn created a task: {tasks}");
     assert!(
-        content.contains("count the files"),
-        "task_list shows the spawn's task: {content}"
+        events_of(&events, "task_changed").is_empty(),
+        "a spawn announced a task change"
     );
 }
 
+/// A member's report changes no task: the model's own todo list is its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_finished_child_marks_its_task_completed() {
+async fn a_finished_child_leaves_its_makers_task_alone() {
     let server = FakeServer::start(vec![
+        Reply::sse(chunked(
+            tool_stream(
+                "call-create",
+                "task_create",
+                &json!({ "title": "delegate the work" }),
+            ),
+            5,
+        )),
         Reply::sse(chunked(
             tool_stream(
                 "call-spawn",
@@ -1352,6 +1373,11 @@ async fn a_finished_child_marks_its_task_completed() {
         Reply::sse(chunked(
             tool_stream("call-wait", "agent_wait", &json!({})),
             6,
+        ))
+        .for_parent(),
+        Reply::sse(chunked(
+            tool_stream("call-list", "task_list", &json!({})),
+            5,
         ))
         .for_parent(),
         Reply::sse(chunked(text_stream("all done"), 4)).for_parent(),
@@ -1373,22 +1399,22 @@ async fn a_finished_child_marks_its_task_completed() {
     );
 
     let events = json_lines(&output.stdout);
-    let spawned = events_of(&events, "agent_spawned");
-
-    assert_eq!(
-        spawned[0]["event"]["task"],
-        json!("task-1"),
-        "the spawn created the task this test follows"
-    );
-
-    let changes = events_of(&events, "task_changed");
+    let results = events_of(&events, "tool_result");
+    let listed = results
+        .iter()
+        .find(|result| result["event"]["call_id"] == json!("call-list"))
+        .expect("task_list ran");
+    let tasks = listed["event"]["content"].as_str().expect("content");
 
     assert!(
-        changes.iter().any(|change| {
-            change["event"]["id"] == json!("task-1")
-                && change["event"]["state"] == json!("completed")
-        }),
-        "the child's completion marks its own task completed: {changes:?}"
+        tasks.contains("task-1 pending delegate the work"),
+        "the model's task is still pending after the member reported: {tasks}"
+    );
+    assert!(
+        !events_of(&events, "task_changed")
+            .iter()
+            .any(|change| change["event"]["state"] == json!("completed")),
+        "no member report completes a task"
     );
 }
 

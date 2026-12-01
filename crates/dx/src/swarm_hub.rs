@@ -420,17 +420,35 @@ impl SwarmHub {
         self.publish(from, text, done, true).await
     }
 
-    /// Post a note that wakes nobody.
+    /// Post to the board with fixed recipients, whatever the text names.
+    ///
+    /// For the runtime's own posts, whose text names the members it reports on
+    /// without addressing them: a landing report is for the coordinator even
+    /// though it quotes the swarm.
+    pub async fn post_to(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
+        self.publish_to(from, to, text, done, true).await
+    }
+
+    /// Post a note to fixed recipients that wakes nobody.
     ///
     /// For the board traffic dx writes on its own account after the work is
     /// done: the frontend renders it, and no member pays for a turn over a
-    /// mention in it.
-    pub async fn note(
+    /// mention in it. `/swarm finish` reports to the user in a summary that names
+    /// every member and its branch, so those names are the report and not an
+    /// address.
+    pub async fn note_to(
         &self,
         from: &str,
+        to: Vec<String>,
         text: String,
     ) -> Result<dx_tools::board_tools::Posted, String> {
-        self.publish(from, text, false, false).await
+        self.publish_to(from, to, text, false, false).await
     }
 
     /// The whole swarm, or `None` when this session never ran one.
@@ -579,10 +597,16 @@ impl SwarmHub {
         let brief = brief_for(request);
 
         // The brief is the member's own, so it opens with the member's address:
-        // the post reads the way every other post does and notifies the one
-        // member it is for.
+        // the post reads the way every other post does. It is addressed to that
+        // member alone, whatever else its text names.
         let posted = self
-            .publish(COORDINATOR, format!("@{target} {brief}"), false, false)
+            .publish_to(
+                COORDINATOR,
+                vec![target.clone()],
+                format!("@{target} {brief}"),
+                false,
+                false,
+            )
             .await?;
 
         // Its first turn already carries the prompt, so the brief is read, not
@@ -760,8 +784,11 @@ impl SwarmHub {
         );
 
         // Authored by dx, the system sender, so the coordinator reads it as a
-        // note about the budget and not as one of its own posts.
-        self.publish(DX, text, false, false).await?;
+        // note about the budget and not as one of its own posts. The paused
+        // members it names are told nothing: they continue when someone
+        // messages them.
+        self.publish_to(DX, vec![COORDINATOR.to_owned()], text, false, false)
+            .await?;
 
         Ok(())
     }
@@ -1138,8 +1165,7 @@ impl SwarmHub {
         posts
     }
 
-    /// Number, journal, announce, and deliver one post.
-    /// Number, journal, announce, and deliver one post.
+    /// Number, journal, announce, and deliver one post addressed by its text.
     ///
     /// The text is the post's only addressing: every `@mention` in it is resolved
     /// against the roster, so what the board stores, what wakes a member, and what
@@ -1151,10 +1177,31 @@ impl SwarmHub {
         done: bool,
         wake_members: bool,
     ) -> Result<dx_tools::board_tools::Posted, String> {
+        let to = board::mentions(&text);
+
+        self.publish_to(from, to, text, done, wake_members).await
+    }
+
+    /// Number, journal, announce, and deliver one post to fixed recipients.
+    ///
+    /// This is how dx addresses the posts it writes on its own account. Their
+    /// text still names the members it talks about, because a reader has to see
+    /// who owes what, but naming them must not hand the post to them: a chase
+    /// addressed to the members it names quotes its own header on the next chase
+    /// and delivers a coordinator-only instruction to them. A member's or the
+    /// coordinator's own post is addressed by its text through [`Self::publish`].
+    async fn publish_to(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+        wake_members: bool,
+    ) -> Result<dx_tools::board_tools::Posted, String> {
         // The roster is read before the board lock: the registry lock is never
         // taken while the swarm lock is held.
         let roster = self.roster();
-        let name = {
+        let published = {
             let mut guard = self.lock_swarm();
             let swarm = guard
                 .as_mut()
@@ -1165,7 +1212,7 @@ impl SwarmHub {
                 return Err("only the coordinator can mark the swarm done".to_owned());
             }
 
-            let mentioned = resolve_mentions(&board::mentions(&text), from, &roster);
+            let mentioned = resolve_mentions(&to, from, &roster);
             let post = swarm
                 .board_mut()
                 .post(from, mentioned.named.clone(), text, done, now_ms());
@@ -1177,7 +1224,7 @@ impl SwarmHub {
 
             (swarm.name().to_owned(), post, mentioned)
         };
-        let (swarm, post, mentioned) = name;
+        let (swarm, post, mentioned) = published;
 
         // Journaled before it is delivered, so a resumed session and a live one
         // see the same posts in the same order.
@@ -1359,7 +1406,12 @@ impl SwarmHub {
 
         let text = watchdog_text(&owed);
 
-        self.publish(DX, text, false, false).await.is_ok()
+        // The chase is the coordinator's, whatever members its text names: they
+        // are quoted so the coordinator knows what to ask them for, not addressed
+        // to be woken or handed a coordinator-only instruction.
+        self.publish_to(DX, vec![COORDINATOR.to_owned()], text, false, false)
+            .await
+            .is_ok()
     }
 
     async fn append(&self, record: JournalRecord) {
@@ -1684,6 +1736,7 @@ mod tests {
 
     use super::{COORDINATOR, DX, SwarmHub, derive_swarm_name};
     use crate::children::SessionBinding;
+    use dx_core::board::USER;
 
     fn dollars(value: &str) -> dx_core::usage::Decimal {
         dx_core::usage::Decimal::parse(value).expect("a dollar amount")
@@ -1710,7 +1763,6 @@ mod tests {
             swarm: swarm.map(str::to_owned),
             brief: None,
             system_prompt: None,
-            task: None,
             isolation: Isolation::Shared,
             tools: None,
             profile: profile(),
@@ -1730,7 +1782,6 @@ mod tests {
             summary: "done".to_owned(),
             steps: 1,
             usage: dx_core::usage::Usage::default(),
-            task: None,
             worktree: None,
             elapsed_ms: 1,
         }
@@ -2263,6 +2314,41 @@ mod tests {
         );
     }
 
+    /// A brief is the joining member's own: it may name the members it works
+    /// with, and naming them must neither address it to them nor hand it over.
+    #[tokio::test]
+    async fn a_brief_is_addressed_to_its_member_whatever_its_text_names() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.register("a2", Some("verifier"), Some(&swarm));
+        fixture.quiet().await;
+
+        let mut join = request("a1", Some("worker-1"), Some(&swarm));
+        join.brief = Some("owns src/auth; @verifier checks the login test".to_owned());
+
+        fixture.hub.member_joined(&join).await.expect("joined");
+
+        let brief = fixture.posts().last().cloned().expect("a brief post");
+
+        assert_eq!(
+            brief.to,
+            vec!["worker-1".to_owned()],
+            "the brief is the member's own address and nobody else's"
+        );
+        assert!(
+            brief.text.contains("@verifier"),
+            "its text is kept as the coordinator wrote it: {}",
+            brief.text
+        );
+        assert!(
+            fixture.hub.unread_notice(&AgentId::new("a2")).is_none(),
+            "the member the brief names is not handed it: {:?}",
+            fixture.hub.unread_notice(&AgentId::new("a2"))
+        );
+    }
+
     /// A post that arrives while a member is working only waits in its inbox, so
     /// a pause that drops the inbox leaves it unread: the next wake has to carry
     /// it again. The read cursor moves when a turn starts with the post, not when
@@ -2633,6 +2719,11 @@ mod tests {
             "a swarm that just went quiet is not chased yet"
         );
         tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+
+        // The coordinator's own post woke the member it named; the chase must
+        // not buy it another turn.
+        let woken_before = fixture.woken("a1").len();
+
         assert!(fixture.hub.watchdog_step().await, "the quiet swarm fires");
 
         let watchdog = fixture
@@ -2644,12 +2735,8 @@ mod tests {
 
         assert_eq!(
             watchdog.to,
-            vec![
-                COORDINATOR.to_owned(),
-                "worker-1".to_owned(),
-                "verifier".to_owned(),
-            ],
-            "the chase names the coordinator it is for and the members that owe work"
+            vec![COORDINATOR.to_owned()],
+            "the chase is the coordinator's: the members it quotes are not addressed"
         );
         assert!(watchdog.text.contains("the swarm is quiet but not done"));
         assert!(
@@ -2661,6 +2748,24 @@ mod tests {
             watchdog.text.contains("@verifier: has no instructions yet"),
             "{}",
             watchdog.text
+        );
+
+        // The members it quotes are told nothing: the chase is one coordinator's
+        // business, and a member that read it would follow instructions that are
+        // not its own.
+        assert_eq!(
+            fixture.woken("a1").len(),
+            woken_before,
+            "a chase wakes nobody: {:?}",
+            fixture.woken("a1")
+        );
+        assert!(
+            fixture
+                .hub
+                .unread_notice(&AgentId::new("a1"))
+                .is_none_or(|(notice, _)| !notice.contains("the swarm is quiet")),
+            "the chase is not delivered to the member it quotes: {:?}",
+            fixture.hub.unread_notice(&AgentId::new("a1"))
         );
 
         assert!(
@@ -2685,7 +2790,15 @@ mod tests {
         assert_eq!(
             raised.to,
             vec![COORDINATOR.to_owned()],
-            "and it mentions the coordinator"
+            "and it is the coordinator's, whatever paused members its text names"
+        );
+        assert!(
+            fixture
+                .hub
+                .unread_notice(&AgentId::new("a1"))
+                .is_none_or(|(notice, _)| !notice.contains("budget raised")),
+            "a paused member is named in the note, not handed it: {:?}",
+            fixture.hub.unread_notice(&AgentId::new("a1"))
         );
 
         let notices = fixture.hub.drain_notices();
@@ -2720,6 +2833,32 @@ mod tests {
                 AgentEvent::BoardPosted { from, .. } if from == DX
             )),
             "the watchdog post is announced"
+        );
+
+        // The second chase quotes what each member was last told, not the first
+        // chase's own header: a chase addressed to the members it quotes would
+        // find itself as the latest post naming them and quote that instead.
+        let chase = fixture
+            .posts()
+            .into_iter()
+            .rev()
+            .find(|post| post.from == DX && post.text.contains("the swarm is quiet"))
+            .expect("a second chase");
+
+        assert!(
+            chase.text.contains("- @worker-1: build the login"),
+            "the owed line is what the member was last told: {}",
+            chase.text
+        );
+        assert!(
+            chase.text.contains("- @verifier: has no instructions yet"),
+            "{}",
+            chase.text
+        );
+        assert!(
+            !chase.text.contains("- @worker-1: the swarm is quiet"),
+            "the chase must not quote itself: {}",
+            chase.text
         );
     }
 
@@ -3035,6 +3174,54 @@ mod tests {
         for address in ["plain", "a3", "nobody"] {
             assert!(!fixture.hub.addresses(address), "{address}");
         }
+    }
+
+    /// A composer message is a post from `@user`, and every post follows one
+    /// rule: the mentions its text carries wake the members they name. A user
+    /// turn that addresses one member and names another therefore wakes both,
+    /// which is the rule and not a private message.
+    #[tokio::test]
+    async fn a_composer_post_wakes_every_member_its_text_names() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("planner"), Some(&swarm));
+        fixture.register("a2", Some("verifier"), Some(&swarm));
+        fixture.quiet().await;
+
+        // What the composer submits: the address it read, then the text as the
+        // user typed it.
+        fixture
+            .hub
+            .post(
+                USER,
+                "@planner ask @verifier to re-check the login".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(
+            fixture.woken("a1").len(),
+            1,
+            "the member the user addressed is woken"
+        );
+        assert_eq!(
+            fixture.woken("a2").len(),
+            1,
+            "the member the text names is woken by the same rule: {:?}",
+            fixture.woken("a2")
+        );
+
+        let post = fixture.posts().last().cloned().expect("a post");
+
+        assert_eq!(post.from, USER);
+        assert_eq!(
+            post.to,
+            vec!["planner".to_owned(), "verifier".to_owned()],
+            "both mentions are the post's address"
+        );
     }
 
     /// The budget cannot be lowered below what the swarm already spent: every

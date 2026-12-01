@@ -545,6 +545,39 @@ async fn prepare_journal(
             settings.mode = settings.mode.most_restrictive(loaded.mode);
         }
 
+        // A live swarm recorded in this journal locks the mode. Resume may keep
+        // a stricter restored mode, never widen one; refusing the widening case
+        // is what stops a startup from putting a plan root over coding members.
+        match crate::driver::mode::startup_target(
+            loaded.mode,
+            loaded.swarm.as_ref(),
+            &loaded.members,
+            settings.mode,
+        ) {
+            Ok(mode) => {
+                if mode != settings.mode {
+                    let swarm = loaded
+                        .swarm
+                        .as_ref()
+                        .map(dx_core::swarm::Swarm::name)
+                        .unwrap_or("the session");
+
+                    eprintln!(
+                        "dx: warning: {}; keeping {} mode for session {id}",
+                        crate::driver::mode::lock_message(swarm),
+                        mode.label()
+                    );
+                }
+
+                settings.mode = mode;
+            }
+            Err(message) => {
+                eprintln!("dx: {message}");
+
+                return Err(exit::FAILURE);
+            }
+        }
+
         settings.reasoning_effort = loaded.reasoning_effort;
 
         Ok((Arc::new(journal), Some(loaded)))

@@ -33,7 +33,9 @@ pub type RetryWaitHook = fn(&ProviderError) -> Option<u64>;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WireHooks {
     /// Usage fields the provider reports outside the OpenAI `usage` object,
-    /// merged into whatever the standard spelling left unknown.
+    /// filling what the standard spelling left unknown. A provider-reported
+    /// charge may also replace an absent or zero standard cost; a non-zero
+    /// standard cost wins.
     pub usage: Option<UsageHook>,
 
     /// The failure category the provider's own error payload names, read before

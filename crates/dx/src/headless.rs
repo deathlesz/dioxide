@@ -422,19 +422,16 @@ impl<W: Write> Renderer<W> {
                     terminal_safe_line(model)
                 )?;
             }
-            dx_core::event::AgentEvent::BoardPosted {
-                id, from, to, text, ..
-            } => {
+            dx_core::event::AgentEvent::BoardPosted { id, from, text, .. } => {
                 self.close_text()?;
 
                 let first = text.lines().next().unwrap_or_default();
 
                 writeln!(
                     self.out,
-                    "[board #{} {} → {}: {}]",
+                    "[board #{} @{}: {}]",
                     id,
                     terminal_safe_line(from),
-                    terminal_safe_line(&to.join(", ")),
                     terminal_safe_line(first)
                 )?;
             }
@@ -1007,7 +1004,6 @@ mod tests {
                 vec![AgentEvent::AgentSpawned {
                     agent: "a1".to_owned(),
                     role: "worker".to_owned(),
-                    task: None,
                     isolation: "shared".to_owned(),
                     worktree: None,
                 }],
@@ -1018,7 +1014,6 @@ mod tests {
                 vec![AgentEvent::AgentSpawned {
                     agent: "a2".to_owned(),
                     role: "worker".to_owned(),
-                    task: None,
                     isolation: "worktree".to_owned(),
                     worktree: Some("/tmp/tree".to_owned()),
                 }],
@@ -1064,7 +1059,6 @@ mod tests {
                     status: ChildStatus::Sleeping,
                     summary: "edited two files".to_owned(),
                     steps: 3,
-                    task: None,
                     worktree: Some("/tmp/tree".to_owned()),
                     branch: Some("dx/a1".to_owned()),
                     elapsed_ms: 1_200,
@@ -1082,7 +1076,6 @@ mod tests {
                     status: ChildStatus::Paused,
                     summary: "  ".to_owned(),
                     steps: 0,
-                    task: None,
                     worktree: None,
                     branch: None,
                     elapsed_ms: 5,
@@ -1096,7 +1089,6 @@ mod tests {
                     title: "schema".to_owned(),
                     state: TaskState::Pending,
                     blocked: true,
-                    owner: None,
                 }],
                 "[task-1 pending: schema, blocked]\n",
             ),
@@ -1127,7 +1119,7 @@ mod tests {
     fn swarm_events_render_as_bracketed_lines() {
         let cases = vec![
             (
-                "a board post names its number, sender, recipients, and first line",
+                "a board post names its number, sender, and first line",
                 AgentEvent::BoardPosted {
                     swarm: "auth-fix".to_owned(),
                     id: 3,
@@ -1137,7 +1129,7 @@ mod tests {
                     text: "first line\nsecond line".to_owned(),
                     done: false,
                 },
-                "[board #3 coordinator → verifier, all: first line]\n",
+                "[board #3 @coordinator: first line]\n",
             ),
             (
                 "a control character in a post is escaped",
@@ -1150,7 +1142,7 @@ mod tests {
                     text: "bad\u{1b}[31m".to_owned(),
                     done: false,
                 },
-                "[board #1 a1 → all: bad\\x1B[31m]\n",
+                "[board #1 @a1: bad\\x1B[31m]\n",
             ),
             (
                 "a swarm start carries its budget",

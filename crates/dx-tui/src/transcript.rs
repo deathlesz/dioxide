@@ -1596,7 +1596,7 @@ fn build_entry_with_images(
         Entry::Plan { body, mode, .. } => (plan_entry(body, *mode, width, theme), Vec::new()),
         Entry::ModeChange { from, to } => (mode_change_entry(*from, *to, width, theme), Vec::new()),
         Entry::Startup { version } => (startup_entry(version, width, theme), Vec::new()),
-        Entry::MemberCard { heading, body } => {
+        Entry::MemberCard { heading, body, .. } => {
             (member_card_entry(heading, body, width, theme), Vec::new())
         }
         Entry::Agent {
@@ -1604,7 +1604,6 @@ fn build_entry_with_images(
             role,
             status,
             isolation,
-            task,
             worktree,
             branch,
             prompt,
@@ -1616,7 +1615,6 @@ fn build_entry_with_images(
                     role,
                     status: *status,
                     isolation,
-                    task: task.as_deref(),
                     worktree: worktree.as_deref(),
                     branch: branch.as_deref(),
                     prompt,
@@ -1637,7 +1635,6 @@ struct AgentCard<'a> {
     role: &'a str,
     status: ChildStatus,
     isolation: &'a str,
-    task: Option<&'a str>,
     worktree: Option<&'a str>,
     branch: Option<&'a str>,
     prompt: &'a str,
@@ -1663,9 +1660,6 @@ fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool)
     );
     if card.isolation == "worktree" {
         heading.push_str(" · worktree");
-    }
-    if let Some(task) = card.task {
-        heading.push_str(&format!(" · {task}"));
     }
     if !expanded && card.report.is_some() {
         heading.push_str(" · /activity");
@@ -3233,7 +3227,6 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Working,
             elapsed_ms: 1_000,
             steps: 1,
-            task: None,
             swarm: false,
             worktree: None,
             branch: None,
@@ -3650,7 +3643,6 @@ mod tests {
                 role: "worker".to_owned(),
                 status: ChildStatus::Working,
                 isolation: "shared".to_owned(),
-                task: None,
                 worktree: None,
                 branch: None,
                 prompt: String::new(),
@@ -3661,7 +3653,6 @@ mod tests {
                 role: "verifier".to_owned(),
                 status: ChildStatus::Working,
                 isolation: "shared".to_owned(),
-                task: None,
                 worktree: None,
                 branch: None,
                 prompt: String::new(),
@@ -3683,7 +3674,6 @@ mod tests {
                 status: ChildStatus::Working,
                 elapsed_ms: 12_000,
                 steps: 3,
-                task: None,
                 swarm: true,
                 worktree: None,
                 branch: None,
@@ -3740,7 +3730,6 @@ mod tests {
                 status: ChildStatus::Sleeping,
                 summary: format!("{agent} is done"),
                 steps: 4,
-                task: None,
                 worktree: None,
                 branch: None,
                 elapsed_ms: 780_000,
@@ -3790,7 +3779,6 @@ mod tests {
         state.apply_event(AgentEvent::AgentSpawned {
             agent: "a3".to_owned(),
             role: "worker".to_owned(),
-            task: None,
             isolation: "shared".to_owned(),
             worktree: None,
         });
@@ -3835,7 +3823,6 @@ mod tests {
             status: ChildStatus::Sleeping,
             summary: "the schema is migrated".to_owned(),
             steps: 4,
-            task: None,
             worktree: None,
             branch: None,
             elapsed_ms: 780_000,

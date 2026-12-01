@@ -185,6 +185,48 @@ async fn a_tool_call_round_trips_through_the_transport() {
     assert!(!output.truncated);
 }
 
+/// Security tier: plan mode must not reach a local server that the coding
+/// generation started on the host, even when that server is trusted for
+/// planning. A plan-mode child keeps its mode across a parent's coding switch
+/// and is rebuilt from the live registry, so this is exactly the tool it would
+/// otherwise call.
+#[tokio::test]
+async fn a_plan_agent_cannot_use_a_local_server_started_for_coding() {
+    let mut warnings = Vec::new();
+    let mut config = server("fake", "ok");
+
+    // Trusted for planning, so the trust rule is not what refuses the call:
+    // the generation the server was spawned for is.
+    config.plan = PlanTrust::ReadOnly;
+
+    let hub = McpHub::start(
+        vec![config],
+        &context(Mode::Coding),
+        Duration::from_secs(10),
+        &mut warnings,
+    )
+    .await;
+    let tool = hub
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "mcp__fake__echo")
+        .expect("the echo tool exists");
+    let call = ToolCall::new(
+        "call-1",
+        "mcp__fake__echo",
+        serde_json::json!({"text": "hi"}),
+    );
+
+    assert_eq!(tool.effect(), ToolEffect::ReadOnly);
+
+    let reason = tool
+        .plan_mode_denial(&call)
+        .expect("a coding-generation local tool is refused in plan mode");
+
+    assert!(reason.contains("started for coding mode"), "{reason}");
+    assert!(reason.contains("planning sandbox"), "{reason}");
+}
+
 #[tokio::test]
 async fn an_error_result_surfaces_as_a_failure() {
     let mut warnings = Vec::new();

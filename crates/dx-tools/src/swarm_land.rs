@@ -245,16 +245,16 @@ pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
 ///
 /// It carries the summary the member passed to `swarm_land`, so one landing is
 /// one post: the coordinator reads what landed and why without the member
-/// posting a second, explanatory message on top of it.
+/// posting a second, explanatory message on top of it. What the member's own
+/// result says about the user's checkout stays in the result: on a board with five
+/// landings, five copies of the same sentence is noise.
 pub fn render_landing_post(landing: &Landing, branch: Option<&str>, summary: &str) -> String {
     let commit = short_commit(landing);
     let branch = branch.unwrap_or("the integration branch");
-    let untouched = "The user's checkout is untouched; the integration branch is what they review \
-                     and merge.";
 
     if unreadable(landing) {
         return format!(
-            "@coordinator landed {commit} on {branch}: {summary} (summary unavailable). {untouched}"
+            "@coordinator landed {commit} on {branch}: {summary} (summary unavailable)."
         );
     }
 
@@ -266,8 +266,6 @@ pub fn render_landing_post(landing: &Landing, branch: Option<&str>, summary: &st
     if !landing.stat.trim().is_empty() {
         text.push_str(&format!("\n{}", landing.stat.trim_end()));
     }
-
-    text.push_str(&format!("\n{untouched}"));
 
     text
 }
@@ -624,7 +622,10 @@ mod tests {
         );
         assert!(post.contains("2 file(s) changed, +7 -1"), "{post}");
         assert!(post.contains("src/parser.rs"), "{post}");
-        assert!(post.contains("The user's checkout is untouched"), "{post}");
+        assert!(
+            !post.contains("The user's checkout is untouched"),
+            "the post carries the landing, not the tool result's boilerplate: {post}"
+        );
 
         // A landing whose diff could not be read still says what it was.
         let unreadable = Landing {

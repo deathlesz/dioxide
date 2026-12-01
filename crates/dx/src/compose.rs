@@ -573,7 +573,6 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
                 context: &context,
                 prompts: &prompts,
                 max_output_tokens: limits.max_output_tokens,
-                mode,
             }
             .install(&mut tools.registry)
             .await
@@ -1356,6 +1355,31 @@ pub(crate) mod tests {
         .expect("session");
 
         (session, temp)
+    }
+
+    /// Every tool a session can hold reads as a label, not as its raw id.
+    ///
+    /// The labels are a hand-written table, so nothing else fails when a tool
+    /// joins the registry without one: this walks the registry the session was
+    /// built with, which is the set the model is offered.
+    #[tokio::test]
+    async fn every_tool_a_session_holds_has_a_human_label() {
+        let (session, _temp) = agent_session().await;
+        let mut names = session.base_tools.names();
+
+        // `recall` is registered only for a session with a journal to search,
+        // and this one has none.
+        names.push("recall");
+        names.sort_unstable();
+
+        assert!(names.len() >= 24, "the registry lost tools: {names:?}");
+
+        for name in names {
+            assert!(
+                dx_tui::state::friendly_tool_name(name) != name,
+                "{name} renders as its raw id in a card header"
+            );
+        }
     }
 
     /// A selection that names one pin and otherwise inherits the parent.

@@ -499,7 +499,6 @@ mod tests {
         state.apply_event(AgentEvent::AgentSpawned {
             agent: "a2".to_owned(),
             role: "worker".to_owned(),
-            task: None,
             isolation: "shared".to_owned(),
             worktree: None,
         });

@@ -319,7 +319,9 @@ pub(super) async fn message_member(session: &Session, target: &str, text: &str, 
 /// Post from the user to the board, which notifies what the post mentions.
 ///
 /// The address the composer read leads the post, so the board shows the same
-/// words the user typed and the member it names is the one that wakes.
+/// words the user typed and the member it names is the one that wakes. Every
+/// other name in the text wakes too: a post is addressed by its mentions, and a
+/// composer message is a post like any other.
 async fn post_to_board(agents: &SpawnerState, target: &str, text: &str, events: &Events) {
     let post = format!("@{target} {text}");
 
@@ -675,7 +677,6 @@ mod tests {
             role: "general".to_owned(),
             prompt: "work".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: dx_core::subagent::Isolation::Shared,
             tools: None,
             profile: dx_core::subagent::ChildProfile {
@@ -702,7 +703,6 @@ mod tests {
             summary: "done".to_owned(),
             steps: 1,
             usage: dx_core::usage::Usage::default(),
-            task: None,
             worktree: None,
             elapsed_ms: 1,
         }

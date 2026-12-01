@@ -1,14 +1,13 @@
 //! The session task graph.
 //!
 //! A task is a checklist entry the model and the frontend can both see: an id, a
-//! title, a state, the tasks it waits on, and an optional owner. The graph never
-//! schedules or dispatches anything. Its only job is to make progress visible and
-//! to make a blocked task obvious instead of implicit.
+//! title, a state, and the tasks it waits on. The graph never schedules or
+//! dispatches anything. Its only job is to make progress visible and to make a
+//! blocked task obvious instead of implicit.
 //!
-//! Ownership is recorded, not enforced: a task names the agent working on it, and
-//! nothing here prevents a second agent from touching the same files.
-//! Coordination across concurrently writing agents is the caller's problem; this
-//! type only records what was claimed.
+//! Tasks and child agents are separate things. A spawn records nothing here, it
+//! starts an agent; a task is a todo the model keeps for itself, with
+//! dependencies between tasks and nothing else.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -96,8 +95,6 @@ pub struct Task {
     pub state: TaskState,
     /// Tasks that must complete before this one can start.
     pub deps: Vec<TaskId>,
-    /// The agent that claimed the task, when one has.
-    pub owner: Option<String>,
 }
 
 /// One rendered row, as the dashboard and the `task_list` tool need it.
@@ -107,7 +104,6 @@ pub struct TaskRow {
     pub title: String,
     pub state: TaskState,
     pub deps: Vec<TaskId>,
-    pub owner: Option<String>,
     /// At least one dependency is not complete.
     pub blocked: bool,
 }
@@ -160,7 +156,6 @@ impl TaskGraph {
             title: title.into(),
             state: TaskState::Pending,
             deps: dedup(deps),
-            owner: None,
         });
 
         Ok(id)
@@ -214,16 +209,6 @@ impl TaskGraph {
             .ok_or_else(|| TaskError::Unknown(id.to_string()))?;
 
         task.state = state;
-
-        Ok(())
-    }
-
-    pub fn set_owner(&mut self, id: &TaskId, owner: Option<String>) -> Result<(), TaskError> {
-        let task = self
-            .get_mut(id)
-            .ok_or_else(|| TaskError::Unknown(id.to_string()))?;
-
-        task.owner = owner;
 
         Ok(())
     }
@@ -303,6 +288,11 @@ impl TaskGraph {
     ///
     /// A dependency naming a task that never existed is kept: it counts as
     /// incomplete, so a dangling reference cannot make a task look ready.
+    ///
+    /// A record written by an older build restores as an ordinary task. That
+    /// build created a task per spawn and recorded an owner; neither is a
+    /// property of a task any more, so the task comes back as the plain todo it
+    /// looks like and the owner is dropped.
     pub fn restore(records: impl IntoIterator<Item = TaskRecord>) -> Self {
         let mut graph = Self::new();
 
@@ -329,13 +319,11 @@ impl TaskGraph {
                         title,
                         state: TaskState::Pending,
                         deps: dedup(deps),
-                        owner: None,
                     });
                 }
-                TaskRecord::Updated { id, state, owner } => {
+                TaskRecord::Updated { id, state } => {
                     if let Some(task) = graph.get_mut(&id) {
                         task.state = state;
-                        task.owner = owner;
                     }
                 }
                 TaskRecord::DependencyAdded { id, dep } => {
@@ -356,7 +344,6 @@ impl TaskGraph {
                 title: task.title.clone(),
                 state: task.state,
                 deps: task.deps.clone(),
-                owner: task.owner.clone(),
                 blocked: self.blocked(&task.id),
             })
             .collect()
@@ -392,11 +379,11 @@ pub enum TaskRecord {
         #[serde(default)]
         deps: Vec<TaskId>,
     },
+    /// Only the state is recorded: a task carries no owner, and a record from an
+    /// older build that also named one ignores it on restore.
     Updated {
         id: TaskId,
         state: TaskState,
-        #[serde(default)]
-        owner: Option<String>,
     },
     DependencyAdded {
         id: TaskId,
@@ -546,10 +533,6 @@ mod tests {
             Err(TaskError::Unknown(_))
         ));
         assert!(matches!(
-            graph.set_owner(&id("nope"), Some("a1".to_owned())),
-            Err(TaskError::Unknown(_))
-        ));
-        assert!(matches!(
             graph.add_dependency(&id("nope"), &real),
             Err(TaskError::Unknown(_))
         ));
@@ -571,14 +554,14 @@ mod tests {
     }
 
     #[test]
-    fn rows_report_blocked_state_and_owner() {
+    fn rows_report_blocked_state_and_deps() {
         let mut graph = TaskGraph::new();
         let first = graph.create("schema", []).expect("created");
         let second = graph.create("parser", [first]).expect("created");
 
         graph
-            .set_owner(&second, Some("a1".to_owned()))
-            .expect("owner");
+            .set_state(&second, TaskState::InProgress)
+            .expect("state");
 
         let rows = graph.rows();
 
@@ -586,7 +569,8 @@ mod tests {
         assert!(!rows[0].blocked);
         assert_eq!(rows[0].title, "schema");
         assert!(rows[1].blocked);
-        assert_eq!(rows[1].owner.as_deref(), Some("a1"));
+        assert_eq!(rows[1].state, TaskState::InProgress);
+        assert_eq!(rows[1].deps, vec![id("task-1")]);
         assert_eq!(graph.completed(), 0);
     }
 
@@ -599,9 +583,6 @@ mod tests {
         graph
             .set_state(&first, TaskState::Completed)
             .expect("state");
-        graph
-            .set_owner(&second, Some("a1".to_owned()))
-            .expect("owner");
 
         let restored = TaskGraph::restore(vec![
             TaskRecord::Created {
@@ -617,12 +598,10 @@ mod tests {
             TaskRecord::Updated {
                 id: first.clone(),
                 state: TaskState::Completed,
-                owner: None,
             },
             TaskRecord::Updated {
                 id: second.clone(),
                 state: TaskState::InProgress,
-                owner: Some("a1".to_owned()),
             },
         ]);
 
@@ -631,10 +610,6 @@ mod tests {
         assert_eq!(
             restored.get(&second).expect("task").state,
             TaskState::InProgress
-        );
-        assert_eq!(
-            restored.get(&second).expect("task").owner.as_deref(),
-            Some("a1")
         );
         assert!(!restored.blocked(&second));
     }
@@ -676,7 +651,6 @@ mod tests {
             TaskRecord::Updated {
                 id: id("task-3"),
                 state: TaskState::InProgress,
-                owner: Some("a2".to_owned()),
             },
         ]);
         let rows = restored.rows();
@@ -687,7 +661,6 @@ mod tests {
         );
         assert_eq!(rows[1].title, "docs");
         assert_eq!(rows[1].state, TaskState::InProgress);
-        assert_eq!(rows[1].owner.as_deref(), Some("a2"));
         assert!(rows[1].blocked, "the missing dependency is incomplete");
 
         let next = restored.create("tests", []).expect("created");
@@ -765,6 +738,34 @@ mod tests {
 
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.get(&id("task-7")).expect("task").title, "schema");
+    }
+
+    /// A journal written before tasks and agents were separated records one
+    /// task per spawn with an owner. It has to restore, and the task comes back
+    /// as the plain todo it looks like.
+    #[test]
+    fn an_old_record_with_an_owner_restores_as_a_plain_task() {
+        let old: Vec<TaskRecord> = [
+            r#"{"action":"created","id":"task-1","title":"You are `core-model`","deps":[]}"#,
+            r#"{"action":"created","id":"task-2","title":"write the parser","deps":["task-1"]}"#,
+            r#"{"action":"updated","id":"task-2","state":"completed","owner":"a1"}"#,
+        ]
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("old record parses"))
+        .collect();
+
+        let mut restored = TaskGraph::restore(old);
+        let rows = restored.rows();
+
+        assert_eq!(restored.len(), 2);
+        assert_eq!(rows[1].title, "write the parser");
+        assert_eq!(rows[1].state, TaskState::Completed);
+        assert_eq!(rows[1].deps, vec![id("task-1")]);
+        assert_eq!(
+            restored.create("tests", []).expect("created").as_str(),
+            "task-3",
+            "a task created after the restore never reuses an old id"
+        );
     }
 
     #[test]

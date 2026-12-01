@@ -91,8 +91,8 @@ impl SpawnerState {
             .map(|journal| journal.id().to_string())
             .unwrap_or_else(|| "run".to_owned());
 
-        // The previous session's members must not outlive the switch: they
-        // would mark the new session's task ids and journal those changes here.
+        // The previous session's members must not outlive the switch: their
+        // state changes and reports would be journaled into the new session.
         self.pause_members().await;
         self.registry.abandon_all();
 
@@ -301,12 +301,18 @@ impl SpawnerState {
 
         let summary = self.swarm_summary(&view);
 
-        // Posted while the board still accepts posts, and mentioning the user:
+        // Posted while the board still accepts posts, and addressed to the user:
         // finishing is the user's own command, so the note belongs in the
-        // transcript. It wakes nobody — the members it names are about to be
-        // removed, and a turn for each of them is the last thing the user's
-        // money should buy.
-        if let Err(error) = self.swarm.note(dx_core::board::DX, summary.clone()).await {
+        // transcript. The members it names in its table are the report, not an
+        // address: it wakes nobody, and a turn for each of them is the last thing
+        // the user's money should buy.
+        let to = vec![dx_core::board::USER.to_owned()];
+
+        if let Err(error) = self
+            .swarm
+            .note_to(dx_core::board::DX, to, summary.clone())
+            .await
+        {
             tracing::warn!(target: "dx::swarm", "cannot post the swarm summary: {error}");
         }
 
@@ -363,8 +369,6 @@ impl SpawnerState {
         let removed = self.registry.remove(&live)?;
 
         for id in &removed {
-            let snapshot = snapshots.iter().find(|snapshot| &snapshot.id == id);
-
             if let Some(journal) = self.runtime.journal()
                 && let Err(error) = journal
                     .append(crate::session::JournalRecord::MemberRemoved {
@@ -382,33 +386,9 @@ impl SpawnerState {
             self.events.send(AgentEvent::MemberRemoved {
                 agent: id.to_string(),
             });
-
-            if let Some(task) = snapshot.and_then(|snapshot| snapshot.task.clone()) {
-                self.cancel_task(&task);
-            }
         }
 
         Ok(removed)
-    }
-
-    /// Cancel a task whose work stopped without finishing.
-    ///
-    /// A task the member's last report completed keeps that outcome: removal and
-    /// finishing delete nothing the member produced.
-    fn cancel_task(&self, id: &dx_core::task::TaskId) {
-        let shared = &self.tasks;
-        let mut graph = shared.graph();
-
-        if graph.get(id).is_some_and(|task| task.state.is_done()) {
-            return;
-        }
-
-        if graph
-            .set_state(id, dx_core::task::TaskState::Cancelled)
-            .is_ok()
-        {
-            shared.sink().changed(&graph, id);
-        }
     }
 
     /// What `/swarm finish` tells the user, in one board post.
@@ -530,7 +510,6 @@ impl MemberLauncher for SpawnerLauncher {
                     summary,
                     steps: 0,
                     usage: dx_core::usage::Usage::default(),
-                    task: unreported.task.clone(),
                     worktree: unreported.worktree.clone(),
                     elapsed_ms: 0,
                 },
@@ -799,30 +778,6 @@ impl AgentSpawner for SessionSpawner {
         Ok(self.state.registry.allocate_after(&taken))
     }
 
-    fn task_exists(&self, id: &dx_core::task::TaskId) -> bool {
-        self.state.tasks.graph().get(id).is_some()
-    }
-
-    fn cancel_task(&self, id: &dx_core::task::TaskId) {
-        self.state.cancel_task(id);
-    }
-
-    fn task_for(&self, title: &str) -> Option<dx_core::task::TaskId> {
-        let shared = Arc::clone(&self.state.tasks);
-        let id = {
-            let mut graph = shared.graph();
-            let id = graph.create(title, []).ok()?;
-
-            // Announce through the same sink the task tools use, so the journal
-            // and the dashboard see one record per change.
-            shared.sink().created(title, &id, &[]);
-            shared.sink().changed(&graph, &id);
-            id
-        };
-
-        Some(id)
-    }
-
     async fn start(&self, request: SpawnRequest) -> Result<(), String> {
         // Pin the session once, before the member loop exists: the roster
         // record, the child's journal directory, and its request namespace all
@@ -867,7 +822,6 @@ impl AgentSpawner for SessionSpawner {
         state.events.send(AgentEvent::AgentSpawned {
             agent: request.id.to_string(),
             role: request.role.clone(),
-            task: request.task.as_ref().map(ToString::to_string),
             isolation: request.isolation.as_str().to_owned(),
             worktree: request
                 .worktree
@@ -1026,45 +980,6 @@ impl AgentSpawner for SessionSpawner {
     }
 }
 
-/// Mark the child's task complete or cancelled, and journal it.
-///
-/// `session` is the session that spawned the child. A child that outlived a
-/// switch leaves the graph alone: its task id names a task in the session it
-/// was spawned from, and the same id in the session switched to is a
-/// different task.
-pub(crate) fn finish_task(tasks: &SharedTasks, session: &str, report: &AgentReport) {
-    let Some(task) = &report.task else {
-        return;
-    };
-
-    // A member that finished its turn completed the task it was given. An
-    // interrupted or removed one leaves the task alone: the work stopped
-    // without finishing, and a task that still looks pending says exactly that.
-    let graph_state = match report.status {
-        ChildStatus::Sleeping => dx_core::task::TaskState::Completed,
-        ChildStatus::Failed => dx_core::task::TaskState::Pending,
-        ChildStatus::Working | ChildStatus::Paused | ChildStatus::Removed => return,
-    };
-
-    let Some(mut graph) = tasks.graph_in(session) else {
-        tracing::debug!(
-            target: "dx::tasks",
-            agent = %report.agent,
-            "dropping the task update of a child from a session that is no longer open"
-        );
-
-        return;
-    };
-
-    if graph.set_state(task, graph_state).is_err() {
-        return;
-    }
-
-    // The sink journals and broadcasts in one place, so a spawn's task
-    // update looks exactly like a model-driven one.
-    tasks.sink().changed(&graph, task);
-}
-
 /// One entry on the task writer's queue.
 pub enum TaskWrite {
     /// A task change and the journal it belongs to, chosen when the change
@@ -1162,7 +1077,6 @@ impl TaskSink for JournalTaskSink {
             title: title.to_owned(),
             state: dx_core::task::TaskState::Pending,
             blocked: false,
-            owner: None,
         });
     }
 
@@ -1174,7 +1088,6 @@ impl TaskSink for JournalTaskSink {
         self.record(TaskRecord::Updated {
             id: task.id.clone(),
             state: task.state,
-            owner: task.owner.clone(),
         });
 
         self.events.send(AgentEvent::TaskChanged {
@@ -1182,7 +1095,6 @@ impl TaskSink for JournalTaskSink {
             title: task.title.clone(),
             state: task.state,
             blocked: graph.blocked(&task.id),
-            owner: task.owner,
         });
     }
 
@@ -1270,10 +1182,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::{
-        JournalTaskSink, SessionSpawner, SpawnerState, finish_task, spawn_task_writer,
-        switch_session,
-    };
+    use super::{JournalTaskSink, SessionSpawner, SpawnerState, spawn_task_writer, switch_session};
     use crate::child_journal::ChildJournal;
     use crate::children::{ChildRuntime, RootView, SessionBinding};
     use crate::session::SessionJournal;
@@ -1424,7 +1333,6 @@ mod tests {
             ledger: None,
             registry: registry.clone(),
             events: EventEmitter::channel().0,
-            mode: Arc::new(std::sync::RwLock::new(dx_core::policy::Mode::Coding)),
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
         };
@@ -1514,11 +1422,10 @@ mod tests {
         }
     }
 
-    fn updated(id: &str, state: TaskState, owner: Option<&str>) -> TaskRecord {
+    fn updated(id: &str, state: TaskState) -> TaskRecord {
         TaskRecord::Updated {
             id: TaskId::new(id),
             state,
-            owner: owner.map(str::to_owned),
         }
     }
 
@@ -1534,24 +1441,21 @@ mod tests {
         run(&create, &fixture.context, json!({ "title": "parser" })).await;
 
         fixture
-            .wait_for(
-                &fixture.second,
-                &updated("task-1", TaskState::Pending, None),
-            )
+            .wait_for(&fixture.second, &updated("task-1", TaskState::Pending))
             .await;
 
         assert_eq!(
             fixture.journaled(&fixture.first),
             vec![
                 created("task-1", "schema"),
-                updated("task-1", TaskState::Pending, None),
+                updated("task-1", TaskState::Pending),
             ]
         );
         assert_eq!(
             fixture.journaled(&fixture.second),
             vec![
                 created("task-1", "parser"),
-                updated("task-1", TaskState::Pending, None),
+                updated("task-1", TaskState::Pending),
             ]
         );
     }
@@ -1574,7 +1478,7 @@ mod tests {
         run(
             child_update.as_ref(),
             &fixture.context,
-            json!({ "id": "task-1", "state": "in_progress", "owner": "a1" }),
+            json!({ "id": "task-1", "state": "in_progress" }),
         )
         .await;
 
@@ -1594,36 +1498,16 @@ mod tests {
 
         assert!(refused.is_err(), "a stale child's task update is refused");
 
-        // The late completion report names the first session's task-1.
-        finish_task(
-            &fixture.tasks,
-            &first_id,
-            &AgentReport {
-                agent: AgentId::new("a1"),
-                role: "worker".to_owned(),
-                status: ChildStatus::Sleeping,
-                summary: "done".to_owned(),
-                steps: 1,
-                usage: dx_core::usage::Usage::default(),
-                task: Some(TaskId::new("task-1")),
-                worktree: None,
-                elapsed_ms: 1,
-            },
-        );
-
         run(&create, &fixture.context, json!({ "title": "marker" })).await;
         fixture
-            .wait_for(
-                &fixture.second,
-                &updated("task-2", TaskState::Pending, None),
-            )
+            .wait_for(&fixture.second, &updated("task-2", TaskState::Pending))
             .await;
 
         assert_eq!(
             fixture.journaled(&fixture.second),
             vec![
                 created("task-2", "marker"),
-                updated("task-2", TaskState::Pending, None),
+                updated("task-2", TaskState::Pending),
             ],
             "nothing from the abandoned child reached the new session"
         );
@@ -1640,8 +1524,8 @@ mod tests {
             fixture.journaled(&fixture.first),
             vec![
                 created("task-1", "delegated"),
-                updated("task-1", TaskState::Pending, None),
-                updated("task-1", TaskState::InProgress, Some("a1")),
+                updated("task-1", TaskState::Pending),
+                updated("task-1", TaskState::InProgress),
             ]
         );
     }
@@ -1725,7 +1609,6 @@ mod tests {
             role: "worker".to_owned(),
             prompt: "look at the parser".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: Isolation::Shared,
             tools: None,
             profile: ChildProfile {
@@ -1752,7 +1635,6 @@ mod tests {
             summary: "done".to_owned(),
             steps: 1,
             usage: dx_core::usage::Usage::default(),
-            task: None,
             worktree: None,
             elapsed_ms: 1,
         }
@@ -1837,14 +1719,18 @@ mod tests {
             notices.is_empty(),
             "a stale report cannot be delivered into the new session"
         );
+        let graph = fixture.state.tasks.graph();
+
         assert!(
-            spawner.task_exists(&TaskId::new("task-7")),
+            graph.get(&TaskId::new("task-7")).is_some(),
             "the new session's graph is restored"
         );
         assert!(
-            !spawner.task_exists(&TaskId::new("task-1")),
+            graph.get(&TaskId::new("task-1")).is_none(),
             "the graph of the session left behind is gone, not merged"
         );
+
+        drop(graph);
 
         // A child spawned after the switch records into the session switched to.
         // Its request names a session of the caller's choosing, which the spawner
@@ -1955,7 +1841,6 @@ mod tests {
     #[tokio::test]
     async fn a_rebind_without_a_journal_names_the_next_children_as_a_run() {
         let fixture = fixture().await;
-        let spawner = SessionSpawner::new(Arc::clone(&fixture.state));
         let create = TaskCreateTool::new(Arc::clone(&fixture.tasks));
 
         run(&create, &fixture.context, json!({ "title": "schema" })).await;
@@ -1976,7 +1861,12 @@ mod tests {
             "child journals of the run land in the run's own directory"
         );
         assert!(
-            !spawner.task_exists(&TaskId::new("task-1")),
+            fixture
+                .state
+                .tasks
+                .graph()
+                .get(&TaskId::new("task-1"))
+                .is_none(),
             "the graph of the session left behind is gone, not merged"
         );
     }
@@ -2466,17 +2356,14 @@ mod member_tests {
         AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
         MemberHandle, MemberLauncher, RestoredMember, SpawnRequest, ToolSelection,
     };
-    use dx_core::task::TaskId;
+    use dx_core::task::TaskState;
     use dx_core::tool::{
         Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
     };
     use dx_tools::agent_tools::AgentSpawner;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{
-        SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, finish_task,
-        spawn_task_writer,
-    };
+    use super::{SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, spawn_task_writer};
     use crate::children::{ChildRuntime, RootView};
 
     /// A provider these tests never run: they drive the registry and the
@@ -2585,7 +2472,6 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
         };
@@ -2619,7 +2505,6 @@ mod member_tests {
             summary: "done".to_owned(),
             steps: 1,
             usage: dx_core::usage::Usage::default(),
-            task: None,
             worktree: None,
             elapsed_ms: 10,
         }
@@ -2660,7 +2545,6 @@ mod member_tests {
             role: "general".to_owned(),
             prompt: "long job".to_owned(),
             system_prompt: None,
-            task: None,
             isolation: Isolation::Shared,
             tools: Some(ToolSelection::parse(&["read_file".to_owned()]).expect("selection")),
             profile: ChildProfile {
@@ -3205,38 +3089,22 @@ mod member_tests {
         assert!(!started.queued, "the queued flag is cleared when it starts");
     }
 
+    /// A member's life and the task list are separate: removing one leaves
+    /// every task exactly as the model left it.
     #[tokio::test]
-    async fn removing_a_member_keeps_a_completed_task_completed() {
+    async fn removing_a_member_leaves_the_task_graph_alone() {
         let dir = tempfile::tempdir().expect("state dir");
         let (_paths, journal) = pending_journal(dir.path());
         let (state, _launcher) = spawner(dir.path(), Arc::clone(&journal));
 
         let task = state.tasks.graph().create("delegated", []).expect("a task");
-        let mut member = request("a1");
 
-        member.task = Some(task.clone());
-
-        state.registry.register(member).expect("a1 starts");
-
-        finish_task(
-            &state.tasks,
-            journal.id().as_str(),
-            &AgentReport {
-                task: Some(task.clone()),
-                ..report("a1", ChildStatus::Sleeping)
-            },
-        );
-
-        let task_state = |id: &TaskId| {
-            state
-                .tasks
-                .graph()
-                .get(id)
-                .map(|task| task.state)
-                .expect("the task")
-        };
-
-        assert_eq!(task_state(&task), dx_core::task::TaskState::Completed);
+        state
+            .tasks
+            .graph()
+            .set_state(&task, TaskState::InProgress)
+            .expect("state");
+        state.registry.register(request("a1")).expect("a1 starts");
 
         SessionSpawner::new(Arc::clone(&state))
             .remove(&[AgentId::new("a1")])
@@ -3244,9 +3112,9 @@ mod member_tests {
             .expect("removed");
 
         assert_eq!(
-            task_state(&task),
-            dx_core::task::TaskState::Completed,
-            "removing a member cannot un-finish the work it reported"
+            state.tasks.graph().get(&task).map(|task| task.state),
+            Some(TaskState::InProgress),
+            "removing a member cannot change a task"
         );
     }
 
@@ -3406,7 +3274,6 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake,
             swarm: Arc::clone(&swarm),
         };
@@ -3686,7 +3553,6 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
-            mode: Arc::new(std::sync::RwLock::new(Mode::Coding)),
             wake,
             swarm: Arc::clone(&swarm),
         };
@@ -4110,7 +3976,7 @@ mod member_tests {
         let lines = summary.lines().collect::<Vec<_>>();
 
         assert!(
-            lines[0].starts_with("**swarm `") && lines[0].contains(&swarm_name),
+            lines[0].starts_with("@user **swarm `") && lines[0].contains(&swarm_name),
             "the headline is its own line: {summary}"
         );
         assert!(
@@ -4203,17 +4069,74 @@ mod member_tests {
             .expect("the summary post");
 
         assert_eq!(posted.from, dx_core::board::DX);
-        assert!(
-            posted.to.contains(&dx_core::board::USER.to_owned()),
-            "the summary mentions the user, who reads it as a card: {:?}",
-            posted.to
+        assert_eq!(
+            posted.to,
+            vec![dx_core::board::USER.to_owned()],
+            "the summary is the user's, not an address to the members its table names"
         );
         assert!(
             posted
                 .text
-                .starts_with(&format!("@user swarm `{swarm_name}` finished")),
+                .starts_with(&format!("@user **swarm `{swarm_name}` finished**")),
             "{}",
             posted.text
         );
+    }
+
+    /// The summary reads as a report before anyone joins it: no table to draw,
+    /// and the post count agrees with the number of posts.
+    #[tokio::test]
+    async fn a_summary_with_no_members_counts_its_posts() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+
+        state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+
+        state
+            .swarm
+            .note_to(
+                dx_core::board::DX,
+                vec![dx_core::board::USER.to_owned()],
+                "one post".to_owned(),
+            )
+            .await
+            .expect("a post");
+
+        let summary = state.swarm_summary(&state.swarm.view().expect("a swarm"));
+
+        assert!(summary.contains("· 1 post ·"), "{summary}");
+        assert!(
+            summary.contains("The swarm had no members left."),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("| member | state | branch |"),
+            "an empty roster has no table to draw: {summary}"
+        );
+
+        state
+            .swarm
+            .note_to(
+                dx_core::board::DX,
+                vec![dx_core::board::USER.to_owned()],
+                "another post".to_owned(),
+            )
+            .await
+            .expect("a second post");
+
+        let summary = state.swarm_summary(&state.swarm.view().expect("a swarm"));
+
+        assert!(summary.contains("· 2 posts ·"), "{summary}");
     }
 }

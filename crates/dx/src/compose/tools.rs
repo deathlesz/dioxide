@@ -9,7 +9,6 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use dx_core::policy::Mode;
 use dx_core::provider::Provider;
 use dx_core::subagent::AgentRegistry;
 use dx_core::task::TaskGraph;
@@ -129,8 +128,6 @@ pub(super) struct ChildInputs<'a> {
     pub(super) context: &'a ToolContext,
     pub(super) prompts: &'a Prompts,
     pub(super) max_output_tokens: u32,
-    /// The mode the session starts in; members follow it turn by turn.
-    pub(super) mode: Mode,
 }
 
 impl ChildInputs<'_> {
@@ -151,7 +148,6 @@ impl ChildInputs<'_> {
             context,
             prompts,
             max_output_tokens,
-            mode,
         } = self;
 
         let agents = AgentRegistry::new(settings.agents.limits);
@@ -272,7 +268,6 @@ impl ChildInputs<'_> {
             ledger: env.ledger.clone(),
             registry: agents.clone(),
             events: env.events.clone(),
-            mode: Arc::new(RwLock::new(mode)),
             wake: Arc::clone(&wake),
             swarm: Arc::clone(&swarm),
         };

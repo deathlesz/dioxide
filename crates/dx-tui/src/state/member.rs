@@ -116,6 +116,14 @@ impl PendingCall {
             _ => None,
         }
     }
+
+    /// The call this event belongs to.
+    fn call_id(&self) -> &str {
+        match self {
+            Self::Started { call_id, .. } | Self::Progress { call_id, .. } => call_id,
+            Self::Result(call) => &call.call_id,
+        }
+    }
 }
 
 impl Clone for MemberView {
@@ -265,6 +273,10 @@ impl MemberView {
         let existing = self.transcript.entries.iter().position(
             |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &call.call_id),
         );
+        let placement = start
+            .as_ref()
+            .map(|start| start.placement)
+            .unwrap_or_else(|| self.tools.next_placement(self.transcript.entries.len()));
 
         // The member's own calls draw the same cards the root transcript does:
         // one that has text worth reading is a block, live and restored alike.
@@ -273,6 +285,7 @@ impl MemberView {
             start.as_ref().map(|start| &start.arguments),
             call.status,
             &call.content,
+            placement,
         ) {
             match existing {
                 Some(index) => {
@@ -285,10 +298,6 @@ impl MemberView {
             return;
         }
 
-        let placement = start
-            .as_ref()
-            .map(|start| start.placement)
-            .unwrap_or_else(|| self.tools.next_placement(self.transcript.entries.len()));
         let preview = start
             .as_ref()
             .map(|start| {
@@ -429,6 +438,15 @@ impl AppState {
         let (running, answered): (Vec<_>, Vec<_>) =
             entries.into_iter().partition(|entry| entry.running);
 
+        // A call the snapshot already answered is drawn from that answer. A
+        // buffered event for the same call would draw it a second time, and the
+        // message cards carry no call id to match on, so the calls are collected
+        // here instead.
+        let answered_calls = answered
+            .iter()
+            .filter_map(|entry| entry.call_id.clone())
+            .collect::<std::collections::HashSet<String>>();
+
         member.transcript.entries = entries_from_history(answered, mode);
 
         // A call the journal dispatched and never answered is a live card, not a
@@ -457,6 +475,10 @@ impl AppState {
         // top of the snapshot, which is the state the journal had not recorded
         // yet. A call the snapshot already knows is left to the snapshot.
         for call in std::mem::take(&mut member.pending) {
+            if answered_calls.contains(call.call_id()) {
+                continue;
+            }
+
             match call {
                 PendingCall::Started {
                     call_id,
@@ -596,7 +618,7 @@ mod tests {
     use dx_core::tool::ToolStatus;
 
     use crate::bridge::{AgentView, UiControl};
-    use crate::state::{AppState, Entry, Header};
+    use crate::state::{AppState, CardPlacement, Entry, Header};
 
     fn state() -> AppState {
         AppState::new(Header {
@@ -622,7 +644,6 @@ mod tests {
             status,
             elapsed_ms: 4_000,
             steps: 2,
-            task: None,
             swarm: false,
             worktree: None,
             branch: None,
@@ -748,19 +769,87 @@ mod tests {
             },
         ));
 
+        let entries = &state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries;
+
+        let Entry::MemberCard {
+            heading,
+            body,
+            placement,
+        } = &entries[0]
+        else {
+            panic!("the post drew no card: {entries:?}");
+        };
+
         assert_eq!(
-            state
-                .member
-                .as_ref()
-                .expect("a member view")
-                .transcript
-                .entries,
-            vec![Entry::MemberCard {
+            (heading.as_str(), body.as_str()),
+            ("Post #7", "parser is green")
+        );
+        assert_eq!(
+            placement.anchor, 0,
+            "the card took the position its call was dispatched at"
+        );
+        assert_eq!(entries.len(), 1, "the post drew twice: {entries:?}");
+        assert!(tool_cards(&state).is_empty(), "the post drew a tool row");
+    }
+
+    /// A post that finishes while the member's journal is being read is already
+    /// answered by the snapshot. Replaying its buffered result would draw the
+    /// same card twice, and a message card carries no call id to match on.
+    #[test]
+    fn a_message_answered_by_the_history_snapshot_is_not_drawn_twice() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+
+        // The post finishes while the journal is being read, so its result
+        // arrives before the snapshot that already holds it.
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: "board_post".to_owned(),
+                status: ToolStatus::Ok,
+                content: "posted #7, mentioning @coordinator.".to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            },
+        ));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![HistoryEntry {
+                role: HistoryRole::Tool,
+                text: "posted #7, mentioning @coordinator.".to_owned(),
+                images: Vec::new(),
+                tool: Some("board_post".to_owned()),
+                arguments: Some(serde_json::json!({ "text": "parser is green" })),
+                status: Some(ToolStatus::Ok),
+                truncated: false,
+                call_id: Some("call-1".to_owned()),
+                running: false,
+            }],
+        });
+
+        let entries = &state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries;
+
+        assert_eq!(entries.len(), 1, "the post was drawn twice: {entries:?}");
+        assert_eq!(
+            entries[0],
+            Entry::MemberCard {
                 heading: "Post #7".to_owned(),
                 body: "parser is green".to_owned(),
-            }]
+                placement: CardPlacement::default(),
+            }
         );
-        assert!(tool_cards(&state).is_empty(), "the post drew a tool row");
     }
 
     #[test]
