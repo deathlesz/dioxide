@@ -761,6 +761,8 @@ async fn write_file_requires_create_parents_for_missing_directories() {
         .await;
 
     assert!(error.contains("does not exist"), "{error}");
+    // The refusal names the way out: models retried the same call without it.
+    assert!(error.contains("create_parents: true"), "{error}");
     assert!(!fixture.path("nested/a.txt").exists());
 
     fixture

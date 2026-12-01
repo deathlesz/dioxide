@@ -66,8 +66,16 @@ fn write(path: &Path, project_root: &Path, args: WriteArgs) -> Result<ToolOutput
 
     let existed = path.exists();
 
-    write_atomically(path, &args.content, args.create_parents)
-        .map_err(|error| ToolError::Failed(error.to_string()))?;
+    write_atomically(path, &args.content, args.create_parents).map_err(|error| {
+        // A missing directory is the one refusal with a flag that lifts it, and
+        // models retry the same call unless the message names it.
+        match error.kind() {
+            std::io::ErrorKind::NotFound if !args.create_parents => {
+                ToolError::Failed(format!("{error}; pass create_parents: true to create it"))
+            }
+            _ => ToolError::Failed(error.to_string()),
+        }
+    })?;
 
     let bytes = args.content.len();
     let action = if existed { "replaced" } else { "created" };
