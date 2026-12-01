@@ -805,24 +805,12 @@ async fn handle_command(
 /// the session never ran has nothing to show, and an unknown name is a mistake
 /// worth reporting rather than an empty screen.
 async fn open_member(session: &Session, runtime: &Runtime, agent: String, events: &Events) {
-    let member = session.agents.as_ref().and_then(|state| {
-        state
-            .registry
-            .snapshots_of(&[])
-            .into_iter()
-            .find(|snapshot| snapshot.id.to_string() == agent)
-    });
+    let (known, working) = member_state(session, &agent);
     let session_id = session
         .current_session
         .lock()
         .map(|id| id.clone())
         .unwrap_or_else(|poison| poison.into_inner().clone());
-    // A member inside a call has a dispatch on disk and no result yet, which the
-    // view reports as running rather than as an unknown outcome.
-    let working = member
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.status == ChildStatus::Working);
-    let known = member.is_some();
     let paths = runtime.paths.clone();
     let target = agent.clone();
 
@@ -831,15 +819,52 @@ async fn open_member(session: &Session, runtime: &Runtime, agent: String, events
     })
     .await;
 
-    match transcript {
-        Ok(Ok(entries)) => {
-            events.control(dx_tui::bridge::UiControl::MemberHistory { agent, entries })
+    let transcript = match transcript {
+        Ok(transcript) => transcript,
+        Err(error) => Err(format!("cannot show @{agent}: {error}")),
+    };
+
+    answer_member_view(agent, transcript, events);
+}
+
+/// Whether the session knows `agent`, and whether it is inside a turn.
+///
+/// A member inside a call has a dispatch on disk and no result yet: that is a
+/// running call, not an unknown outcome. A member that is not working has no call
+/// in flight, so an unanswered dispatch in its journal was interrupted.
+fn member_state(session: &Session, agent: &str) -> (bool, bool) {
+    let Some(member) = session.agents.as_ref().and_then(|state| {
+        state
+            .registry
+            .snapshots_of(&[])
+            .into_iter()
+            .find(|snapshot| snapshot.id.to_string() == agent)
+    }) else {
+        return (false, false);
+    };
+
+    (true, member.status == ChildStatus::Working)
+}
+
+/// Answer one member-view request with its history, or with why there is none.
+///
+/// A refusal still answers the view: an empty history clears the row that says
+/// the transcript is loading, and the warning says why the transcript is empty.
+fn answer_member_view(
+    agent: String,
+    transcript: Result<Vec<dx_core::event::HistoryEntry>, String>,
+    events: &Events,
+) {
+    let entries = match transcript {
+        Ok(entries) => entries,
+        Err(message) => {
+            events.send(AgentEvent::Warning { message });
+
+            Vec::new()
         }
-        Ok(Err(message)) => events.send(AgentEvent::Warning { message }),
-        Err(error) => events.send(AgentEvent::Warning {
-            message: format!("cannot show @{agent}: {error}"),
-        }),
-    }
+    };
+
+    events.control(dx_tui::bridge::UiControl::MemberHistory { agent, entries });
 }
 
 /// The transcript of one member, or the warning that explains why there is none.
@@ -1995,6 +2020,162 @@ mod tests {
         let error =
             super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap_err();
         assert!(error.starts_with("cannot show @a2: "), "{error}");
+    }
+
+    /// A refused member view still answers the request, so the interface can
+    /// clear its loading row, and says why the transcript is empty.
+    #[test]
+    fn a_refused_member_view_answers_with_an_empty_history_then_says_why() {
+        use dx_tui::bridge::UiControl;
+
+        let (emitter, mut rx) = dx_core::EventEmitter::channel();
+        let (events, mut control) = test_events_with_control(&emitter);
+
+        super::answer_member_view(
+            "a9".to_owned(),
+            Err("@a9 is not a member of this session".to_owned()),
+            &events,
+        );
+
+        let (_, answer) = control.try_recv().expect("a member history answer");
+
+        assert!(
+            matches!(&answer, UiControl::MemberHistory { agent, entries } if agent == "a9" && entries.is_empty()),
+            "{answer:?}"
+        );
+        assert!(
+            matches!(
+                rx.try_recv().map(|event| event.event),
+                Ok(dx_core::AgentEvent::Warning { message })
+                    if message == "@a9 is not a member of this session"
+            ),
+            "the reason was not published"
+        );
+    }
+
+    #[test]
+    fn a_member_history_answer_carries_the_entries_it_was_given() {
+        use dx_tui::bridge::UiControl;
+
+        let (emitter, _rx) = dx_core::EventEmitter::channel();
+        let (events, mut control) = test_events_with_control(&emitter);
+        let entries = vec![dx_core::event::HistoryEntry {
+            role: dx_core::event::HistoryRole::Assistant,
+            text: "the parser is clean".to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+            call_id: None,
+            running: false,
+        }];
+
+        super::answer_member_view("a2".to_owned(), Ok(entries.clone()), &events);
+
+        let (_, answer) = control.try_recv().expect("a member history answer");
+
+        assert!(
+            matches!(&answer, UiControl::MemberHistory { agent, entries: sent } if agent == "a2" && sent == &entries),
+            "{answer:?}"
+        );
+    }
+
+    /// The verdict on a member's unanswered call comes from its own status: a
+    /// member inside a turn is running, a member that is not was interrupted.
+    #[tokio::test]
+    async fn a_member_inside_a_turn_answers_its_view_with_a_running_call() {
+        use dx_core::subagent::{AgentId, ChildStatus, Isolation, SpawnRequest};
+
+        let temp = tempfile::tempdir().unwrap();
+        let session = mode_test_session(temp.path()).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let dir = paths.session_dir("session-1");
+
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A member whose turn is held in flight keeps a call in flight with it.
+        let agents = session.agents.as_ref().expect("agents");
+        agents
+            .registry
+            .set_launcher(Arc::new(HoldingMembers::default()));
+        agents
+            .registry
+            .register(SpawnRequest {
+                id: AgentId::new("a2"),
+                role: "worker".into(),
+                prompt: "run the tests".into(),
+                system_prompt: None,
+                task: None,
+                isolation: Isolation::Shared,
+                tools: None,
+                profile: dx_core::subagent::ChildProfile {
+                    route: None,
+                    model: "test/model".into(),
+                    context_limit: 4096,
+                    max_output_tokens: None,
+                    supports_images: None,
+                    supports_reasoning: None,
+                    reasoning_effort: Default::default(),
+                    reasoning_profile: Default::default(),
+                },
+                mode: dx_core::Mode::Coding,
+                session_id: "test".into(),
+                worktree: None,
+                name: None,
+                group: None,
+                swarm: None,
+                brief: None,
+            })
+            .unwrap();
+
+        assert_eq!(super::member_state(&session, "a2"), (true, true));
+        assert_eq!(super::member_state(&session, "a9"), (false, false));
+
+        // The member journaled the dispatch of a call it has not answered.
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+        let call = dx_core::tool::ToolCall::new(
+            "call-1",
+            "bash",
+            serde_json::json!({ "command": "cargo test" }),
+        );
+
+        journal
+            .record_message(&Message::assistant(vec![dx_core::Content::ToolCall(
+                call.clone(),
+            )]))
+            .await
+            .unwrap();
+        journal.record_dispatch(&call).await.unwrap();
+
+        let (known, working) = super::member_state(&session, "a2");
+        let entries =
+            super::member_transcript(&paths, Some("session-1"), known, "a2", working).unwrap();
+
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.running && entry.call_id.as_deref() == Some("call-1")),
+            "a working member's unanswered call is not running: {entries:?}"
+        );
+
+        // The same journal for a member that is not working reads as interrupted.
+        let idle = super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+
+        assert!(idle.iter().all(|entry| !entry.running), "{idle:?}");
+        assert!(
+            idle.iter().any(|entry| entry.text.contains("interrupted")),
+            "an idle member's unanswered call does not say it was interrupted: {idle:?}"
+        );
+        assert_eq!(
+            agents.registry.snapshots_of(&[])[0].status,
+            ChildStatus::Working,
+            "the fixture member is not in flight"
+        );
     }
 
     #[tokio::test]

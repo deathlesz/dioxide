@@ -3178,6 +3178,8 @@ mod tests {
         lines
     }
 
+    /// Open a member whose journal has been answered, the state every live event
+    /// arrives in.
     fn viewing_member(state: &mut AppState) {
         state.open_member(&crate::bridge::AgentView {
             id: "a1".to_owned(),
@@ -3195,6 +3197,10 @@ mod tests {
             worktree: None,
             branch: None,
             report: None,
+        });
+        state.apply_event(crate::bridge::UiControl::MemberHistory {
+            agent: "a1".to_owned(),
+            entries: Vec::new(),
         });
     }
 

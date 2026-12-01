@@ -1375,14 +1375,17 @@ fn entries_from_history(
                         }];
                     }
 
-                    let status = if entry.running {
-                        "running".to_owned()
-                    } else {
-                        entry
-                            .status
-                            .map(status_label)
-                            .unwrap_or_else(|| "ok".to_owned())
-                    };
+                    // A call the journal dispatched and never answered has no
+                    // outcome to render: the member view draws it as a live card
+                    // from its own tool runs and skips the row here.
+                    if entry.running {
+                        return Vec::new();
+                    }
+
+                    let status = entry
+                        .status
+                        .map(status_label)
+                        .unwrap_or_else(|| "ok".to_owned());
                     let preview = entry
                         .arguments
                         .as_ref()
@@ -2255,7 +2258,6 @@ mod tests {
                 tool: None,
                 status: None,
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -2405,7 +2407,6 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -2467,7 +2468,6 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
-
                     call_id: None,
                     running: false,
                 }],
@@ -2519,7 +2519,6 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -2551,7 +2550,6 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
-
                     call_id: None,
                     running: false,
                 }],
@@ -2578,7 +2576,6 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -2810,7 +2807,6 @@ mod tests {
                 tool: None,
                 status: None,
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -3432,7 +3428,6 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
-
                     call_id: None,
                     running: false,
                 },
@@ -3444,7 +3439,6 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
-
                     call_id: None,
                     running: false,
                 },
@@ -3594,7 +3588,6 @@ mod tests {
                 arguments: Some(serde_json::json!({ "name": "review" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -4098,7 +4091,6 @@ mod tests {
                 arguments: Some(serde_json::json!({ "plan": "# Restored" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -4172,7 +4164,6 @@ mod tests {
                 arguments: Some(serde_json::json!({ "plan": "# Restored\n\nBody." })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
-
                 call_id: None,
                 running: false,
             }],
@@ -4720,30 +4711,41 @@ mod tests {
         assert_eq!(state.input(), "latestx");
     }
 
-    /// A row the view replay produced for a call the member is still inside keeps
-    /// its id and reads as running, so the live result can complete it.
+    /// A call the journal dispatched and never answered has no outcome to
+    /// render: the member view draws it as a live card instead, so no row is
+    /// produced here (and never a fake one marked `ok`).
     #[test]
-    fn a_restored_running_call_keeps_its_id_and_status() {
+    fn a_restored_unanswered_call_is_left_to_the_live_card() {
         let entries = entries_from_history(
-            vec![HistoryEntry {
-                role: HistoryRole::Tool,
-                text: String::new(),
-                images: Vec::new(),
-                tool: Some("bash".to_owned()),
-                arguments: Some(serde_json::json!({ "command": "cargo test" })),
-                status: None,
-                truncated: false,
-                call_id: Some("call-1".to_owned()),
-                running: true,
-            }],
+            vec![
+                HistoryEntry {
+                    role: HistoryRole::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool: Some("bash".to_owned()),
+                    arguments: Some(serde_json::json!({ "command": "cargo test" })),
+                    status: None,
+                    truncated: false,
+                    call_id: Some("call-1".to_owned()),
+                    running: true,
+                },
+                HistoryEntry {
+                    role: HistoryRole::Assistant,
+                    text: "still working".to_owned(),
+                    images: Vec::new(),
+                    tool: None,
+                    arguments: None,
+                    status: None,
+                    truncated: false,
+                    call_id: None,
+                    running: false,
+                },
+            ],
             dx_core::policy::Mode::Coding,
         );
 
-        assert!(
-            matches!(&entries[0], Entry::Tool { call_id, status, title, .. }
-                if call_id == "call-1" && status == "running" && title == "cargo test"),
-            "{entries:?}"
-        );
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].body(), "still working");
     }
 
     fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {

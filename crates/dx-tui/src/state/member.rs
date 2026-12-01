@@ -44,6 +44,72 @@ pub struct MemberView {
     /// The composer text this view installed, so `Esc` can tell the prefill
     /// from a draft the user typed.
     pub prefill: String,
+    /// Tool events that arrived before this view's history did.
+    pending: Vec<PendingCall>,
+}
+
+/// A tool event the view received while its history was still being read.
+///
+/// The history snapshot replaces the entry list outright, so a card the view
+/// applied in that window would be erased, or doubled when the snapshot carries
+/// the same call. These are held here and applied after the snapshot, in the
+/// order they arrived.
+#[derive(Debug)]
+enum PendingCall {
+    Started {
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+    },
+    Progress {
+        call_id: String,
+        chunk: String,
+        truncated: bool,
+    },
+    Result(MemberCall),
+}
+
+impl PendingCall {
+    /// The buffered form of a tool event, or `None` for anything else.
+    fn of(event: &AgentEvent) -> Option<Self> {
+        match event {
+            AgentEvent::ToolCallStarted {
+                call_id,
+                tool,
+                arguments,
+            } => Some(Self::Started {
+                call_id: call_id.clone(),
+                tool: tool.clone(),
+                arguments: arguments.clone(),
+            }),
+            AgentEvent::ToolProgress {
+                call_id,
+                chunk,
+                truncated,
+            } => Some(Self::Progress {
+                call_id: call_id.clone(),
+                chunk: chunk.clone(),
+                truncated: *truncated,
+            }),
+            AgentEvent::ToolResult {
+                call_id,
+                tool,
+                status,
+                content,
+                truncated,
+                images,
+                ..
+            } => Some(Self::Result(MemberCall {
+                call_id: call_id.clone(),
+                tool: tool.clone(),
+                status: *status,
+                content: content.clone(),
+                truncated: *truncated,
+                images: images.clone(),
+            })),
+            _ => None,
+        }
+    }
 }
 
 impl Clone for MemberView {
@@ -62,6 +128,9 @@ impl Clone for MemberView {
             // from the entries it carries.
             layout: TranscriptLayout::default(),
             prefill: self.prefill.clone(),
+            // A buffered event belongs to the view that was open when it
+            // arrived; a clone rebuilds itself from the history it receives.
+            pending: Vec::new(),
         }
     }
 }
@@ -110,10 +179,14 @@ impl MemberView {
         }
     }
 
-    /// Whether the member is inside a turn right now, which is what makes an
-    /// unanswered call on disk a running call rather than an interrupted one.
-    pub fn working(&self) -> bool {
-        self.status == Some(ChildStatus::Working)
+    /// Whether this view already holds `call_id`, live or committed.
+    fn knows_call(&self, call_id: &str) -> bool {
+        self.tools.runs.iter().any(|run| run.call_id == call_id)
+            || self
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Tool { call_id: id, .. } if id == call_id))
     }
 
     /// Tell the layout cache that an entry it already rendered changed in place.
@@ -243,6 +316,7 @@ impl MemberView {
 }
 
 /// One finished tool call inside a member's turn.
+#[derive(Debug)]
 struct MemberCall {
     call_id: String,
     tool: String,
@@ -297,6 +371,7 @@ impl AppState {
             streams: Streams::default(),
             layout: TranscriptLayout::default(),
             prefill: prefill.clone(),
+            pending: Vec::new(),
         });
         self.input.set_text(prefill);
         self.jump_to_latest();
@@ -326,6 +401,11 @@ impl AppState {
             let Some(call_id) = entry.call_id else {
                 continue;
             };
+
+            if member.knows_call(&call_id) {
+                continue;
+            }
+
             let anchor = member.transcript.entries.len();
 
             member.tools.start(
@@ -334,6 +414,29 @@ impl AppState {
                 entry.arguments.unwrap_or_default(),
                 anchor,
             );
+        }
+
+        // Tool events applied while the read was in flight are applied again on
+        // top of the snapshot, which is the state the journal had not recorded
+        // yet. A call the snapshot already knows is left to the snapshot.
+        for call in std::mem::take(&mut member.pending) {
+            match call {
+                PendingCall::Started {
+                    call_id,
+                    tool,
+                    arguments,
+                } => {
+                    if !member.knows_call(&call_id) {
+                        member.start_call(call_id, tool, arguments);
+                    }
+                }
+                PendingCall::Progress {
+                    call_id,
+                    chunk,
+                    truncated,
+                } => member.tools.record_progress(&call_id, &chunk, truncated),
+                PendingCall::Result(call) => member.complete_call(call),
+            }
         }
 
         member.touch();
@@ -380,6 +483,16 @@ impl AppState {
         let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) else {
             return;
         };
+
+        // The history snapshot replaces what this view holds, so a tool event
+        // that arrives first is applied after it instead.
+        if member.loading
+            && let Some(call) = PendingCall::of(event)
+        {
+            member.pending.push(call);
+
+            return;
+        }
 
         match event {
             AgentEvent::ReasoningDelta { text } => member.streams.push_reasoning(text),
@@ -612,6 +725,10 @@ mod tests {
     fn a_members_tool_call_is_one_live_card_that_its_result_completes() {
         let mut state = state();
         state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
 
         state.apply_event(nested(
             "a2",
@@ -653,6 +770,127 @@ mod tests {
             state.member.as_ref().expect("a member view").banner(),
             "viewing @a2 · working · 4.0s · esc back",
             "a member without a name is addressed by its id"
+        );
+    }
+
+    fn started(call_id: &str) -> AgentEvent {
+        nested(
+            "a2",
+            AgentEvent::ToolCallStarted {
+                call_id: call_id.to_owned(),
+                tool: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "cargo test" }),
+            },
+        )
+    }
+
+    #[test]
+    fn a_tool_start_that_arrived_while_the_history_loaded_is_not_duplicated() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        // The call starts while the journal is being read.
+        state.apply_event(started("call-1"));
+
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .is_empty(),
+            "the call was applied before the snapshot it would lose"
+        );
+
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![unanswered("call-1")],
+        });
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .len(),
+            1,
+            "the same call opened two live cards"
+        );
+
+        state.apply_event(result("call-1", "12 passed"));
+
+        assert_eq!(
+            tool_cards(&state),
+            vec![("call-1".to_owned(), "bash".to_owned(), "ok".to_owned())],
+            "the call did not commit exactly one card"
+        );
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .is_empty(),
+            "a ghost card stayed running after the result"
+        );
+    }
+
+    #[test]
+    fn a_result_that_arrived_while_the_history_loaded_still_completes_the_call() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        // The call finishes while the journal is being read, so the snapshot
+        // still shows it in flight.
+        state.apply_event(result("call-1", "12 passed"));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![unanswered("call-1")],
+        });
+
+        assert_eq!(
+            tool_cards(&state),
+            vec![("call-1".to_owned(), "bash".to_owned(), "ok".to_owned())],
+            "the result was lost with the snapshot"
+        );
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .is_empty(),
+            "the call stayed running although its result had arrived"
+        );
+    }
+
+    #[test]
+    fn a_second_start_for_a_call_already_running_does_not_duplicate_its_card() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
+
+        state.apply_event(started("call-1"));
+        state.apply_event(started("call-1"));
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .len(),
+            1,
+            "one call id produced two live cards"
         );
     }
 

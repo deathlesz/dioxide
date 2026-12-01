@@ -2640,7 +2640,6 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 arguments: Some(json!({ "command": "true" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
-
                 call_id: None,
                 running: false,
             },
@@ -2653,7 +2652,6 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 arguments: Some(json!({ "command": "true" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
-
                 call_id: None,
                 running: false,
             },

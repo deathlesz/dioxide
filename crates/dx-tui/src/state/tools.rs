@@ -30,6 +30,9 @@ impl ToolRuns {
     }
 
     /// A call started: its live card appears at `anchor` and grows with progress.
+    ///
+    /// One id is one call. A second start for an id still in flight would orphan
+    /// the card already tracking it, so the run that got there first wins.
     pub(crate) fn start(
         &mut self,
         call_id: String,
@@ -37,6 +40,10 @@ impl ToolRuns {
         arguments: serde_json::Value,
         anchor: usize,
     ) {
+        if self.index.contains_key(&call_id) {
+            return;
+        }
+
         let title = super::tool_title(&tool, &arguments);
         let preview = super::tool_preview(&tool, &arguments);
         let placement = self.next_placement(anchor);
