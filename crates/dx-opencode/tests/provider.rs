@@ -3,6 +3,7 @@ use std::time::Duration;
 use dx_core::error::ProviderError;
 use dx_core::message::Conversation;
 use dx_core::provider::{FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
+use dx_core::usage::Decimal;
 use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
 use dx_opencode::OpenCodeGoClient;
 use futures_util::StreamExt;
@@ -340,6 +341,74 @@ async fn the_opencode_block_fills_in_missing_openai_fields() {
     assert_eq!(usage.cache_write_tokens, Some(3));
     assert_eq!(usage.cache_read_tokens, None);
     assert_eq!(usage.reasoning_tokens, None);
+}
+
+/// A Go request bills the subscription: the standard `cost` field is zero and
+/// the money that moved travels in `opencode.allowance`, with
+/// `opencode.list_cost` as the pay-as-you-go price. A real charge in the
+/// standard field still wins.
+#[tokio::test]
+async fn the_opencode_billing_block_reports_the_spend() {
+    type Case = (&'static str, Value, Option<&'static str>);
+
+    let cases: [Case; 5] = [
+        (
+            "a pay-as-you-go charge in the standard field wins",
+            json!({ "cost": 0.00042, "opencode": { "allowance": 0.0001, "list_cost": 0.0002 } }),
+            Some("0.00042"),
+        ),
+        (
+            "a zero standard cost leaves the allowance as the spend",
+            json!({
+                "cost": 0,
+                "opencode": { "billing_source": "go", "allowance": 0.00002016, "list_cost": 0.0000336 }
+            }),
+            Some("0.00002016"),
+        ),
+        (
+            "the list cost is the spend when Go sends no allowance",
+            json!({ "cost": 0, "opencode": { "billing_source": "go", "list_cost": 0.0000336 } }),
+            Some("0.0000336"),
+        ),
+        (
+            "a block with no charge leaves the reported zero alone",
+            json!({ "cost": 0, "opencode": { "billing_source": "go" } }),
+            Some("0"),
+        ),
+        (
+            "a response reporting no cost leaves the spend unknown",
+            json!({ "prompt_tokens": 8, "completion_tokens": 2 }),
+            None,
+        ),
+    ];
+
+    for (label, payload, expected) in cases {
+        let server = FakeServer::start(vec![Reply::sse(vec![
+            text_chunk("ok"),
+            usage_chunk(payload.clone()),
+            finish_chunk("stop"),
+            done_chunk(),
+        ])])
+        .await;
+        let client =
+            OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
+        let events = collect(&client, request("hi")).await;
+        let usage = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(ProviderEvent::Usage(usage)) => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("usage event");
+
+        let spend = usage
+            .cost_usd
+            .as_deref()
+            .map(|cost| Decimal::parse(cost).expect("a decimal cost"));
+        let expected = expected.map(|cost| Decimal::parse(cost).expect("a decimal cost"));
+
+        assert_eq!(spend, expected, "{label}: {payload}");
+    }
 }
 
 #[tokio::test]

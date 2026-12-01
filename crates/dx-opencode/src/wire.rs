@@ -38,10 +38,12 @@ pub fn hooks() -> WireHooks {
     }
 }
 
-/// The token counts Go reports in its own `opencode` block.
+/// The token counts and the charge Go reports in its own `opencode` block.
 ///
-/// They are read only where the OpenAI fields are absent, so a response that
-/// sends both cannot be double-counted.
+/// The counts are read only where the OpenAI fields are absent, so a response
+/// that sends both cannot be double-counted. The charge is what Go actually
+/// billed: a subscription request carries `cost: 0` in the standard field and
+/// the amount charged against the allowance here.
 fn opencode_usage(extra: &Map<String, Value>) -> Result<Option<Usage>, ProviderError> {
     let Some(block) = extra.get("opencode") else {
         return Ok(None);
@@ -50,18 +52,39 @@ fn opencode_usage(extra: &Map<String, Value>) -> Result<Option<Usage>, ProviderE
         ProviderError::MalformedStream(format!("invalid opencode usage: {error}"))
     })?;
 
-    Ok(block.tokens.map(|tokens| Usage {
-        input_tokens: tokens.input,
-        output_tokens: tokens.output,
-        cache_read_tokens: tokens.cache_read,
-        cache_write_tokens: tokens.cache_write_5m.or(tokens.cache_write_1h),
-        reasoning_tokens: tokens.reasoning,
+    let tokens = block.tokens;
+    let cost_usd = block
+        .allowance
+        .or(block.list_cost)
+        .map(|cost| cost.to_string());
+
+    if tokens.is_none() && cost_usd.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(Usage {
+        input_tokens: tokens.as_ref().and_then(|tokens| tokens.input),
+        output_tokens: tokens.as_ref().and_then(|tokens| tokens.output),
+        cache_read_tokens: tokens.as_ref().and_then(|tokens| tokens.cache_read),
+        cache_write_tokens: tokens
+            .as_ref()
+            .and_then(|tokens| tokens.cache_write_5m.or(tokens.cache_write_1h)),
+        reasoning_tokens: tokens.as_ref().and_then(|tokens| tokens.reasoning),
+        cost_usd,
         ..Usage::default()
     }))
 }
 
 #[derive(Deserialize)]
 struct OpencodeUsage {
+    /// What this request charged against the Go subscription's allowance. This
+    /// is the money that actually moved.
+    #[serde(default)]
+    allowance: Option<serde_json::Number>,
+    /// What the same request would have cost pay-as-you-go. Reported so a run
+    /// still shows a spend when Go sends no allowance.
+    #[serde(default)]
+    list_cost: Option<serde_json::Number>,
     #[serde(default)]
     tokens: Option<OpencodeTokens>,
 }

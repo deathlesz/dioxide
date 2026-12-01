@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use dx_core::ids::{CallId, GenerationId};
 use dx_core::provider::{FinishReason, ProviderEvent};
 use dx_core::tool::ToolCall;
-use dx_core::usage::Usage;
+use dx_core::usage::{Decimal, Usage};
 use serde::Deserialize;
 
 use crate::sse::{MAX_SSE_FRAME_BYTES, SseEvent};
@@ -594,11 +594,27 @@ impl UsagePayload {
         if let Some(provider_usage) = hooks.usage
             && let Some(reported) = provider_usage(&self.extra)?
         {
+            // A route that bills a subscription sends the standard `cost` field
+            // spelled zero and reports the money that moved only in its own
+            // block, so a zero here says "not this field" rather than "free".
+            // A real pay-as-you-go charge still wins.
+            if reported.cost_usd.is_some()
+                && usage.cost_usd.as_deref().is_none_or(carries_no_charge)
+            {
+                usage.cost_usd.clone_from(&reported.cost_usd);
+            }
+
             usage.fill_from(&reported);
         }
 
         Ok(usage)
     }
+}
+
+/// Whether a standard `cost` field carries no charge: an amount of zero, or a
+/// spelling this build cannot read, which is no more a charge than zero is.
+fn carries_no_charge(cost: &str) -> bool {
+    Decimal::parse(cost).is_none_or(|cost| cost.is_zero())
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,10 +633,13 @@ struct CompletionTokensDetails {
 
 #[cfg(test)]
 mod tests {
+    use dx_core::error::ProviderError;
     use dx_core::provider::ProviderEvent;
+    use dx_core::usage::{Decimal, Usage};
 
-    use super::Assembler;
+    use super::{Assembler, UsagePayload};
     use crate::sse::SseEvent;
+    use crate::wire::WireHooks;
 
     fn event(data: serde_json::Value) -> SseEvent {
         SseEvent {
@@ -1286,5 +1305,71 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(40));
         assert_eq!(usage.cache_read_tokens, Some(800));
         assert_eq!(usage.cache_write_tokens, Some(400));
+    }
+
+    /// A route that bills a subscription spells "billed elsewhere" as `cost: 0`
+    /// and puts the charge in its own block. That block's charge is the spend,
+    /// while a real pay-as-you-go cost in the standard field still wins.
+    #[test]
+    fn a_provider_charge_replaces_an_absent_or_zero_standard_cost() {
+        fn block_charge(
+            extra: &serde_json::Map<String, serde_json::Value>,
+        ) -> Result<Option<Usage>, ProviderError> {
+            Ok(extra
+                .get("block")
+                .and_then(|value| value.as_str())
+                .map(|cost| Usage {
+                    cost_usd: Some(cost.to_owned()),
+                    ..Usage::default()
+                }))
+        }
+
+        let hooks = WireHooks {
+            usage: Some(block_charge),
+            ..WireHooks::default()
+        };
+
+        type Case = (serde_json::Value, Option<&'static str>, &'static str);
+
+        let cases: [Case; 5] = [
+            (
+                serde_json::json!({ "cost": 0, "block": "0.00002" }),
+                Some("0.00002"),
+                "a zero standard cost hides the charge the provider's block reports",
+            ),
+            (
+                serde_json::json!({ "block": "0.00002" }),
+                Some("0.00002"),
+                "an absent standard cost is filled from the provider's block",
+            ),
+            (
+                serde_json::json!({ "cost": 0.5, "block": "0.00002" }),
+                Some("0.5"),
+                "a pay-as-you-go charge in the standard field wins",
+            ),
+            (
+                serde_json::json!({ "cost": 0 }),
+                Some("0"),
+                "a reported zero with no other charge stays a reported zero",
+            ),
+            (
+                serde_json::json!({ "prompt_tokens": 3 }),
+                None,
+                "no cost at all stays unknown",
+            ),
+        ];
+
+        for (payload, expected, label) in cases {
+            let parsed: UsagePayload = serde_json::from_value(payload.clone()).expect("a payload");
+            let usage = parsed.into_usage(hooks).expect("usage");
+
+            let reported = usage
+                .cost_usd
+                .as_deref()
+                .map(|cost| Decimal::parse(cost).expect("a decimal cost"));
+            let expected = expected.map(|cost| Decimal::parse(cost).expect("a decimal cost"));
+
+            assert_eq!(reported, expected, "{label}: {payload}");
+        }
     }
 }

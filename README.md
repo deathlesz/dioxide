@@ -126,7 +126,7 @@ The coordinator posts each member's brief to the board and delegates over it. Ev
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs.
+See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs. The default suite is hermetic; the live provider tests in `crates/dx/tests/live.rs` talk to the real providers and spend real money, so they only run with `DX_LIVE_TESTS=1` (see AGENTS.md).
 
 ## License
 
