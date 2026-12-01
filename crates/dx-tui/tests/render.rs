@@ -665,6 +665,8 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
             tool: None,
             status: None,
             truncated: false,
+            call_id: None,
+            running: false,
         }],
     });
 
@@ -2600,6 +2602,8 @@ fn resumed_notice() -> dx_core::event::HistoryEntry {
         arguments: None,
         status: None,
         truncated: false,
+        call_id: None,
+        running: false,
     }
 }
 
@@ -2636,6 +2640,9 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 arguments: Some(json!({ "command": "true" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
+
+                call_id: None,
+                running: false,
             },
             resumed_notice(),
             dx_core::event::HistoryEntry {
@@ -2646,6 +2653,9 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 arguments: Some(json!({ "command": "true" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
+
+                call_id: None,
+                running: false,
             },
         ],
     });
@@ -3113,6 +3123,8 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
             arguments: None,
             status: None,
             truncated: false,
+            call_id: None,
+            running: false,
         }],
     });
 

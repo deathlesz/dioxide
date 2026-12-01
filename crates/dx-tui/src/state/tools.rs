@@ -16,35 +16,30 @@ pub struct ToolRuns {
     pub(crate) next_card_seq: u64,
 }
 
-impl AppState {
+impl ToolRuns {
     /// Placement for a card dispatched now: after everything committed so far.
-    pub(super) fn next_card_placement(&mut self) -> CardPlacement {
+    pub(crate) fn next_placement(&mut self, anchor: usize) -> CardPlacement {
         let placement = CardPlacement {
-            anchor: self.transcript.entries.len(),
-            seq: self.tools.next_card_seq,
+            anchor,
+            seq: self.next_card_seq,
         };
 
-        self.tools.next_card_seq = self.tools.next_card_seq.wrapping_add(1);
+        self.next_card_seq = self.next_card_seq.wrapping_add(1);
 
         placement
     }
 
-    /// A tool call started: the live card appears now and grows with progress.
-    pub(super) fn start_tool_call(
+    /// A call started: its live card appears at `anchor` and grows with progress.
+    pub(crate) fn start(
         &mut self,
         call_id: String,
         tool: String,
         arguments: serde_json::Value,
+        anchor: usize,
     ) {
-        self.commit_reasoning();
-        self.set_status(format!("running {}", friendly_tool_name(&tool)));
-        self.push_tool_run(call_id, tool, arguments);
-    }
-
-    fn push_tool_run(&mut self, call_id: String, tool: String, arguments: serde_json::Value) {
         let title = super::tool_title(&tool, &arguments);
         let preview = super::tool_preview(&tool, &arguments);
-        let placement = self.next_card_placement();
+        let placement = self.next_placement(anchor);
         let run = ToolRun {
             call_id: call_id.clone(),
             tool,
@@ -60,14 +55,14 @@ impl AppState {
             placement,
         };
 
-        self.tools.index.insert(call_id, self.tools.runs.len());
-        self.tools.runs.push(run);
+        self.index.insert(call_id, self.runs.len());
+        self.runs.push(run);
     }
 
     /// Grow the live card of a call that is still running.
-    pub(super) fn record_tool_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
-        if let Some(index) = self.tools.index.get(call_id).copied() {
-            let run = &mut self.tools.runs[index];
+    pub(crate) fn record_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
+        if let Some(index) = self.index.get(call_id).copied() {
+            let run = &mut self.runs[index];
 
             if run.progress.len() < TOOL_PROGRESS_CAP {
                 let room = TOOL_PROGRESS_CAP - run.progress.len();
@@ -87,39 +82,84 @@ impl AppState {
         }
     }
 
-    pub(super) fn take_tool_run(&mut self, call_id: &str) -> Option<ToolRun> {
-        let index = self.tools.index.remove(call_id)?;
+    pub(crate) fn take(&mut self, call_id: &str) -> Option<ToolRun> {
+        let index = self.index.remove(call_id)?;
 
-        Some(self.remove_tool_run_at(index))
+        Some(self.remove_at(index))
     }
 
-    pub(super) fn remove_tool_run_at(&mut self, index: usize) -> ToolRun {
-        let run = self.tools.runs.remove(index);
+    pub(crate) fn remove_at(&mut self, index: usize) -> ToolRun {
+        let run = self.runs.remove(index);
 
         // Removing shifts every later index; rebuild the lookup.
-        self.tools.index.clear();
-
-        for (position, run) in self.tools.runs.iter().enumerate() {
-            self.tools.index.insert(run.call_id.clone(), position);
-        }
+        self.reindex();
 
         run
     }
 
     /// A turn boundary commits finished calls but keeps a background process
     /// card live; its exit is not tied to the turn that started it.
-    pub(super) fn retain_process_tool_runs(&mut self) {
-        self.tools.runs.retain(|run| run.process_id.is_some());
-        self.tools.index.clear();
+    pub(crate) fn retain_processes(&mut self) {
+        self.runs.retain(|run| run.process_id.is_some());
+        self.reindex();
+    }
 
-        for (position, run) in self.tools.runs.iter().enumerate() {
-            self.tools.index.insert(run.call_id.clone(), position);
+    pub(crate) fn clear(&mut self) {
+        self.runs.clear();
+        self.index.clear();
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+
+        for (position, run) in self.runs.iter().enumerate() {
+            self.index.insert(run.call_id.clone(), position);
         }
+    }
+}
+
+impl AppState {
+    /// Placement for a card dispatched now: after everything committed so far.
+    pub(super) fn next_card_placement(&mut self) -> CardPlacement {
+        self.tools.next_placement(self.transcript.entries.len())
+    }
+
+    /// A tool call started: the live card appears now and grows with progress.
+    pub(super) fn start_tool_call(
+        &mut self,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+    ) {
+        self.commit_reasoning();
+        self.set_status(format!("running {}", friendly_tool_name(&tool)));
+        self.push_tool_run(call_id, tool, arguments);
+    }
+
+    fn push_tool_run(&mut self, call_id: String, tool: String, arguments: serde_json::Value) {
+        let anchor = self.transcript.entries.len();
+
+        self.tools.start(call_id, tool, arguments, anchor);
+    }
+
+    pub(super) fn record_tool_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
+        self.tools.record_progress(call_id, chunk, truncated);
+    }
+
+    pub(super) fn take_tool_run(&mut self, call_id: &str) -> Option<ToolRun> {
+        self.tools.take(call_id)
+    }
+
+    pub(super) fn remove_tool_run_at(&mut self, index: usize) -> ToolRun {
+        self.tools.remove_at(index)
+    }
+
+    pub(super) fn retain_process_tool_runs(&mut self) {
+        self.tools.retain_processes();
     }
 
     pub(super) fn clear_tool_runs(&mut self) {
-        self.tools.runs.clear();
-        self.tools.index.clear();
+        self.tools.clear();
     }
 }
 

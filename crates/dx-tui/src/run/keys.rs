@@ -191,7 +191,7 @@ pub(super) fn handle_key(
     match key.code {
         KeyCode::Char('o') if control => {
             state.toggle_expanded();
-            state.set_status(if state.transcript.expanded {
+            state.set_status(if state.active_transcript().expanded {
                 "tool output expanded".to_owned()
             } else {
                 "tool output collapsed".to_owned()
@@ -261,8 +261,8 @@ pub(super) fn handle_key(
         KeyCode::Esc => {
             if state.member.is_some() && (state.input().is_empty() || state.member_prefill_only()) {
                 state.close_member();
-            } else if state.transcript.selection.is_some() {
-                state.transcript.selection = None;
+            } else if state.active_transcript().selection.is_some() {
+                state.active_transcript_mut().selection = None;
                 state.set_status("selection cleared".to_owned());
             } else if state.busy {
                 // Esc interrupts the coordinator's own turn only: the members
@@ -276,10 +276,10 @@ pub(super) fn handle_key(
         KeyCode::Enter => {
             enter(state, commands);
         }
-        // A member view has no viewport of its own to page, and the session
-        // transcript behind it must keep the position it had.
-        KeyCode::PageUp if state.member.is_none() => state.scroll_up(state.page_step()),
-        KeyCode::PageDown if state.member.is_none() => state.scroll_down(state.page_step()),
+        // Paging pages whichever transcript is on screen; the session's own
+        // keeps its position while a member is shown.
+        KeyCode::PageUp => state.scroll_up(state.page_step()),
+        KeyCode::PageDown => state.scroll_down(state.page_step()),
         _ => {
             if let Some(edit) = crate::edit::binding(&key) {
                 state.edit_input(edit);
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn page_keys_leave_the_session_transcript_alone_behind_a_member_view() {
+    fn page_keys_scroll_the_member_view_and_leave_the_session_transcript_alone() {
         let mut state = state();
         let (commands, _received) = mpsc::unbounded_channel();
 
@@ -635,10 +635,37 @@ mod tests {
         state.transcript.scroll = 1;
         state.transcript.detached_at_tail = false;
 
+        let member = state.member.as_mut().expect("a member view");
+
+        member.transcript.height = 2;
+        member.transcript.max_scroll = 6;
+
         press(&mut state, &commands, KeyCode::PageUp);
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .scroll,
+            2,
+            "PageUp paged the member's own transcript"
+        );
         assert_eq!(state.transcript.scroll, 1, "PageUp scrolled the root");
 
+        assert!(state.detached(), "the member view is scrolled up");
+
         press(&mut state, &commands, KeyCode::PageDown);
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .scroll,
+            0,
+            "PageDown paged the member's own transcript"
+        );
         assert_eq!(state.transcript.scroll, 1, "PageDown scrolled the root");
     }
 
@@ -755,6 +782,36 @@ mod tests {
             &mut question,
         );
         assert!(state.reasoning.show_reasoning);
+    }
+
+    #[test]
+    fn ctrl_o_expands_the_member_view_and_leaves_the_session_transcript_alone() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        sleeping_agent(&mut state);
+        state.show_member("a1", &commands);
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        );
+
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .expanded,
+            "ctrl+o did not expand the member's tool output"
+        );
+        assert!(
+            !state.transcript.expanded,
+            "ctrl+o expanded the session transcript behind the member"
+        );
     }
 
     #[test]

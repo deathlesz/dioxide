@@ -49,10 +49,11 @@ use processes::Processes;
 use queue::Queue;
 pub use reasoning::{Reasoning, ReasoningSource};
 use sessions::SessionList;
-use streams::Streams;
+pub use streams::Streams;
 pub use swarm::{PostView, SwarmView};
-use tools::{ToolOutcome, ToolRuns};
-pub use transcript::{Point, Selection, Transcript};
+use tools::ToolOutcome;
+pub use tools::ToolRuns;
+pub use transcript::{BusyTurn, Point, Selection, Transcript, TranscriptView};
 use turn::TurnState;
 
 /// What a `↓` press opens.
@@ -1374,10 +1375,14 @@ fn entries_from_history(
                         }];
                     }
 
-                    let status = entry
-                        .status
-                        .map(status_label)
-                        .unwrap_or_else(|| "ok".to_owned());
+                    let status = if entry.running {
+                        "running".to_owned()
+                    } else {
+                        entry
+                            .status
+                            .map(status_label)
+                            .unwrap_or_else(|| "ok".to_owned())
+                    };
                     let preview = entry
                         .arguments
                         .as_ref()
@@ -1392,7 +1397,10 @@ fn entries_from_history(
                         .unwrap_or_default();
 
                     Entry::Tool {
-                        call_id: String::new(),
+                        // Carrying the call id means the result that arrives for
+                        // a call still in flight completes this row instead of
+                        // adding a second card for the same call.
+                        call_id: entry.call_id.unwrap_or_default(),
                         name,
                         status,
                         content: entry.text,
@@ -1959,7 +1967,8 @@ mod tests {
     use dx_core::usage::Decimal;
 
     use super::{
-        AppState, CardPlacement, Entry, Header, ToolPreview, UsageTotals, friendly_tool_name,
+        AppState, CardPlacement, Entry, Header, ToolPreview, UsageTotals, entries_from_history,
+        friendly_tool_name,
     };
     use crate::bridge::{
         AgentsSnapshot, BtwUpdate, ReasoningSnapshot, TasksSnapshot, UiControl, Versioned,
@@ -2246,6 +2255,9 @@ mod tests {
                 tool: None,
                 status: None,
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -2393,6 +2405,9 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -2452,6 +2467,9 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
+
+                    call_id: None,
+                    running: false,
                 }],
             });
 
@@ -2501,6 +2519,9 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -2530,6 +2551,9 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
+
+                    call_id: None,
+                    running: false,
                 }],
             });
 
@@ -2554,6 +2578,9 @@ mod tests {
                 arguments: None,
                 status: None,
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -2783,6 +2810,9 @@ mod tests {
                 tool: None,
                 status: None,
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -3402,6 +3432,9 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
+
+                    call_id: None,
+                    running: false,
                 },
                 HistoryEntry {
                     role: dx_core::event::HistoryRole::Assistant,
@@ -3411,6 +3444,9 @@ mod tests {
                     arguments: None,
                     status: None,
                     truncated: false,
+
+                    call_id: None,
+                    running: false,
                 },
             ],
         });
@@ -3558,6 +3594,9 @@ mod tests {
                 arguments: Some(serde_json::json!({ "name": "review" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -4059,6 +4098,9 @@ mod tests {
                 arguments: Some(serde_json::json!({ "plan": "# Restored" })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -4130,6 +4172,9 @@ mod tests {
                 arguments: Some(serde_json::json!({ "plan": "# Restored\n\nBody." })),
                 status: Some(ToolStatus::Ok),
                 truncated: false,
+
+                call_id: None,
+                running: false,
             }],
         });
 
@@ -4675,6 +4720,32 @@ mod tests {
         assert_eq!(state.input(), "latestx");
     }
 
+    /// A row the view replay produced for a call the member is still inside keeps
+    /// its id and reads as running, so the live result can complete it.
+    #[test]
+    fn a_restored_running_call_keeps_its_id_and_status() {
+        let entries = entries_from_history(
+            vec![HistoryEntry {
+                role: HistoryRole::Tool,
+                text: String::new(),
+                images: Vec::new(),
+                tool: Some("bash".to_owned()),
+                arguments: Some(serde_json::json!({ "command": "cargo test" })),
+                status: None,
+                truncated: false,
+                call_id: Some("call-1".to_owned()),
+                running: true,
+            }],
+            dx_core::policy::Mode::Coding,
+        );
+
+        assert!(
+            matches!(&entries[0], Entry::Tool { call_id, status, title, .. }
+                if call_id == "call-1" && status == "running" && title == "cargo test"),
+            "{entries:?}"
+        );
+    }
+
     fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
             role,
@@ -4684,6 +4755,8 @@ mod tests {
             arguments: None,
             status: None,
             truncated: false,
+            call_id: None,
+            running: false,
         }
     }
 

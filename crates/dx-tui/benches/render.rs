@@ -404,16 +404,23 @@ fn transcript() -> AppState {
 fn toggle_expanded_20k(bencher: Bencher) {
     bencher
         .with_inputs(|| {
-            let state = transcript();
+            let mut state = transcript();
             let mut layout = TranscriptLayout::default();
 
-            layout.sync(&state, WIDTH);
+            {
+                let view = state.view();
+
+                layout.sync(&view, WIDTH);
+            }
 
             (state, layout)
         })
         .bench_local_values(|(mut state, mut layout)| {
             state.toggle_expanded();
-            layout.sync(&state, WIDTH);
+
+            let view = state.view();
+
+            layout.sync(&view, WIDTH);
             black_box(layout.total_lines())
         });
 }
@@ -429,7 +436,9 @@ fn toggle_expanded_20k_before(bencher: Bencher) {
 
             let mut layout = TranscriptLayout::default();
 
-            layout.sync(&state, WIDTH);
+            let view = state.view();
+
+            layout.sync(&view, WIDTH);
             black_box(layout.total_lines())
         });
 }

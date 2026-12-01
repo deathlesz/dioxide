@@ -14,6 +14,7 @@ use std::sync::Arc;
 use dx_core::agent::ConversationSnapshot;
 use dx_core::content::ImageInput;
 use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
+use dx_core::subagent::ChildStatus;
 use dx_tui::bridge::{TuiCommand, TuiEndpoints};
 use tokio::sync::{mpsc, oneshot};
 
@@ -769,7 +770,7 @@ async fn handle_command(
             true
         }
         TuiCommand::OpenMember { agent } => {
-            open_member(session, runtime, &agent, events);
+            open_member(session, runtime, agent, events).await;
 
             true
         }
@@ -798,28 +799,46 @@ async fn handle_command(
 /// recorded.
 ///
 /// The journal is the member's whole conversation, so the view shows the work
-/// it really did. A member the session never ran has nothing to show, and an
-/// unknown name is a mistake worth reporting rather than an empty screen.
-fn open_member(session: &Session, runtime: &Runtime, agent: &str, events: &Events) {
-    let known = session.agents.as_ref().is_some_and(|state| {
+/// it really did. Replaying it is a file read plus, for a member that ran for
+/// minutes, a few hundred kilobytes of parsing, so it runs off the driver loop: a
+/// view request must not stall the events the interface is waiting for. A member
+/// the session never ran has nothing to show, and an unknown name is a mistake
+/// worth reporting rather than an empty screen.
+async fn open_member(session: &Session, runtime: &Runtime, agent: String, events: &Events) {
+    let member = session.agents.as_ref().and_then(|state| {
         state
             .registry
             .snapshots_of(&[])
-            .iter()
-            .any(|snapshot| snapshot.id.to_string() == agent)
+            .into_iter()
+            .find(|snapshot| snapshot.id.to_string() == agent)
     });
     let session_id = session
         .current_session
         .lock()
         .map(|id| id.clone())
         .unwrap_or_else(|poison| poison.into_inner().clone());
+    // A member inside a call has a dispatch on disk and no result yet, which the
+    // view reports as running rather than as an unknown outcome.
+    let working = member
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.status == ChildStatus::Working);
+    let known = member.is_some();
+    let paths = runtime.paths.clone();
+    let target = agent.clone();
 
-    match member_transcript(&runtime.paths, session_id.as_deref(), known, agent) {
-        Ok(entries) => events.control(dx_tui::bridge::UiControl::MemberHistory {
-            agent: agent.to_owned(),
-            entries,
+    let transcript = tokio::task::spawn_blocking(move || {
+        member_transcript(&paths, session_id.as_deref(), known, &target, working)
+    })
+    .await;
+
+    match transcript {
+        Ok(Ok(entries)) => {
+            events.control(dx_tui::bridge::UiControl::MemberHistory { agent, entries })
+        }
+        Ok(Err(message)) => events.send(AgentEvent::Warning { message }),
+        Err(error) => events.send(AgentEvent::Warning {
+            message: format!("cannot show @{agent}: {error}"),
         }),
-        Err(message) => events.send(AgentEvent::Warning { message }),
     }
 }
 
@@ -833,6 +852,7 @@ fn member_transcript(
     session_id: Option<&str>,
     known: bool,
     agent: &str,
+    working: bool,
 ) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
     if !known {
         return Err(format!("@{agent} is not a member of this session"));
@@ -844,7 +864,7 @@ fn member_transcript(
         ));
     };
 
-    member_history(paths, session_id, agent)
+    member_history(paths, session_id, agent, working)
         .map_err(|error| format!("cannot show @{agent}: {error}"))
 }
 
@@ -853,10 +873,12 @@ fn member_history(
     paths: &StatePaths,
     session_id: &str,
     agent: &str,
+    working: bool,
 ) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
-    let conversation = crate::child_journal::ChildJournal::load_conversation(
+    let conversation = crate::child_journal::ChildJournal::load_view(
         &paths.session_dir(session_id),
         agent,
+        working,
     )
     .map_err(|error| error.to_string())?;
 
@@ -1903,7 +1925,7 @@ mod tests {
             .await
             .unwrap();
 
-        let entries = super::member_history(&paths, "session-1", "a2").unwrap();
+        let entries = super::member_history(&paths, "session-1", "a2", false).unwrap();
 
         let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
         assert_eq!(
@@ -1915,7 +1937,7 @@ mod tests {
         // A member that never ran a turn answers with an empty transcript
         // instead of failing the view.
         assert!(
-            super::member_history(&paths, "session-1", "a9")
+            super::member_history(&paths, "session-1", "a9", false)
                 .unwrap()
                 .is_empty()
         );
@@ -1940,23 +1962,24 @@ mod tests {
             .await
             .unwrap();
 
-        let entries = super::member_transcript(&paths, Some("session-1"), true, "a2").unwrap();
+        let entries =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
         assert_eq!(entries.len(), 1);
 
         // A member the session never gave a turn answers with an empty
         // transcript, not a warning.
         assert!(
-            super::member_transcript(&paths, Some("session-1"), true, "a1")
+            super::member_transcript(&paths, Some("session-1"), true, "a1", false)
                 .unwrap()
                 .is_empty()
         );
 
         assert_eq!(
-            super::member_transcript(&paths, Some("session-1"), false, "a9").unwrap_err(),
+            super::member_transcript(&paths, Some("session-1"), false, "a9", false).unwrap_err(),
             "@a9 is not a member of this session"
         );
         assert_eq!(
-            super::member_transcript(&paths, None, true, "a2").unwrap_err(),
+            super::member_transcript(&paths, None, true, "a2", false).unwrap_err(),
             "@a2 has no journal: this session was never recorded"
         );
 
@@ -1969,7 +1992,8 @@ mod tests {
             .write_all(b"not a record\n")
             .unwrap();
 
-        let error = super::member_transcript(&paths, Some("session-1"), true, "a2").unwrap_err();
+        let error =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap_err();
         assert!(error.starts_with("cannot show @a2: "), "{error}");
     }
 

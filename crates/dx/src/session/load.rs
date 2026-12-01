@@ -555,6 +555,36 @@ fn journaled_usd(value: &str) -> Decimal {
 /// earlier record that does not decode is corruption and fails the load rather
 /// than handing the member a conversation with a hole in it.
 pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String> {
+    let (messages, mut original_ids) = child_messages(bytes)?;
+
+    Ok(replay_messages(messages, &mut original_ids).conversation)
+}
+
+/// Rebuild a member's conversation for its transcript view.
+///
+/// The scan is the one [`replay_child_journal`] uses, so the view and a resume
+/// read the journal the same way. The difference is the verdict on a call the
+/// journal dispatched and never answered: that is not an unknown outcome while
+/// the member is still inside the call, so a working member's unanswered call
+/// stays a running row, and a member that is not working reports it as
+/// interrupted. Nothing here reaches an agent loop; [`ToolEvidence::recover`]
+/// stays the resume classifier.
+pub(crate) fn replay_child_journal_for_view(
+    bytes: &[u8],
+    working: bool,
+) -> Result<Conversation, String> {
+    let (messages, mut original_ids) = child_messages(bytes)?;
+
+    Ok(
+        replay_with(messages, &mut original_ids, |evidence, call, repeated| {
+            evidence.recover_for_view(call, repeated, working)
+        })
+        .conversation,
+    )
+}
+
+/// Decode a child journal into the messages it recorded and the call ids it used.
+fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>), String> {
     let accepted = match journal_read::unterminated_record(bytes) {
         Some((start, tail)) if child_line(tail).is_err() => &bytes[..start],
         _ => bytes,
@@ -612,7 +642,7 @@ pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String>
         }
     }
 
-    Ok(replay_messages(messages, &mut original_ids).conversation)
+    Ok((messages, original_ids))
 }
 
 /// One record of a child journal, as far as resuming its conversation needs it.
@@ -817,6 +847,39 @@ impl ToolEvidence {
             "not executed: no matching dispatch or result was recorded",
         )
     }
+
+    /// The outcome a member view attributes to `call`.
+    ///
+    /// A dispatch the journal never answered is only an unknown outcome for a
+    /// resume. A view knows whether the member is still inside the call: while it
+    /// is, the call is reported as running (`None`), and the live result completes
+    /// it; once it is not, the call is reported as interrupted in words a person
+    /// reading a transcript understands. Every other call takes
+    /// [`ToolEvidence::recover`]'s verdict unchanged.
+    fn recover_for_view(
+        &mut self,
+        call: &ToolCall,
+        repeated: bool,
+        working: bool,
+    ) -> Option<ToolResult> {
+        let unanswered =
+            self.results.is_empty() && self.dispatches.iter().any(|dispatch| dispatch == call);
+
+        if unanswered && !repeated {
+            if working {
+                return None;
+            }
+
+            return Some(ToolResult::new(
+                call,
+                ToolStatus::Indeterminate,
+                "interrupted while this call was running; its outcome is unknown",
+                false,
+            ));
+        }
+
+        Some(self.recover(call, repeated))
+    }
 }
 
 /// The conversation a journal replays to, and the timestamp resume reports.
@@ -833,6 +896,21 @@ struct ReplayedConversation {
 fn replay_messages(
     messages: Vec<RecordedMessage>,
     original_ids: &mut HashSet<CallId>,
+) -> ReplayedConversation {
+    replay_with(messages, original_ids, |evidence, call, repeated| {
+        Some(evidence.recover(call, repeated))
+    })
+}
+
+/// Rebuild the conversation, letting `classify` decide each call's outcome.
+///
+/// `None` leaves the call unanswered, which is how a view shows a call that is
+/// still running: its dispatch message stays in the conversation without a
+/// result, and the frontend draws it as running.
+fn replay_with(
+    messages: Vec<RecordedMessage>,
+    original_ids: &mut HashSet<CallId>,
+    mut classify: impl FnMut(&mut ToolEvidence, &ToolCall, bool) -> Option<ToolResult>,
 ) -> ReplayedConversation {
     let mut conversation = Conversation::new();
     let mut last_message_at = 0;
@@ -860,10 +938,11 @@ fn replay_messages(
                     continue;
                 };
 
-                let mut result = evidence
-                    .entry(call.id.clone())
-                    .or_default()
-                    .recover(call, counts[&call.id] > 1);
+                let result = classify(
+                    evidence.entry(call.id.clone()).or_default(),
+                    call,
+                    counts[&call.id] > 1,
+                );
 
                 if !seen_ids.insert(call.id.clone()) {
                     loop {
@@ -875,6 +954,10 @@ fn replay_messages(
                         }
                     }
                 }
+
+                let Some(mut result) = result else {
+                    continue;
+                };
 
                 result.call_id = call.id.clone();
                 results.push(result);
@@ -968,6 +1051,141 @@ mod tests {
     const HEADER: &str = r#"{"v":1,"at":1,"kind":"header","session_id":"s1","project_root":"/","created_at":1,"model":null,"mode":"coding"}"#;
     const SETTINGS: &str = r#"{"v":1,"at":1,"kind":"settings","model":null,"mode":"coding"}"#;
     const USER: &str = r#"{"v":1,"at":2,"kind":"message","message":{"role":"user","content":[{"kind":"text","text":"hi"}]}}"#;
+
+    /// One child-journal record: the nested envelope a member writes.
+    fn child_record(kind: &str, record: &str) -> String {
+        format!(r#"{{"v":1,"at":2,"kind":"{kind}","record":{record}}}"#)
+    }
+
+    /// Opening a member replays its whole journal, so the cost of that replay is
+    /// measured here on a journal of the size a long member run leaves behind
+    /// (80 calls, roughly half a megabyte). The timing is printed, never
+    /// asserted: a loaded machine must not fail the suite.
+    #[test]
+    fn a_long_member_journal_replays_for_its_view() {
+        use dx_core::tool::ToolStatus;
+
+        let mut lines = Vec::new();
+
+        for index in 0..80 {
+            let id = format!("call-{index}");
+
+            lines.push(child_record(
+                "message",
+                &format!(
+                    r#"{{"message":{{"role":"assistant","content":[{{"kind":"tool_call","id":"{id}","name":"bash","arguments":{{"command":"cargo test --package crate-{index} --all-features"}}}}]}}}}"#
+                ),
+            ));
+            lines.push(child_record(
+                "dispatch",
+                &format!(
+                    r#"{{"call":{{"id":"{id}","name":"bash","arguments":{{"command":"cargo test --package crate-{index} --all-features"}}}}}}"#
+                ),
+            ));
+            lines.push(child_record(
+                "tool_result",
+                &format!(
+                    r#"{{"result":{{"call_id":"{id}","name":"bash","status":"ok","content":"{}","truncated":false}}}}"#,
+                    "running 12 tests ".repeat(320)
+                ),
+            ));
+        }
+
+        let bytes = lines.join("\n");
+        let started = std::time::Instant::now();
+        let conversation = super::replay_child_journal_for_view(bytes.as_bytes(), true).unwrap();
+        let elapsed = started.elapsed();
+        let results = conversation
+            .messages()
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .collect::<Vec<_>>();
+
+        eprintln!(
+            "member view replay: {} bytes, {} calls, {elapsed:?}",
+            bytes.len(),
+            results.len()
+        );
+
+        assert_eq!(results.len(), 80);
+        assert!(
+            results.iter().all(|result| result.status == ToolStatus::Ok),
+            "a fully answered journal has no unresolved calls"
+        );
+        assert!(
+            bytes.len() > 400_000,
+            "the fixture is {} bytes",
+            bytes.len()
+        );
+    }
+
+    /// A member view reports a call the journal dispatched and never answered by
+    /// whether the member is still inside it: running while it works, interrupted
+    /// once it is not, and never in the resume classifier's words. The resume
+    /// classifier itself keeps reporting the same journal as indeterminate.
+    #[test]
+    fn a_member_view_shows_an_unanswered_call_as_running_or_interrupted() {
+        use dx_core::tool::ToolStatus;
+
+        let assistant = child_record(
+            "message",
+            r#"{"message":{"role":"assistant","content":[{"kind":"tool_call","id":"c","name":"write_file","arguments":{"path":"a"}}]}}"#,
+        );
+        let dispatch = child_record(
+            "dispatch",
+            r#"{"call":{"id":"c","name":"write_file","arguments":{"path":"a"}}}"#,
+        );
+        let result = child_record(
+            "tool_result",
+            r#"{"result":{"call_id":"c","name":"write_file","status":"ok","content":"done","truncated":false}}"#,
+        );
+        let unanswered = [assistant.clone(), dispatch.clone()].join("\n");
+
+        let calls = |conversation: &dx_core::message::Conversation| {
+            conversation
+                .messages()
+                .iter()
+                .flat_map(dx_core::Message::results)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        let working = super::replay_child_journal_for_view(unanswered.as_bytes(), true).unwrap();
+        assert!(
+            calls(&working).is_empty(),
+            "a working member's unanswered call is running, not an outcome: {:?}",
+            calls(&working)
+        );
+
+        let stopped = super::replay_child_journal_for_view(unanswered.as_bytes(), false).unwrap();
+        let results = calls(&stopped);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].status, ToolStatus::Indeterminate);
+        assert!(
+            results[0].content.contains("interrupted"),
+            "the row says what happened without journal jargon: {}",
+            results[0].content
+        );
+
+        // An answered call keeps its result in a view.
+        let answered = [assistant, dispatch, result].join("\n");
+        let view = super::replay_child_journal_for_view(answered.as_bytes(), true).unwrap();
+        let results = calls(&view);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].status, ToolStatus::Ok);
+        assert_eq!(results[0].content, "done");
+
+        // Resume is untouched: the same unanswered journal stays indeterminate.
+        let resumed = super::replay_child_journal(unanswered.as_bytes()).unwrap();
+        let results = calls(&resumed);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].status, ToolStatus::Indeterminate);
+        assert!(
+            results[0].content.contains("no unambiguous result"),
+            "{}",
+            results[0].content
+        );
+    }
 
     /// The reason a load refuses a journal, as it reaches the caller.
     #[derive(Debug, PartialEq, Eq)]

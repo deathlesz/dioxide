@@ -2,23 +2,27 @@
 //!
 //! A member runs its own agent loop with its own journal, so its conversation is
 //! rebuilt from that journal when the drawer opens it and then streams live from
-//! the nested events the driver forwards. It is deliberately a separate
-//! transcript: the session's own entries must survive viewing a member and
-//! return untouched.
+//! the nested events the driver forwards. It is its own [`Transcript`] — with its
+//! own scroll, selection, live tool runs, and layout cache — so the session's
+//! transcript keeps its position and its cached layout while a member is shown,
+//! and both views draw through the same renderer.
 
+use dx_core::content::ImageInput;
 use dx_core::event::AgentEvent;
 use dx_core::subagent::ChildStatus;
+use dx_core::tool::ToolStatus;
 use tokio::sync::mpsc;
 
 use crate::bridge::TuiCommand;
+use crate::transcript::TranscriptLayout;
 
 use super::{
-    AppState, CardPlacement, Entry, entries_from_history, format_elapsed, status_label,
-    tool_preview, tool_title,
+    AppState, Entry, Streams, ToolRuns, Transcript, TranscriptView, entries_from_history,
+    format_elapsed, preview_from_result, status_label,
 };
 
 /// The member whose conversation replaced the transcript.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct MemberView {
     pub agent: String,
     /// The member's public name, or its id when the spawn gave it none.
@@ -28,15 +32,38 @@ pub struct MemberView {
     pub queued: bool,
     /// Set until the driver answers with the member's history.
     pub loading: bool,
-    /// The member's conversation, oldest first.
-    pub entries: Vec<Entry>,
-    /// Bumped on every change, so the layout cache knows to rebuild.
-    pub generation: u64,
-    /// Assistant text still arriving, drawn after the committed entries.
-    pub streaming: String,
+    /// The member's conversation, with its own scroll and selection.
+    pub transcript: Transcript,
+    /// Tool calls the member has in flight, so their cards stream here too.
+    pub tools: ToolRuns,
+    /// Assistant text and reasoning still arriving.
+    pub streams: Streams,
+    /// The cached layout of this conversation. It lives with the view so opening
+    /// and closing a member never rebuilds the session's own layout.
+    pub layout: TranscriptLayout,
     /// The composer text this view installed, so `Esc` can tell the prefill
     /// from a draft the user typed.
     pub prefill: String,
+}
+
+impl Clone for MemberView {
+    fn clone(&self) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            name: self.name.clone(),
+            status: self.status,
+            elapsed_ms: self.elapsed_ms,
+            queued: self.queued,
+            loading: self.loading,
+            transcript: self.transcript.clone(),
+            tools: self.tools.clone(),
+            streams: self.streams.clone(),
+            // A cached layout is a rendering detail: a clone draws itself again
+            // from the entries it carries.
+            layout: TranscriptLayout::default(),
+            prefill: self.prefill.clone(),
+        }
+    }
 }
 
 impl MemberView {
@@ -60,6 +87,169 @@ impl MemberView {
     pub fn address(&self) -> String {
         format!("@{} ", self.name)
     }
+
+    /// This member's transcript, as the shared renderer takes it.
+    pub fn view<'a>(
+        &'a mut self,
+        theme: crate::theme::Theme,
+        show_reasoning: bool,
+        session_id: &'a str,
+        spinner_phase: usize,
+    ) -> TranscriptView<'a> {
+        TranscriptView {
+            transcript: &mut self.transcript,
+            tools: &self.tools,
+            streams: &self.streams,
+            // The banner above already says the member is working; a second
+            // spinner row under its transcript would only say it twice.
+            busy: None,
+            show_reasoning,
+            theme,
+            session_id,
+            spinner_phase,
+        }
+    }
+
+    /// Whether the member is inside a turn right now, which is what makes an
+    /// unanswered call on disk a running call rather than an interrupted one.
+    pub fn working(&self) -> bool {
+        self.status == Some(ChildStatus::Working)
+    }
+
+    /// Tell the layout cache that an entry it already rendered changed in place.
+    ///
+    /// An append needs no bump: the cache detects it from the entry count, so a
+    /// long conversation is never laid out again for one more row.
+    fn touch(&mut self) {
+        self.transcript.generation = self.transcript.generation.wrapping_add(1);
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.transcript.entries.push(entry);
+    }
+
+    /// Commit buffered reasoning as its own display-only entry, the way the
+    /// session transcript does at the next content boundary.
+    fn commit_reasoning(&mut self) {
+        let Some((text, duration)) = self.streams.take_reasoning() else {
+            return;
+        };
+
+        if !text.trim().is_empty() {
+            self.push(Entry::Reasoning { text, duration });
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        self.commit_reasoning();
+        self.streams.push_text(text);
+    }
+
+    fn complete_text(&mut self, text: &str) {
+        self.commit_reasoning();
+        self.streams.clear_text();
+
+        // A whitespace-only completion renders nothing, and an entry for it
+        // would still separate the cards around it.
+        if !text.trim().is_empty() {
+            self.push(Entry::Assistant(text.to_owned()));
+        }
+    }
+
+    /// A call started: its card streams at the dispatch position.
+    fn start_call(&mut self, call_id: String, tool: String, arguments: serde_json::Value) {
+        self.commit_reasoning();
+
+        let anchor = self.transcript.entries.len();
+
+        self.tools.start(call_id, tool, arguments, anchor);
+    }
+
+    /// A call finished: the row it started completes in place.
+    ///
+    /// A row restored from the member's journal carries the call id, so a view
+    /// opened mid-call completes that row instead of adding a second card for
+    /// the same call.
+    fn complete_call(&mut self, call: MemberCall) {
+        self.commit_reasoning();
+
+        let label = status_label(call.status);
+        let start = self.tools.take(&call.call_id);
+        let placement = start
+            .as_ref()
+            .map(|start| start.placement)
+            .unwrap_or_else(|| self.tools.next_placement(self.transcript.entries.len()));
+        let preview = start
+            .as_ref()
+            .map(|start| {
+                preview_from_result(
+                    &call.tool,
+                    &start.arguments,
+                    &start.preview,
+                    call.status,
+                    &call.content,
+                )
+            })
+            .unwrap_or_default();
+        let duration = start.as_ref().map(|start| start.started.elapsed());
+        let existing = self.transcript.entries.iter().position(
+            |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &call.call_id),
+        );
+        let title = start
+            .as_ref()
+            .map(|start| start.title.clone())
+            .or_else(|| {
+                existing.and_then(|index| match &self.transcript.entries[index] {
+                    Entry::Tool { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+
+        let entry = Entry::Tool {
+            call_id: call.call_id,
+            name: call.tool,
+            status: label,
+            content: call.content,
+            truncated: call.truncated,
+            title,
+            preview,
+            duration,
+            placement,
+            images: call.images,
+        };
+
+        match existing {
+            Some(index) => {
+                self.transcript.entries[index] = entry;
+                self.touch();
+            }
+            None => self.transcript.entries.push(entry),
+        }
+    }
+
+    /// The turn ended: the streamed tail commits and no call is still running.
+    fn finish_turn(&mut self) {
+        self.commit_reasoning();
+
+        if let Some(text) = self.streams.take_text()
+            && !text.trim().is_empty()
+        {
+            self.push(Entry::Assistant(text));
+        }
+
+        self.tools.clear();
+    }
+}
+
+/// One finished tool call inside a member's turn.
+struct MemberCall {
+    call_id: String,
+    tool: String,
+    status: ToolStatus,
+    content: String,
+    truncated: bool,
+    images: Vec<ImageInput>,
 }
 
 impl AppState {
@@ -102,9 +292,10 @@ impl AppState {
             elapsed_ms: agent.elapsed_ms,
             queued: agent.queued,
             loading: true,
-            entries: Vec::new(),
-            generation: 0,
-            streaming: String::new(),
+            transcript: Transcript::default(),
+            tools: ToolRuns::default(),
+            streams: Streams::default(),
+            layout: TranscriptLayout::default(),
             prefill: prefill.clone(),
         });
         self.input.set_text(prefill);
@@ -123,13 +314,34 @@ impl AppState {
             return;
         };
 
-        member.entries = entries_from_history(entries, mode);
+        let (running, answered): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|entry| entry.running);
+
+        member.transcript.entries = entries_from_history(answered, mode);
+
+        // A call the journal dispatched and never answered is a live card, not a
+        // row: the output it streams while the member finishes it lands in the
+        // view, and the result that arrives completes it in place.
+        for entry in running {
+            let Some(call_id) = entry.call_id else {
+                continue;
+            };
+            let anchor = member.transcript.entries.len();
+
+            member.tools.start(
+                call_id,
+                entry.tool.unwrap_or_else(|| "tool".to_owned()),
+                entry.arguments.unwrap_or_default(),
+                anchor,
+            );
+        }
+
+        member.touch();
         member.loading = false;
-        member.generation = member.generation.wrapping_add(1);
         self.jump_to_latest();
     }
 
-    /// Return to the session's transcript.
+    /// Return to the session's transcript, where it was left.
     pub fn close_member(&mut self) {
         let Some(member) = self.member.take() else {
             return;
@@ -139,7 +351,6 @@ impl AppState {
             self.clear_input();
         }
 
-        self.jump_to_latest();
         self.set_status("back to the session".to_owned());
     }
 
@@ -159,53 +370,31 @@ impl AppState {
         }
     }
 
-    /// A member's own event. Only the viewed member's stream reaches its
-    /// transcript; every other member's stays a status line.
+    /// A member's own event, applied the way the session's own events are.
+    ///
+    /// Only the viewed member's stream reaches its transcript; every other
+    /// member's stays a status line, and opening it replays its journal.
     pub(super) fn member_event(&mut self, agent: &str, event: &AgentEvent) {
-        if self
-            .member
-            .as_ref()
-            .is_none_or(|member| member.agent != agent)
-        {
-            return;
-        }
-
         let mode = self.header.mode;
 
-        let Some(member) = self.member.as_mut() else {
+        let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) else {
             return;
         };
 
         match event {
-            // A delta grows the tail the view renders incrementally; it does not
-            // change the committed conversation, so the generation stays put.
-            AgentEvent::TextDelta { text } => {
-                member.streaming.push_str(text);
-
-                return;
-            }
-            AgentEvent::TextCompleted { text } => {
-                member.streaming.clear();
-                if !text.trim().is_empty() {
-                    member.entries.push(Entry::Assistant(text.clone()));
-                }
-            }
+            AgentEvent::ReasoningDelta { text } => member.streams.push_reasoning(text),
+            AgentEvent::TextDelta { text } => member.push_text(text),
+            AgentEvent::TextCompleted { text } => member.complete_text(text),
             AgentEvent::ToolCallStarted {
                 call_id,
                 tool,
                 arguments,
-            } => member.entries.push(Entry::Tool {
-                title: tool_title(tool, arguments),
-                preview: tool_preview(tool, arguments),
-                call_id: call_id.clone(),
-                name: tool.clone(),
-                status: "running".to_owned(),
-                content: String::new(),
-                truncated: false,
-                duration: None,
-                placement: CardPlacement::default(),
-                images: Vec::new(),
-            }),
+            } => member.start_call(call_id.clone(), tool.clone(), arguments.clone()),
+            AgentEvent::ToolProgress {
+                call_id,
+                chunk,
+                truncated,
+            } => member.tools.record_progress(call_id, chunk, *truncated),
             AgentEvent::ToolResult {
                 call_id,
                 tool,
@@ -214,51 +403,23 @@ impl AppState {
                 truncated,
                 images,
                 ..
-            } => {
-                let status = status_label(*status);
-
-                match member
-                    .entries
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| matches!(entry, Entry::Tool { call_id: id, .. } if id == call_id))
-                {
-                    Some(Entry::Tool {
-                        status: entry_status,
-                        content: entry_content,
-                        truncated: entry_truncated,
-                        images: entry_images,
-                        ..
-                    }) => {
-                        *entry_status = status;
-                        entry_content.clone_from(content);
-                        *entry_truncated = *truncated;
-                        entry_images.clone_from(images);
-                    }
-                    _ => member.entries.push(Entry::Tool {
-                        call_id: call_id.clone(),
-                        name: tool.clone(),
-                        status,
-                        content: content.clone(),
-                        truncated: *truncated,
-                        title: String::new(),
-                        preview: Default::default(),
-                        duration: None,
-                        placement: CardPlacement::default(),
-                        images: images.clone(),
-                    }),
-                }
-            }
+            } => member.complete_call(MemberCall {
+                call_id: call_id.clone(),
+                tool: tool.clone(),
+                status: *status,
+                content: content.clone(),
+                truncated: *truncated,
+                images: images.clone(),
+            }),
             AgentEvent::UserMessage { text, .. } => {
                 if !text.trim().is_empty() {
-                    member.entries.push(Entry::User(text.clone(), mode));
+                    member.push(Entry::User(text.clone(), mode));
                 }
             }
-            AgentEvent::Error { message } => member.entries.push(Entry::Error(message.clone())),
+            AgentEvent::Error { message } => member.push(Entry::Error(message.clone())),
+            AgentEvent::TurnFinished { .. } => member.finish_turn(),
             _ => {}
         }
-
-        member.generation = member.generation.wrapping_add(1);
     }
 }
 
@@ -269,9 +430,10 @@ mod tests {
     use dx_core::event::{AgentEvent, HistoryEntry, HistoryRole};
     use dx_core::policy::Mode;
     use dx_core::subagent::ChildStatus;
+    use dx_core::tool::ToolStatus;
 
     use crate::bridge::{AgentView, UiControl};
-    use crate::state::{AppState, Header};
+    use crate::state::{AppState, Entry, Header};
 
     fn state() -> AppState {
         AppState::new(Header {
@@ -314,6 +476,23 @@ mod tests {
             arguments: None,
             status: None,
             truncated: false,
+            call_id: None,
+            running: false,
+        }
+    }
+
+    /// A tool row the view replay produced: a call the member is still inside.
+    fn unanswered(call_id: &str) -> HistoryEntry {
+        HistoryEntry {
+            role: HistoryRole::Tool,
+            text: String::new(),
+            images: Vec::new(),
+            tool: Some("bash".to_owned()),
+            arguments: Some(serde_json::json!({ "command": "cargo test" })),
+            status: None,
+            truncated: false,
+            call_id: Some(call_id.to_owned()),
+            running: true,
         }
     }
 
@@ -322,6 +501,41 @@ mod tests {
             agent: agent.to_owned(),
             event: Box::new(event),
         }
+    }
+
+    fn tool_cards(state: &AppState) -> Vec<(String, String, String)> {
+        state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool {
+                    call_id,
+                    name,
+                    status,
+                    ..
+                } => Some((call_id.clone(), name.clone(), status.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn result(call_id: &str, content: &str) -> AgentEvent {
+        nested(
+            "a2",
+            AgentEvent::ToolResult {
+                call_id: call_id.to_owned(),
+                tool: "bash".to_owned(),
+                status: ToolStatus::Ok,
+                content: content.to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            },
+        )
     }
 
     #[test]
@@ -348,7 +562,7 @@ mod tests {
 
         let member = state.member.as_ref().expect("a member view");
         assert!(!member.loading);
-        assert_eq!(member.entries.len(), 2);
+        assert_eq!(member.transcript.entries.len(), 2);
         assert_eq!(
             state.transcript.entries.len(),
             1,
@@ -379,9 +593,15 @@ mod tests {
         ));
 
         let member = state.member.as_ref().expect("a member view");
-        assert_eq!(member.entries.len(), 1, "{:?}", member.entries);
+        assert_eq!(
+            member.transcript.entries.len(),
+            1,
+            "{:?}",
+            member.transcript.entries
+        );
         assert!(
             member
+                .transcript
                 .entries
                 .iter()
                 .all(|entry| entry.body() != "not my transcript")
@@ -401,37 +621,121 @@ mod tests {
                 arguments: serde_json::json!({ "path": "src/main.rs" }),
             },
         ));
-        state.apply_event(nested(
-            "a2",
-            AgentEvent::ToolResult {
-                call_id: "call-1".to_owned(),
-                tool: "read_file".to_owned(),
-                status: dx_core::tool::ToolStatus::Ok,
-                content: "fn main() {}".to_owned(),
-                truncated: false,
-                process_id: None,
-                images: Vec::new(),
-            },
-        ));
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .len(),
+            1,
+            "the call is in flight, so its card is live"
+        );
 
-        let member = state.member.as_ref().expect("a member view");
-        let cards: Vec<_> = member
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                crate::state::Entry::Tool { status, name, .. } => {
-                    Some((name.clone(), status.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+        state.apply_event(result("call-1", "fn main() {}"));
 
-        assert_eq!(cards, vec![("read_file".to_owned(), "ok".to_owned())]);
+        assert_eq!(
+            tool_cards(&state),
+            vec![("call-1".to_owned(), "bash".to_owned(), "ok".to_owned())]
+        );
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .is_empty(),
+            "the live card committed"
+        );
         assert_eq!(
             state.member.as_ref().expect("a member view").banner(),
             "viewing @a2 · working · 4.0s · esc back",
             "a member without a name is addressed by its id"
         );
+    }
+
+    #[test]
+    fn a_view_opened_mid_call_completes_the_call_instead_of_adding_a_card() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![
+                history(HistoryRole::User, "run the tests"),
+                unanswered("call-1"),
+            ],
+        });
+
+        let member = state.member.as_ref().expect("a member view");
+
+        assert_eq!(
+            member
+                .tools
+                .runs
+                .iter()
+                .map(|run| (run.call_id.as_str(), run.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("call-1", "cargo test")],
+            "a call the member is inside is running, not an outcome"
+        );
+        assert!(
+            tool_cards(&state).is_empty(),
+            "a second card was committed for a call that had not finished"
+        );
+
+        state.apply_event(result("call-1", "12 passed"));
+
+        assert_eq!(
+            tool_cards(&state),
+            vec![("call-1".to_owned(), "bash".to_owned(), "ok".to_owned())],
+            "the live result completed the call in place"
+        );
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .tools
+                .runs
+                .is_empty(),
+            "the completed call kept a live card"
+        );
+    }
+
+    #[test]
+    fn a_members_reasoning_streams_and_commits_before_its_answer() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: Vec::new(),
+        });
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ReasoningDelta {
+                text: "the parser is the suspect".to_owned(),
+            },
+        ));
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::TextCompleted {
+                text: "it is clean".to_owned(),
+            },
+        ));
+
+        let member = state.member.as_ref().expect("a member view");
+        assert!(
+            member.streams.reasoning.is_empty(),
+            "reasoning was committed at the content boundary"
+        );
+        assert!(matches!(
+            member.transcript.entries.as_slice(),
+            [Entry::Reasoning { text, .. }, Entry::Assistant(answer)]
+                if text == "the parser is the suspect" && answer == "it is clean"
+        ));
     }
 
     #[test]
@@ -453,6 +757,53 @@ mod tests {
         let entries = &state.transcript.entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].body(), "root entry");
+    }
+
+    #[test]
+    fn a_view_switch_leaves_the_root_scroll_where_it_was() {
+        let mut state = state();
+
+        for index in 0..40 {
+            state.push_info(format!("root entry {index}"));
+        }
+
+        state.transcript.height = 5;
+        state.transcript.max_scroll = 100;
+        state.scroll_up(7);
+
+        assert_eq!(state.transcript.scroll, 7);
+
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        // The member view publishes its own viewport when it is drawn.
+        let member = state.member.as_mut().expect("a member view");
+
+        member.transcript.height = 5;
+        member.transcript.max_scroll = 100;
+
+        state.scroll_up(3);
+
+        assert_eq!(
+            state.transcript.scroll, 7,
+            "the root transcript scrolled while a member was on screen"
+        );
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .scroll,
+            3,
+            "the member view has its own scroll"
+        );
+
+        state.close_member();
+
+        assert_eq!(
+            state.transcript.scroll, 7,
+            "closing the member moved the root transcript"
+        );
     }
 
     #[test]

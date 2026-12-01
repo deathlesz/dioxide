@@ -16,11 +16,30 @@ pub(super) fn handle_mouse(
     layout: &TranscriptLayout,
     enqueue: &mut dyn FnMut(String),
 ) {
-    // A member view draws another conversation in the transcript's place, and
-    // the layout here is the session's: selecting or scrolling through it would
-    // reach text that is not on screen.
-    if state.member.is_some()
-        || state.catalog.picker.is_some()
+    // The layout is the session transcript's; a member's own layout is cached
+    // with its view, so it is taken out for the call and put back after.
+    match state.member.as_mut() {
+        Some(member) => {
+            let member_layout = std::mem::take(&mut member.layout);
+
+            handle_active_view(state, mouse, &member_layout, enqueue);
+
+            if let Some(member) = state.member.as_mut() {
+                member.layout = member_layout;
+            }
+        }
+        None => handle_active_view(state, mouse, layout, enqueue),
+    }
+}
+
+/// Scroll, select, and copy in whichever transcript is on screen.
+fn handle_active_view(
+    state: &mut AppState,
+    mouse: MouseEvent,
+    layout: &TranscriptLayout,
+    enqueue: &mut dyn FnMut(String),
+) {
+    if state.catalog.picker.is_some()
         || state.sessions.picker.is_some()
         || state.reasoning.picker.is_some()
         || state.overlays.question.is_some()
@@ -30,26 +49,26 @@ pub(super) fn handle_mouse(
 
     match mouse.kind {
         MouseEventKind::ScrollUp => {
-            state.transcript.selection = None;
+            state.active_transcript_mut().selection = None;
             state.scroll_up(MOUSE_SCROLL_STEP);
         }
         MouseEventKind::ScrollDown => {
-            state.transcript.selection = None;
+            state.active_transcript_mut().selection = None;
             state.scroll_down(MOUSE_SCROLL_STEP);
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let position = ratatui::layout::Position::new(mouse.column, mouse.row);
-            if state.detached() && state.transcript.jump_area.contains(position) {
+            if state.detached() && state.active_transcript().jump_area.contains(position) {
                 state.jump_to_latest();
-                state.transcript.jump_mouse_down = true;
+                state.active_transcript_mut().jump_mouse_down = true;
                 return;
             }
-            state.transcript.jump_mouse_down = false;
-            let Some(point) = point_at(state, mouse.column, mouse.row) else {
+            state.active_transcript_mut().jump_mouse_down = false;
+            let Some(point) = point_at(state.active_transcript(), mouse.column, mouse.row) else {
                 return;
             };
             let now = now_millis();
-            let previous = state.transcript.selection;
+            let previous = state.active_transcript().selection;
             let repeat = previous.is_some_and(|selection| {
                 selection.clicks >= 1
                     && now.saturating_sub(selection.click_ms) <= DOUBLE_CLICK_MS
@@ -69,7 +88,7 @@ pub(super) fn handle_mouse(
                 focus = end;
             }
 
-            state.transcript.selection = Some(crate::state::Selection {
+            state.active_transcript_mut().selection = Some(crate::state::Selection {
                 anchor,
                 focus,
                 dragging: clicks != 2,
@@ -77,11 +96,11 @@ pub(super) fn handle_mouse(
                 clicks,
             });
         }
-        MouseEventKind::Drag(MouseButton::Left) if !state.transcript.jump_mouse_down => {
-            let Some(mut selection) = state.transcript.selection else {
+        MouseEventKind::Drag(MouseButton::Left) if !state.active_transcript().jump_mouse_down => {
+            let Some(mut selection) = state.active_transcript().selection else {
                 return;
             };
-            let area = state.transcript.area;
+            let area = state.active_transcript().area;
 
             if area.height == 0 {
                 return;
@@ -99,22 +118,24 @@ pub(super) fn handle_mouse(
             let row = mouse
                 .row
                 .clamp(area.y, area.y + area.height.saturating_sub(1));
-            let line = state.transcript.start + (row - area.y) as usize;
+            let line = state.active_transcript().start + (row - area.y) as usize;
 
             selection.focus = crate::state::Point::new(line, (column - area.x) as usize);
             selection.dragging = true;
-            state.transcript.selection = Some(selection);
+            state.active_transcript_mut().selection = Some(selection);
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            if std::mem::take(&mut state.transcript.jump_mouse_down) {
+            let jump_pressed = std::mem::take(&mut state.active_transcript_mut().jump_mouse_down);
+
+            if jump_pressed {
                 return;
             }
-            let Some(mut selection) = state.transcript.selection else {
+            let Some(mut selection) = state.active_transcript().selection else {
                 return;
             };
 
             selection.dragging = false;
-            state.transcript.selection = Some(selection);
+            state.active_transcript_mut().selection = Some(selection);
 
             if selection.is_empty() {
                 return;
@@ -142,8 +163,12 @@ fn now_millis() -> u64 {
 }
 
 /// Transcript point under a screen cell, excluding the vertical padding.
-fn point_at(state: &AppState, column: u16, row: u16) -> Option<crate::state::Point> {
-    let area = state.transcript.area;
+fn point_at(
+    transcript: &crate::state::Transcript,
+    column: u16,
+    row: u16,
+) -> Option<crate::state::Point> {
+    let area = transcript.area;
 
     if area.width == 0 || area.height == 0 {
         return None;
@@ -158,7 +183,7 @@ fn point_at(state: &AppState, column: u16, row: u16) -> Option<crate::state::Poi
     }
 
     Some(crate::state::Point::new(
-        state.transcript.start + (row - area.y) as usize,
+        transcript.start + (row - area.y) as usize,
         (column - area.x) as usize,
     ))
 }
@@ -224,7 +249,7 @@ mod tests {
 
         let mut layout = crate::ui::TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
         state.transcript.area = Rect::new(0, 2, 40, 6);
         state.transcript.max_scroll = 20;
 
@@ -270,13 +295,31 @@ mod tests {
         assert!(clipboard.copied.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn a_member_view_ignores_mouse_selection_and_scrolling() {
+    /// Render the member view once so its own layout publishes the geometry the
+    /// mouse maps back to lines.
+    fn draw_member(state: &mut AppState) {
+        let theme = state.theme;
+        let show_reasoning = state.reasoning.show_reasoning;
+        let session_id = state.header.session_id.clone();
+        let spinner_phase = state.turn.spinner_phase;
+        let member = state.member.as_mut().expect("a member view");
+        let mut layout = std::mem::take(&mut member.layout);
+
+        {
+            let view = member.view(theme, show_reasoning, &session_id, spinner_phase);
+
+            layout.sync(&view, 40);
+        }
+
+        member.layout = layout;
+    }
+
+    fn viewing_member() -> (AppState, crate::ui::TranscriptLayout) {
         let (mut state, layout) = transcript_state(vec![Entry::User(
             "the session's own line".to_owned(),
             dx_core::policy::Mode::Coding,
         )]);
-        let clipboard = RecordingClipboard::default();
+
         state.open_member(&crate::bridge::AgentView {
             id: "a1".to_owned(),
             name: Some("verifier".to_owned()),
@@ -294,13 +337,66 @@ mod tests {
             branch: None,
             report: None,
         });
-        state.transcript.max_scroll = 20;
-        state.scroll_up(2);
+
+        let member = state.member.as_mut().expect("a member view");
+
+        member.transcript.entries = vec![Entry::Assistant("the member's own line".to_owned())];
+        member.transcript.generation = 1;
+
+        draw_member(&mut state);
+
+        let member = state.member.as_mut().expect("a member view");
+
+        member.transcript.area = Rect::new(0, 2, 40, 6);
+        member.transcript.max_scroll = 20;
+
+        // The session transcript sits scrolled, so the assertions below can tell
+        // the two viewports apart.
+        state.transcript.scroll = 2;
+
+        (state, layout)
+    }
+
+    #[test]
+    fn a_member_view_scrolls_and_selects_its_own_transcript() {
+        let (mut state, layout) = viewing_member();
+        let clipboard = RecordingClipboard::default();
+
         let before = state.transcript.scroll;
+
         assert!(before > 0, "the fixture did not scroll");
 
-        // A drag over the member text must not select the session's text: the
-        // layout here is the session's, so a release would copy from it.
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            let (member_before, root_before) = (
+                state
+                    .member
+                    .as_ref()
+                    .expect("a member view")
+                    .transcript
+                    .scroll,
+                state.transcript.scroll,
+            );
+
+            handle_mouse(&mut state, mouse(kind, 5, 3), &layout, &mut |text| {
+                clipboard.enqueue(text)
+            });
+
+            assert_ne!(
+                state
+                    .member
+                    .as_ref()
+                    .expect("a member view")
+                    .transcript
+                    .scroll,
+                member_before,
+                "{kind:?} did not scroll the member view"
+            );
+            assert_eq!(
+                state.transcript.scroll, root_before,
+                "{kind:?} moved the session transcript"
+            );
+        }
+
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Drag(MouseButton::Left),
@@ -316,27 +412,60 @@ mod tests {
             "a selection landed on the session transcript"
         );
         assert!(
-            clipboard
-                .copied
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .is_empty(),
-            "member text landed on the clipboard from the session transcript"
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .selection
+                .is_some(),
+            "the drag selected nothing in the member view"
         );
 
-        // Each wheel direction is checked on its own: scrolling up and down in
-        // one pass would land back on the same offset.
-        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
-            state.transcript.scroll = before;
-            handle_mouse(&mut state, mouse(kind, 5, 3), &layout, &mut |text| {
-                clipboard.enqueue(text)
-            });
+        // The jump affordance under a scrolled member view reattaches it, and
+        // still leaves the session transcript where it was.
+        let root_before = state.transcript.scroll;
 
-            assert_eq!(
-                state.transcript.scroll, before,
-                "{kind:?} moved the session transcript"
-            );
-        }
+        state
+            .member
+            .as_mut()
+            .expect("a member view")
+            .transcript
+            .max_scroll = 20;
+        state.scroll_up(5);
+
+        assert!(state.detached(), "the member view is scrolled up");
+
+        let jump_area = Rect::new(20, 8, 14, 1);
+
+        state
+            .member
+            .as_mut()
+            .expect("a member view")
+            .transcript
+            .jump_area = jump_area;
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), 22, 8),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .scroll,
+            0,
+            "jump to latest did not reattach the member view"
+        );
+        assert_eq!(
+            state.transcript.scroll, root_before,
+            "jump to latest moved the session transcript"
+        );
     }
 
     #[test]

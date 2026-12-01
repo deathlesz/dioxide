@@ -1,6 +1,10 @@
+use std::time::Instant;
+
 use ratatui::layout::Rect;
 
-use super::{AppState, Entry};
+use crate::theme::Theme;
+
+use super::{AppState, Entry, Streams, ToolRuns};
 
 /// One cell in the rendered transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,7 +87,53 @@ pub struct Transcript {
     pub expanded: bool,
 }
 
+impl Transcript {
+    /// Follow the tail again, so new content stays on screen.
+    pub(crate) fn jump_to_latest(&mut self) {
+        self.scroll = 0;
+        self.detached_at_tail = false;
+    }
+
+    /// Whether the view is not following the tail.
+    pub(crate) fn detached(&self) -> bool {
+        self.scroll > 0 || self.detached_at_tail
+    }
+
+    /// Scroll up one page, with a minimum step for tiny terminals.
+    pub(crate) fn page_step(&self) -> usize {
+        self.height.max(1)
+    }
+
+    pub(crate) fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_add(lines).min(self.max_scroll);
+    }
+
+    pub(crate) fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.min(self.max_scroll).saturating_sub(lines);
+
+        if self.scroll == 0 {
+            self.jump_to_latest();
+        }
+    }
+}
+
 impl AppState {
+    /// The transcript on screen: the member's conversation while one is open,
+    /// the session's own otherwise.
+    pub fn active_transcript(&self) -> &Transcript {
+        match &self.member {
+            Some(member) => &member.transcript,
+            None => &self.transcript,
+        }
+    }
+
+    pub fn active_transcript_mut(&mut self) -> &mut Transcript {
+        match &mut self.member {
+            Some(member) => &mut member.transcript,
+            None => &mut self.transcript,
+        }
+    }
+
     /// Append one informational line and scroll to it.
     pub fn push_info(&mut self, text: impl Into<String>) {
         self.transcript.entries.push(Entry::Info(text.into()));
@@ -91,51 +141,89 @@ impl AppState {
         self.jump_to_latest();
     }
 
-    /// Show or hide full tool output.
+    /// Show or hide full tool output in the transcript on screen.
     ///
     /// The renderer rebuilds only tool entries when this flips, so a toggle
     /// never re-parses a long transcript.
     pub fn toggle_expanded(&mut self) {
-        self.transcript.expanded = !self.transcript.expanded;
+        let expanded = self.active_transcript().expanded;
+        self.active_transcript_mut().expanded = !expanded;
     }
 
     /// One transcript viewport, with a minimum step for tiny terminals.
     pub fn page_step(&self) -> usize {
-        self.transcript.height.max(1)
+        self.active_transcript().page_step()
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
-        self.transcript.scroll = self
-            .transcript
-            .scroll
-            .saturating_add(lines)
-            .min(self.transcript.max_scroll);
+        self.active_transcript_mut().scroll_up(lines);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
-        self.transcript.scroll = self
-            .transcript
-            .scroll
-            .min(self.transcript.max_scroll)
-            .saturating_sub(lines);
-
-        if self.transcript.scroll == 0 {
-            self.jump_to_latest();
-        }
+        self.active_transcript_mut().scroll_down(lines);
     }
 
     pub(crate) fn jump_to_latest(&mut self) {
-        self.transcript.scroll = 0;
-        self.transcript.detached_at_tail = false;
+        self.active_transcript_mut().jump_to_latest();
     }
 
     pub(crate) fn detached(&self) -> bool {
-        self.transcript.scroll > 0 || self.transcript.detached_at_tail
+        self.active_transcript().detached()
     }
 
     /// Revision of the complete entry list. Appending is detected by length;
     /// replacing history increments this counter.
     pub fn entries_generation(&self) -> u64 {
         self.transcript.generation
+    }
+}
+
+/// One transcript's render inputs: the entries, the calls still running in it,
+/// and the streams that feed its live blocks.
+///
+/// The session's own transcript and a member's are different entry lists, but
+/// they draw through the same renderer and cache, so both hand it this shape.
+pub struct TranscriptView<'a> {
+    /// The entry list, its scroll and selection, and the geometry it publishes.
+    pub transcript: &'a mut Transcript,
+    /// Tool calls that have started and not finished in this view.
+    pub tools: &'a ToolRuns,
+    /// Assistant text and reasoning still arriving.
+    pub streams: &'a Streams,
+    /// The turn this view draws as in flight, if it tracks one.
+    pub busy: Option<BusyTurn>,
+    pub show_reasoning: bool,
+    pub theme: Theme,
+    /// The session that owns the journal and the cached image previews.
+    pub session_id: &'a str,
+    pub spinner_phase: usize,
+}
+
+/// The turn a view draws as in flight, below its committed entries.
+#[derive(Debug, Clone, Copy)]
+pub struct BusyTurn {
+    pub started: Option<Instant>,
+    /// Chooses the verb, so it does not change on every frame.
+    pub seed: u64,
+}
+
+impl AppState {
+    /// The session transcript's render inputs.
+    pub fn view(&mut self) -> TranscriptView<'_> {
+        let busy = self.busy.then_some(BusyTurn {
+            started: self.turn.started,
+            seed: self.turn.seed,
+        });
+
+        TranscriptView {
+            transcript: &mut self.transcript,
+            tools: &self.tools,
+            streams: &self.streams,
+            busy,
+            show_reasoning: self.reasoning.show_reasoning,
+            theme: self.theme,
+            session_id: &self.header.session_id,
+            spinner_phase: self.turn.spinner_phase,
+        }
     }
 }

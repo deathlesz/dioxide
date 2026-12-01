@@ -74,6 +74,13 @@ pub struct HistoryEntry {
     pub arguments: Option<serde_json::Value>,
     pub status: Option<ToolStatus>,
     pub truncated: bool,
+    /// The call this row answers, when it answers one. A member view carries it
+    /// so the result that arrives later completes the restored row instead of
+    /// adding a second card for the same call.
+    pub call_id: Option<String>,
+    /// A call the journal dispatched and never answered. The member view draws
+    /// it as running rather than as an unknown outcome.
+    pub running: bool,
 }
 
 /// Why a usage record was written.

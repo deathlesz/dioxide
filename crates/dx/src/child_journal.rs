@@ -145,12 +145,38 @@ impl ChildJournal {
         session_dir: &Path,
         agent: &str,
     ) -> Result<dx_core::message::Conversation, JournalError> {
+        let (path, bytes) = Self::read(session_dir, agent)?;
+
+        crate::session::load::replay_child_journal(&bytes).map_err(|error| {
+            JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+        })
+    }
+
+    /// Rebuild a member's conversation as its transcript view shows it.
+    ///
+    /// The scan and the conversation are the same as [`Self::load_conversation`]'s,
+    /// except that a call the journal dispatched and never answered is reported as
+    /// running while `working`. A view knows the member is inside the call; a
+    /// resume cannot, which is why it keeps the strict classifier.
+    pub fn load_view(
+        session_dir: &Path,
+        agent: &str,
+        working: bool,
+    ) -> Result<dx_core::message::Conversation, JournalError> {
+        let (path, bytes) = Self::read(session_dir, agent)?;
+
+        crate::session::load::replay_child_journal_for_view(&bytes, working).map_err(|error| {
+            JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+        })
+    }
+
+    /// The journal's path and bytes. A journal that does not exist is a member
+    /// that never ran a turn, so it reads as empty.
+    fn read(session_dir: &Path, agent: &str) -> Result<(PathBuf, Vec<u8>), JournalError> {
         let path = Self::path_for(session_dir, agent);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(dx_core::message::Conversation::new());
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => {
                 return Err(JournalError::new(format!(
                     "cannot read {}: {error}",
@@ -159,13 +185,7 @@ impl ChildJournal {
             }
         };
 
-        if bytes.is_empty() {
-            return Ok(dx_core::message::Conversation::new());
-        }
-
-        crate::session::load::replay_child_journal(&bytes).map_err(|error| {
-            JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
-        })
+        Ok((path, bytes))
     }
 
     /// The file this journal appends to.

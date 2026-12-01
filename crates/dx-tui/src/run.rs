@@ -302,7 +302,14 @@ async fn run_interface<S: Screen>(
             dirty = true;
         }
 
-        if layout.apply_image_results() {
+        // A member view caches its own layout, so its decodes are polled here
+        // too; otherwise a preview inside a member transcript never resolves.
+        let member_preview = state
+            .member
+            .as_mut()
+            .is_some_and(|member| member.layout.apply_image_results());
+
+        if layout.apply_image_results() || member_preview {
             dirty = true;
             urgent = true;
         }
@@ -350,7 +357,12 @@ async fn run_interface<S: Screen>(
 
         // A preview decode runs on a worker thread; poll its channel while one
         // is in flight, even when the UI is otherwise idle.
-        if layout.has_pending_previews() {
+        let member_pending = state
+            .member
+            .as_ref()
+            .is_some_and(|member| member.layout.has_pending_previews());
+
+        if layout.has_pending_previews() || member_pending {
             let poll_at = Instant::now() + Duration::from_millis(40);
 
             deadline = Some(deadline.map_or(poll_at, |deadline| deadline.min(poll_at)));

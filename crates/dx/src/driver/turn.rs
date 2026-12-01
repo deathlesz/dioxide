@@ -578,7 +578,7 @@ async fn handle_while_running(
         // Reading a member's journal only displays what it already recorded, so
         // it is answered mid-turn instead of waiting for the boundary.
         TuiCommand::OpenMember { agent } => {
-            super::open_member(session, runtime, &agent, events);
+            super::open_member(session, runtime, agent, events).await;
         }
         TuiCommand::ListSessions => {
             runtime

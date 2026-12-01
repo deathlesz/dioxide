@@ -4,7 +4,7 @@
 //! prompt ring, the `@` file index, the skill list, and the render helpers for
 //! restored transcripts live here, so the loop keeps only the ordering decisions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -419,6 +419,15 @@ pub(super) fn usage_event(record: &UsageRecord) -> AgentEvent {
 pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     let mut arguments = HashMap::new();
+    // A call the conversation holds no result for was still running when the
+    // journal was read, which is how a member view opens mid-call. It renders
+    // as a running row, and the live result for that id completes it.
+    let answered = conversation
+        .messages()
+        .iter()
+        .flat_map(|message| message.results())
+        .map(|result| result.call_id.as_str().to_owned())
+        .collect::<HashSet<_>>();
 
     for message in conversation.messages() {
         match message.role {
@@ -438,6 +447,8 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         arguments: None,
                         status: None,
                         truncated: false,
+                        call_id: None,
+                        running: false,
                     });
                 } else if let Some(name) = skill_name(&text) {
                     let name = name.to_owned();
@@ -450,6 +461,8 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         arguments: Some(serde_json::json!({ "name": name })),
                         status: Some(ToolStatus::Ok),
                         truncated: false,
+                        call_id: None,
+                        running: false,
                     });
                 } else if !text.is_empty() || !images.is_empty() {
                     entries.push(HistoryEntry {
@@ -460,12 +473,20 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         arguments: None,
                         status: None,
                         truncated: false,
+                        call_id: None,
+                        running: false,
                     });
                 }
             }
             dx_core::message::Role::Assistant => {
+                let mut running = Vec::new();
+
                 for call in message.tool_calls() {
                     arguments.insert(call.id.as_str().to_owned(), call.arguments.clone());
+
+                    if !answered.contains(call.id.as_str()) {
+                        running.push(call);
+                    }
                 }
 
                 let text = message.text();
@@ -479,6 +500,24 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         arguments: None,
                         status: None,
                         truncated: false,
+                        call_id: None,
+                        running: false,
+                    });
+                }
+
+                // A call with no result follows the message that dispatched it,
+                // which is where its card belongs.
+                for call in running {
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Tool,
+                        text: String::new(),
+                        images: Vec::new(),
+                        tool: Some(call.name.clone()),
+                        arguments: Some(call.arguments.clone()),
+                        status: None,
+                        truncated: false,
+                        call_id: Some(call.id.as_str().to_owned()),
+                        running: true,
                     });
                 }
             }
@@ -492,6 +531,8 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         arguments: arguments.get(result.call_id.as_str()).cloned(),
                         status: Some(result.status),
                         truncated: result.truncated,
+                        call_id: Some(result.call_id.as_str().to_owned()),
+                        running: false,
                     });
                 }
             }

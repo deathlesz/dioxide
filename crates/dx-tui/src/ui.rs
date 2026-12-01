@@ -47,8 +47,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         render_sidebar(frame, sidebar, state);
     }
 
-    let history_loading = state.banner_pending && state.transcript.entries.is_empty();
-    let busy_spacing = u16::from(state.busy && !state.detached());
+    let history_loading = match state.member.as_ref() {
+        Some(member) => member.loading,
+        None => state.banner_pending && state.transcript.entries.is_empty(),
+    };
+    // The member view draws no busy line of its own: its banner carries state.
+    let busy_spacing = u16::from(state.busy && state.member.is_none() && !state.detached());
     let jump_height = u16::from(state.detached() || history_loading);
     let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
     let completion_height = if menu_open {
@@ -187,31 +191,48 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         section
     });
 
-    if state.member.is_some() {
-        render_member(frame, chunks[0], state, layout);
-    } else {
-        render_transcript(frame, chunks[0], state, layout);
+    // One renderer for both views: a member's conversation is a transcript of its
+    // own, with its own layout cache, so switching views never rebuilds the
+    // session's transcript.
+    match state.member.as_mut() {
+        Some(member) => {
+            let mut member_layout = std::mem::take(&mut member.layout);
+            let theme = state.theme;
+            let show_reasoning = state.reasoning.show_reasoning;
+            let session_id = &state.header.session_id;
+            let spinner_phase = state.turn.spinner_phase;
+            let mut view = member.view(theme, show_reasoning, session_id, spinner_phase);
+
+            render_transcript(frame, chunks[0], &mut view, &mut member_layout);
+            member.layout = member_layout;
+        }
+        None => {
+            let mut view = state.view();
+
+            render_transcript(frame, chunks[0], &mut view, layout);
+        }
     }
 
     render_member_banner(frame, composer_row(chunks[1]), state);
-    state.transcript.jump_area = Rect::default();
+    state.active_transcript_mut().jump_area = Rect::default();
     const JUMP: &str = "Jump to latest ↓";
     let jump_width = Span::raw(JUMP).width() as u16;
     let divider = chunks[2];
     let jump_row = composer_row(divider);
     if state.detached() && jump_row.height > 0 && jump_row.width >= jump_width {
-        state.transcript.jump_area =
-            Rect::new(jump_row.right() - jump_width, jump_row.y, jump_width, 1);
+        let jump_area = Rect::new(jump_row.right() - jump_width, jump_row.y, jump_width, 1);
+
+        state.active_transcript_mut().jump_area = jump_area;
         frame.render_widget(
             Paragraph::new(Line::styled(
                 JUMP,
                 Style::default().fg(state.theme.accent).bold(),
             )),
-            state.transcript.jump_area,
+            jump_area,
         );
     }
 
-    if history_loading && state.transcript.jump_area.is_empty() && !divider.is_empty() {
+    if history_loading && state.active_transcript().jump_area.is_empty() && !divider.is_empty() {
         frame.render_widget(
             Paragraph::new(
                 Line::styled("Loading history…", Style::default().fg(state.theme.dim))
@@ -475,38 +496,6 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         )),
         area,
-    );
-}
-
-/// Draw a member's own conversation in place of the session transcript.
-fn render_member(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut AppState,
-    layout: &mut TranscriptLayout,
-) {
-    state.transcript.area = area;
-
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    let theme = state.theme;
-    let expanded = state.transcript.expanded;
-    let Some(member) = state.member.as_ref() else {
-        return;
-    };
-
-    let lines = layout.sync_member(member, area.width as usize, &theme, expanded);
-    let height = area.height as usize;
-    let start = lines.len().saturating_sub(height);
-
-    frame.render_widget(
-        Paragraph::new(lines[start..].to_vec()),
-        Rect {
-            width: area.width.saturating_sub(TRANSCRIPT_RIGHT_INSET),
-            ..area
-        },
     );
 }
 

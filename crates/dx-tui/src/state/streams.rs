@@ -18,38 +18,82 @@ pub struct Streams {
     pub(crate) reasoning_generation: u64,
 }
 
-impl AppState {
+impl Streams {
     /// Buffer a reasoning chunk until the next content boundary.
     ///
     /// Reasoning is display-only and must stay attached to the message it
     /// precedes, so it is not appended to the transcript as it arrives.
-    pub(super) fn push_reasoning_delta(&mut self, text: String) {
+    pub(crate) fn push_reasoning(&mut self, text: &str) {
         if !text.is_empty() {
-            self.streams
-                .reasoning_started
-                .get_or_insert_with(Instant::now);
+            self.reasoning_started.get_or_insert_with(Instant::now);
         }
 
-        self.streams.reasoning.push_str(&text);
-        self.streams.reasoning_generation = self.streams.reasoning_generation.wrapping_add(1);
+        self.reasoning.push_str(text);
+        self.reasoning_generation = self.reasoning_generation.wrapping_add(1);
+    }
+
+    /// Take the reasoning buffered so far, with how long it streamed for.
+    pub(crate) fn take_reasoning(&mut self) -> Option<(String, Option<std::time::Duration>)> {
+        if self.reasoning.is_empty() {
+            return None;
+        }
+
+        let text = std::mem::take(&mut self.reasoning);
+        let duration = self
+            .reasoning_started
+            .take()
+            .map(|started| started.elapsed());
+
+        self.reasoning_generation = self.reasoning_generation.wrapping_add(1);
+
+        Some((text, duration))
+    }
+
+    /// Append streamed assistant text.
+    pub(crate) fn push_text(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.text_generation = self.text_generation.wrapping_add(1);
+    }
+
+    /// Drop the streamed text, reporting whether anything was still arriving.
+    pub(crate) fn clear_text(&mut self) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+
+        self.text_generation = self.text_generation.wrapping_add(1);
+        self.text.clear();
+
+        true
+    }
+
+    /// Take the streamed text as one message.
+    pub(crate) fn take_text(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            return None;
+        }
+
+        self.text_generation = self.text_generation.wrapping_add(1);
+
+        Some(std::mem::take(&mut self.text))
+    }
+}
+
+impl AppState {
+    pub(super) fn push_reasoning_delta(&mut self, text: String) {
+        self.streams.push_reasoning(&text);
     }
 
     /// Append streamed assistant text.
     pub(super) fn push_text_delta(&mut self, text: String) {
         self.commit_reasoning();
-        self.streams.text.push_str(&text);
-        self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
+        self.streams.push_text(&text);
     }
 
     /// The model finished the message it was streaming.
     pub(super) fn complete_text(&mut self, text: String) {
         self.commit_reasoning();
-
-        if !self.streams.text.is_empty() {
-            self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
-        }
-
-        self.streams.text.clear();
+        self.streams.clear_text();
 
         // A whitespace-only completion renders nothing, and an entry for it
         // would still separate the cards around it.
@@ -60,18 +104,9 @@ impl AppState {
 
     /// Commit buffered reasoning as its own display-only transcript entry.
     pub fn commit_reasoning(&mut self) {
-        if self.streams.reasoning.is_empty() {
+        let Some((text, duration)) = self.streams.take_reasoning() else {
             return;
-        }
-
-        let text = std::mem::take(&mut self.streams.reasoning);
-        let duration = self
-            .streams
-            .reasoning_started
-            .take()
-            .map(|started| started.elapsed());
-
-        self.streams.reasoning_generation = self.streams.reasoning_generation.wrapping_add(1);
+        };
 
         if !text.trim().is_empty() {
             self.transcript
@@ -84,15 +119,9 @@ impl AppState {
     pub fn flush_streaming(&mut self) {
         self.commit_reasoning();
 
-        if self.streams.text.is_empty() {
-            return;
-        }
-
-        let text = std::mem::take(&mut self.streams.text);
-
-        self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
-
-        if !text.trim().is_empty() {
+        if let Some(text) = self.streams.take_text()
+            && !text.trim().is_empty()
+        {
             self.push_assistant(text);
         }
     }

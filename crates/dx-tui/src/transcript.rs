@@ -15,7 +15,8 @@ use dx_core::subagent::ChildStatus;
 use crate::images::{ImagePreviews, PreviewKey, PreviewOutcome};
 use crate::markdown::StreamRow;
 use crate::state::{
-    AppState, CardPlacement, Entry, Point, PreviewKind, ToolPreview, friendly_tool_name,
+    BusyTurn, CardPlacement, Entry, Point, PreviewKind, ToolPreview, TranscriptView,
+    friendly_tool_name,
 };
 use crate::theme::Theme;
 use crate::ui::{character_width, elide};
@@ -23,71 +24,70 @@ use crate::ui::{character_width, elide};
 pub(crate) fn render_transcript(
     frame: &mut Frame,
     area: Rect,
-    state: &mut AppState,
+    view: &mut TranscriptView<'_>,
     layout: &mut TranscriptLayout,
 ) {
-    state.transcript.area = area;
+    view.transcript.area = area;
     if area.height == 0 || area.width == 0 {
         return;
     }
 
     let height = area.height as usize;
     let previous = layout.previous_total();
-    let previous_height = state.transcript.height;
+    let previous_height = view.transcript.height;
     // Capture the block under the top row before the layout changes, so a
     // toggle that removes or adds rows keeps that text in place.
-    let anchor = if state.transcript.detached_at_tail && state.transcript.scroll == 0 {
+    let anchor = if view.transcript.detached_at_tail && view.transcript.scroll == 0 {
         layout.retained_anchor.take()
-    } else if state.transcript.scroll > 0 {
-        let top = previous.saturating_sub(state.transcript.scroll.saturating_add(previous_height));
+    } else if view.transcript.scroll > 0 {
+        let top = previous.saturating_sub(view.transcript.scroll.saturating_add(previous_height));
 
         layout.anchor_at(top)
     } else {
         None
     };
 
-    layout.sync(state, area.width as usize);
+    layout.sync(view, area.width as usize);
 
     let total = layout.total_lines();
     let max_scroll = total.saturating_sub(height);
 
-    state.transcript.height = height;
-    state.transcript.max_scroll = max_scroll;
+    view.transcript.height = height;
+    view.transcript.max_scroll = max_scroll;
 
     // While the user is scrolled up, keep the anchored row at the top as lines
     // arrive or a display toggle changes the transcript height. Following the
     // tail (`scroll == 0`) keeps tracking new content.
-    if state.detached() {
+    if view.transcript.detached() {
         let moved = anchor
             .as_ref()
             .and_then(|anchor| layout.line_of_anchor(anchor))
             .map(|line| total.saturating_sub(line.saturating_add(height)))
             .unwrap_or_else(|| {
-                state
-                    .transcript
+                view.transcript
                     .scroll
                     .saturating_add(total.saturating_sub(previous))
             });
 
-        state.transcript.scroll = moved.min(max_scroll);
-        state.transcript.detached_at_tail = state.transcript.scroll == 0 && anchor.is_some();
-        layout.retained_anchor = if state.transcript.detached_at_tail {
+        view.transcript.scroll = moved.min(max_scroll);
+        view.transcript.detached_at_tail = view.transcript.scroll == 0 && anchor.is_some();
+        layout.retained_anchor = if view.transcript.detached_at_tail {
             anchor
         } else {
             None
         };
     } else {
         layout.retained_anchor = None;
-        state.jump_to_latest();
+        view.transcript.jump_to_latest();
     }
 
     layout.record_total(total);
 
-    let end = total - state.transcript.scroll;
+    let end = total - view.transcript.scroll;
     let start = end.saturating_sub(height);
-    let visible = layout.visible_lines(state, start, end);
+    let visible = layout.visible_lines(start, end);
 
-    state.transcript.start = start;
+    view.transcript.start = start;
 
     let lines = visible
         .iter()
@@ -146,7 +146,7 @@ pub(crate) fn render_transcript(
         );
     }
 
-    let selected = state
+    let selected = view
         .transcript
         .selection
         .map(|selection| selection.ordered());
@@ -161,7 +161,7 @@ pub(crate) fn render_transcript(
             let left = area.x.saturating_add(CARD_GUTTER.len() as u16);
             for x in left..area.right().saturating_sub(TRANSCRIPT_RIGHT_INSET) {
                 if let Some(cell) = frame.buffer_mut().cell_mut((x, y))
-                    && (cell.bg == Color::Reset || Some(cell.bg) == state.theme.bg)
+                    && (cell.bg == Color::Reset || Some(cell.bg) == view.theme.bg)
                 {
                     cell.set_bg(*bg);
                 }
@@ -321,22 +321,6 @@ struct StreamingBlock {
     width: usize,
 }
 
-/// One member's rendered conversation, with the identity that produced it.
-///
-/// The committed entries and the message still arriving are cached apart: a
-/// delta only re-renders the growing tail, and `lines` is the two concatenated.
-#[derive(Debug)]
-struct MemberBlock {
-    agent: String,
-    generation: u64,
-    width: usize,
-    expanded: bool,
-    /// Rows `lines` holds for the committed entries; the tail follows them.
-    committed: usize,
-    lines: Vec<Line<'static>>,
-    streaming: crate::markdown::StreamingRenderer,
-}
-
 /// Cached transcript layout. Committed entries and live blocks are rebuilt only
 /// when their generation, the width, or the palette changes; a display-only
 /// toggle rebuilds just the entries it affects, and tool bodies are wrapped
@@ -381,8 +365,6 @@ pub struct TranscriptLayout {
     /// The `/btw` answer, rendered incrementally. Rebuilt only when the panel
     /// width changes, so a delta costs the growing tail alone.
     btw: Option<(usize, crate::markdown::StreamingRenderer)>,
-    /// One member's conversation, as its own view draws it.
-    member: Option<MemberBlock>,
     /// Total lines from the previous render, for scroll anchoring.
     previous_total: usize,
     /// Revision of the cached committed entries. Bumped whenever an entry
@@ -399,8 +381,6 @@ pub struct TranscriptLayout {
     live_builds: usize,
     #[cfg(test)]
     index_builds: usize,
-    #[cfg(test)]
-    member_rebuilds: usize,
 }
 
 impl Default for TranscriptLayout {
@@ -428,7 +408,6 @@ impl Default for TranscriptLayout {
             reasoning_stream: None,
             thinking_header: Line::default(),
             btw: None,
-            member: None,
             previous_total: 0,
             entries_revision: 0,
             index_entries_revision: 0,
@@ -439,8 +418,6 @@ impl Default for TranscriptLayout {
             live_builds: 0,
             #[cfg(test)]
             index_builds: 0,
-            #[cfg(test)]
-            member_rebuilds: 0,
         }
     }
 }
@@ -471,121 +448,25 @@ impl TranscriptLayout {
         renderer.render(&panel.answer)
     }
 
-    /// Render one member's conversation for its own transcript view.
-    ///
-    /// The member's entries are not the session's, so they get a cache of their
-    /// own. Committed entries are rebuilt only when the conversation, the width,
-    /// or the expansion changes; the message still arriving is rendered by an
-    /// incremental renderer, so a delta costs the growing tail alone.
-    pub(crate) fn sync_member(
-        &mut self,
-        member: &crate::state::MemberView,
-        width: usize,
-        theme: &Theme,
-        expanded: bool,
-    ) -> &[Line<'static>] {
-        let width = width.max(1);
-        let content_width = width
-            .saturating_sub(CONTENT_GUTTER + usize::from(TRANSCRIPT_RIGHT_INSET))
-            .max(1);
-        let stale = self.member.as_ref().is_none_or(|cached| {
-            cached.agent != member.agent
-                || cached.generation != member.generation
-                || cached.width != width
-                || cached.expanded != expanded
-        });
-
-        if stale {
-            #[cfg(test)]
-            {
-                self.member_rebuilds += 1;
-            }
-
-            let mut lines: Vec<Line<'static>> = Vec::new();
-
-            for entry in &member.entries {
-                let (layout, _) = build_entry_with_images(
-                    entry,
-                    content_width,
-                    theme,
-                    false,
-                    expanded,
-                    &mut self.previews,
-                );
-
-                if !layout.lines.is_empty() && !lines.is_empty() {
-                    lines.push(Line::default());
-                }
-
-                for (line, band) in layout.lines.into_iter().zip(layout.bands) {
-                    lines.push(match band {
-                        Some(band) => line.style(Style::default().bg(band)),
-                        None => line,
-                    });
-                }
-            }
-
-            self.member = Some(MemberBlock {
-                agent: member.agent.clone(),
-                generation: member.generation,
-                width,
-                expanded,
-                committed: lines.len(),
-                lines,
-                streaming: crate::markdown::StreamingRenderer::new(content_width, *theme),
-            });
-        }
-
-        let block = self.member.as_mut().expect("just cached");
-
-        // Drop the previous tail and render the one still arriving. The renderer
-        // keeps every finished block, so this costs the growing part only.
-        block.lines.truncate(block.committed);
-
-        if !member.streaming.trim().is_empty() {
-            if block.committed > 0 {
-                block.lines.push(Line::default());
-            }
-
-            let rows = block.streaming.render(&member.streaming);
-            let tail: Vec<Line<'static>> = rows
-                .iter()
-                .cloned()
-                .map(|row| {
-                    let (line, band) = assistant_row(row);
-
-                    match band {
-                        Some(band) => line.style(Style::default().bg(band)),
-                        None => line,
-                    }
-                })
-                .collect();
-
-            block.lines.extend(tail);
-        }
-
-        &self.member.as_ref().expect("just cached").lines
-    }
-
     /// Bring the cached layout in line with the current state and width.
-    pub fn sync(&mut self, state: &AppState, width: usize) {
+    pub fn sync(&mut self, view: &TranscriptView<'_>, width: usize) {
         let width = width.max(1);
         let content_width = width
             .saturating_sub(CONTENT_GUTTER + usize::from(TRANSCRIPT_RIGHT_INSET))
             .max(1);
-        let generation = state.entries_generation();
-        let session_changed = self.image_session != state.header.session_id;
+        let generation = view.transcript.generation;
+        let session_changed = self.image_session != view.session_id;
 
         if session_changed {
-            self.image_session.clone_from(&state.header.session_id);
+            self.image_session = view.session_id.to_owned();
             self.previews.invalidate();
         }
 
         let invalidate = session_changed
             || self.width != width
             || self.entries_generation != generation
-            || state.transcript.entries.len() < self.entries_len
-            || self.theme != state.theme;
+            || view.transcript.entries.len() < self.entries_len
+            || self.theme != view.theme;
 
         if invalidate {
             self.entries_revision = self.entries_revision.wrapping_add(1);
@@ -597,9 +478,9 @@ impl TranscriptLayout {
             self.live_segments.clear();
             self.entries_len = 0;
             self.entries_generation = generation;
-            self.show_reasoning = state.reasoning.show_reasoning;
-            self.expanded = state.transcript.expanded;
-            self.theme = state.theme;
+            self.show_reasoning = view.show_reasoning;
+            self.expanded = view.transcript.expanded;
+            self.theme = view.theme;
             self.live_cache.clear();
             self.live_wrap.clear();
             self.assistant = None;
@@ -607,7 +488,7 @@ impl TranscriptLayout {
             self.image_placements.clear();
         }
 
-        for entry in &state.transcript.entries[self.entries_len..] {
+        for entry in &view.transcript.entries[self.entries_len..] {
             if let Entry::Images(images) = entry {
                 self.push_images_entry(images);
             } else {
@@ -615,26 +496,28 @@ impl TranscriptLayout {
             }
         }
 
-        self.entries_len = state.transcript.entries.len();
+        self.entries_len = view.transcript.entries.len();
 
         // A display-only toggle changes how a subset of entries render. Rebuild
         // only that subset; the line index is rebuilt once at the end of the
         // sync, so ctrl-o and ctrl-r stay cheap on a long transcript.
-        if self.expanded != state.transcript.expanded {
-            self.expanded = state.transcript.expanded;
-            self.rebuild_entries(state, expanded_affects);
+        if self.expanded != view.transcript.expanded {
+            self.expanded = view.transcript.expanded;
+            self.rebuild_entries(&view.transcript.entries, expanded_affects);
             // Running tool cards are windowed by the same flag.
             self.live_cache
                 .retain(|key, _| !matches!(key, LiveKey::Tool(_)));
             self.live_wrap.clear();
         }
 
-        if self.show_reasoning != state.reasoning.show_reasoning {
-            self.show_reasoning = state.reasoning.show_reasoning;
-            self.rebuild_entries(state, |entry| matches!(entry, Entry::Reasoning { .. }));
+        if self.show_reasoning != view.show_reasoning {
+            self.show_reasoning = view.show_reasoning;
+            self.rebuild_entries(&view.transcript.entries, |entry| {
+                matches!(entry, Entry::Reasoning { .. })
+            });
         }
 
-        self.sync_live(state);
+        self.sync_live(view);
     }
 
     /// Append an image block, reserving its rows and registering the widget
@@ -730,10 +613,10 @@ impl TranscriptLayout {
     /// A card that returned images carries preview rows, so it is rebuilt with
     /// its placements in one pass: rebuilding it without them would store a
     /// layout whose lines no longer match the row offsets the renderer paints.
-    fn rebuild_entries(&mut self, state: &AppState, rebuild: impl Fn(&Entry) -> bool) {
+    fn rebuild_entries(&mut self, entries: &[Entry], rebuild: impl Fn(&Entry) -> bool) {
         let mut rebuilt = Vec::new();
 
-        for (index, entry) in state.transcript.entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             if !rebuild(entry) {
                 continue;
             }
@@ -786,13 +669,13 @@ impl TranscriptLayout {
 
     /// Rebuild the live blocks and the display order that places every card
     /// where its call started.
-    fn sync_live(&mut self, state: &AppState) {
+    fn sync_live(&mut self, view: &TranscriptView<'_>) {
         let content_width = self.content_width;
         let theme = self.theme;
         let expanded = self.expanded;
         let mut spans = Vec::new();
 
-        for run in &state.tools.runs {
+        for run in &view.tools.runs {
             let key = LiveKey::Tool(run.call_id.clone());
             let elapsed = run.started.elapsed();
             let stale = self.live_cache.get(&key).is_none_or(|block| {
@@ -800,7 +683,7 @@ impl TranscriptLayout {
                     || block.width != content_width
                     || (run.result.is_none() || run.process_id.is_some())
                         && (block.elapsed_seconds != elapsed.as_secs()
-                            || block.spinner_phase != state.turn.spinner_phase)
+                            || block.spinner_phase != view.spinner_phase)
             });
 
             if stale {
@@ -853,11 +736,7 @@ impl TranscriptLayout {
                 };
                 let truncated =
                     run.truncated || run.result.as_ref().is_some_and(|result| result.truncated);
-                let body = tool_entry(
-                    tool,
-                    truncated,
-                    crate::spinner::frame(state.turn.spinner_phase),
-                );
+                let body = tool_entry(tool, truncated, crate::spinner::frame(view.spinner_phase));
 
                 self.live_cache.insert(
                     key.clone(),
@@ -868,7 +747,7 @@ impl TranscriptLayout {
                         generation: run.generation,
                         width: content_width,
                         elapsed_seconds: elapsed.as_secs(),
-                        spinner_phase: state.turn.spinner_phase,
+                        spinner_phase: view.spinner_phase,
                         has_result: run.result.is_some(),
                     },
                 );
@@ -888,15 +767,12 @@ impl TranscriptLayout {
             });
         }
 
-        if state.reasoning().is_empty() {
+        if view.streams.reasoning.is_empty() {
             self.reasoning_stream = None;
         } else {
             self.thinking_header = inset(
                 Line::styled(
-                    format!(
-                        "{} Thinking",
-                        crate::spinner::frame(state.turn.spinner_phase)
-                    ),
+                    format!("{} Thinking", crate::spinner::frame(view.spinner_phase)),
                     Style::default().fg(theme.warning),
                 ),
                 None,
@@ -904,8 +780,8 @@ impl TranscriptLayout {
             if self.show_reasoning
                 && sync_stream(
                     &mut self.reasoning_stream,
-                    state.reasoning(),
-                    state.reasoning_generation(),
+                    &view.streams.reasoning,
+                    view.streams.reasoning_generation,
                     content_width,
                     theme,
                 )
@@ -926,13 +802,13 @@ impl TranscriptLayout {
             });
         }
 
-        if state.streams.text.is_empty() {
+        if view.streams.text.is_empty() {
             self.assistant = None;
         } else {
             if sync_stream(
                 &mut self.assistant,
-                &state.streams.text,
-                state.streaming_generation(),
+                &view.streams.text,
+                view.streams.text_generation,
                 content_width,
                 theme,
             ) {
@@ -951,8 +827,9 @@ impl TranscriptLayout {
             });
         }
 
-        if state.busy {
-            let busy = part_entry(vec![busy_line(state, content_width)]);
+        if let Some(busy) = view.busy {
+            let line = busy_line(busy, view.spinner_phase, &view.theme, content_width);
+            let busy = part_entry(vec![line]);
             self.live_cache.insert(
                 LiveKey::Busy,
                 LiveBlock {
@@ -962,7 +839,7 @@ impl TranscriptLayout {
                     generation: 0,
                     width: content_width,
                     elapsed_seconds: 0,
-                    spinner_phase: state.turn.spinner_phase,
+                    spinner_phase: view.spinner_phase,
                     has_result: false,
                 },
             );
@@ -990,7 +867,7 @@ impl TranscriptLayout {
         }
 
         self.live_spans = spans;
-        self.sync_segments(state);
+        self.sync_segments(view);
     }
 
     /// Bring the display index in line with the live blocks.
@@ -999,7 +876,7 @@ impl TranscriptLayout {
     /// the committed part of the index is reused and only the rows after the
     /// first changed block are recomputed. An entry edit, a reordering, or a
     /// width or palette change still rebuilds the whole index.
-    fn sync_segments(&mut self, state: &AppState) {
+    fn sync_segments(&mut self, view: &TranscriptView<'_>) {
         let spans = self
             .live_spans
             .iter()
@@ -1024,7 +901,7 @@ impl TranscriptLayout {
         if same_structure {
             self.refresh_live_rows();
         } else {
-            self.rebuild_segments(state);
+            self.rebuild_segments(view);
             self.index_entries_revision = self.entries_revision;
         }
 
@@ -1104,16 +981,16 @@ impl TranscriptLayout {
     /// where its call was dispatched. Entries without a card placement keep
     /// their commit position, and the reasoning and assistant streams follow
     /// everything else.
-    fn rebuild_segments(&mut self, state: &AppState) {
+    fn rebuild_segments(&mut self, view: &TranscriptView<'_>) {
         #[cfg(test)]
         {
             self.index_builds += 1;
         }
 
-        let entries = state.transcript.entries.len();
+        let entries = view.transcript.entries.len();
         let mut cards = Vec::new();
 
-        for (index, entry) in state.transcript.entries.iter().enumerate() {
+        for (index, entry) in view.transcript.entries.iter().enumerate() {
             if let Some(placement) = entry.placement() {
                 // An inline card has no dispatch anchor; it stays where it was
                 // committed, which is its own index.
@@ -1194,7 +1071,7 @@ impl TranscriptLayout {
                 cursor += 1;
             }
 
-            if position < entries && state.transcript.entries[position].placement().is_none() {
+            if position < entries && view.transcript.entries[position].placement().is_none() {
                 let rows = self.entries[position].lines.len();
                 let gap = any && rows > 0;
                 let start = total;
@@ -1390,12 +1267,7 @@ impl TranscriptLayout {
 
     /// Build only the requested slice of rendered lines, each with an optional
     /// inset band color.
-    pub fn visible_lines(
-        &self,
-        _state: &AppState,
-        start: usize,
-        end: usize,
-    ) -> Vec<(Line<'static>, Option<Color>)> {
+    pub fn visible_lines(&self, start: usize, end: usize) -> Vec<(Line<'static>, Option<Color>)> {
         let total = self.total_lines();
         let end = end.min(total);
         let start = start.min(end);
@@ -2466,20 +2338,19 @@ fn format_tool_duration(duration: Duration) -> String {
     }
 }
 
-fn busy_line(state: &AppState, width: usize) -> Line<'static> {
-    let elapsed = state
-        .turn
+fn busy_line(turn: BusyTurn, spinner_phase: usize, theme: &Theme, width: usize) -> Line<'static> {
+    let elapsed = turn
         .started
         .map(|started| started.elapsed())
         .unwrap_or_default();
-    let frame = crate::spinner::frame(state.turn.spinner_phase);
-    let verb = crate::spinner::verb(state.turn.seed, crate::spinner::verb_bucket(elapsed));
+    let frame = crate::spinner::frame(spinner_phase);
+    let verb = crate::spinner::verb(turn.seed, crate::spinner::verb_bucket(elapsed));
     let label = format!("{frame} {verb}…");
     let elapsed_text = crate::spinner::format_elapsed(elapsed);
     let wide = format!("{label} · {elapsed_text}");
     let medium = &label;
-    let dim = Style::default().fg(state.theme.dim);
-    let accent = Style::default().fg(state.theme.accent);
+    let dim = Style::default().fg(theme.dim);
+    let accent = Style::default().fg(theme.accent);
 
     // Shed the elapsed time first, then shorten the label.
     if wide.chars().count() <= width {
@@ -2684,6 +2555,16 @@ impl WrapCache {
 }
 
 #[cfg(test)]
+impl TranscriptLayout {
+    /// Sync against the session transcript, the way the renderer does.
+    pub(crate) fn sync_root(&mut self, state: &mut crate::state::AppState, width: usize) {
+        let view = state.view();
+
+        self.sync(&view, width);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
@@ -2693,7 +2574,7 @@ mod tests {
         images_layout, visible_ranges, wrap_ranges,
     };
     use crate::state::ToolPreview;
-    use crate::state::{AppState, CardPlacement, Entry, Header};
+    use crate::state::{AppState, BusyTurn, CardPlacement, Entry, Header};
     use crate::ui::attachment_tray_lines;
 
     fn ranges(text: &str, width: usize) -> Vec<&str> {
@@ -2882,17 +2763,17 @@ mod tests {
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let before = plain(&state, &layout);
+        let before = plain(&layout);
 
         state.apply_event(dx_core::event::AgentEvent::TextCompleted {
             text: "\n\n".to_owned(),
         });
         state.transcript.entries.push(tool("second\n", "ok"));
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let after = plain(&state, &layout);
+        let after = plain(&layout);
         // Two cards with exactly one separator row between them.
         assert_eq!(before.len(), 2, "{before:?}");
         assert_eq!(after.len(), before.len() + 2 + 1, "{after:?}",);
@@ -2909,9 +2790,9 @@ mod tests {
         let mut layout = TranscriptLayout::default();
 
         state.reasoning.show_reasoning = true;
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let before = plain(&state, &layout);
+        let before = plain(&layout);
 
         state.apply_event(dx_core::event::AgentEvent::ReasoningDelta {
             text: "\n\n".to_owned(),
@@ -2920,9 +2801,9 @@ mod tests {
             text: String::new(),
         });
         state.transcript.entries.push(tool("second\n", "ok"));
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let after = plain(&state, &layout);
+        let after = plain(&layout);
 
         assert_eq!(after.len(), before.len() + 2 + 1, "{after:?}");
         assert!(
@@ -3102,10 +2983,10 @@ mod tests {
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
         let builds = layout.entry_builds;
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.entry_builds, builds);
         assert_eq!(layout.entries.len(), 5);
@@ -3114,16 +2995,16 @@ mod tests {
             .transcript
             .entries
             .push(Entry::Info("note".to_owned()));
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.entry_builds, builds + 1);
 
-        let before = plain(&state, &layout);
+        let before = plain(&layout);
         let builds = layout.entry_builds;
 
         // Both successful cards have details to expand.
         state.toggle_expanded();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(
             layout.entry_builds,
@@ -3132,7 +3013,7 @@ mod tests {
         );
 
         state.toggle_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(
             layout.entry_builds,
@@ -3142,10 +3023,10 @@ mod tests {
 
         state.toggle_expanded();
         state.toggle_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(
-            plain(&state, &layout),
+            plain(&layout),
             before,
             "toggling back reproduces the original rendering"
         );
@@ -3153,7 +3034,7 @@ mod tests {
         // Width changes rebuild every entry.
         let builds = layout.entry_builds;
 
-        layout.sync(&state, 20);
+        layout.sync_root(&mut state, 20);
 
         assert_eq!(layout.entry_builds, builds + 6);
 
@@ -3164,11 +3045,11 @@ mod tests {
             entries: Vec::new(),
         });
         state.transcript.entries = vec![Entry::Info("restored".to_owned())];
-        layout.sync(&state, 20);
+        layout.sync_root(&mut state, 20);
 
         assert_eq!(layout.entry_builds, builds + 1);
 
-        let restored = plain(&state, &layout);
+        let restored = plain(&layout);
 
         assert_eq!(restored.len(), 1);
         assert!(restored[0].contains("restored"), "{restored:?}");
@@ -3187,7 +3068,7 @@ mod tests {
         app.apply_event(dx_core::event::AgentEvent::TextDelta {
             text: "stream".to_owned(),
         });
-        layout.sync(&app, 40);
+        layout.sync_root(&mut app, 40);
 
         let builds = layout.index_builds;
 
@@ -3195,7 +3076,7 @@ mod tests {
             app.apply_event(dx_core::event::AgentEvent::TextDelta {
                 text: text.to_owned(),
             });
-            layout.sync(&app, 40);
+            layout.sync_root(&mut app, 40);
 
             assert_eq!(layout.index_builds, builds, "delta rebuilt the index");
         }
@@ -3212,21 +3093,21 @@ mod tests {
             text: "thinking".to_owned(),
         });
         reasoning.toggle_reasoning();
-        reasoning_layout.sync(&reasoning, 40);
+        reasoning_layout.sync_root(&mut reasoning, 40);
 
         let reasoning_builds = reasoning_layout.index_builds;
 
         reasoning.apply_event(dx_core::event::AgentEvent::ReasoningDelta {
             text: "\n\nabout it".to_owned(),
         });
-        reasoning_layout.sync(&reasoning, 40);
+        reasoning_layout.sync_root(&mut reasoning, 40);
 
         assert_eq!(
             reasoning_layout.index_builds, reasoning_builds,
             "reasoning rebuilt the index"
         );
 
-        layout.sync(&app, 20);
+        layout.sync_root(&mut app, 20);
 
         assert_eq!(layout.index_builds, builds + 1, "width rebuilds it");
 
@@ -3235,7 +3116,7 @@ mod tests {
         app.transcript
             .entries
             .push(Entry::Info("a note".to_owned()));
-        layout.sync(&app, 20);
+        layout.sync_root(&mut app, 20);
 
         assert_eq!(layout.index_builds, builds + 1, "an entry rebuilds it");
     }
@@ -3248,13 +3129,13 @@ mod tests {
         )]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
         let builds = layout.entry_builds;
 
         state.apply_event(dx_core::event::AgentEvent::TextDelta {
             text: "hel".to_owned(),
         });
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.entry_builds, builds);
         // One cached entry, one separator line, one streaming line.
@@ -3263,11 +3144,11 @@ mod tests {
         state.apply_event(dx_core::event::AgentEvent::TextDelta {
             text: "lo".to_owned(),
         });
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.entry_builds, builds);
 
-        let lines = layout.visible_lines(&state, 4, 5);
+        let lines = layout.visible_lines(4, 5);
 
         assert!(
             lines[0].0.to_string().contains("hello"),
@@ -3276,64 +3157,242 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_member_delta_only_rebuilds_the_streaming_tail() {
-        let mut layout = TranscriptLayout::default();
-        let theme = crate::theme::Theme::fixed();
-        let mut member = crate::state::MemberView {
-            agent: "a1".to_owned(),
-            generation: 1,
-            entries: vec![Entry::Assistant("the first answer".to_owned())],
-            ..Default::default()
+    /// Sync the member view's own layout, the way the renderer does, and return
+    /// the lines it drew.
+    fn sync_member(state: &mut AppState, width: usize) -> Vec<String> {
+        let theme = state.theme;
+        let show_reasoning = state.reasoning.show_reasoning;
+        let session_id = state.header.session_id.clone();
+        let spinner_phase = state.turn.spinner_phase;
+        let member = state.member.as_mut().expect("a member view");
+        let mut layout = std::mem::take(&mut member.layout);
+        let lines = {
+            let view = member.view(theme, show_reasoning, &session_id, spinner_phase);
+
+            layout.sync(&view, width);
+            plain(&layout)
         };
 
-        layout.sync_member(&member, 40, &theme, false);
-        assert_eq!(layout.member_rebuilds, 1, "the first frame built nothing");
+        member.layout = layout;
 
-        // A streamed delta grows the tail only.
-        member.streaming.push_str("and the next");
-        layout.sync_member(&member, 40, &theme, false);
-        assert_eq!(
-            layout.member_rebuilds, 1,
-            "a delta rebuilt the committed entries"
+        lines
+    }
+
+    fn viewing_member(state: &mut AppState) {
+        state.open_member(&crate::bridge::AgentView {
+            id: "a1".to_owned(),
+            name: Some("verifier".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            turns: 1,
+            queued: false,
+            status: dx_core::subagent::ChildStatus::Working,
+            elapsed_ms: 1_000,
+            steps: 1,
+            task: None,
+            swarm: false,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+    }
+
+    #[test]
+    fn a_member_view_draws_through_the_shared_transcript_layout() {
+        let mut state = state(vec![Entry::Assistant(
+            "the session's own answer".to_owned(),
+        )]);
+        let mut layout = TranscriptLayout::default();
+
+        viewing_member(&mut state);
+
+        let member = state.member.as_mut().expect("a member view");
+
+        member.transcript.entries = vec![Entry::Assistant("the first answer".to_owned())];
+
+        assert!(
+            sync_member(&mut state, 40)
+                .join("\n")
+                .contains("the first answer")
         );
 
-        // A completed message becomes an entry, which is a real change.
-        member
+        // A streamed delta grows the live tail, and the committed entries are
+        // not laid out again.
+        let builds = state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .layout
+            .entry_builds;
+
+        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+            agent: "a1".to_owned(),
+            event: Box::new(dx_core::event::AgentEvent::TextDelta {
+                text: "and the next".to_owned(),
+            }),
+        });
+
+        let drawn = sync_member(&mut state, 40).join("\n");
+
+        assert!(drawn.contains("the first answer"), "{drawn}");
+        assert!(drawn.contains("and the next"), "{drawn}");
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .layout
+                .entry_builds,
+            builds,
+            "a delta laid the committed entries out again"
+        );
+
+        // The session's own layout is untouched by the member being on screen.
+        layout.sync_root(&mut state, 40);
+
+        let root_builds = layout.entry_builds;
+
+        assert!(
+            plain(&layout)
+                .join("\n")
+                .contains("the session's own answer")
+        );
+
+        state.close_member();
+        layout.sync_root(&mut state, 40);
+
+        assert_eq!(
+            layout.entry_builds, root_builds,
+            "closing the member rebuilt the session transcript"
+        );
+    }
+
+    #[test]
+    fn a_member_opened_mid_call_shows_the_call_running_and_then_its_result() {
+        let mut state = state(Vec::new());
+
+        viewing_member(&mut state);
+        state.apply_event(crate::bridge::UiControl::MemberHistory {
+            agent: "a1".to_owned(),
+            entries: vec![dx_core::event::HistoryEntry {
+                role: dx_core::event::HistoryRole::Tool,
+                text: String::new(),
+                images: Vec::new(),
+                tool: Some("bash".to_owned()),
+                arguments: Some(serde_json::json!({ "command": "cargo test" })),
+                status: None,
+                truncated: false,
+                call_id: Some("call-1".to_owned()),
+                running: true,
+            }],
+        });
+
+        let drawn = sync_member(&mut state, 60).join("\n");
+
+        assert!(drawn.contains("cargo test"), "{drawn}");
+        assert!(
+            !drawn.contains('✗'),
+            "the running call was drawn as a finished failure: {drawn}"
+        );
+        assert!(
+            !drawn.contains("execution evidence"),
+            "the view showed the resume classifier's verdict: {drawn}"
+        );
+
+        // The member's output arrives while it is still inside the call.
+        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+            agent: "a1".to_owned(),
+            event: Box::new(dx_core::event::AgentEvent::ToolProgress {
+                call_id: "call-1".to_owned(),
+                chunk: "test result: ok. 12 passed\n".to_owned(),
+                truncated: false,
+            }),
+        });
+
+        let drawn = sync_member(&mut state, 60).join("\n");
+
+        assert!(drawn.contains("12 passed"), "{drawn}");
+
+        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+            agent: "a1".to_owned(),
+            event: Box::new(dx_core::event::AgentEvent::ToolResult {
+                call_id: "call-1".to_owned(),
+                tool: "bash".to_owned(),
+                status: dx_core::tool::ToolStatus::Ok,
+                content: "test result: ok. 12 passed".to_owned(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            }),
+        });
+
+        let drawn = sync_member(&mut state, 60).join("\n");
+        let cards = state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
             .entries
-            .push(Entry::Assistant("and the next".to_owned()));
-        member.generation = member.generation.wrapping_add(1);
-        member.streaming.clear();
-        let text: String = layout
-            .sync_member(&member, 40, &theme, false)
             .iter()
-            .flat_map(|line| line.spans.iter())
-            .map(|span| span.content.as_ref())
-            .collect();
+            .filter(|entry| matches!(entry, Entry::Tool { .. }))
+            .count();
 
-        assert_eq!(
-            layout.member_rebuilds, 2,
-            "a committed entry was not rebuilt"
+        assert_eq!(cards, 1, "the call drew two cards: {drawn}");
+        assert!(drawn.contains("12 passed"), "{drawn}");
+    }
+
+    #[test]
+    fn a_members_running_tool_streams_its_output_into_its_view() {
+        let mut state = state(Vec::new());
+
+        viewing_member(&mut state);
+
+        for event in [
+            dx_core::event::AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_owned(),
+                tool: "bash".to_owned(),
+                arguments: serde_json::json!({ "command": "cargo test" }),
+            },
+            dx_core::event::AgentEvent::ToolProgress {
+                call_id: "call-1".to_owned(),
+                chunk: "compiling dx-core\nrunning 12 tests\n".to_owned(),
+                truncated: false,
+            },
+        ] {
+            state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+                agent: "a1".to_owned(),
+                event: Box::new(event),
+            });
+        }
+
+        let drawn = sync_member(&mut state, 60).join("\n");
+
+        assert!(drawn.contains("cargo test"), "{drawn}");
+        assert!(
+            drawn.contains("compiling dx-core"),
+            "the member's tool output did not stream: {drawn}"
         );
-
-        assert!(text.contains("the first answer"), "{text}");
-        assert!(text.contains("and the next"), "{text}");
+        assert!(
+            state.transcript.entries.is_empty(),
+            "the member's tool call landed in the session transcript"
+        );
     }
 
     #[test]
     fn visible_lines_cross_entry_boundaries() {
-        let state = state(vec![
+        let mut state = state(vec![
             Entry::User("first\nsecond".to_owned(), dx_core::policy::Mode::Coding),
             Entry::Assistant("third".to_owned()),
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
         // Two lines of user text, one separator line, one assistant line.
         assert_eq!(layout.total_lines(), 6);
 
-        let lines = layout.visible_lines(&state, 2, 6);
+        let lines = layout.visible_lines(2, 6);
         let text = lines
             .iter()
             .map(|(line, _)| line.to_string())
@@ -3346,15 +3405,15 @@ mod tests {
 
     #[test]
     fn consecutive_tool_cards_are_separated_by_exactly_one_blank_row() {
-        let state = state(vec![
+        let mut state = state(vec![
             tool("first result", "ok"),
             tool("second result", "ok"),
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let lines = plain(&state, &layout);
+        let lines = plain(&layout);
         let gaps = lines
             .iter()
             .enumerate()
@@ -3385,9 +3444,9 @@ mod tests {
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let lines = plain(&state, &layout);
+        let lines = plain(&layout);
 
         assert_eq!(lines.len(), 7, "{lines:#?}");
         assert!(lines[1].contains("hello"), "{lines:#?}");
@@ -3397,9 +3456,9 @@ mod tests {
         assert!(lines[6].contains("world"), "{lines:#?}");
 
         state.toggle_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let lines = plain(&state, &layout);
+        let lines = plain(&layout);
 
         assert!(
             lines.iter().any(|line| line.contains("hidden")),
@@ -3484,20 +3543,25 @@ mod tests {
         state.turn.started = Some(Instant::now());
         state.turn.seed = crate::spinner::turn_seed(1, "session-1");
 
-        let wide = busy_line(&state, 80).to_string();
+        let turn = BusyTurn {
+            started: state.turn.started,
+            seed: state.turn.seed,
+        };
+        let phase = state.turn.spinner_phase;
+        let wide = busy_line(turn, phase, &state.theme, 80).to_string();
 
         assert!(wide.contains("|"), "{wide}");
         assert!(wide.contains('…'), "{wide}");
         assert!(wide.contains("0s"), "{wide}");
         assert!(!wide.contains("running Read"), "{wide}");
 
-        let medium = busy_line(&state, 16).to_string();
+        let medium = busy_line(turn, phase, &state.theme, 16).to_string();
 
         assert!(medium.contains('…'), "{medium}");
         assert!(!medium.contains("0s"), "{medium}");
         assert!(medium.chars().count() <= 16, "{medium}");
 
-        let narrow = busy_line(&state, 8).to_string();
+        let narrow = busy_line(turn, phase, &state.theme, 8).to_string();
 
         assert!(narrow.chars().count() <= 8, "{narrow:?}");
         assert!(!narrow.contains("0s"), "{narrow:?}");
@@ -3518,9 +3582,9 @@ mod tests {
         }
     }
 
-    fn plain(state: &AppState, layout: &TranscriptLayout) -> Vec<String> {
+    fn plain(layout: &TranscriptLayout) -> Vec<String> {
         layout
-            .visible_lines(state, 0, layout.total_lines())
+            .visible_lines(0, layout.total_lines())
             .into_iter()
             .map(|(line, _)| line.to_string())
             .collect()
@@ -3544,15 +3608,15 @@ héllo → wörld supercalifragilisticexpialidocious\n";
                 text: doc[sent..end].to_owned(),
             });
             sent = end;
-            layout.sync(&state, 40);
+            layout.sync_root(&mut state, 40);
         }
 
-        let streamed = plain(&state, &layout);
+        let streamed = plain(&layout);
 
         state.flush_streaming();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        assert_eq!(streamed, plain(&state, &layout));
+        assert_eq!(streamed, plain(&layout));
         assert!(
             streamed.iter().any(|line| line.contains("Title")),
             "{streamed:?}"
@@ -3578,16 +3642,16 @@ héllo → wörld supercalifragilisticexpialidocious\n";
                 text: doc[sent..end].to_owned(),
             });
             sent = end;
-            layout.sync(&state, 40);
+            layout.sync_root(&mut state, 40);
         }
 
-        let streamed = plain(&state, &layout);
-        let bands = layout.visible_lines(&state, 0, layout.total_lines());
+        let streamed = plain(&layout);
+        let bands = layout.visible_lines(0, layout.total_lines());
 
         state.commit_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let committed = plain(&state, &layout);
+        let committed = plain(&layout);
         assert!(streamed[0].contains("Thinking"));
         assert!(committed[0].contains("Thought: "));
         assert_eq!(streamed[1..], committed[1..]);
@@ -3608,9 +3672,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut state = state(vec![tool(&body, "ok")]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
 
         assert!(text.contains("✓ Read src/lib.rs"), "{text}");
         assert!(!text.contains("line 1\n"), "{text}");
@@ -3618,10 +3682,10 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         assert_eq!(layout.total_lines(), 1);
 
         state.toggle_expanded();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.total_lines(), 1 + 10);
-        assert!(plain(&state, &layout).join("\n").contains("line 1"));
+        assert!(plain(&layout).join("\n").contains("line 1"));
     }
 
     #[test]
@@ -3645,9 +3709,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut state = state(vec![entry]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
 
         assert!(text.contains("✓ Skill review"), "{text}");
         assert!(!text.contains("line 1\n"), "{text}");
@@ -3655,10 +3719,10 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         assert_eq!(layout.total_lines(), 1);
 
         state.toggle_expanded();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.total_lines(), 1 + 10);
-        assert!(plain(&state, &layout).join("\n").contains("line 1"));
+        assert!(plain(&layout).join("\n").contains("line 1"));
     }
 
     #[test]
@@ -3682,9 +3746,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             images: Vec::new(),
         });
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let header = plain(&state, &layout).remove(0);
+        let header = plain(&layout).remove(0);
 
         // `friendly_tool_name` already spells out `Exa · web_search_exa`; the
         // title must not repeat the server's own tool name after it.
@@ -3722,17 +3786,17 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
         // Wide enough that the collapse marker is not itself elided, so the
         // assertions below are about the card, not about the marker's width.
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
-        let collapsed = plain(&state, &layout).join("\n");
+        let collapsed = plain(&layout).join("\n");
 
         assert!(collapsed.contains("Exa"), "{collapsed}");
         assert!(!collapsed.contains("Title: llvm"), "{collapsed}");
 
         state.toggle_expanded();
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
-        let expanded = plain(&state, &layout).join("\n");
+        let expanded = plain(&layout).join("\n");
 
         assert!(expanded.contains("Title: llvm"), "{expanded}");
     }
@@ -3751,13 +3815,13 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             "not executed",
             "input required",
         ] {
-            let state = state(vec![tool(&body, status)]);
+            let mut state = state(vec![tool(&body, status)]);
             let mut layout = TranscriptLayout::default();
 
-            layout.sync(&state, 40);
+            layout.sync_root(&mut state, 40);
 
             assert_eq!(layout.total_lines(), 11, "{status}");
-            assert!(!plain(&state, &layout).join("\n").contains("earlier lines"));
+            assert!(!plain(&layout).join("\n").contains("earlier lines"));
         }
     }
 
@@ -3769,14 +3833,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         }]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        assert_eq!(plain(&state, &layout), ["     Thought"]);
+        assert_eq!(plain(&layout), ["     Thought"]);
 
         state.toggle_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let lines = layout.visible_lines(&state, 0, layout.total_lines());
+        let lines = layout.visible_lines(0, layout.total_lines());
 
         assert_eq!(lines.len(), 2);
         assert!(lines[1].0.to_string().contains("private thought"));
@@ -3800,9 +3864,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
 
         state.toggle_reasoning();
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let lines = layout.visible_lines(&state, 0, layout.total_lines());
+        let lines = layout.visible_lines(0, layout.total_lines());
         let text = lines
             .iter()
             .map(|(line, _)| line.to_string())
@@ -3844,16 +3908,16 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
     #[test]
     fn bands_never_leak_into_neighboring_entries() {
-        let state = state(vec![
+        let mut state = state(vec![
             Entry::User("hello".to_owned(), dx_core::policy::Mode::Coding),
             Entry::Info("note".to_owned()),
             tool("contents", "ok"),
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let visible = layout.visible_lines(&state, 0, 7);
+        let visible = layout.visible_lines(0, 7);
 
         assert_eq!(visible[0].1, Some(state.theme.raised));
         assert_eq!(visible[1].1, Some(state.theme.raised));
@@ -3889,9 +3953,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut state = state(vec![patch(&body)]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
 
         assert!(text.contains("◐ Patched"), "{text}");
         assert!(text.contains("(5 earlier lines)"), "{text}");
@@ -3899,9 +3963,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         assert!(!text.contains("context 4"), "{text}");
 
         state.toggle_expanded();
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
-        assert!(plain(&state, &layout).join("\n").contains("context 4"));
+        assert!(plain(&layout).join("\n").contains("context 4"));
     }
 
     #[test]
@@ -3923,9 +3987,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let lines = plain(&state, &layout);
+        let lines = plain(&layout);
         let header = lines.join("\n");
         // Wrapping can split a token across rows; the command is still whole.
         let squeezed = header
@@ -3949,7 +4013,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             .chain((1..=12).map(|line| format!("error line {line}")))
             .collect::<Vec<_>>()
             .join("\n");
-        let state = state(vec![Entry::Tool {
+        let mut state = state(vec![Entry::Tool {
             call_id: "call-1".to_owned(),
             name: "bash".to_owned(),
             status: "ok".to_owned(),
@@ -3963,9 +4027,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         }]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
 
         assert!(text.contains('✗'), "{text}");
         assert!(text.contains("error line 1"), "{text}");
@@ -3980,7 +4044,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
     #[test]
     fn a_timed_out_success_is_rendered_like_a_failure() {
-        let state = state(vec![Entry::Tool {
+        let mut state = state(vec![Entry::Tool {
             call_id: "call-1".to_owned(),
             name: "bash".to_owned(),
             status: "ok".to_owned(),
@@ -3994,9 +4058,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         }]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        assert!(plain(&state, &layout).join("\n").contains('✗'));
+        assert!(plain(&layout).join("\n").contains('✗'));
     }
 
     #[test]
@@ -4008,14 +4072,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             text: "thinking about".to_owned(),
         });
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         assert_eq!(layout.total_lines(), 1, "hidden reasoning keeps its header");
 
         state.toggle_reasoning();
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let live = plain(&state, &layout).join("\n");
+        let live = plain(&layout).join("\n");
 
         assert!(live.contains("thinking about"), "{live}");
         assert!(
@@ -4026,9 +4090,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.apply_event(dx_core::event::AgentEvent::TextDelta {
             text: "answer".to_owned(),
         });
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
-        let committed = plain(&state, &layout).join("\n");
+        let committed = plain(&layout).join("\n");
 
         assert!(committed.contains("thinking about"), "{committed}");
         assert!(committed.contains("answer"), "{committed}");
@@ -4051,10 +4115,10 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             arguments: serde_json::json!({ "command": "cargo test" }),
         });
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
         assert_eq!(layout.total_lines(), 1, "header only before output");
-        let header = &plain(&state, &layout)[0];
+        let header = &plain(&layout)[0];
         let elapsed = header
             .split_once("cargo test · ")
             .expect("elapsed in the header")
@@ -4066,9 +4130,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             chunk: "running test one\n".to_owned(),
             truncated: false,
         });
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let live = plain(&state, &layout).join("\n");
+        let live = plain(&layout).join("\n");
 
         assert!(live.contains("running test one"), "{live}");
         assert!(
@@ -4088,9 +4152,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             process_id: None,
             images: Vec::new(),
         });
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let finished = plain(&state, &layout).join("\n");
+        let finished = plain(&layout).join("\n");
 
         assert!(!finished.contains('…'), "{finished}");
         assert!(finished.contains("$ cargo test"), "{finished}");
@@ -4127,9 +4191,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
         let before = text.find("BEFORE").expect("the first entry");
         let card = text.find("CARD-BODY").expect("the card");
         let after = text.find("AFTER").expect("the later entry");
@@ -4146,9 +4210,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let text = plain(&state, &layout);
+        let text = plain(&layout);
         let last = text.iter().rposition(|line| !line.is_empty()).unwrap();
 
         assert!(text[last].contains("TAIL-BODY"), "{text:#?}");
@@ -4164,9 +4228,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
         let first = text.find("FIRST-BODY").expect("the first call");
         let second = text.find("SECOND-BODY").expect("the second call");
 
@@ -4197,9 +4261,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             text: "LATER-TEXT".to_owned(),
         });
 
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
-        let text = plain(&state, &layout).join("\n");
+        let text = plain(&layout).join("\n");
         let card = text.find("make · process-1").expect("the live card");
         let later = text.find("LATER-TEXT").expect("the committed text");
 
@@ -4216,7 +4280,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cargo test" }),
         });
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
         let entries = layout.entry_builds;
         let live = layout.live_builds;
@@ -4226,7 +4290,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             chunk: "one\n".to_owned(),
             truncated: false,
         });
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
         assert_eq!(layout.entry_builds, entries);
         assert_eq!(layout.live_builds, live + 1);
@@ -4247,7 +4311,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             .transcript
             .entries
             .push(Entry::Info("LATER".to_owned()));
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
         let entry = layout.entry_segments[0];
         let before_entry = layout.segments[entry].start;
@@ -4259,7 +4323,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             chunk: "one\ntwo\nthree\n".to_owned(),
             truncated: false,
         });
-        layout.sync(&state, 60);
+        layout.sync_root(&mut state, 60);
 
         assert_eq!(
             layout.index_builds, builds,
@@ -4279,14 +4343,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
         let mut fresh = TranscriptLayout::default();
 
-        fresh.sync(&state, 60);
+        fresh.sync_root(&mut state, 60);
 
-        assert_eq!(plain(&state, &layout), plain(&state, &fresh));
+        assert_eq!(plain(&layout), plain(&fresh));
     }
 
     #[test]
     fn selection_text_strips_gutters_and_whole_lines() {
-        let state = state(vec![
+        let mut state = state(vec![
             Entry::User(
                 "first line\nsecond line".to_owned(),
                 dx_core::policy::Mode::Coding,
@@ -4295,7 +4359,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         ]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         // The band padding and ruler are not part of the copied content.
         assert_eq!(
@@ -4323,12 +4387,12 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
     #[test]
     fn selection_text_drops_control_characters_and_keeps_columns_aligned() {
-        let state = state(vec![Entry::Assistant(
+        let mut state = state(vec![Entry::Assistant(
             "Alpha \u{1b}]0;x\u{7}bravo \u{9b}2Jcharlie".to_owned(),
         )]);
         let mut layout = TranscriptLayout::default();
 
-        layout.sync(&state, 40);
+        layout.sync_root(&mut state, 40);
 
         // Control characters occupy no cells, so only the printable remainder
         // is copied and the column offsets count the displayed characters.
@@ -4359,9 +4423,9 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
         let theme = crate::theme::Theme::fixed();
 
-        layout.sync(&state, 80);
+        layout.sync_root(&mut state, 80);
 
-        let lines = layout.visible_lines(&state, 0, layout.total_lines());
+        let lines = layout.visible_lines(0, layout.total_lines());
         let color_for = |needle: &str| {
             lines
                 .iter()
