@@ -138,6 +138,12 @@ impl Clone for MemberView {
 impl MemberView {
     /// The one row above the transcript.
     pub fn banner(&self) -> String {
+        self.banner_at(self.elapsed_ms)
+    }
+
+    /// The banner with a live elapsed time, which the roster row recomputes on
+    /// every frame while the member works.
+    pub fn banner_at(&self, elapsed_ms: u128) -> String {
         let state = self.status.map_or("unknown", ChildStatus::as_str);
         let queued = if self.queued && self.status == Some(ChildStatus::Sleeping) {
             " (queued)"
@@ -148,7 +154,7 @@ impl MemberView {
         format!(
             "viewing @{} · {state}{queued} · {} · esc back",
             self.name,
-            format_elapsed(self.elapsed_ms)
+            format_elapsed(elapsed_ms)
         )
     }
 

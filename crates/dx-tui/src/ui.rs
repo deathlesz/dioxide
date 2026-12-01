@@ -506,9 +506,13 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     };
 
+    let elapsed = state
+        .member_elapsed(&member.agent)
+        .map_or(member.elapsed_ms, |elapsed| elapsed.as_millis());
+
     frame.render_widget(
         Paragraph::new(Line::styled(
-            elide(&member.banner(), area.width as usize),
+            elide(&member.banner_at(elapsed), area.width as usize),
             Style::default()
                 .fg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -2669,6 +2673,37 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows[1].contains("@planner · 15m00s"), "{}", rows[1]);
         assert!(!rows[1].contains("scribe"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn the_member_banner_keeps_the_members_clock_running() {
+        let mut state = state();
+        let planner = member("a2", "planner", ChildStatus::Working, 780_000);
+
+        state.agents.views = vec![planner.clone()];
+        state.agents.published_at = Instant::now() - Duration::from_secs(120);
+        state.open_member(&planner);
+
+        let backend = ratatui::backend::TestBackend::new(80, 1);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| super::render_member_banner(frame, frame.area(), &state))
+            .expect("draw succeeds");
+
+        let banner = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        // The view was opened from a 13m snapshot; the banner counts on.
+        assert!(
+            banner.contains("viewing @planner · working · 15m00s"),
+            "{banner}"
+        );
     }
 
     #[test]
