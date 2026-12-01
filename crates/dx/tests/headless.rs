@@ -4271,7 +4271,10 @@ async fn a_quiet_swarm_ends_the_run_after_the_watchdog_has_its_say() {
     let project = Project::new(&server);
     let output = project
         .command()
-        .timeout(Duration::from_secs(60))
+        // The run waits out the watchdog's quiet period before it chases, and
+        // then the grace that bounds a lost wake, so the budget covers both plus
+        // process startup on a loaded machine.
+        .timeout(Duration::from_secs(120))
         .args(["run", "/swarm audit the parser", "--format", "json"])
         .output()
         .expect("the swarm run finishes");

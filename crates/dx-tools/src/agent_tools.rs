@@ -1105,26 +1105,40 @@ impl Tool for AgentWaitTool {
             .board
             .clone()
             .filter(|board| board.active_name().is_some());
+
+        // The ticket is read before the posts: a post that lands in between is
+        // then either inside the take or newer than the ticket, so none is left
+        // waiting behind a version that already counted it.
+        let mut version = board.as_ref().map_or(0, |board| board.version());
         let mut posts = match &board {
             Some(board) => board.take_coordinator_posts().await,
             None => Vec::new(),
         };
 
-        // A member that owes nothing at call time already has a report to read;
-        // only the ones still working (or queued) have a next report to wait
-        // for.
+        // The turn counts are read before the pending set for the same reason: a
+        // report that lands in between is then either still a change to wait
+        // for or already in `done`. A member that owes nothing at call time
+        // already has a report to read; only the ones still working (or queued)
+        // have a next report to wait for.
+        let counted = wanted
+            .iter()
+            .map(|id| (id.clone(), registry.turns(id).unwrap_or_default()))
+            .collect::<Vec<_>>();
         let outstanding = registry.pending(&wanted);
+        let seen = counted
+            .into_iter()
+            .filter(|(id, _)| outstanding.contains(id))
+            .collect::<Vec<_>>();
 
         if posts.is_empty() && !outstanding.is_empty() {
             // Whichever comes first ends the wait: the first outstanding member
             // that reports, a board post for the coordinator, or the deadline.
             // A wake that does neither (a post for other readers) waits again
             // under the same deadline.
-            let mut version = board.as_ref().map_or(0, |board| board.version());
             let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
 
             loop {
-                let reported = registry.wait_for_any(&outstanding, None);
+                let reported = registry.wait_for_report(&seen, None);
                 let posted = async {
                     match &board {
                         Some(board) => board.wait_for_post(version).await,
@@ -1152,22 +1166,28 @@ impl Tool for AgentWaitTool {
                 }
 
                 if let Some(board) = &board {
-                    posts = board.take_coordinator_posts().await;
                     version = board.version();
+                    posts = board.take_coordinator_posts().await;
                 }
 
-                if !posts.is_empty() || registry.any_settled(&outstanding) {
+                if !posts.is_empty() || registry.any_reported(&seen) {
                     break;
                 }
             }
         }
 
-        // Whoever owes nothing any more either reported, or became terminal, so
-        // the rest is what is still working.
+        // Whoever owes nothing any more, or finished a turn since the wait
+        // began, has a report to return; the rest is what is still working. A
+        // member that reported and started its next turn at once is both.
         let running = registry.pending(&wanted);
+        let reported = seen
+            .iter()
+            .filter(|(id, turns)| registry.turns(id).is_some_and(|now| now > *turns))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
         let done = wanted
             .iter()
-            .filter(|id| !running.contains(id))
+            .filter(|id| !running.contains(id) || reported.contains(id))
             .cloned()
             .collect::<Vec<_>>();
         let reports = registry.reports(&done);
@@ -2146,6 +2166,9 @@ mod tests {
         name: String,
         state: std::sync::Mutex<WaitBoardState>,
         posted: tokio::sync::Notify,
+        /// A post that lands between the tool's look at the board and its take
+        /// of the posts.
+        missed_post: std::sync::Mutex<Option<String>>,
     }
 
     #[derive(Default)]
@@ -2160,7 +2183,25 @@ mod tests {
                 name: name.to_owned(),
                 state: std::sync::Mutex::new(WaitBoardState::default()),
                 posted: tokio::sync::Notify::new(),
+                missed_post: std::sync::Mutex::new(None),
             })
+        }
+
+        /// Post `text` from inside the first take of the posts, and hand back
+        /// nothing: the post is on the board but not in the caller's hands.
+        fn land_a_post_in_the_first_take(&self, text: &str) {
+            *self
+                .missed_post
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(text.to_owned());
+        }
+
+        fn posts(&self) -> Vec<dx_core::board::Post> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .posts
+                .clone()
         }
 
         fn post(&self, to: &[&str], text: &str) {
@@ -2285,6 +2326,18 @@ mod tests {
         }
 
         async fn take_coordinator_posts(&self) -> Vec<dx_core::board::Post> {
+            let landed = self
+                .missed_post
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+
+            if let Some(text) = landed {
+                self.post(&["coordinator"], &text);
+
+                return Vec::new();
+            }
+
             let unread = self.unread();
 
             if let Some(upto) = unread.last().map(|post| post.id) {
@@ -3479,6 +3532,7 @@ mod tests {
         });
 
         let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
+        let started = std::time::Instant::now();
         let output = AgentWaitTool::new(spawner)
             .with_board(board_tool)
             .execute(&call(json!({ "timeout_ms": 100 })), &context())
@@ -3493,6 +3547,98 @@ mod tests {
         assert!(
             output.content.contains("still working: a1"),
             "{}",
+            output.content
+        );
+        // The post did land while the wait was blocked, and the wait carried on
+        // to its deadline instead of ending on it.
+        assert_eq!(
+            board.posts().len(),
+            1,
+            "the post never reached the board, so the wake was never tested"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(90),
+            "a post for another reader ended the wait"
+        );
+    }
+
+    /// A post that lands between the tool reading the board's version and taking
+    /// the posts must still be returned: reading the version after the take
+    /// leaves the wait sitting behind the very post it was woken for, for the
+    /// whole timeout (forever with `timeout_ms: 0`).
+    #[tokio::test]
+    async fn waiting_catches_a_post_that_lands_while_it_takes_the_board() {
+        let spawner = FakeSpawner::new();
+        let board = WaitBoard::active("audit");
+
+        board.land_a_post_in_the_first_take("the loader is fixed");
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "build the login" }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
+        let output = AgentWaitTool::new(spawner)
+            .with_board(board_tool)
+            .execute(&call(json!({ "timeout_ms": 500 })), &context())
+            .await
+            .expect("waited");
+
+        assert!(
+            output.content.contains("the loader is fixed"),
+            "the post the wait was woken for was missed: {}",
+            output.content
+        );
+    }
+
+    /// A member that reports and starts its next turn at once — a peer's post
+    /// was buffered behind the turn it just finished — is `Working` the moment
+    /// its report exists. The wait must return that report instead of waiting
+    /// out its whole timeout for the member to go idle.
+    #[tokio::test]
+    async fn waiting_returns_the_report_of_a_member_that_reported_and_kept_working() {
+        let spawner = FakeSpawner::new();
+        let member = spawner.start_a_member();
+
+        // The wake is buffered behind the running turn, so ending the turn
+        // publishes the report and starts the buffered input in one step.
+        spawner
+            .registry()
+            .wake(&member, "check the loader".to_owned())
+            .expect("the message is buffered");
+
+        let finishing = spawner.clone();
+        let agent = member.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            finishing.finish(&agent, ChildStatus::Sleeping, "three call sites", 2);
+        });
+
+        // An unbounded wait: only the report can end it.
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            AgentWaitTool::new(spawner).execute(
+                &call(json!({ "agents": [member], "timeout_ms": 0 })),
+                &context(),
+            ),
+        )
+        .await
+        .expect("the wait ends with the report")
+        .expect("waited");
+
+        assert!(
+            output.content.contains("three call sites"),
+            "the report of a member that kept working was not returned: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("still working: a1"),
+            "the member is working again, and that is worth saying: {}",
             output.content
         );
     }

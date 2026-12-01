@@ -2370,21 +2370,30 @@ impl AgentRegistry {
         }
     }
 
-    /// Wait until at least one of `agents` is no longer pending, or the timeout
-    /// elapses.
+    /// Wait until one of `seen` has something to return, or the timeout elapses.
     ///
-    /// The difference from [`Self::wait_for_change`] is what a caller waits for:
-    /// that one waits for every member in the set to settle, this one for the
-    /// first report. `agent_wait` uses it, because a coordinator that blocks
-    /// until all of its members are done cannot answer the one that already
-    /// finished. Returns `true` when a member of the set settled; `false` when
-    /// the deadline passed with all of them still owing something.
-    pub async fn wait_for_any(&self, agents: &[AgentId], timeout: Option<Duration>) -> bool {
+    /// `seen` is each wanted member with the turn count it had when the caller
+    /// last looked ([`Self::turns`]). The difference from
+    /// [`Self::wait_for_change`] is what a caller waits for: that one waits for
+    /// every member in the set to settle, this one for the first one that
+    /// reports. `agent_wait` uses it, because a coordinator that blocks until all
+    /// of its members are done cannot answer the one that already finished.
+    ///
+    /// A turn count, not "is it working", is what a report is: `end_turn`
+    /// publishes the report and starts the input buffered behind it under the
+    /// same lock, so a member that a peer woke mid-turn is `Working` again the
+    /// moment its report exists. Returns `true` when a member of the set
+    /// reported; `false` when the deadline passed with none of them moving.
+    pub async fn wait_for_report(
+        &self,
+        seen: &[(AgentId, u64)],
+        timeout: Option<Duration>,
+    ) -> bool {
         // Subscribed before the check for the same reason as the all-members
         // wait: a transition between the check and the wait must not be missed.
         let mut version = self.version_tx.subscribe();
 
-        if self.any_settled(agents) {
+        if self.any_reported(seen) {
             return true;
         }
 
@@ -2394,7 +2403,7 @@ impl AgentRegistry {
                     return;
                 }
 
-                if self.any_settled(agents) {
+                if self.any_reported(seen) {
                     return;
                 }
             }
@@ -2410,30 +2419,32 @@ impl AgentRegistry {
         }
     }
 
-    /// Whether any of `agents` owes nothing any more: it reported, or it became
-    /// paused, failed, or removed.
+    /// Whether any of `seen` has something for the caller: it finished a turn
+    /// since that count, or it stopped owing one (paused, failed, removed), in
+    /// which case its last report is all it will ever say.
     ///
-    /// The predicate behind [`Self::wait_for_any`], public because a caller that
-    /// woke on something else (a board post) has to know whether a member
-    /// settled as well.
-    pub fn any_settled(&self, agents: &[AgentId]) -> bool {
+    /// The predicate behind [`Self::wait_for_report`], public because a caller
+    /// that woke on something else (a board post) has to know whether a member
+    /// reported as well.
+    pub fn any_reported(&self, seen: &[(AgentId, u64)]) -> bool {
         let inner = self.lock_inner();
 
-        agents.iter().any(|agent| {
-            inner
-                .children
-                .get(agent)
-                .is_none_or(|entry| !owes_a_turn(entry))
-        })
+        seen.iter()
+            .any(|(agent, turns)| match inner.children.get(agent) {
+                // A member that is gone, paused, failed, or removed owes nothing
+                // more: waiting for it would wait for ever.
+                None => true,
+                Some(entry) if !owes_a_turn(entry) => true,
+                Some(entry) => entry.turns > *turns,
+            })
     }
 }
 
 /// Whether this member still owes a turn: one in flight, one queued, or input a
 /// future turn will carry.
 ///
-/// The one predicate behind [`AgentRegistry::pending`] and
-/// [`AgentRegistry::wait_for_any`], so "still working" means the same thing to
-/// both.
+/// The predicate behind [`AgentRegistry::pending`], so "still working" means one
+/// thing to every reader.
 fn owes_a_turn(entry: &ChildEntry) -> bool {
     match entry.status {
         ChildStatus::Working => true,
@@ -4137,10 +4148,18 @@ mod tests {
         assert_eq!(registry.working(), 1);
     }
 
+    /// The turn counts a caller records before it waits, as `agent_wait` does.
+    fn seen(registry: &AgentRegistry, agents: &[AgentId]) -> Vec<(AgentId, u64)> {
+        agents
+            .iter()
+            .map(|agent| (agent.clone(), registry.turns(agent).unwrap_or_default()))
+            .collect()
+    }
+
     /// A coordinator waiting on several members acts on the first answer: the
     /// wait ends with the one that reported, not with the slowest.
     #[tokio::test]
-    async fn waiting_for_any_member_ends_with_the_first_report() {
+    async fn waiting_for_the_first_report_ends_with_the_member_that_finished() {
         let (registry, _launcher) = registry_with(AgentLimits::default());
 
         registry.register(request("a1")).expect("first");
@@ -4149,8 +4168,9 @@ mod tests {
 
         let waiter = registry.clone();
         let wanted = [AgentId::new("a1"), AgentId::new("a2"), AgentId::new("a3")];
+        let counted = seen(&registry, &wanted);
 
-        let handle = tokio::spawn(async move { waiter.wait_for_any(&wanted, None).await });
+        let handle = tokio::spawn(async move { waiter.wait_for_report(&counted, None).await });
 
         // Give the waiter a moment to subscribe before the report lands.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4167,11 +4187,51 @@ mod tests {
         );
     }
 
+    /// A report is a finished turn, not an idle member. A member that a peer
+    /// woke mid-turn publishes its report and starts the buffered input under
+    /// the same lock, so it is `Working` again the moment its report exists: a
+    /// wait keyed on "is it still working" would never see it.
+    #[tokio::test]
+    async fn a_report_that_starts_another_turn_still_ends_the_wait() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("registered");
+
+        let agent = AgentId::new("a1");
+        let counted = seen(&registry, std::slice::from_ref(&agent));
+
+        // A post from a peer is buffered behind the running turn, so ending the
+        // turn publishes the report and starts the buffered input at once.
+        registry
+            .wake(&agent, "check the loader".to_owned())
+            .expect("the message is buffered");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert_eq!(
+            registry.pending(&[]),
+            vec![agent.clone()],
+            "the member is working again, which is what hid its report"
+        );
+
+        assert!(
+            registry
+                .wait_for_report(&counted, Some(std::time::Duration::from_millis(50)))
+                .await,
+            "the report the member just produced did not end the wait"
+        );
+        assert_eq!(registry.turns(&agent), Some(1));
+        assert!(
+            registry
+                .report(&agent)
+                .is_some_and(|report| report.summary == "found three call sites"),
+            "the report that ended the wait is the one to return"
+        );
+    }
+
     /// A member that owes nothing at call time ends the wait at once, and the
     /// deadline still applies while every member keeps working.
     #[tokio::test]
-    async fn waiting_for_any_member_is_immediate_when_one_owes_nothing_and_bounded_by_the_deadline()
-    {
+    async fn waiting_for_a_report_is_immediate_when_one_owes_nothing_and_bounded_by_the_deadline() {
         let (registry, _launcher) = registry_with(AgentLimits::default());
 
         registry.register(request("a1")).expect("first");
@@ -4181,18 +4241,19 @@ mod tests {
         let wanted = [AgentId::new("a1"), AgentId::new("a2")];
 
         assert!(
-            registry.wait_for_any(&wanted, None).await,
+            registry
+                .wait_for_report(&seen(&registry, &wanted), None)
+                .await,
             "a member that already reported ends the wait"
         );
 
+        let working = [AgentId::new("a1")];
+        let counted = seen(&registry, &working);
         let started = std::time::Instant::now();
 
         assert!(
             !registry
-                .wait_for_any(
-                    &[AgentId::new("a1")],
-                    Some(std::time::Duration::from_millis(50))
-                )
+                .wait_for_report(&counted, Some(std::time::Duration::from_millis(50)))
                 .await,
             "a deadline with everyone still working reports nothing"
         );

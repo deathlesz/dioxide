@@ -316,10 +316,11 @@ impl SessionChildFactory {
                  @coordinator. Read your brief on the board with board_read. Coordinate only \
                  through board_post: mention @name, @group, @all, or @coordinator; there are no \
                  private messages. Post when you finish, block, or need someone. When you are \
-                 blocked on another member, post the question to them and @coordinator and get on \
-                 with whatever is not blocked, or end your turn: never poll or sleep in a shell \
-                 loop waiting for another member. If you have a worktree of your own, land \
-                 finished work with swarm_land; then end your turn — you sleep until mentioned.\n\
+                 blocked on another member, read the board first — the answer may already be \
+                 there — then post the question to them and @coordinator and get on with whatever \
+                 is not blocked, or end your turn: never poll or sleep in a shell loop waiting for \
+                 another member. If you have a worktree of your own, land finished work with \
+                 swarm_land; then end your turn — you sleep until mentioned.\n\
                  </swarm>"
             ));
         }
@@ -1700,8 +1701,12 @@ pub(crate) mod tests {
         assert!(system.contains("@coordinator"));
         assert!(system.contains("board_post"));
         assert!(system.contains("end your turn"));
-        // A member blocked on another member must not burn a turn in a shell
-        // loop waiting for it.
+        // A member blocked on another member reads the board before it asks,
+        // and must not burn a turn in a shell loop waiting for it.
+        assert!(
+            system.contains("read the board first"),
+            "a blocked member is told to read the board before it asks: {system}"
+        );
         assert!(
             system.contains("never poll or sleep in a shell loop waiting for another member"),
             "{system}"

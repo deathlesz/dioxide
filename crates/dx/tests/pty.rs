@@ -5919,6 +5919,100 @@ async fn cancel_stops_children_a_parent_is_waiting_on() {
     assert!(success, "the interface did not exit cleanly: {screen:?}");
 }
 
+/// Esc interrupts the coordinator's own turn and leaves the children it started
+/// running: only Ctrl-C stops them with it.
+///
+/// Regression: the Esc arm ran the same pause-all as Ctrl-C, so interrupting the
+/// coordinator silently stopped every child mid-tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn esc_leaves_the_children_a_parent_was_waiting_on_working() {
+    let child_gate = Arc::new(Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &serde_json::json!({ "agents": [{ "prompt": "slow work" }] }),
+        ))
+        .for_parent(),
+        // Held open so the child is still running when the user interrupts.
+        Reply::body(text_stream("child finished"))
+            .for_child_agent()
+            .with_gate(Arc::clone(&child_gate)),
+        Reply::body(tool_stream(
+            "call-wait",
+            "agent_wait",
+            &serde_json::json!({}),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("parent finished")).for_parent(),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+
+    session.send(b"delegate and wait\r");
+
+    assert!(
+        session.wait_for("Agent a1", Duration::from_secs(20)),
+        "the child never started: {:?}",
+        session.screen
+    );
+
+    // Wait until the parent is blocked in agent_wait, exactly as the Ctrl-C test
+    // above does.
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while Instant::now() < deadline {
+        if session.visible.contains("agent_wait")
+            && dx_tui::spinner::VERBS
+                .iter()
+                .any(|verb| session.visible.contains(verb))
+        {
+            break;
+        }
+
+        if let Ok(chunk) = session.receiver.recv_timeout(Duration::from_millis(50)) {
+            session.feed(&chunk);
+        }
+    }
+
+    session.send(b"\x1b");
+
+    assert!(
+        session.wait_for("child agent still working", Duration::from_secs(15)),
+        "the interrupt did not say the child kept working: {:?}",
+        session.screen
+    );
+
+    // The child was never paused, so its turn ends once the gate opens.
+    child_gate.notify_one();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while Instant::now() < deadline
+        && !session_journal(&fixture).contains("\"status\":\"sleeping\"")
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let journal = session_journal(&fixture);
+
+    assert!(
+        journal.contains("\"status\":\"sleeping\""),
+        "the child never finished the turn esc left running: {journal}"
+    );
+    assert!(
+        !journal.contains("\"status\":\"paused\""),
+        "esc paused a child mid-turn: {journal}"
+    );
+
+    let (success, screen) = session.quit();
+
+    assert!(success, "the interface did not exit cleanly: {screen:?}");
+}
+
 /// Ask for the skill report until discovery has published it.
 async fn wait_for_skills(session: &mut Session) {
     for _ in 0..40 {

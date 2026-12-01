@@ -1558,10 +1558,12 @@ mod tests {
         .unwrap()
     }
 
-    /// A session with one member whose turn never ends, so a cancel can be
-    /// observed on the registry.
+    /// A session with one child whose turn never ends, so a cancel can be
+    /// observed on the registry. In `swarm` when one is named, a plain child
+    /// otherwise.
     async fn session_with_a_working_member(
         temp: &std::path::Path,
+        in_swarm: bool,
     ) -> (crate::compose::Session, dx_core::subagent::AgentId) {
         use dx_core::subagent::{AgentId, Isolation, SpawnRequest};
 
@@ -1571,6 +1573,20 @@ mod tests {
         state
             .registry
             .set_launcher(Arc::new(HoldingMembers::default()));
+
+        let swarm = match in_swarm {
+            true => Some(
+                state
+                    .swarm
+                    .start(
+                        "audit the parser",
+                        dx_core::usage::Decimal::parse("5").unwrap(),
+                    )
+                    .await
+                    .expect("a swarm starts"),
+            ),
+            false => None,
+        };
 
         let id = AgentId::new("a1");
 
@@ -1599,7 +1615,7 @@ mod tests {
                 worktree: None,
                 name: Some("worker-1".into()),
                 group: None,
-                swarm: None,
+                swarm,
                 brief: None,
             })
             .unwrap();
@@ -1608,52 +1624,124 @@ mod tests {
     }
 
     /// Esc stops the coordinator's own turn; the members are independent and
-    /// keep working, and the user is told what does stop them.
+    /// keep working, and the user is told what does stop them. A child that is
+    /// not on the swarm's board is told apart: `/swarm finish` would not stop it.
     #[tokio::test]
     async fn interrupting_the_coordinators_turn_leaves_the_members_working() {
         use dx_core::subagent::ChildStatus;
         use dx_core::{AgentEvent, EventEmitter};
 
+        // (member of the swarm, the one line the user reads)
+        let cases = [
+            (
+                true,
+                "1 member still working · ctrl-c stops them too · /swarm finish ends the swarm",
+            ),
+            (false, "1 child agent still working · ctrl-c stops it too"),
+        ];
+
+        for (in_swarm, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let (session, member) = session_with_a_working_member(temp.path(), in_swarm).await;
+            let state = session.agents.as_ref().unwrap().clone();
+
+            let (emitter, mut rx) = EventEmitter::channel();
+            let events = test_events(&emitter);
+
+            super::turn::interrupt_turn(&session, &events);
+
+            assert_eq!(
+                state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
+                ChildStatus::Working,
+                "an interrupt of the coordinator's turn paused a child (swarm: {in_swarm})"
+            );
+            assert!(
+                matches!(
+                    rx.try_recv().map(|stamped| stamped.event),
+                    Ok(AgentEvent::Warning { message }) if message == expected
+                ),
+                "the user is told what kept working and how to stop it: {expected}"
+            );
+
+            // Ctrl-C is the interrupt that stops them with the turn.
+            super::turn::pause_children(&session, &events).await;
+
+            assert_eq!(
+                state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
+                ChildStatus::Paused,
+                "ctrl-c left a child working"
+            );
+        }
+    }
+
+    /// Whether the watchdog has chased the swarm, as the coordinator would see
+    /// it on the board.
+    fn chased(swarm: &crate::swarm_hub::SwarmHub) -> bool {
+        swarm
+            .read(None, Some("dx"), None)
+            .iter()
+            .any(|post| post.text.contains("quiet but not done"))
+    }
+
+    /// Let the tasks that share this test's paused clock act on a change.
+    async fn let_tasks_run() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A pause the user caused is a decision, not a stall: the watchdog never
+    /// chases a swarm they stopped, and the next post that moves the swarm takes
+    /// the hold off.
+    #[tokio::test(start_paused = true)]
+    async fn a_swarm_the_user_paused_is_not_chased_by_the_watchdog() {
+        use dx_core::EventEmitter;
+
         let temp = tempfile::tempdir().unwrap();
-        let (session, member) = session_with_a_working_member(temp.path()).await;
-        let state = session.agents.as_ref().unwrap().clone();
-
-        state
-            .swarm
-            .start(
-                "audit the parser",
-                dx_core::usage::Decimal::parse("5").unwrap(),
-            )
-            .await
-            .expect("a swarm starts");
-
-        let (emitter, mut rx) = EventEmitter::channel();
+        let (session, _member) = session_with_a_working_member(temp.path(), true).await;
+        let swarm = session.agents.as_ref().unwrap().swarm.clone();
+        let (emitter, _rx) = EventEmitter::channel();
         let events = test_events(&emitter);
 
-        super::turn::interrupt_turn(&session, &events);
-
-        assert_eq!(
-            state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
-            ChildStatus::Working,
-            "an interrupt of the coordinator's turn paused a member"
-        );
-        assert!(
-            matches!(
-                rx.try_recv().map(|stamped| stamped.event),
-                Ok(AgentEvent::Warning { message })
-                    if message
-                        == "1 member still working · ctrl-c stops them too · /swarm finish ends the swarm"
-            ),
-            "the user is told the members kept working"
-        );
-
-        // Ctrl-C is the interrupt that stops them with the turn.
+        // What Ctrl-C does: cancel the coordinator's turn and pause the members.
         super::turn::pause_children(&session, &events).await;
 
-        assert_eq!(
-            state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
-            ChildStatus::Paused,
-            "ctrl-c left a member working"
+        assert!(swarm.user_paused(), "the pause did not hold the chase");
+
+        // A paused swarm is quiet by definition, so without the hold this is
+        // exactly when the watchdog would chase it.
+        let_tasks_run().await;
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        let_tasks_run().await;
+
+        assert!(
+            !chased(&swarm),
+            "the watchdog chased a swarm the user paused: {:?}",
+            swarm.read(None, None, None)
+        );
+
+        // A member's post says the swarm moved: the hold comes off, and the
+        // chase comes back once that quiet period is over.
+        swarm
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "back on it".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        assert!(!swarm.user_paused(), "the hold outlived the post");
+
+        let_tasks_run().await;
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        let_tasks_run().await;
+
+        assert!(
+            chased(&swarm),
+            "the chase never came back after the swarm moved: {:?}",
+            swarm.read(None, None, None)
         );
     }
 

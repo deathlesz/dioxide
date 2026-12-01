@@ -702,26 +702,27 @@ pub(super) async fn handle_turn_end(
 /// The members are independent: they work in their own contexts and their
 /// reports arrive at the next boundary. A silent interrupt reads as "the swarm
 /// stopped too", so the one line names what does stop them.
+///
+/// Swarm members and plain children are counted apart: `/swarm finish` ends a
+/// swarm, and would be wrong advice for a child that is not on its board.
 pub(super) fn interrupt_turn(session: &Session, events: &Events) {
     let Some(state) = &session.agents else {
         return;
     };
 
-    let working = state.registry.working();
+    let members = state.swarm.working_member_count();
+    let children = state.registry.working().saturating_sub(members);
 
-    if working == 0 {
-        return;
-    }
-
-    let message = match state.swarm.active_name() {
-        Some(_) => format!(
-            "{working} member{} still working · ctrl-c stops them too · /swarm finish ends the swarm",
-            if working == 1 { "" } else { "s" }
+    let message = match (members, children) {
+        (0, 0) => return,
+        (0, children) => format!(
+            "{children} child agent{} still working · ctrl-c stops {} too",
+            if children == 1 { "" } else { "s" },
+            if children == 1 { "it" } else { "them" }
         ),
-        None => format!(
-            "{working} child agent{} still working · ctrl-c stops {} too",
-            if working == 1 { "" } else { "s" },
-            if working == 1 { "it" } else { "them" }
+        (members, _) => format!(
+            "{members} member{} still working · ctrl-c stops them too · /swarm finish ends the swarm",
+            if members == 1 { "" } else { "s" }
         ),
     };
 
@@ -734,6 +735,10 @@ pub(super) fn interrupt_turn(session: &Session, events: &Events) {
 /// running means spending money with nobody to read the result. The members are
 /// kept, not forgotten: their interrupted state is journaled, and they continue
 /// only when something wakes them.
+///
+/// This is the user's own stop — Ctrl-C, quit, or an interrupt while nothing can
+/// be recorded — so the swarm is not chased afterwards: a paused swarm is not a
+/// stuck one.
 pub(super) async fn pause_children(session: &Session, events: &Events) {
     let Some(state) = &session.agents else {
         return;
@@ -742,6 +747,8 @@ pub(super) async fn pause_children(session: &Session, events: &Events) {
     let paused = state.pause_members().await;
 
     if paused > 0 {
+        state.swarm.note_user_pause();
+
         events.send(AgentEvent::Warning {
             message: format!(
                 "paused {paused} child agent{}; their worktrees were kept",

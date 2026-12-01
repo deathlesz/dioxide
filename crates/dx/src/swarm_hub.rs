@@ -155,6 +155,9 @@ pub struct SwarmHub {
     /// chase a swarm whose coordinator is working: the report or post that turn
     /// is about to produce is the chase, and a quiet swarm mid-turn is not stuck.
     root_turn: std::sync::atomic::AtomicBool,
+    /// Whether the user stopped the swarm themselves. A pause-all is a decision,
+    /// not a stall, so the watchdog stays quiet until someone posts again.
+    user_paused: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
 }
 
@@ -191,6 +194,7 @@ impl SwarmHub {
             changed: Arc::new(tokio::sync::Notify::new()),
             posts: tokio::sync::Notify::new(),
             root_turn: std::sync::atomic::AtomicBool::new(false),
+            user_paused: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         }
     }
@@ -208,6 +212,21 @@ impl SwarmHub {
     /// Whether the coordinator's own turn is running right now.
     pub fn root_turn_running(&self) -> bool {
         self.root_turn.load(Ordering::SeqCst)
+    }
+
+    /// Note that the user stopped the members themselves: Ctrl-C, quit, or an
+    /// interrupt while the session cannot record anything.
+    ///
+    /// A swarm the user paused is not a swarm that is stuck, so the watchdog
+    /// does not chase it. The next post that moves the swarm — a member's, or
+    /// the user's own message to one — takes the hold off again.
+    pub fn note_user_pause(&self) {
+        self.user_paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the user's own pause is still holding the watchdog off.
+    pub fn user_paused(&self) -> bool {
+        self.user_paused.load(Ordering::SeqCst)
     }
 
     /// The budget a `/swarm start` without a budget of its own begins with.
@@ -258,6 +277,9 @@ impl SwarmHub {
 
             *swarm = Some(Swarm::start(&name, task, budget, now_ms()));
         }
+
+        // A new swarm is not held by whatever the last one's user did.
+        self.user_paused.store(false, Ordering::SeqCst);
 
         // The coordinator's spend counts from here: records the root journal
         // already holds belong to the turns before `/swarm`.
@@ -798,6 +820,11 @@ impl SwarmHub {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = unread;
 
+        // A pause the session left behind holds nothing off in this one: the
+        // restored swarm is watched from its own records, not from the state a
+        // previous process had when it stopped.
+        self.user_paused.store(false, Ordering::SeqCst);
+
         self.root_from
             .store(self.root_seen.load(Ordering::SeqCst), Ordering::SeqCst);
         self.changed.notify_one();
@@ -1027,6 +1054,12 @@ impl SwarmHub {
     /// boundary, and a resumed session must not hand them over again. Both come
     /// from the persisted cursor, and the notice queued for the boundary is
     /// dropped with them.
+    ///
+    /// The cursor moves here, before the tool's result reaches the conversation:
+    /// a call cancelled in that window, or a process that dies in it, leaves the
+    /// posts marked read without the model having acted on them. That is the
+    /// same trade the reports make in `AgentRegistry::consume_notices`, and the
+    /// window is one tool call wide.
     pub async fn take_coordinator_posts(&self) -> Vec<Post> {
         let posts = self.unread_for_coordinator();
         let Some(upto) = posts.last().map(|post| post.id) else {
@@ -1184,6 +1217,17 @@ impl SwarmHub {
             .collect()
     }
 
+    /// How many members of the active swarm are working right now.
+    ///
+    /// A plain child beside a swarm is not a member: `/swarm finish` would not
+    /// stop it, so the two are counted apart.
+    pub fn working_member_count(&self) -> usize {
+        self.member_snapshots()
+            .into_iter()
+            .filter(|snapshot| snapshot.status.is_working())
+            .count()
+    }
+
     fn paused_members(&self) -> Vec<ChildSnapshot> {
         self.member_snapshots()
             .into_iter()
@@ -1218,11 +1262,12 @@ impl SwarmHub {
     /// chased: its exhaustion notice has already said what to do about it. The
     /// swarm also has to have been quiet for [`dx_core::swarm::QUIET_GRACE`],
     /// and the coordinator's own turn has to be over: neither a coordinator that
-    /// is thinking nor a member that just stopped is a stuck swarm.
-    async fn watchdog_step(&self) -> bool {
+    /// is thinking nor a member that just stopped is a stuck swarm. A swarm the
+    /// user paused is never chased, however long it stays quiet.
+    pub(crate) async fn watchdog_step(&self) -> bool {
         let roster = self.roster();
 
-        if roster.is_empty() {
+        if roster.is_empty() || self.user_paused() {
             return false;
         }
 
@@ -1254,11 +1299,17 @@ impl SwarmHub {
     }
 
     async fn append(&self, record: JournalRecord) {
-        // A post is on the board before it is journaled, and a coordinator
-        // blocked in `agent_wait` is waiting for exactly that: it is signalled
-        // whether or not this session has a journal to write.
-        if matches!(record, JournalRecord::BoardPost { .. }) {
+        if let JournalRecord::BoardPost { post, .. } = &record {
+            // A post is on the board before it is journaled, and a coordinator
+            // blocked in `agent_wait` is waiting for exactly that: it is
+            // signalled whether or not this session has a journal to write.
             self.posts.notify_one();
+
+            // The same rule that re-arms the watchdog takes the hold off a
+            // pause the user made: the swarm moved again.
+            if re_arms_watchdog(&post.from) {
+                self.user_paused.store(false, Ordering::SeqCst);
+            }
         }
 
         let Some(journal) = self.journal() else {
