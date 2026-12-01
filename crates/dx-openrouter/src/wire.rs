@@ -1,7 +1,7 @@
 //! What OpenRouter adds to the shared chat-completions wire.
 
 use dx_core::error::{ProviderError, ProviderFailure};
-use dx_core::provider::{ProviderRequest, ReasoningEffort};
+use dx_core::provider::{CachePolicy, ProviderRequest, ReasoningEffort};
 use dx_openai::error::structured_failure;
 use dx_openai::messages::request_body;
 use dx_openai::wire::WireHooks;
@@ -13,14 +13,41 @@ use serde_json::{Value, json};
 /// delay can succeed. Credits and key limits are only fixed by the user.
 const IN_FLIGHT_BUDGET: &str = "openrouter_in_flight_budget";
 
-/// The OpenRouter body: the shared chat-completions fields plus the usage and
-/// reasoning spellings OpenRouter asks for.
+/// OpenRouter's maximum length for `session_id` (in bytes).
+const MAX_SESSION_ID_BYTES: usize = 256;
+
+/// Alibaba-hosted models on OpenRouter that require explicit per-block
+/// `cache_control` breakpoints (snapshot endpoints are excluded).
+const ALIBABA_EXPLICIT_CACHE_MODELS: &[&str] = &[
+    "deepseek/deepseek-v3.2",
+    "qwen/qwen3-max",
+    "qwen/qwen-plus",
+    "qwen/qwen3.6-plus",
+    "qwen/qwen3-coder-plus",
+    "qwen/qwen3-coder-flash",
+];
+
+/// The OpenRouter body: the shared chat-completions fields plus the usage,
+/// reasoning, sticky-routing, and prompt-caching spellings OpenRouter asks for.
 pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     let mut body = request_body(request)?;
 
     // OpenRouter reports token counts and its own cost fields in the `usage`
     // object of the last frame, but only when the request asks for it.
     body["usage"] = json!({ "include": true });
+
+    if let Some(id) = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        body["session_id"] = json!(truncate_utf8(id, MAX_SESSION_ID_BYTES));
+    }
+
+    if request.cache_policy == CachePolicy::Default {
+        apply_prompt_caching(&request.model, &mut body);
+    }
 
     match request.reasoning {
         ReasoningEffort::Default => {}
@@ -33,6 +60,83 @@ pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     }
 
     Ok(body)
+}
+
+fn apply_prompt_caching(model: &str, body: &mut Value) {
+    let normalized = model.trim().strip_prefix('~').unwrap_or(model.trim());
+
+    if normalized.starts_with("anthropic/") {
+        body["cache_control"] = json!({ "type": "ephemeral" });
+
+        return;
+    }
+
+    let base_slug = normalized.split(':').next().unwrap_or(normalized);
+
+    if ALIBABA_EXPLICIT_CACHE_MODELS.contains(&base_slug) {
+        attach_trailing_cache_breakpoint(body);
+    }
+}
+
+/// Mark the last text block of the last `user` or `system` message with
+/// `cache_control: { "type": "ephemeral" }`, leaving all other messages intact.
+fn attach_trailing_cache_breakpoint(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    for message in messages.iter_mut().rev() {
+        let Some(role) = message.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+
+        if role != "user" && role != "system" {
+            continue;
+        }
+
+        let Some(content) = message.get_mut("content") else {
+            continue;
+        };
+
+        match content {
+            Value::String(text) if !text.is_empty() => {
+                let owned = std::mem::take(text);
+
+                *content = json!([{
+                    "type": "text",
+                    "text": owned,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
+
+                return;
+            }
+            Value::Array(parts) => {
+                for part in parts.iter_mut().rev() {
+                    if part.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(object) = part.as_object_mut()
+                    {
+                        object.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+
+    let mut end = max_bytes;
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &input[..end]
 }
 
 /// The hooks OpenRouter needs from the shared transport.
@@ -147,7 +251,80 @@ mod tests {
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         }
+    }
+
+    #[test]
+    fn session_id_is_sent_and_capped_to_256_bytes() {
+        let mut prompt = request();
+
+        assert!(chat_body(&prompt).unwrap().get("session_id").is_none());
+
+        prompt.session_id = Some("  ses_abc  ".to_owned());
+        assert_eq!(chat_body(&prompt).unwrap()["session_id"], json!("ses_abc"));
+
+        let long = "x".repeat(300);
+        prompt.session_id = Some(long);
+        let sent = chat_body(&prompt).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(sent.len(), 256);
+    }
+
+    #[test]
+    fn prompt_caching_targets_anthropic_and_alibaba_models_only() {
+        let mut prompt = request();
+        prompt.system = "system prompt".to_owned();
+
+        // Anthropic uses top-level automatic caching.
+        prompt.model = "anthropic/claude-sonnet-5.5".to_owned();
+        let anthropic = chat_body(&prompt).unwrap();
+        assert_eq!(anthropic["cache_control"], json!({ "type": "ephemeral" }));
+
+        // Disabled policy omits cache_control.
+        prompt.cache_policy = dx_core::CachePolicy::Disable;
+        let disabled = chat_body(&prompt).unwrap();
+        assert!(disabled.get("cache_control").is_none());
+
+        // Alibaba explicit-cache models place a breakpoint on the trailing user/system text block.
+        prompt.cache_policy = dx_core::CachePolicy::Default;
+        prompt.model = "qwen/qwen3-coder-plus:nitro".to_owned();
+        let alibaba = chat_body(&prompt).unwrap();
+        assert!(alibaba.get("cache_control").is_none());
+        let last_msg = alibaba["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last_msg["content"],
+            json!([{
+                "type": "text",
+                "text": "go",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+
+        // A disabled policy leaves the Alibaba messages untouched as well.
+        prompt.cache_policy = dx_core::CachePolicy::Disable;
+        let disabled_alibaba = chat_body(&prompt).unwrap();
+        assert_eq!(
+            disabled_alibaba["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["content"],
+            json!("go"),
+            "a disabled policy must not rewrite message content into blocks"
+        );
+        prompt.cache_policy = dx_core::CachePolicy::Default;
+
+        // Implicit-caching models (OpenAI, Gemini, DeepSeek non-v3.2, etc.) stay untouched.
+        prompt.model = "openai/gpt-5.6".to_owned();
+        let implicit = chat_body(&prompt).unwrap();
+        assert!(implicit.get("cache_control").is_none());
+        assert_eq!(
+            implicit["messages"].as_array().unwrap().last().unwrap()["content"],
+            json!("go")
+        );
     }
 
     #[test]

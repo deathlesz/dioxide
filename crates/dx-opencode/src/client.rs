@@ -213,6 +213,7 @@ mod tests {
                 reasoning: Default::default(),
                 reasoning_value: None,
                 session_id: Some(session.into()),
+                cache_policy: dx_core::CachePolicy::Default,
             };
 
             let events: Vec<_> = client.stream(request).collect().await;

@@ -763,6 +763,7 @@ mod tests {
             reasoning: Default::default(),
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         };
         assert!(
             matches!(routing.stream_with(Route::ChatGpt, request.clone()).next().await,
@@ -868,6 +869,7 @@ mod tests {
             reasoning: Default::default(),
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         };
 
         assert!(

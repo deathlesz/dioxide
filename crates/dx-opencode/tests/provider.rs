@@ -26,6 +26,7 @@ fn request_for(prompt: &str, session: &str) -> ProviderRequest {
         reasoning: ReasoningEffort::Default,
         reasoning_value: None,
         session_id: Some(session.to_owned()),
+        cache_policy: dx_core::CachePolicy::Default,
     }
 }
 

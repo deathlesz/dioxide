@@ -23,7 +23,8 @@ use crate::message::{Conversation, Message};
 use crate::notice::Notice;
 use crate::policy::{Decision, Mode, Policy};
 use crate::provider::{
-    FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort, ReasoningProfile,
+    CachePolicy, FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
+    ReasoningProfile,
 };
 use crate::subagent::AgentId;
 use crate::tool::{
@@ -560,6 +561,48 @@ impl Agent {
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+            cache_policy: CachePolicy::Default,
+        }
+    }
+
+    /// Build a transient keep-alive request that matches the active session's
+    /// prompt prefix byte-for-byte (system prompt, conditional tools, offered
+    /// tool schemas, projected conversation messages, continuation state,
+    /// reasoning, and session id), with one trailing user message appended.
+    ///
+    /// Unlike `request_system`, any pending mode-change notice is peeked rather
+    /// than consumed so the next real turn still delivers it.
+    pub fn warming_request(&self, conversation: &Conversation, prompt: &str) -> ProviderRequest {
+        let caller = AgentId::new(self.config.agent_id.clone());
+        let projection = self.projection();
+        let mut messages =
+            Arc::unwrap_or_clone(Self::request_messages(conversation, projection.as_ref()));
+
+        messages.push(Message::user_text(prompt));
+
+        let mut base_system = self.config.system.clone();
+
+        if let Some((previous, mode)) = self.peek_mode_change()
+            && let Some(section) = crate::policy::mode_change_section(previous, mode)
+        {
+            base_system.push_str("\n\n");
+            base_system.push_str(&section);
+        }
+
+        let conditional = self.conditional_tools_section(&caller);
+        let system = with_summary(format!("{base_system}{conditional}"), projection.as_ref());
+        let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
+
+        ProviderRequest {
+            model: self.config.model.clone(),
+            system,
+            messages: Arc::new(messages),
+            tools: self.tools.offered_specs(&caller),
+            max_output_tokens: self.config.max_output_tokens,
+            reasoning,
+            reasoning_value: self.reasoning_profile.provider_value(reasoning),
+            session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+            cache_policy: CachePolicy::Default,
         }
     }
 
@@ -781,6 +824,13 @@ impl Agent {
             .mode_change
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some((previous, mode));
+    }
+
+    fn peek_mode_change(&self) -> Option<(Mode, Mode)> {
+        *self
+            .mode_change
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn take_mode_change(&self) -> Option<(Mode, Mode)> {
@@ -1119,6 +1169,7 @@ impl Agent {
                 reasoning,
                 reasoning_value: self.reasoning_profile.provider_value(reasoning),
                 session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+                cache_policy: CachePolicy::Default,
             };
 
             let step_output = self

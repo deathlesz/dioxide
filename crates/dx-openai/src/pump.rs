@@ -230,6 +230,7 @@ mod tests {
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         };
         let (sender, mut receiver) = mpsc::channel(32);
         let url = format!("{}/chat/completions", server.base_url());

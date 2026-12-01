@@ -63,7 +63,7 @@ pub use notice::{
 };
 pub use policy::{Decision, Mode, Policy};
 pub use provider::{
-    FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
+    CachePolicy, FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
     ReasoningEffort, UnavailableProvider,
 };
 pub use question::{

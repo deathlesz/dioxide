@@ -293,6 +293,7 @@ mod tests {
             reasoning: ReasoningEffort::Low,
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         }
     }
 
@@ -315,7 +316,7 @@ mod tests {
         json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\":"}),
         json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"a\"}"}),
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
-        json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":8,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":3}}}}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":8,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":6},"output_tokens_details":{"reasoning_tokens":3}}}}),
     ]), sse(&[
         json!({"type":"response.output_text.delta","delta":"done"}),
         json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
@@ -338,6 +339,7 @@ mod tests {
         };
         assert_eq!(summary, "Thinking");
         assert_eq!(usage.cache_read_tokens, Some(4));
+        assert_eq!(usage.cache_write_tokens, Some(6));
         assert_eq!(usage.reasoning_tokens, Some(3));
         let legacy = ToolCall::new("legacy/1", "read_file", json!({}));
         for call in [call, &legacy] {
@@ -673,5 +675,48 @@ mod tests {
             );
             assert_eq!(record.body["store"], false);
         }
+    }
+
+    #[test]
+    fn prompt_cache_key_tracks_session_id_and_cache_policy() {
+        let mut req = request();
+
+        assert!(
+            crate::request::body(&req)
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none(),
+            "missing session id omits prompt_cache_key"
+        );
+
+        req.session_id = Some("  sess-abc  ".into());
+        assert_eq!(
+            crate::request::body(&req).unwrap()["prompt_cache_key"],
+            json!("dx:sess-abc")
+        );
+
+        req.cache_policy = dx_core::CachePolicy::Disable;
+        assert!(
+            crate::request::body(&req)
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none(),
+            "disabled cache policy omits prompt_cache_key"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_is_capped_to_256_bytes_on_a_char_boundary() {
+        let mut req = request();
+        // A multi-byte tail proves the cap cuts on a boundary instead of panicking.
+        req.session_id = Some(format!("{}{}", "a".repeat(250), "\u{00e9}".repeat(10)));
+        req.cache_policy = dx_core::CachePolicy::Default;
+
+        let body = crate::request::body(&req).unwrap();
+        let key = body["prompt_cache_key"].as_str().unwrap();
+
+        assert!(key.len() <= 256, "{key:?} is {} bytes", key.len());
+        assert!(key.starts_with("dx:aaa"), "{key:?}");
+        assert!(key.is_char_boundary(key.len()), "{key:?}");
     }
 }

@@ -411,6 +411,9 @@ pub(super) async fn execute_turn(
         agents.swarm.set_root_turn(true);
     }
 
+    runtime.warming.stop_active().await;
+
+    let turn_started = tokio::time::Instant::now();
     let cancel = CancellationToken::new();
     let journal = session.journal.clone();
     let processes = std::sync::Arc::clone(&session.processes);
@@ -455,6 +458,10 @@ pub(super) async fn execute_turn(
     };
 
     session.conversation = conversation;
+
+    if outcome.is_ok() {
+        runtime.warming.record_normal_activity(turn_started);
+    }
 
     if let Some(agents) = &session.agents {
         agents.swarm.set_root_turn(false);
@@ -655,10 +662,12 @@ pub(super) async fn handle_turn_end(
     // A model or mode chosen during the turn applies at this boundary, where
     // the next request will pick it up.
     if let Some(model) = runtime.boundary.model.take() {
+        runtime.warming.reset().await;
         model::apply_model(session, &model, events, &runtime.lifecycle).await;
     }
 
     if let Some(mode) = runtime.boundary.mode.take() {
+        runtime.warming.reset().await;
         mode::switch(session, mode, &mut discovery.mcp, events).await;
     }
 

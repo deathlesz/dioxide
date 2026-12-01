@@ -65,6 +65,8 @@ pub struct Session {
     pub model_catalog: Vec<ModelInfo>,
     /// Per-model reasoning overrides from configuration.
     pub reasoning_models: std::collections::BTreeMap<String, crate::config::ModelReasoningSection>,
+    /// Resolved idle session-warming settings for interactive TUI sessions.
+    pub warming: crate::config::WarmingSettings,
     pub mode: Mode,
     pub sandbox_available: bool,
     /// Whether a credential is active for this session.
@@ -626,6 +628,7 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
         journal,
         model_catalog: Vec::new(),
         reasoning_models: settings.reasoning_models.clone(),
+        warming: settings.warming.clone(),
         mode,
         sandbox_available,
         has_credentials,
@@ -1173,6 +1176,7 @@ pub(crate) mod tests {
         Settings {
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
+            warming: crate::config::WarmingSettings::default(),
             root: RootInfo {
                 path: PathBuf::from("/work/project"),
                 source: RootSource::Git,

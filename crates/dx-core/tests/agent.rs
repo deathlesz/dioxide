@@ -4695,3 +4695,54 @@ async fn a_soft_stop_ends_the_turn_after_the_running_tool_and_before_the_next_re
         "the turn ends with the stopped reason: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn warming_request_preserves_prefix_and_does_not_consume_mode_change() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
+    let requests = provider.requests();
+    let mut harness = harness(provider, vec![Box::new(ProgressTool)]);
+
+    harness.conversation.push_user_text("hello");
+    harness.conversation.push(dx_core::Message::assistant(vec![
+        Content::text("hi"),
+        Content::Continuation(dx_core::Continuation::new(
+            "google",
+            "gemini-4",
+            serde_json::json!({"sig": "abc"}),
+        )),
+    ]));
+    harness.agent.switch_mode(Mode::Plan);
+
+    let before_len = harness.conversation.len();
+    let warming = harness
+        .agent
+        .warming_request(&harness.conversation, "Reply OK");
+
+    assert_eq!(
+        harness.conversation.len(),
+        before_len,
+        "warming must not mutate conversation history"
+    );
+    assert_eq!(warming.cache_policy, dx_core::CachePolicy::Default);
+    assert_eq!(warming.tools.len(), 1, "warming preserves offered tools");
+    assert_eq!(warming.messages.len(), before_len + 1);
+    assert_eq!(warming.messages.last().unwrap().text(), "Reply OK");
+    assert!(
+        warming.messages[1].continuation().is_some(),
+        "warming preserves assistant continuation state"
+    );
+    assert!(
+        warming.system.contains("<mode_change>"),
+        "warming peeks pending mode-change notice"
+    );
+
+    // Running a real turn afterward must still receive the unconsumed mode-change notice.
+    harness.run().await.expect("real turn succeeds");
+
+    let sent = requests.lock().expect("requests");
+
+    assert!(
+        sent[0].system.contains("<mode_change>"),
+        "warming must not consume the pending mode-change notice"
+    );
+}

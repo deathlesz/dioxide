@@ -38,6 +38,7 @@ mod queue;
 mod session;
 mod swarm;
 mod turn;
+mod warming;
 
 /// Handing the coordinator its unread posts, shared with a headless swarm run.
 pub(crate) use swarm::deliver_board_notices;
@@ -55,6 +56,7 @@ use model::CatalogRun;
 use processes::Processes;
 use queue::{Attachments, Queue};
 use turn::Boundary;
+use warming::Warming;
 
 pub struct DriverInit {
     /// The one event stream this session writes to. The spawner shares it, so
@@ -94,6 +96,7 @@ struct Runtime {
     attachments: Attachments,
     processes: Processes,
     btw: SideQuestions,
+    warming: Warming,
     boundary: Boundary,
     frontend: Frontend,
     /// What the running turn last sent, so a side question can read it.
@@ -286,6 +289,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         attachments: Attachments::new(max_image_encoded_bytes),
         processes: Processes::new(process_tx, process_detail_tx, notify_on_exit),
         btw: SideQuestions::new(btw_tx),
+        warming: Warming::new(session.warming.clone()),
         boundary: Boundary::default(),
         frontend: Frontend::new(history_tx, files_tx, skills_tx, provider_failures),
         snapshot: ConversationSnapshot::default(),
@@ -503,7 +507,13 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
             continue;
         }
 
-        // Idle: wait for user intent, notices, or a warm catalog refresh.
+        // Idle: wait for user intent, notices, a warm catalog refresh, or
+        // opt-in session warming.
+        let warming_deadline = if !journal_failed && !runtime.cancelled_by_user {
+            runtime.warming.next_deadline()
+        } else {
+            None
+        };
         let command = tokio::select! {
             biased;
             result = async { discovery.catalog.result.as_mut().expect("catalog receiver").await },
@@ -512,6 +522,16 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
                     continue;
                 }
             command = command_rx.recv() => command,
+            outcome = runtime.warming.wait_active(), if runtime.warming.has_active() => {
+                runtime.warming.finish_active(outcome);
+                continue;
+            }
+            () = async {
+                tokio::time::sleep_until(warming_deadline.expect("guarded by is_some")).await
+            }, if warming_deadline.is_some() => {
+                runtime.warming.start(&session, &events);
+                continue;
+            }
             () = wait_for_journal_failure(journal.as_deref()), if !journal_failed => continue,
             () = wake.notified(),
                 if wake_enabled && !journal_failed && !runtime.cancelled_by_user => None,
@@ -563,6 +583,9 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
             runtime.cancelled_by_user = false;
         }
 
+        // Never make user input wait on a background warming call.
+        runtime.warming.stop_active().await;
+
         if !handle_command(
             &mut session,
             &mut runtime,
@@ -578,6 +601,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
     }
 
     runtime.btw.stop().await;
+    runtime.warming.stop_active().await;
     discovery.catalog.abort();
     discovery.mcp.retire(&mut session, &events).await;
 
@@ -699,21 +723,25 @@ async fn handle_command(
         | TuiCommand::ChatGptPaste(_)
         | TuiCommand::ChatGptCancel => true,
         TuiCommand::Logout { provider } => {
+            runtime.warming.reset().await;
             auth::logout_command(session, runtime, &mut discovery.catalog, &provider, events).await;
 
             true
         }
         TuiCommand::SelectModel(row) => {
+            runtime.warming.reset().await;
             model::select(session, runtime, &row, events).await;
 
             true
         }
         TuiCommand::SetReasoningEffort(effort) => {
+            runtime.warming.reset().await;
             model::set_effort(session, effort, events).await;
 
             true
         }
         TuiCommand::SetMode(target) => {
+            runtime.warming.reset().await;
             mode::switch(session, target, &mut discovery.mcp, events).await;
 
             true
@@ -2673,6 +2701,7 @@ mod tests {
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
             session_id: Some(journal.id().to_string()),
+            cache_policy: dx_core::CachePolicy::Default,
         };
         sides
             .start(

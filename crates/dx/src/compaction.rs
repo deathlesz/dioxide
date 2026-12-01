@@ -15,7 +15,9 @@ use dx_core::content::Content;
 use dx_core::context::{estimate_message, estimate_messages, estimate_tokens};
 use dx_core::journal::{ModelAttempt, UsageRecord};
 use dx_core::message::Message;
-use dx_core::provider::{FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
+use dx_core::provider::{
+    CachePolicy, FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
+};
 use dx_core::usage::Usage;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -124,6 +126,7 @@ impl ContextCompactor for ModelCompactor {
                 reasoning: ReasoningEffort::Default,
                 reasoning_value: None,
                 session_id: self.current_session_id(),
+                cache_policy: CachePolicy::Disable,
             };
 
             let text = self

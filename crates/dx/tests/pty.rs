@@ -5066,6 +5066,11 @@ async fn copying_with_a_daemonizing_helper_does_not_freeze_the_tui() {
     command.env("WAYLAND_DISPLAY", "wayland-0");
     command.env_remove("XDG_SESSION_TYPE");
     command.env_remove("DISPLAY");
+    // The scenario is a local graphical clipboard. A developer shell reached
+    // over SSH would otherwise select dx's remote fallback, which never runs a
+    // helper at all and would make this test pass for the wrong reason.
+    command.env_remove("SSH_CONNECTION");
+    command.env_remove("MOSH_CONNECTION");
 
     let mut session = Session::start_command(command);
 
@@ -5131,6 +5136,10 @@ async fn a_stalled_helper_keeps_the_tui_usable_and_falls_back() {
     command.env("WAYLAND_DISPLAY", "wayland-0");
     command.env_remove("XDG_SESSION_TYPE");
     command.env_remove("DISPLAY");
+    // A local display is what this test sets up, so an SSH-connected developer
+    // shell must not switch dx to the remote fallback and skip the helper.
+    command.env_remove("SSH_CONNECTION");
+    command.env_remove("MOSH_CONNECTION");
 
     let mut session = Session::start_command(command);
 

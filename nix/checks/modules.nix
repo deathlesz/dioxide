@@ -67,6 +67,11 @@ let
       };
     };
     swarm.budget_usd = "2.50";
+    warming = {
+      enabled = true;
+      interval = "4m";
+      duration = "30m";
+    };
     mcp.servers.linear = {
       url = "https://mcp.linear.app/mcp";
       bearer_token_env = "LINEAR_TOKEN";
@@ -213,6 +218,10 @@ let
     {
       failed = !systemRejects { mcp.servers.demo.command = [ "demo" ]; };
       message = "NixOS: mcp.servers is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { warming.enabled = true; };
+      message = "NixOS: warming is accepted in the system scope";
     }
   ];
 

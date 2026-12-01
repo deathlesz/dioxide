@@ -215,6 +215,7 @@ fn finish(response: &Value, reason: FinishReason) -> Vec<ProviderEvent> {
         input_tokens: data["input_tokens"].as_u64(),
         output_tokens: data["output_tokens"].as_u64(),
         cache_read_tokens: data["input_tokens_details"]["cached_tokens"].as_u64(),
+        cache_write_tokens: data["input_tokens_details"]["cache_write_tokens"].as_u64(),
         reasoning_tokens: data["output_tokens_details"]["reasoning_tokens"].as_u64(),
         ..Usage::default()
     };

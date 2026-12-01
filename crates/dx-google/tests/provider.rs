@@ -30,6 +30,7 @@ fn request(model: &str) -> ProviderRequest {
         reasoning: ReasoningEffort::Default,
         reasoning_value: None,
         session_id: None,
+        cache_policy: dx_core::CachePolicy::Default,
     }
 }
 
@@ -1857,4 +1858,71 @@ async fn the_loopback_seam_refuses_a_public_origin() {
         .expect_err("public origin");
 
     assert!(error.to_string().contains("loopback"), "{error}");
+}
+
+#[tokio::test]
+async fn implicit_cache_prefix_fields_stay_byte_identical_across_turns() {
+    let reply = || {
+        Reply::sse(vec![
+            text_frame("ok"),
+            usage_frame(json!({
+                "promptTokenCount": 4096,
+                "candidatesTokenCount": 4,
+                "cachedContentTokenCount": 3000
+            })),
+            finish_frame("STOP"),
+        ])
+    };
+    let server = FakeServer::start(vec![reply(), reply()]).await;
+    let client = GoogleClient::with_loopback_api_base(&server.base_url(), KEY).expect("client");
+
+    let mut req = request(MODEL);
+    req.reasoning = ReasoningEffort::Medium;
+    req.tools = vec![
+        ToolSpec {
+            name: "alpha".to_owned(),
+            description: "First tool".to_owned(),
+            parameters: json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+        },
+        ToolSpec {
+            name: "beta".to_owned(),
+            description: "Second tool".to_owned(),
+            parameters: json!({"type": "object", "properties": {"b": {"type": "integer"}}}),
+        },
+    ];
+
+    let _: Vec<_> = client.stream(req.clone()).collect().await;
+
+    let messages = std::sync::Arc::make_mut(&mut req.messages);
+    messages.push(Message::assistant(vec![Content::text("ok")]));
+    messages.push(Message::user_text("follow-up"));
+
+    let _: Vec<_> = client.stream(req).collect().await;
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+
+    let first = &recorded[0].body;
+    let second = &recorded[1].body;
+
+    assert_eq!(
+        serde_json::to_string(&first["systemInstruction"]).unwrap(),
+        serde_json::to_string(&second["systemInstruction"]).unwrap(),
+        "systemInstruction must stay byte-identical for implicit caching"
+    );
+    assert_eq!(
+        serde_json::to_string(&first["tools"]).unwrap(),
+        serde_json::to_string(&second["tools"]).unwrap(),
+        "tool declarations must stay byte-identical for implicit caching"
+    );
+    assert_eq!(
+        serde_json::to_string(&first["generationConfig"]).unwrap(),
+        serde_json::to_string(&second["generationConfig"]).unwrap(),
+        "generationConfig must stay byte-identical for implicit caching"
+    );
+    assert_eq!(
+        serde_json::to_string(&first["contents"][0]).unwrap(),
+        serde_json::to_string(&second["contents"][0]).unwrap(),
+        "prior conversation prefix must stay byte-identical"
+    );
 }

@@ -3018,6 +3018,7 @@ mod tests {
                 reasoning: ReasoningEffort::Default,
                 reasoning_value: None,
                 session_id: None,
+                cache_policy: dx_core::CachePolicy::Default,
             };
             let mut stream = session
                 .routing

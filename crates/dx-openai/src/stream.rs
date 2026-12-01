@@ -576,9 +576,14 @@ impl UsagePayload {
             output_tokens: self.completion_tokens,
             cache_read_tokens: self.cache_read_tokens.or_else(|| {
                 self.prompt_tokens_details
+                    .as_ref()
                     .and_then(|details| details.cached_tokens)
             }),
-            cache_write_tokens: self.cache_write_tokens,
+            cache_write_tokens: self.cache_write_tokens.or_else(|| {
+                self.prompt_tokens_details
+                    .as_ref()
+                    .and_then(|details| details.cache_write_tokens)
+            }),
             reasoning_tokens: self
                 .completion_tokens_details
                 .and_then(|details| details.reasoning_tokens),
@@ -600,6 +605,8 @@ impl UsagePayload {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1249,5 +1256,35 @@ mod tests {
                 "the provider message must survive: {error}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_tokens_details_cache_write_tokens_is_parsed() {
+        let mut assembler = Assembler::new();
+        let frame = event(serde_json::json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 40,
+                "prompt_tokens_details": {
+                    "cached_tokens": 800,
+                    "cache_write_tokens": 400
+                }
+            }
+        }));
+        let events = assembler.on_sse(&frame).expect("usage frame parses");
+
+        let usage = events
+            .iter()
+            .find_map(|event| match event {
+                ProviderEvent::Usage(usage) => Some(usage),
+                _ => None,
+            })
+            .expect("usage event emitted");
+
+        assert_eq!(usage.input_tokens, Some(1200));
+        assert_eq!(usage.output_tokens, Some(40));
+        assert_eq!(usage.cache_read_tokens, Some(800));
+        assert_eq!(usage.cache_write_tokens, Some(400));
     }
 }

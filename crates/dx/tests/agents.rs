@@ -2326,15 +2326,32 @@ async fn a_role_that_names_a_task_tool_receives_it() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let child_request = server
-        .requests()
-        .into_iter()
-        .find(|request| {
+    // A child runs beside the parent, so its request can land after `dx run`
+    // exits. Wait for it instead of racing the scheduler under load.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+
+    let mut child_request = None;
+
+    while child_request.is_none() {
+        child_request = server.requests().into_iter().find(|request| {
             request.body["messages"][0]["content"]
                 .as_str()
                 .is_some_and(|prompt| prompt.contains("<subagent"))
-        })
-        .expect("a child request");
+        });
+
+        if child_request.is_some() {
+            break;
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never made a request: {} requests",
+            server.requests().len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let child_request = child_request.expect("a child request");
 
     let tools = child_request.body["tools"]
         .as_array()

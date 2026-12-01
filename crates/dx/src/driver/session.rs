@@ -52,9 +52,10 @@ pub(super) async fn new_session(
         return;
     }
 
-    // A side answer belongs to the session it was asked in, and its task holds
-    // that session's journal.
+    // A side answer and any active warming request belong to the session being
+    // left behind, and their tasks hold that session's journal.
     runtime.btw.stop().await;
+    runtime.warming.reset().await;
 
     // A session switch abandons the previous session's MCP servers: a startup
     // still pending is aborted, the started ones are stopped, and the registry
@@ -134,8 +135,9 @@ async fn resume_session(
     raw: &str,
     events: &Events,
 ) {
-    // The panel shows this session's state, and the task holds its journal.
+    // The panel shows this session's state, and the tasks hold its journal.
     runtime.btw.stop().await;
+    runtime.warming.reset().await;
     let id = match SessionId::parse(raw) {
         Ok(id) => id,
         Err(error) => {

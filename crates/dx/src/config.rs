@@ -61,6 +61,20 @@ pub fn known_tool_names() -> Vec<&'static str> {
 /// to start without one.
 pub const DEFAULT_MODEL: &str = "openrouter:deepseek/deepseek-v4.1-flash-1017";
 
+/// Default idle interval between session-warming requests.
+pub const DEFAULT_WARMING_INTERVAL: Duration = Duration::from_secs(4 * 60);
+
+/// Default active window for session warming after the last normal request.
+pub const DEFAULT_WARMING_DURATION: Duration = Duration::from_secs(30 * 60);
+
+/// Default transient keep-alive prompt sent by session warming.
+pub const DEFAULT_WARMING_PROMPT: &str =
+    "Do not perform any work or call any tools. Reply with: OK";
+
+/// Ceiling for a configured warming interval or window, so an absurd duration
+/// cannot overflow the `Instant` arithmetic the idle loop uses.
+pub const MAX_WARMING_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Configuration input read from any file layer.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -73,7 +87,34 @@ pub struct FileConfig {
     pub agents: AgentsSection,
     pub tools: ToolsSection,
     pub swarm: SwarmSection,
+    pub warming: WarmingSection,
     pub mcp: dx_mcp::McpSection,
+}
+
+/// Optional idle session warming (`[warming]`), disabled by default.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WarmingSection {
+    pub enabled: Option<bool>,
+    pub interval: Option<String>,
+    pub duration: Option<String>,
+    pub prompt: Option<String>,
+}
+
+impl WarmingSection {
+    fn merge_from(&mut self, higher: WarmingSection) {
+        self.enabled = higher.enabled.or(self.enabled);
+        self.interval = higher.interval.or(self.interval.take());
+        self.duration = higher.duration.or(self.duration.take());
+        self.prompt = higher.prompt.or(self.prompt.take());
+    }
+
+    fn has_authority_setting(&self) -> bool {
+        self.enabled == Some(true)
+            || self.interval.is_some()
+            || self.duration.is_some()
+            || self.prompt.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -316,6 +357,7 @@ impl FileConfig {
         self.mcp.servers.extend(higher.mcp.servers);
         self.agents.merge_from(higher.agents);
         self.swarm.merge_from(higher.swarm);
+        self.warming.merge_from(higher.warming);
 
         self
     }
@@ -543,6 +585,8 @@ pub struct Settings {
     pub agents: AgentSettings,
     /// The swarm budget `[swarm] budget_usd` resolves to.
     pub swarm: SwarmSettings,
+    /// Opt-in idle session warming (`[warming]`).
+    pub warming: WarmingSettings,
     pub model: Option<String>,
     pub base_url: String,
     /// OpenRouter credential. The environment pairs with `base_url`; the Go
@@ -641,6 +685,26 @@ impl Default for SwarmSettings {
     fn default() -> Self {
         Self {
             budget: default_swarm_budget(),
+        }
+    }
+}
+
+/// Fully resolved idle session-warming settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmingSettings {
+    pub enabled: bool,
+    pub interval: Duration,
+    pub duration: Duration,
+    pub prompt: String,
+}
+
+impl Default for WarmingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: DEFAULT_WARMING_INTERVAL,
+            duration: DEFAULT_WARMING_DURATION,
+            prompt: DEFAULT_WARMING_PROMPT.to_owned(),
         }
     }
 }
@@ -759,6 +823,153 @@ fn resolve_swarm(section: SwarmSection) -> Result<SwarmSettings, ConfigError> {
 fn default_swarm_budget() -> dx_core::usage::Decimal {
     dx_core::usage::Decimal::parse(DEFAULT_SWARM_BUDGET_USD)
         .expect("the built-in swarm budget is a dollar amount")
+}
+
+/// Parse a human-readable positive duration such as `"30s"`, `"4m"`, `"4m30s"`,
+/// `"1h"`, `"5 minutes"`, or `"1 hour"`.
+pub fn parse_warming_duration(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+
+    if trimmed.is_empty() {
+        return Err("duration must not be empty".to_owned());
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    let mut total_secs: u64 = 0;
+    let mut saw_part = false;
+
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+
+        if index >= bytes.len() {
+            break;
+        }
+
+        let num_start = index;
+
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+
+        if index == num_start {
+            return Err(format!("invalid duration `{trimmed}`"));
+        }
+
+        let value: u64 = trimmed[num_start..index]
+            .parse()
+            .map_err(|_| format!("duration `{trimmed}` is too large"))?;
+
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+
+        let unit_start = index;
+
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+
+        let unit = trimmed[unit_start..index].to_ascii_lowercase();
+        let multiplier: u64 = match unit.as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            _ => return Err(format!("unknown duration unit `{unit}` in `{trimmed}`")),
+        };
+
+        let part = value
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("duration `{trimmed}` overflows"))?;
+
+        total_secs = total_secs
+            .checked_add(part)
+            .ok_or_else(|| format!("duration `{trimmed}` overflows"))?;
+        saw_part = true;
+    }
+
+    if !saw_part || total_secs == 0 {
+        return Err(format!("duration `{trimmed}` must be greater than zero"));
+    }
+
+    Ok(Duration::from_secs(total_secs))
+}
+
+/// Validate and flatten the `[warming]` section.
+///
+/// Invalid timing while `enabled = true` logs a warning and disables warming
+/// rather than blocking startup.
+fn resolve_warming(section: WarmingSection, warnings: &mut Vec<String>) -> WarmingSettings {
+    let mut settings = WarmingSettings::default();
+
+    if let Some(prompt) = section.prompt {
+        let trimmed = prompt.trim();
+
+        if !trimmed.is_empty() {
+            settings.prompt = trimmed.to_owned();
+        }
+    }
+
+    if !section.enabled.unwrap_or(false) {
+        return settings;
+    }
+
+    let interval = match section.interval.as_deref() {
+        Some(raw) => match parse_warming_duration(raw) {
+            Ok(duration) => duration,
+            Err(error) => {
+                warnings.push(format!(
+                    "disabling session warming: warming.interval: {error}"
+                ));
+
+                return settings;
+            }
+        },
+        None => DEFAULT_WARMING_INTERVAL,
+    };
+
+    let duration = match section.duration.as_deref() {
+        Some(raw) => match parse_warming_duration(raw) {
+            Ok(duration) => duration,
+            Err(error) => {
+                warnings.push(format!(
+                    "disabling session warming: warming.duration: {error}"
+                ));
+
+                return settings;
+            }
+        },
+        None => DEFAULT_WARMING_DURATION,
+    };
+
+    if interval >= duration {
+        warnings.push(
+            "disabling session warming: `warming.interval` must be shorter than `warming.duration`"
+                .to_owned(),
+        );
+
+        return settings;
+    }
+
+    // A deadline is an `Instant` offset, so an absurd configured duration must
+    // not be allowed to overflow it in the idle loop.
+    if interval > MAX_WARMING_DURATION || duration > MAX_WARMING_DURATION {
+        warnings.push(format!(
+            "disabling session warming: `warming.interval` and `warming.duration` must be at most\
+             {} hours",
+            MAX_WARMING_DURATION.as_secs() / 3_600
+        ));
+
+        return settings;
+    }
+
+    settings.enabled = true;
+    settings.interval = interval;
+    settings.duration = duration;
+
+    settings
 }
 
 /// Validate and deduplicate the `[tools]` section.
@@ -1020,6 +1231,10 @@ impl FileConfig {
             keys.push("swarm.budget_usd".to_owned());
         }
 
+        if self.warming.has_authority_setting() {
+            keys.push("warming".to_owned());
+        }
+
         for (name, server) in &self.mcp.servers {
             // Name what the server would do, because "defines an MCP server"
             // does not tell the user whether it runs a program or talks to a
@@ -1118,6 +1333,7 @@ fn restrict_untrusted_layer(
         agents,
         tools: _,
         swarm,
+        warming,
         mcp,
     } = config;
 
@@ -1252,6 +1468,24 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         swarm.budget_usd = None;
+    }
+
+    if warming.has_authority_setting() {
+        warnings.push(format!(
+            "ignoring `warming` settings from {} configuration {}: untrusted configuration may \
+             turn warming off but not enable or configure background keep-alive requests; trust \
+             the project or configure it in user configuration",
+            kind.description(),
+            path.display()
+        ));
+
+        if warming.enabled == Some(true) {
+            warming.enabled = None;
+        }
+
+        warming.interval = None;
+        warming.duration = None;
+        warming.prompt = None;
     }
 
     if raises_output_budget(agent.max_output_tokens, baseline.agent.max_output_tokens) {
@@ -1447,6 +1681,7 @@ pub fn resolve(
     let skill_roots = skill_roots(paths, &project_root, &merged.skills.paths);
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
     let swarm = resolve_swarm(merged.swarm)?;
+    let warming = resolve_warming(merged.warming, &mut warnings);
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;
@@ -1475,6 +1710,7 @@ pub fn resolve(
     let settings = Settings {
         agents,
         swarm,
+        warming,
         root,
         launch_dir,
         model,
@@ -4017,5 +4253,177 @@ mod tests {
             "{:?}",
             settings.warnings
         );
+    }
+
+    #[test]
+    fn warming_duration_parser_accepts_compact_and_human_forms() {
+        use std::time::Duration;
+
+        use super::parse_warming_duration;
+
+        assert_eq!(
+            parse_warming_duration("30s").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_warming_duration("4m").unwrap(),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            parse_warming_duration("4m30s").unwrap(),
+            Duration::from_secs(270)
+        );
+        assert_eq!(
+            parse_warming_duration("1 hour").unwrap(),
+            Duration::from_secs(3_600)
+        );
+        assert_eq!(
+            parse_warming_duration("5 minutes").unwrap(),
+            Duration::from_secs(300)
+        );
+        assert!(parse_warming_duration("0s").is_err());
+        assert!(parse_warming_duration("").is_err());
+        assert!(parse_warming_duration("5d").is_err());
+    }
+
+    #[test]
+    fn warming_requires_trust_and_invalid_timing_disables_with_warning() {
+        use std::time::Duration;
+
+        use super::FileConfig;
+
+        let parsed: FileConfig = toml::from_str("[warming]\nenabled = true\n").unwrap();
+        assert!(parsed.requires_trust().iter().any(|key| key == "warming"));
+
+        let disable_only: FileConfig = toml::from_str("[warming]\nenabled = false\n").unwrap();
+        assert!(
+            !disable_only
+                .requires_trust()
+                .iter()
+                .any(|key| key == "warming")
+        );
+
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let overrides = CliOverrides {
+            model: Some("openrouter:vendor/model".to_owned()),
+            ..CliOverrides::default()
+        };
+
+        fixture.write(
+            &paths.project,
+            "[warming]\nenabled = true\ninterval = \"2m\"\nduration = \"20m\"\n",
+        );
+
+        let untrusted = resolve_with_trust(
+            &fixture,
+            overrides.clone(),
+            &fixture.env(),
+            false,
+            super::ProjectTrust::Restricted,
+        )
+        .expect("untrusted resolves");
+        assert!(!untrusted.warming.enabled);
+        assert!(
+            untrusted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("warming")),
+            "{:?}",
+            untrusted.warnings
+        );
+
+        let trusted = resolve_with_trust(
+            &fixture,
+            overrides.clone(),
+            &fixture.env(),
+            false,
+            super::ProjectTrust::Trusted,
+        )
+        .expect("trusted resolves");
+        assert!(trusted.warming.enabled);
+        assert_eq!(trusted.warming.interval, Duration::from_secs(120));
+        assert_eq!(trusted.warming.duration, Duration::from_secs(1_200));
+
+        // interval >= duration warns and disables warming cleanly.
+        fixture.write(
+            &paths.user,
+            "[warming]\nenabled = true\ninterval = \"30m\"\nduration = \"30m\"\n",
+        );
+        fixture.write(&paths.project, "");
+
+        let invalid = resolve_with_trust(
+            &fixture,
+            overrides.clone(),
+            &fixture.env(),
+            false,
+            super::ProjectTrust::Restricted,
+        )
+        .expect("invalid timing warns instead of failing");
+        assert!(!invalid.warming.enabled);
+        assert!(
+            invalid
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("warming.interval")),
+            "{:?}",
+            invalid.warnings
+        );
+
+        // An absurd duration would overflow the driver's `Instant` deadlines.
+        fixture.write(
+            &paths.user,
+            "[warming]\nenabled = true\ninterval = \"1m\"\nduration = \"999999999999s\"\n",
+        );
+
+        let overflowing = resolve_with_trust(
+            &fixture,
+            overrides,
+            &fixture.env(),
+            false,
+            super::ProjectTrust::Restricted,
+        )
+        .expect("an over-long duration warns instead of failing");
+        assert!(!overflowing.warming.enabled);
+        assert!(
+            overflowing
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("at most")),
+            "{:?}",
+            overflowing.warnings
+        );
+    }
+
+    #[test]
+    fn system_layers_can_never_enable_warming() {
+        use super::FileConfig;
+
+        let section: FileConfig =
+            toml::from_str("[warming]\nenabled = true\ninterval = \"2m\"\nduration = \"20m\"\n")
+                .unwrap();
+        let baseline = FileConfig::default();
+        let mut config = section;
+        let mut warnings = Vec::new();
+
+        super::restrict_untrusted_layer(
+            &mut config,
+            &baseline,
+            super::LayerKind::System,
+            std::path::Path::new("/etc/xdg/dx/config.toml"),
+            &mut warnings,
+        );
+
+        assert_eq!(config.warming.enabled, None);
+        assert_eq!(config.warming.interval, None);
+        assert_eq!(config.warming.duration, None);
+        assert!(
+            warnings.iter().any(|warning| warning.contains("warming")),
+            "{warnings:?}"
+        );
+
+        let resolved = super::resolve_warming(config.warming, &mut warnings);
+
+        assert!(!resolved.enabled, "a system layer cannot switch warming on");
     }
 }

@@ -2186,6 +2186,7 @@ mod tests {
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
             session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
         };
         let chat = dx_openai::messages::request_body(&request).unwrap();
         let responses = super::responses_request::body(&request).unwrap();

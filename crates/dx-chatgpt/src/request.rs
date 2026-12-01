@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use dx_core::{ProviderError, ProviderRequest, ReasoningEffort, Role};
+use dx_core::{CachePolicy, ProviderError, ProviderRequest, ReasoningEffort, Role};
 use dx_openai::messages::image_data_url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -97,6 +97,16 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     }
 
     let mut body = json!({"model":request.model,"input":input,"store":false,"stream":true});
+    if request.cache_policy == CachePolicy::Default
+        && let Some(id) = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    {
+        let key = format!("dx:{id}");
+        body["prompt_cache_key"] = json!(truncate_utf8(&key, 256));
+    }
     if !request.system.trim().is_empty() {
         body["instructions"] = json!(request.system);
     }
@@ -128,4 +138,17 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     }
 
     Ok(body)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+
+    let mut end = max_bytes;
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &input[..end]
 }

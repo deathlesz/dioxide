@@ -287,6 +287,10 @@ async fn apply_credentials(
     api_key: Option<String>,
     events: &Events,
 ) {
+    // A credential change re-routes the session, so a warming window opened
+    // under the old route must not fire a request on the new one.
+    runtime.warming.reset().await;
+
     if let Err(error) = session.set_credential(route, api_key.as_deref()) {
         events.send(AgentEvent::Error {
             message: format!("cannot switch credentials: {error}"),

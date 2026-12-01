@@ -1161,6 +1161,7 @@ pub(crate) mod tests {
         crate::config::Settings {
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
+            warming: crate::config::WarmingSettings::default(),
             root: crate::root::RootInfo {
                 path: "/work".into(),
                 source: crate::root::RootSource::Git,

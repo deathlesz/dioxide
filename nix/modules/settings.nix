@@ -307,6 +307,24 @@ in
             configuration, so the option is only offered in the user scope.
           '';
         };
+
+        warming = {
+          enabled = optional types.bool ''
+            Send periodic keep-alive requests while an interactive TUI session
+            is idle to preserve provider-side prompt caches. Disabled by
+            default; only offered in the user scope.
+          '';
+          interval = optional types.str ''
+            Idle time between warming requests (for example `"4m"` or `"90s"`).
+          '';
+          duration = optional types.str ''
+            Active warming window measured from the latest normal request (for
+            example `"30m"` or `"1h"`).
+          '';
+          prompt = optional types.str ''
+            Transient keep-alive prompt appended to each warming request.
+          '';
+        };
       };
     };
     default = { };

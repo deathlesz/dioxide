@@ -12,6 +12,17 @@ use crate::message::Message;
 use crate::tool::{ToolCall, ToolSpec};
 use crate::usage::Usage;
 
+/// Whether a provider request should participate in prompt caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CachePolicy {
+    /// Normal session traffic: enable provider-native prompt caching.
+    #[default]
+    Default,
+    /// One-off traffic (such as compaction summaries): avoid creating new cache
+    /// entries on providers that bill cache writes.
+    Disable,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderRequest {
     pub model: String,
@@ -31,9 +42,12 @@ pub struct ProviderRequest {
     /// The conversation this request belongs to.
     ///
     /// Providers that need a per-conversation identifier on the wire (OpenCode
-    /// Go's `x-opencode-session`) derive it from here. It is never sent as part
-    /// of the message content.
+    /// Go's `x-opencode-session`, OpenRouter's `session_id`, ChatGPT's
+    /// `prompt_cache_key`) derive it from here. It is never sent as part of
+    /// the message content.
     pub session_id: Option<String>,
+    /// Prompt-caching policy for this request.
+    pub cache_policy: CachePolicy,
 }
 
 /// Requested reasoning effort. `Default` sends no reasoning field at all.

@@ -78,6 +78,10 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `agents.roles.<name>.tools` | list of string | Omit to inherit, `[]` for none, a plain list to replace, or `"+name"`/`"-name"` entries to edit the inherited set. |
 | `agents.roles.<name>.isolation` | `"shared"` \| `"worktree"` \| `"integration"` | `worktree` gives the child its own `HEAD` checkout; `integration` runs a swarm member inside the swarm's integration worktree. |
 | `swarm.budget_usd` | string | Budget for one `/swarm` run in US dollars, e.g. `"5"` or `"12.50"`; `5` when unset. An untrusted project may lower it but not raise it. |
+| `warming.enabled` | bool | Send periodic keep-alive requests while an interactive TUI session is idle, to keep provider prompt caches warm. Off by default. **User layer only.** |
+| `warming.interval` | string | Idle time between warming requests, e.g. `"4m"`; defaults to four minutes. |
+| `warming.duration` | string | Active warming window from the latest normal request, e.g. `"30m"`; defaults to 30 minutes, and may not exceed 24 hours. |
+| `warming.prompt` | string | Transient keep-alive prompt appended to each warming request. |
 | `mcp.startup_timeout_ms` | int | MCP startup deadline (the only MCP option in system scope). |
 | `mcp.servers.<name>.command` | list of string | Local stdio command; exclusive with `url`. **User layer only.** |
 | `mcp.servers.<name>.cwd` | string | Working directory (relative to the project root). |
@@ -87,7 +91,7 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `mcp.servers.<name>.headers` | attrs of string | Header name to env var *name*. |
 | `mcp.servers.<name>.plan` | `"read-only"` \| `"mutating"` | `read-only` allows the server in plan mode. |
 
-dx ignores `provider.base_url`, `skills.paths`, and `[mcp.servers.*]` in system config, because they redirect credentials, widen sandbox reads, or launch programs. The NixOS module therefore omits them; set them in Home Manager, via `DX_BASE_URL`, or in a `--config` file.
+dx ignores `provider.base_url`, `skills.paths`, `[mcp.servers.*]`, and `[warming]` in system config, because they redirect credentials, widen sandbox reads, launch programs, or spend money in the background. The NixOS module therefore omits them; set them in Home Manager, via `DX_BASE_URL`, or in a `--config` file.
 
 ### Subagent roles
 
@@ -144,4 +148,4 @@ Names are one path segment of letters, digits, `.`, `_`, or `-`; anything else f
 
 ## Checks
 
-`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `provider.base_url` or `skills.paths`, skills link individually, and invalid skill names fail.
+`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `provider.base_url`, `skills.paths`, or `warming`, skills link individually, and invalid skill names fail.
