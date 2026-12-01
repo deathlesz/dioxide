@@ -314,8 +314,10 @@ impl SessionChildFactory {
             system.push_str(&format!(
                 "\n\n<swarm name=\"{swarm}\">\nYou are @{name} in swarm `{swarm}`, coordinated by \
                  @coordinator. Read your brief on the board with board_read. Coordinate only \
-                 through board_post: mention @name, @group, @all, or @coordinator; there are no \
-                 private messages. Post when you finish, block, or need someone. When you are \
+                 through board_post: there are no private messages, and every member a post \
+                 addresses is woken and pays for a turn, so address only who must act — report to \
+                 @coordinator, never to @all. Post when you finish, block, or need someone; a \
+                 post that needs nothing from you needs no reply. When you are \
                  blocked on another member, read the board first — the answer may already be \
                  there — then post the question to them and @coordinator and get on with whatever \
                  is not blocked, or end your turn: never poll or sleep in a shell loop waiting for \
@@ -1701,6 +1703,7 @@ pub(crate) mod tests {
         assert!(system.contains("@coordinator"));
         assert!(system.contains("board_post"));
         assert!(system.contains("end your turn"));
+        assert!(system.contains("never to @all"), "{system}");
         // A member blocked on another member reads the board before it asks,
         // and must not burn a turn in a shell loop waiting for it.
         assert!(

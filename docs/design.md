@@ -160,7 +160,7 @@ A prompt that is `/swarm [--budget <usd>] <task>` (or its `start` alias) opens a
 | `apply_patch` | Validated unified patches under the same guards; reports conflicts, never silently overwrites. |
 | `bash` and processes | Fresh Bash per command, bounded output, background handoff, `process_wait`, `process_output`, `process_stop`. |
 | `task_*`, `spawn_agents`, `agent_steer`, `agent_remove`, `agent_update`, `agent_wait`, `agent_status` | D13. A member is addressed by id, name, or group (`agent_steer` and `agent_update` refuse a group of several); a report arrives at the end of every turn. |
-| `board_post`, `board_read` | D13. One journaled board per swarm; a post wakes only the members it addresses, with the posts they have not read. |
+| `board_post`, `board_read` | D13. One journaled board per swarm; a post wakes only the members it addresses, with the posts they have not read. Because every addressee pays for a turn, the coordinator and member prompts tell the model to address only who must act: members report to `@coordinator`, never `@all`, and the coordinator's `done: true` goes to `@user`. |
 | `swarm_land` | D14. Commits the caller's worktree, rebases it onto the swarm's integration branch, and fast-forwards that branch. |
 | `recall` | Read-only search across prior sessions (D11). |
 
@@ -277,7 +277,7 @@ Local stdio and remote Streamable HTTP **tools** via `rmcp` 3.11.
 - **No auto-merge.** Worktrees and branches are reported and preserved; integration is the user's. `agents.shared_target_dir` lets parallel Rust builders share a `CARGO_TARGET_DIR`.
 - **Naming.** `<state>/worktrees/<session>/<agent>` on branch `dx/<session>/<agent>`. In-process `/resume` or `/new` rebinds prefix, root, and task graph together, so later children use the current session and allocate above its preserved worktrees and branches.
 - **Swarm integration branch.** The first member of a swarm that needs a worktree creates `<state>/worktrees/<session>/swarm-<name>` on `dx/<session>/swarm-<name>` at `HEAD`, under the same clean-tree rule; later worktree members are cut from its tip. `isolation = "integration"` runs a member inside that worktree instead of one of its own (a `verifier`'s default inside a swarm) and gets no `swarm_land`, because it has nothing separate to land; the spawn is refused while no swarm is active.
-- **`swarm_land`.** Commits everything in the member's worktree as `@<name>: <summary>`, rebases it onto the integration tip, then fast-forwards the integration branch `--ff-only`. A rebase conflict aborts the rebase and returns the conflicting files with the member's branch intact, a dirty integration worktree refuses, and a success posts the diff summary to `@coordinator`. The user's checkout, branch, index, and stash are never touched, and neither removal nor finish deletes a worktree or branch.
+- **`swarm_land`.** Commits everything in the member's worktree as `@<name>: <summary>` (a summary the model already signed with its own name is signed once), rebases it onto the integration tip, then fast-forwards the integration branch `--ff-only`. A rebase conflict aborts the rebase and returns the conflicting files with the member's branch intact, a dirty integration worktree refuses, and a success posts the diff summary to `@coordinator`. The user's checkout, branch, index, and stash are never touched, and neither removal nor finish deletes a worktree or branch.
 
 ---
 

@@ -128,7 +128,7 @@ impl Tool for SwarmLandTool {
         }
 
         let name = self.landing.member_name(&ctx.agent);
-        let message = format!("@{name}: {summary}");
+        let message = format!("@{name}: {}", unsigned(summary, &name));
 
         match self.landing.land(&ctx.agent, message).await {
             Ok(landing) => Ok(ToolOutput::text(render_landing(
@@ -145,6 +145,30 @@ impl Tool for SwarmLandTool {
 ///
 /// One renderer serves the member's tool result and the board post the runtime
 /// makes of it, so the coordinator and the member read the same summary.
+/// The summary without the member's own signature, when the model already
+/// signed it (`@tests: …`, `tests: …`, `@tests …`), so the commit carries one.
+///
+/// A summary that is nothing but the signature is kept whole: stripping it would
+/// leave an empty commit message.
+fn unsigned<'a>(summary: &'a str, name: &str) -> &'a str {
+    let rest = summary.strip_prefix('@').unwrap_or(summary);
+
+    let Some(rest) = rest.strip_prefix(name) else {
+        return summary;
+    };
+
+    let signed = rest.strip_prefix(':').or_else(|| {
+        rest.starts_with(char::is_whitespace)
+            .then_some(rest)
+            .filter(|_| summary.starts_with('@'))
+    });
+
+    match signed.map(str::trim_start) {
+        Some(text) if !text.is_empty() => text,
+        _ => summary,
+    }
+}
+
 pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
     let commit = landing
         .commit
@@ -413,6 +437,34 @@ mod tests {
             landing.messages(),
             vec!["@worker-1: add the guard".to_owned()]
         );
+    }
+
+    /// Models sign their own summaries (`@tests: add the suite`); the tool
+    /// signs it again, so a summary that already carries the member's own
+    /// address keeps one signature, not `@tests: @tests: …`.
+    #[tokio::test]
+    async fn a_summary_the_member_already_signed_is_signed_once() {
+        let cases = [
+            ("@worker-1: add the guard", "@worker-1: add the guard"),
+            ("worker-1: add the guard", "@worker-1: add the guard"),
+            ("@worker-1 add the guard", "@worker-1: add the guard"),
+            (
+                "@worker-2: add the guard",
+                "@worker-1: @worker-2: add the guard",
+            ),
+            ("@worker-1:", "@worker-1: @worker-1:"),
+        ];
+
+        for (summary, expected) in cases {
+            let landing = std::sync::Arc::new(FakeLanding::new(Ok(landed())));
+            let tool = SwarmLandTool::new(landing.clone());
+
+            tool.execute(&call(summary), &context())
+                .await
+                .expect("landed");
+
+            assert_eq!(landing.messages(), vec![expected.to_owned()], "{summary}");
+        }
     }
 
     #[tokio::test]

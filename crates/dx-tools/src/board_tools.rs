@@ -141,8 +141,8 @@ impl Tool for BoardPostTool {
             description: "Post one message to the swarm board. Address it to members by name \
                           (`@verifier`), to a whole group (`@worker`), to `all`, to `coordinator`, \
                           or to `user`. A member that is addressed is woken with every post it has \
-                          not read; a post is shared with the whole swarm, so there are no private \
-                          messages. The coordinator marks the swarm done with done: true."
+                          not read and pays for a turn, so address only who must act; a post is \
+                          shared with the whole swarm, so there are no private messages. The coordinator marks the swarm done with done: true."
                 .to_owned(),
             parameters: json!({
                 "type": "object",

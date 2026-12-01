@@ -449,8 +449,10 @@ not touch, and what done means.\n\
 their checkout is cut from the integration branch and they land finished work with swarm_land. A \
 `verifier` runs inside the integration worktree by default, so it checks what the swarm actually \
 assembled; other read-only roles stay \"shared\". Add a verifier per two to four workers.\n\
-3. Coordinate only through board_post, mentioning @name, @group, @all, or @coordinator. There are \
-no private messages.\n\
+3. Coordinate only through board_post; there are no private messages. Every member a post \
+addresses is woken and pays for a turn, so address only the members who must act, and use @all \
+only when every member must; an acknowledgement or a status note to a finished member is not a \
+post.\n\
 4. Members land finished work on the integration branch themselves with swarm_land. Nothing is \
 merged into the user's branch for them.\n\
 5. After you spawn and post, end your turn instead of blocking in agent_wait: a post to \
@@ -458,7 +460,7 @@ merged into the user's branch for them.\n\
 decisively; a swarm waiting on you is a swarm not working.\n\
 6. Keep the board honest: when a member is quiet, ask it for status; when a piece is blocked, say \
 so there.\n\
-7. When everything is verified, post to @all with done: true. The user then reviews the \
+7. When everything is verified, post to @user with done: true. The user then reviews the \
 integration branch and merges it by hand.\n\
 </swarm_start>"
     )
@@ -508,6 +510,10 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("done: true"), "{prompt}");
+        assert!(
+            prompt.contains("address only the members who must act"),
+            "{prompt}"
+        );
         assert!(prompt.contains("merges it by hand"), "{prompt}");
         assert!(prompt.ends_with("</swarm_start>"), "{prompt}");
     }
