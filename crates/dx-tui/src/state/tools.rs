@@ -399,11 +399,14 @@ pub(super) fn call_card(
 
             (heading_with_status(heading, status), body)
         }
-        // A landing reads as what it says it does, then the commit and
-        // diffstat the runtime reported. A refusal is that text alone.
+        // A landing reads as what it says it does, then the report the member
+        // posted with it, then the commit and diffstat the runtime reported. A
+        // refused call keeps the arguments and adds the refusal under them, as
+        // the other cards do.
         "swarm_land" => {
             let mut body = argument_text(arguments, "summary");
 
+            push_paragraph(&mut body, &argument_text(arguments, "report"));
             push_paragraph(&mut body, content);
 
             (heading_with_status("Land".to_owned(), status), body)

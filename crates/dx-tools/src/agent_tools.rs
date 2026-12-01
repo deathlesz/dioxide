@@ -1358,9 +1358,9 @@ impl Tool for AgentSteerTool {
         ToolSpec {
             name: "agent_steer".to_owned(),
             description: "Wake a sleeping or paused member with a message and return \
-                          immediately. A working member keeps the message for its next turn. The \
-                          member keeps its conversation; a removed or failed member cannot be \
-                          woken."
+                          immediately. A working member is handed the message in its running turn \
+                          at its next step boundary. The member keeps its conversation; a removed \
+                          or failed member cannot be woken."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -1423,6 +1423,12 @@ impl Tool for AgentSteerTool {
             }
             WakeOutcome::Buffered => {
                 format!("`{agent}` is working; your message becomes its next turn's input.")
+            }
+            WakeOutcome::Steered => {
+                format!(
+                    "`{agent}` is working; your message reaches it at its next step, or as its \
+                     next turn's input if this one is finishing."
+                )
             }
         };
 
@@ -1671,6 +1677,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use dx_core::agent::Steering;
     use dx_core::provider::{ReasoningEffort, ReasoningProfile};
     use dx_core::subagent::{
         AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
@@ -3877,6 +3884,30 @@ mod tests {
         assert_eq!(
             content,
             "`a1` is working; your message becomes its next turn's input."
+        );
+    }
+
+    /// A working member with a live turn is handed the message at its next step
+    /// boundary, and the tool says so.
+    #[tokio::test]
+    async fn steering_a_working_member_with_a_live_turn_delivers_mid_turn() {
+        let spawner = FakeSpawner::new();
+        let id = spawner.start_a_member();
+
+        spawner.registry.attach_steering(&id, Steering::default());
+
+        let tools = member_tools(&spawner);
+        let content = run(
+            tool_named(&tools, "agent_steer"),
+            json!({ "agent": "worker-1", "message": "also count the tests" }),
+        )
+        .await
+        .expect("steered");
+
+        assert_eq!(
+            content,
+            "`a1` is working; your message reaches it at its next step, or as its next turn's input if \
+             this one is finishing."
         );
     }
 

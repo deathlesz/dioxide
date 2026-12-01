@@ -986,6 +986,47 @@ mod tests {
     }
 
     #[test]
+    fn levels_that_land_under_an_open_picker_keep_the_highlighted_level() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        press_with(&mut state, &commands, KeyCode::Char('e'), KeyModifiers::ALT);
+        press(&mut state, &commands, KeyCode::Down);
+
+        let highlighted = state
+            .reasoning
+            .picker
+            .and_then(|index| state.reasoning_at(index))
+            .expect("a highlighted level");
+
+        assert_ne!(highlighted, state.reasoning.effort, "Down moved the cursor");
+
+        // The model's own list arrives before Enter, with the highlighted
+        // level at a different index.
+        let levels = crate::bridge::ReasoningSnapshot::Loaded {
+            levels: vec![
+                ReasoningEffort::Default,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                highlighted,
+            ],
+        };
+
+        state.apply_reasoning(crate::bridge::Versioned::new(0, levels));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        let mut applied = None;
+
+        while let Ok(command) = received.try_recv() {
+            if let TuiCommand::SetReasoningEffort(effort) = command {
+                applied = Some(effort);
+            }
+        }
+
+        assert_eq!(applied, Some(highlighted));
+    }
+
+    #[test]
     fn a_model_switch_clamps_an_effort_it_no_longer_offers() {
         let mut state = state();
 

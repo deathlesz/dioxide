@@ -4778,6 +4778,7 @@ async fn notify_on_exit_false_waits_for_the_next_prompt() {
                 "background": true
             }),
         )),
+        Reply::body(text_stream("PROCESS-STARTED")),
         Reply::body(text_stream("AFTER-PROMPT-SEEN")),
     ])
     .await;
@@ -4791,12 +4792,17 @@ async fn notify_on_exit_false_waits_for_the_next_prompt() {
     session.send(b"start the watcher\r");
 
     assert!(
-        session.wait_for("process-1", Duration::from_secs(20)),
+        session.wait_for("PROCESS-STARTED", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
 
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the exit started a turn although notify_on_exit was off"
+    );
     assert!(
         !session.text().contains("AFTER-PROMPT-SEEN"),
         "the exit started a turn although notify_on_exit was off: {:?}",
@@ -5092,10 +5098,13 @@ async fn copying_with_a_daemonizing_helper_does_not_freeze_the_tui() {
     let fixture = TuiFixture::new(&server);
     let mut command = fixture.command();
     let target = TempDir::new().expect("copy target");
+    let staged = target.path().join("copied.tmp");
     let copied = target.path().join("copied");
     let directory = helper_directory(&format!(
-        "cat > {}\n( sleep 20 ) &\nexit 0",
-        copied.display()
+        "cat > {} && mv {} {}\n( sleep 20 ) &\nexit 0",
+        staged.display(),
+        staged.display(),
+        copied.display(),
     ));
 
     command.env("PATH", directory.path().display().to_string());

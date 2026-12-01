@@ -977,9 +977,9 @@ impl AppState {
                 // Without a published level list, fall back to the capability
                 // flag so the picker still hides reasoning for models without it.
                 if self.reasoning.source == ReasoningSource::Default {
-                    self.reasoning.levels =
-                        ReasoningProfile::from_support(supports_reasoning).levels();
-                    self.clamp_reasoning_selection();
+                    self.replace_reasoning_levels(
+                        ReasoningProfile::from_support(supports_reasoning).levels(),
+                    );
                 }
             }
             UiControl::ReasoningEffortChanged { effort } => {
@@ -2165,18 +2165,52 @@ mod tests {
                 heading: "Land",
                 body: &["tighten the parser", "landed abc123"],
             },
+            // The report the landing carried is part of the card: it is what the
+            // member told the coordinator about the commit.
+            Case {
+                tool: "swarm_land",
+                arguments: serde_json::json!({
+                    "summary": "tighten the parser",
+                    "report": "deviation: the lexer is unchanged",
+                }),
+                status: ToolStatus::Ok,
+                content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.",
+                heading: "Land",
+                body: &[
+                    "tighten the parser",
+                    "deviation: the lexer is unchanged",
+                    "landed abc123",
+                ],
+            },
             // A landing announces itself, so its result ends by saying the post
             // already exists and the member must not announce it again.
             Case {
                 tool: "swarm_land",
                 arguments: serde_json::json!({ "summary": "tighten the parser" }),
                 status: ToolStatus::Ok,
-                content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.\nThe user's checkout is untouched; the integration branch is what they review and merge.\n\nThis landing is already on the board as post #7, mentioning @coordinator. Do not announce it again: post only if you have something the summary does not say.",
+                content: "landed abc123 on dx/s1/swarm-audit: 2 file(s) changed, +8 -1.\nThe user's checkout is untouched; the integration branch is what they review and merge.\n\nThis landing is already on the board as post #7, mentioning @coordinator. Do not announce it again: a detail the coordinator must know belongs in the landing's `report`.",
                 heading: "Land",
                 body: &[
                     "tighten the parser",
                     "landed abc123",
                     "already on the board as post #7",
+                ],
+            },
+            // A refused landing keeps the arguments the member sent, as the
+            // other cards do, with the runtime's refusal under them.
+            Case {
+                tool: "swarm_land",
+                arguments: serde_json::json!({
+                    "summary": "tighten the parser",
+                    "report": "deviation: the lexer is unchanged",
+                }),
+                status: ToolStatus::Error,
+                content: "land refused: the integration worktree has uncommitted changes (src/lib.rs)",
+                heading: "Land · error",
+                body: &[
+                    "tighten the parser",
+                    "deviation: the lexer is unchanged",
+                    "land refused: the integration worktree has uncommitted changes (src/lib.rs)",
                 ],
             },
         ] {

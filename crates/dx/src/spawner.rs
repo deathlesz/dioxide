@@ -2909,19 +2909,22 @@ mod member_tests {
             .await
             .expect("the member wakes");
 
-        let Some(dx_core::subagent::MemberCommand::Turn {
-            input, board_upto, ..
-        }) = launcher.next("a1")
+        let Some(dx_core::subagent::MemberCommand::Turn { notice, input, .. }) =
+            launcher.next("a1")
         else {
             panic!("the steer started a turn");
         };
 
+        let Some((upto, notice)) = notice else {
+            panic!("the posts the member never saw ride with the steer");
+        };
+
         assert!(
-            input.contains("read the parser first"),
-            "the posts the member never saw ride with the steer: {input}"
+            notice.contains("read the parser first"),
+            "the posts the member never saw ride with the steer: {notice}"
         );
-        assert!(input.contains("then the lexer"), "{input}");
-        assert_eq!(board_upto, Some(1), "the turn carries the post's mark");
+        assert_eq!(input, "then the lexer", "the message is its own text");
+        assert_eq!(upto, 1, "the turn carries the post's mark");
     }
 
     /// A steer that restarts a paused member is the swarm moving again, so the

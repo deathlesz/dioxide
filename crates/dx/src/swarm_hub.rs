@@ -1045,6 +1045,10 @@ impl SwarmHub {
 
     /// The board notice for one reader, and its newest post id.
     fn notice_for(&self, swarm: &str, reader: &Addressee) -> Option<(String, u64)> {
+        // A post the member's running turn was handed at a step boundary is read
+        // as far as this notice is concerned: the cursor moves when that turn
+        // ends, and carrying the post again in the meantime would show it twice.
+        let delivered = self.registry.delivered_board(&reader.id);
         let keys = reader_keys(reader);
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let posts: Vec<Post> = self
@@ -1053,6 +1057,7 @@ impl SwarmHub {
             .board()
             .unread_for(reader.id.as_str(), &keys)
             .into_iter()
+            .filter(|post| post.id > delivered)
             .cloned()
             .collect();
         let upto = posts.last()?.id;
@@ -1813,17 +1818,23 @@ mod tests {
 
             tokio::spawn(async move {
                 while let Some(command) = handle.commands.recv().await {
-                    let MemberCommand::Turn {
-                        input, board_upto, ..
-                    } = command
-                    else {
+                    let MemberCommand::Turn { notice, input, .. } = command else {
                         continue;
+                    };
+
+                    // The member loop journals the two parts as separate
+                    // messages; these tests read one text, as the model sees it.
+                    let board_upto = notice.as_ref().map(|(upto, _)| *upto);
+                    let text = match notice {
+                        Some((_, notice)) if input.is_empty() => notice,
+                        Some((_, notice)) => format!("{notice}\n\n{input}"),
+                        None => input,
                     };
 
                     turns
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .push((request.id.to_string(), input));
+                        .push((request.id.to_string(), text));
 
                     if let (Some(upto), Some(hub)) = (board_upto, hub.upgrade()) {
                         hub.mark_member_read(&request.id, upto).await;
@@ -1851,10 +1862,19 @@ mod tests {
             tokio::spawn(async move {
                 while let Some(command) = handle.commands.recv().await {
                     let MemberCommand::Turn {
-                        input, soft_stop, ..
+                        notice,
+                        input,
+                        soft_stop,
+                        ..
                     } = command
                     else {
                         continue;
+                    };
+
+                    let input = match notice {
+                        Some((_, notice)) if input.is_empty() => notice,
+                        Some((_, notice)) => format!("{notice}\n\n{input}"),
+                        None => input,
                     };
 
                     turns

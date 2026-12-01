@@ -27,7 +27,7 @@ pub struct Reasoning {
     /// not overwrite a model-specific list.
     pub source: ReasoningSource,
     pub effort: ReasoningEffort,
-    /// Index into [`ReasoningEffort::ALL`] while choosing an effort.
+    /// Index into [`Reasoning::levels`] while choosing an effort.
     pub picker: Option<usize>,
 }
 
@@ -62,17 +62,32 @@ impl AppState {
             return;
         };
 
-        self.reasoning.levels = levels.clone();
+        self.replace_reasoning_levels(levels.clone());
         self.reasoning.source = ReasoningSource::Model;
-        self.clamp_reasoning_selection();
     }
 
-    /// Move the selected effort to one the model offers.
-    pub(super) fn clamp_reasoning_selection(&mut self) {
+    /// Swap in a new level list, keeping the effort and an open picker's
+    /// highlight on levels the model still offers. A list that lands while the
+    /// picker is open must not move the user's cursor back to the current
+    /// effort under a pending Enter.
+    pub(super) fn replace_reasoning_levels(&mut self, levels: Vec<ReasoningEffort>) {
+        let highlighted = self
+            .reasoning
+            .picker
+            .and_then(|index| self.reasoning_at(index));
+
+        self.reasoning.levels = levels;
         self.reasoning.effort = clamp_effort(&self.reasoning.levels, self.reasoning.effort);
 
         if self.reasoning.picker.is_some() {
-            self.reasoning.picker = Some(self.reasoning_index());
+            let kept = highlighted.and_then(|effort| {
+                self.reasoning
+                    .levels
+                    .iter()
+                    .position(|level| *level == effort)
+            });
+
+            self.reasoning.picker = Some(kept.unwrap_or_else(|| self.reasoning_index()));
         }
     }
 

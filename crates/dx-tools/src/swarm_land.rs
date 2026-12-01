@@ -25,17 +25,27 @@ use serde_json::json;
 /// How many characters of a landed commit the report shows.
 const SHORT_COMMIT_CHARS: usize = 12;
 
+/// The most of a landing's report its board post carries.
+///
+/// A post's text has no limit of its own, but every member receives it in an
+/// 8 KB notice, so a longer report would only arrive cut.
+const LANDING_REPORT_BYTES: usize = dx_core::board::BOARD_NOTICE_POST_BYTES;
+
 /// What a member asks the runtime to land.
 ///
 /// The commit message and the summary line are the same words; the summary is
 /// kept apart so the board post that announces the landing can quote it without
-/// the member's own signature repeated inside its own post.
+/// the member's own signature repeated inside its own post. The report is what
+/// the summary has no room for and the coordinator still has to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingRequest {
     /// The commit message: the member's signature and its summary.
     pub message: String,
     /// The summary on its own, as the member wrote it.
     pub summary: String,
+    /// Deviations, verification, anything the coordinator must act on. It rides
+    /// the landing's own post, so a landed commit is still one announcement.
+    pub report: Option<String>,
 }
 
 /// A landing that happened, and the board post the runtime made of it.
@@ -90,6 +100,8 @@ impl SwarmLandTool {
 #[derive(Debug, Deserialize)]
 struct LandArgs {
     summary: String,
+    #[serde(default)]
+    report: Option<String>,
 }
 
 #[async_trait]
@@ -103,7 +115,10 @@ impl Tool for SwarmLandTool {
                           ignore them first. It is replayed on top \
                           of the integration branch, and fast-forwarded onto it, so the other \
                           members and the verifier see it. The landing posts itself to the board, \
-                          mentioning @coordinator, so do not announce it again. Land when a piece is \
+                          mentioning @coordinator, so do not announce it again: put anything the \
+                          coordinator must know — deviations from the brief, what you verified, \
+                          what it must act on — in `report`, which is posted with the landing \
+                          under the same headline. Land when a piece is \
                           finished and worth reviewing, not after every edit: a conflicted landing \
                           leaves your branch exactly as it was, tells you which files clashed, and \
                           you can fix them and land again."
@@ -114,6 +129,10 @@ impl Tool for SwarmLandTool {
                     "summary": {
                         "type": "string",
                         "description": "One line saying what the landing does: what changed and why. It is the commit message and the line the board post quotes, so it should say enough that the coordinator needs no explanation of it."
+                    },
+                    "report": {
+                        "type": "string",
+                        "description": "Optional, and only for what the summary cannot carry: deviations from the brief, what you verified and how, what the coordinator must act on. It is posted as markdown under the landing's headline, so a landing needs no second post about it."
                     }
                 },
                 "required": ["summary"],
@@ -157,6 +176,12 @@ impl Tool for SwarmLandTool {
         let request = LandingRequest {
             message: format!("@{name}: {summary}"),
             summary: summary.to_owned(),
+            report: args
+                .report
+                .as_deref()
+                .map(str::trim)
+                .filter(|report| !report.is_empty())
+                .map(bounded_report),
         };
 
         match self.landing.land(&ctx.agent, request).await {
@@ -182,10 +207,30 @@ fn announced(post: Option<u64>) -> String {
     match post {
         Some(id) => format!(
             "\n\nThis landing is already on the board as post #{id}, mentioning @coordinator. Do \
-             not announce it again: post only if you have something the summary does not say."
+             not announce it again: a detail the coordinator must know belongs in the landing's \
+             `report`."
         ),
         None => String::new(),
     }
+}
+
+/// A report cut to what a member's notice can carry, marker included, on a
+/// character boundary.
+fn bounded_report(report: &str) -> String {
+    if report.len() <= LANDING_REPORT_BYTES {
+        return report.to_owned();
+    }
+
+    // The marker is part of what the board carries, so the cut leaves room for
+    // it: a report that overshot would have its own truncation notice cut off.
+    let marker = format!("\n[report truncated at {LANDING_REPORT_BYTES} bytes]");
+    let mut end = LANDING_REPORT_BYTES.saturating_sub(marker.len());
+
+    while end > 0 && !report.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    format!("{}{marker}", &report[..end])
 }
 
 /// The summary without the member's own signature, when the model already
@@ -243,19 +288,30 @@ pub fn render_landing(landing: &Landing, branch: Option<&str>) -> String {
 /// The board post a landing makes: the member's announcement that its work is on
 /// the integration branch.
 ///
-/// It carries the summary the member passed to `swarm_land`, so one landing is
-/// one post: the coordinator reads what landed and why without the member
+/// It carries the summary the member passed to `swarm_land`, and the report that
+/// says what the summary has no room for, so one landing is one post: the
+/// coordinator reads what landed, why, and what it must know without the member
 /// posting a second, explanatory message on top of it. What the member's own
 /// result says about the user's checkout stays in the result: on a board with five
 /// landings, five copies of the same sentence is noise.
-pub fn render_landing_post(landing: &Landing, branch: Option<&str>, summary: &str) -> String {
+pub fn render_landing_post(
+    landing: &Landing,
+    branch: Option<&str>,
+    summary: &str,
+    report: Option<&str>,
+) -> String {
     let commit = short_commit(landing);
     let branch = branch.unwrap_or("the integration branch");
 
     if unreadable(landing) {
-        return format!(
-            "@coordinator landed {commit} on {branch}: {summary} (summary unavailable)."
-        );
+        let mut text =
+            format!("@coordinator landed {commit} on {branch}: {summary} (summary unavailable).");
+
+        if let Some(report) = report {
+            text.push_str(&format!("\n\n{report}"));
+        }
+
+        return text;
     }
 
     let mut text = format!(
@@ -265,6 +321,10 @@ pub fn render_landing_post(landing: &Landing, branch: Option<&str>, summary: &st
 
     if !landing.stat.trim().is_empty() {
         text.push_str(&format!("\n{}", landing.stat.trim_end()));
+    }
+
+    if let Some(report) = report {
+        text.push_str(&format!("\n\n{report}"));
     }
 
     text
@@ -404,6 +464,14 @@ mod tests {
         ToolCall::new("call-land", "swarm_land", json!({ "summary": summary }))
     }
 
+    fn call_with_report(summary: &str, report: &str) -> ToolCall {
+        ToolCall::new(
+            "call-land",
+            "swarm_land",
+            json!({ "summary": summary, "report": report }),
+        )
+    }
+
     /// The tool as a member, whose id the fake landing answers for.
     async fn run(landing: FakeLanding, summary: &str) -> Result<ToolOutput, ToolError> {
         let tool = SwarmLandTool::new(std::sync::Arc::new(landing));
@@ -534,6 +602,76 @@ mod tests {
         );
     }
 
+    /// A report goes to the runtime with the landing, so the member has no
+    /// reason to post a second announcement about it. A call journaled before
+    /// `report` existed still lands, without one.
+    #[tokio::test]
+    async fn a_report_rides_with_the_landing_and_an_old_call_still_lands() {
+        let landing = std::sync::Arc::new(FakeLanding::new(Ok(landed())));
+        let tool = SwarmLandTool::new(landing.clone());
+        let mut context = context();
+
+        context.agent = AgentId::new("a1");
+
+        tool.execute(&call("add the guard"), &context)
+            .await
+            .expect("landed");
+
+        assert_eq!(landing.asks()[0].report, None);
+
+        tool.execute(
+            &call_with_report(
+                "add the guard",
+                "deviation: the guard also logs; `cargo test -p parser` is green",
+            ),
+            &context,
+        )
+        .await
+        .expect("landed");
+
+        assert_eq!(
+            landing.asks()[1].report.as_deref(),
+            Some("deviation: the guard also logs; `cargo test -p parser` is green")
+        );
+
+        // A report of nothing is no report: it must not add an empty paragraph.
+        tool.execute(&call_with_report("add the guard", "  "), &context)
+            .await
+            .expect("landed");
+
+        assert_eq!(landing.asks()[2].report, None);
+    }
+
+    /// The report is bounded like a post body: a member's notice carries 8 KB, so
+    /// a longer report would only arrive cut. The bound includes the marker that
+    /// says it was cut, so the notice carries the whole report.
+    #[tokio::test]
+    async fn a_long_report_is_bounded_before_it_reaches_the_board() {
+        let landing = std::sync::Arc::new(FakeLanding::new(Ok(landed())));
+        let tool = SwarmLandTool::new(landing.clone());
+        let mut context = context();
+        let long = "é".repeat(dx_core::board::BOARD_NOTICE_POST_BYTES);
+
+        context.agent = AgentId::new("a1");
+
+        tool.execute(&call_with_report("add the guard", &long), &context)
+            .await
+            .expect("landed");
+
+        let report = landing.asks()[0].report.clone().expect("a report");
+
+        assert!(
+            report.len() <= dx_core::board::BOARD_NOTICE_POST_BYTES,
+            "the report and its marker fit the notice limit: {} bytes",
+            report.len()
+        );
+        assert!(report.ends_with("bytes]"), "{report}");
+        assert!(
+            report.starts_with('é') && report.is_char_boundary(report.len()),
+            "the cut lands on a character boundary"
+        );
+    }
+
     /// Models sign their own summaries (`@tests: add the suite`); the tool
     /// signs it again, so a summary that already carries the member's own
     /// address keeps one signature, not `@tests: @tests: …`.
@@ -604,13 +742,15 @@ mod tests {
     }
 
     /// The board post is the member's announcement and quotes the summary the
-    /// member passed, so one landing is one post.
+    /// member passed, so one landing is one post. A report is the rest of that
+    /// announcement, not a second one.
     #[test]
     fn the_board_post_mentions_the_coordinator_and_quotes_the_summary() {
         let post = super::render_landing_post(
             &landed(),
             Some("dx/s1/swarm-audit"),
             "add the parser guard",
+            None,
         );
 
         assert!(
@@ -627,7 +767,27 @@ mod tests {
             "the post carries the landing, not the tool result's boilerplate: {post}"
         );
 
-        // A landing whose diff could not be read still says what it was.
+        let with_report = super::render_landing_post(
+            &landed(),
+            Some("dx/s1/swarm-audit"),
+            "add the parser guard",
+            Some("deviation: the guard is opt-in\n\nverified with `cargo test -p parser`"),
+        );
+
+        assert!(
+            with_report.starts_with("@coordinator landed 0123456789ab on dx/s1/swarm-audit"),
+            "{with_report}"
+        );
+        assert!(
+            with_report.ends_with(
+                "deviation: the guard is opt-in\n\nverified with `cargo test \
+                                    -p parser`"
+            ),
+            "the report is posted under the landing headline: {with_report}"
+        );
+
+        // A landing whose diff could not be read still says what it was, and the
+        // report rides the same headline.
         let unreadable = Landing {
             commit: "0123456789abcdef".to_owned(),
             files_changed: 0,
@@ -635,7 +795,7 @@ mod tests {
             deletions: 0,
             stat: String::new(),
         };
-        let post = super::render_landing_post(&unreadable, None, "add the guard");
+        let post = super::render_landing_post(&unreadable, None, "add the guard", None);
 
         assert!(
             post.starts_with(
@@ -644,6 +804,10 @@ mod tests {
             ),
             "{post}"
         );
+
+        let post = super::render_landing_post(&unreadable, None, "add the guard", Some("note"));
+
+        assert!(post.ends_with("\n\nnote"), "{post}");
     }
 
     #[tokio::test]

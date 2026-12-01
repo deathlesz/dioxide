@@ -64,7 +64,8 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "agent_steer",
-        "Wake a sleeping or paused member with a message and return immediately",
+        "Wake a sleeping or paused member with a message, or hand a working one the message in its \
+         running turn",
     ),
     (
         "agent_remove",
@@ -93,8 +94,9 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         "swarm_land",
-        "Land your worktree's finished work on the swarm's integration branch, for the user and the \
-         other members to review",
+        "Land your worktree's finished work on the swarm's integration branch for the user and the \
+         other members to review; its `report` carries what the coordinator must know about the \
+         landing, so a landing needs no separate post",
     ),
     (
         "ask_user_question",

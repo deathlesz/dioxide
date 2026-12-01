@@ -126,15 +126,20 @@ impl SwarmLanding for SessionLanding {
             .land(&member, &integration, &request.message)
             .await?;
         let branch = self.integration_branch();
-        let announcement = render_landing_post(&landing, branch.as_deref(), &request.summary);
+        let announcement = render_landing_post(
+            &landing,
+            branch.as_deref(),
+            &request.summary,
+            request.report.as_deref(),
+        );
 
         // The landing is the member's announcement: the whole swarm learns what
-        // landed, and the coordinator is woken with the standard notice, without
-        // the member spending a second turn to say the same thing again. It is
-        // addressed to the coordinator however its summary reads: a summary that
-        // names another member is a report about it, not a turn for it. Best
-        // effort — a landing that happened is not undone because the board is
-        // gone.
+        // landed and what the member's report adds to it, and the coordinator is
+        // woken with the standard notice, without the member spending a second
+        // turn to say the same thing again. It is addressed to the coordinator
+        // however its summary reads: a summary that names another member is a
+        // report about it, not a turn for it. Best effort — a landing that
+        // happened is not undone because the board is gone.
         let address = self.address(caller);
         let to = vec![dx_core::board::COORDINATOR.to_owned()];
         let post = match self.swarm.post_to(&address, to, announcement, false).await {
@@ -198,6 +203,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(SessionWorktrees::unavailable())
+    }
+
+    fn fixture_with(worktrees: SessionWorktrees) -> Fixture {
         let registry = AgentRegistry::new(AgentLimits::default());
 
         registry.set_launcher(Arc::new(HoldingMembers::default()));
@@ -214,10 +223,7 @@ mod tests {
             false,
             dx_core::usage::Decimal::parse("5").expect("budget"),
         ));
-        // These tests need no Git: what is offered is decided from the roster
-        // and the recorded integration worktree alone.
-        let worktrees = Arc::new(SessionWorktrees::unavailable());
-        let landing = SessionLanding::new(registry.clone(), Arc::clone(&hub), worktrees);
+        let landing = SessionLanding::new(registry.clone(), Arc::clone(&hub), Arc::new(worktrees));
 
         Fixture {
             landing,
@@ -425,6 +431,7 @@ mod tests {
         let request = dx_tools::swarm_land::LandingRequest {
             message: "@writer: work".to_owned(),
             summary: "work".to_owned(),
+            report: None,
         };
         let error = fixture
             .landing
@@ -433,5 +440,75 @@ mod tests {
             .expect_err("no Git source");
 
         assert!(error.to_string().contains("unavailable"), "{error}");
+    }
+
+    /// A landing on a real repository posts exactly one board post — the
+    /// member's own announcement, carrying its report — and mentions the
+    /// coordinator, so the member owes no second post about the same landing.
+    #[tokio::test]
+    async fn a_landing_posts_the_report_once_on_the_board() {
+        let repo = tempfile::tempdir().expect("repo");
+        let state = tempfile::tempdir().expect("state dir");
+
+        crate::worktrees::tests::commit_project(repo.path());
+
+        let (trees, integration, member) =
+            crate::worktrees::tests::swarm(repo.path(), state.path()).await;
+        let fixture = fixture_with(SessionWorktrees::discovered(trees));
+
+        fixture
+            .hub
+            .start(
+                "alpha",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        fixture.hub.set_integration(integration).await;
+        fixture
+            .registry
+            .register(request("a1", "writer", Some("alpha"), Some(member.clone())))
+            .expect("a member");
+
+        std::fs::write(member.path.join("parser.rs"), "fn parse() {}\n")
+            .expect("the member's work");
+
+        let landed = fixture
+            .landing
+            .land(
+                &AgentId::new("a1"),
+                dx_tools::swarm_land::LandingRequest {
+                    message: "@writer: tighten the parser".to_owned(),
+                    summary: "tighten the parser".to_owned(),
+                    report: Some("deviation: the lexer is unchanged".to_owned()),
+                },
+            )
+            .await
+            .expect("the work lands");
+
+        let view = fixture.hub.view().expect("a swarm");
+
+        assert_eq!(
+            view.posts.len(),
+            1,
+            "one landing is one post: {:?}",
+            view.posts
+        );
+
+        let post = &view.posts[0];
+
+        assert_eq!(post.id, landed.post.expect("the landing is announced"));
+        assert_eq!(post.from, "writer", "the member announces its own landing");
+        assert_eq!(post.to, vec!["coordinator".to_owned()]);
+        assert!(
+            post.text.contains("tighten the parser"),
+            "the headline quotes the summary: {}",
+            post.text
+        );
+        assert!(
+            post.text.contains("deviation: the lexer is unchanged"),
+            "the report rides the landing: {}",
+            post.text
+        );
     }
 }

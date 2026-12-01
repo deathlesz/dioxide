@@ -1057,7 +1057,7 @@ pub(crate) mod tests {
     }
 
     /// A swarm integration worktree and its first member, branched from its tip.
-    async fn swarm(repo: &Path, state: &Path) -> (GitWorktrees, Worktree, Worktree) {
+    pub(crate) async fn swarm(repo: &Path, state: &Path) -> (GitWorktrees, Worktree, Worktree) {
         let trees = GitWorktrees::discover(repo, state, "s1").expect("discovered");
         let integration = trees.integration("alpha").await.expect("integration");
         let member = trees

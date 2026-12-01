@@ -349,7 +349,7 @@ pub struct Agent {
     projection: Mutex<Option<Projection>>,
     /// Provider-reported request size for the newest assistant message.
     usage_baseline: Mutex<Option<UsageBaseline>>,
-    steering: Mutex<VecDeque<String>>,
+    steering: Steering,
     requested_mode: AtomicU8,
     /// A real switch waiting to be announced in the next request built.
     mode_change: Mutex<Option<(Mode, Mode)>>,
@@ -369,6 +369,160 @@ pub struct Agent {
     /// the turn borrows the conversation exclusively. The turn publishes a copy
     /// per step instead, which is what makes `/btw` answerable while streaming.
     snapshot: Option<ConversationSnapshot>,
+}
+
+/// One message a running turn takes at its next step boundary.
+///
+/// It carries text that always runs and at most one board notice, exactly like a
+/// member's buffered input: a wake that arrives as the turn ends is moved back
+/// into the inbox, and the notice must stay droppable without taking the text
+/// with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteerInput {
+    pub(crate) text: String,
+    /// The newest board post this message carries, when it carries a notice.
+    pub(crate) notice: Option<(u64, String)>,
+}
+
+impl SteerInput {
+    /// The messages the turn receives: the board notice, then the text.
+    ///
+    /// A blank steer is only a wake-up signal used to interrupt a turn, so it
+    /// carries no user message and is not one. The notice and the text stay
+    /// apart because a notice followed by steer text in one message parses as
+    /// neither: the envelope rejects anything after its closing tag, so the
+    /// display would fall back to the raw escaped XML.
+    pub(crate) fn messages(&self) -> Vec<String> {
+        let mut messages = Vec::with_capacity(2);
+
+        if let Some((_, notice)) = &self.notice {
+            messages.push(notice.clone());
+        }
+
+        if !self.text.trim().is_empty() {
+            messages.push(self.text.clone());
+        }
+
+        messages
+    }
+
+    /// The newest board post this message carries.
+    pub(crate) fn notice_upto(&self) -> Option<u64> {
+        self.notice.as_ref().map(|(upto, _)| *upto)
+    }
+}
+
+/// The input queue of a running turn.
+///
+/// The root's `Ctrl-Q` steering and a member's mid-turn wake share this queue:
+/// [`Agent::run`] drains it after the current step's tool calls and before the
+/// next request, so a message reaches the model without interrupting a tool.
+/// Cloning shares the queue, which is how a runtime hands a member's live turn
+/// more input through [`Agent::steering_handle`].
+#[derive(Debug, Clone, Default)]
+pub struct Steering {
+    queue: Arc<Mutex<VecDeque<SteerInput>>>,
+    /// The newest board post a delivered mid-turn notice carried.
+    ///
+    /// A member's persisted read cursor moves when its turn ends, so this
+    /// watermark is what keeps a post the running turn already holds out of a
+    /// second notice rendered while that turn is still working.
+    delivered_board: Arc<AtomicU64>,
+}
+
+impl Steering {
+    /// Hand the running turn a message at its next step boundary.
+    pub(crate) fn push(&self, text: impl Into<String>) {
+        let text = text.into();
+
+        // An empty steer is only a wake-up signal used to interrupt a turn; it
+        // carries no user message and must not appear in the transcript.
+        if text.trim().is_empty() {
+            return;
+        }
+
+        self.enqueue(SteerInput { text, notice: None });
+    }
+
+    /// Hand the running turn a board notice it has not been given yet.
+    pub(crate) fn push_board(&self, notice: String, upto: u64) {
+        let mut queue = self.queue();
+
+        // The newest notice is rendered from the same read cursor, so it already
+        // carries every post an earlier undelivered notice does — whether that
+        // earlier notice stood alone or rode with steer text. Replacing it keeps
+        // the same post from appearing twice in one request while preserving
+        // every steer message in arrival order.
+        drop_notices_upto_locked(&mut queue, upto);
+        queue.push_back(SteerInput {
+            text: String::new(),
+            notice: Some((upto, notice)),
+        });
+    }
+
+    /// Hand the running turn a board notice followed by a message that always
+    /// runs, which is how a steer to a working member carries the posts it owes.
+    pub(crate) fn push_board_message(&self, notice: String, upto: u64, message: String) {
+        let mut queue = self.queue();
+
+        drop_notices_upto_locked(&mut queue, upto);
+        queue.push_back(SteerInput {
+            text: message,
+            notice: Some((upto, notice)),
+        });
+    }
+
+    fn enqueue(&self, input: SteerInput) {
+        self.queue().push_back(input);
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, VecDeque<SteerInput>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue().is_empty()
+    }
+
+    pub(crate) fn drain(&self) -> Vec<SteerInput> {
+        self.queue().drain(..).collect()
+    }
+
+    /// Drop the queued notices that carry no post newer than `upto`.
+    ///
+    /// A member that reads the board itself mid-turn has already been shown
+    /// those posts, so handing its queued notice over at the step boundary
+    /// would show them a second time in the same turn. A steer message that
+    /// rode with the notice still runs.
+    pub(crate) fn drop_notices_upto(&self, upto: u64) {
+        let mut queue = self.queue();
+
+        drop_notices_upto_locked(&mut queue, upto);
+    }
+
+    /// The newest board post a delivered mid-turn notice carried.
+    pub(crate) fn delivered_board(&self) -> u64 {
+        self.delivered_board.load(Ordering::SeqCst)
+    }
+
+    /// Record that the running turn was handed the notice carrying `upto`.
+    pub(crate) fn mark_delivered_board(&self, upto: u64) {
+        self.delivered_board.fetch_max(upto, Ordering::SeqCst);
+    }
+}
+
+/// Strip queued board notices no newer than `upto`, dropping notice-only entries
+/// while keeping every steer message intact.
+fn drop_notices_upto_locked(queue: &mut VecDeque<SteerInput>, upto: u64) {
+    queue.retain_mut(|input| {
+        if input.notice_upto().is_some_and(|queued| queued <= upto) {
+            input.notice = None;
+        }
+
+        input.notice.is_some() || !input.text.trim().is_empty()
+    });
 }
 
 /// The messages the running turn has sent, readable while it owns the
@@ -456,7 +610,7 @@ impl Agent {
             compactor: None,
             projection: Mutex::new(None),
             usage_baseline: Mutex::new(None),
-            steering: Mutex::new(VecDeque::new()),
+            steering: Steering::default(),
             requested_mode: AtomicU8::new(0),
             mode_change: Mutex::new(None),
             warned_unknown_images: AtomicBool::new(false),
@@ -910,38 +1064,41 @@ impl Agent {
     }
 
     pub fn steer(&self, text: impl Into<String>) {
-        let text = text.into();
+        self.steering.push(text);
+    }
 
-        if text.trim().is_empty() {
-            return;
-        }
+    /// A handle that hands this agent's running turn more input at its next
+    /// step boundary.
+    ///
+    /// A member runtime shares it with the registry, which is how a wake that
+    /// arrives mid-turn reaches the turn instead of waiting for the next one.
+    pub fn steering_handle(&self) -> Steering {
+        self.steering.clone()
+    }
 
-        self.steering
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_back(text);
+    /// The newest board post a delivered mid-turn notice carried.
+    ///
+    /// A member runtime moves its read cursor up to this when the turn ends, so
+    /// a post the running turn was handed is not delivered again later.
+    pub fn delivered_board(&self) -> u64 {
+        self.steering.delivered_board()
     }
 
     fn has_steering(&self) -> bool {
-        !self
-            .steering
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .is_empty()
+        self.steering.has_pending()
     }
 
-    fn take_steering(&self) -> Vec<String> {
-        self.steering
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .drain(..)
-            .collect()
+    fn take_steering(&self) -> Vec<SteerInput> {
+        self.steering.drain()
     }
 
     /// Drain steering that arrived after the turn reached its final boundary.
     /// The driver turns these into follow-up prompts rather than losing them.
     pub fn take_pending_steering(&self) -> Vec<String> {
         self.take_steering()
+            .into_iter()
+            .flat_map(|input| input.messages())
+            .collect()
     }
 
     /// Inject a completion notice from outside the loop.
@@ -1675,25 +1832,31 @@ impl Agent {
         conversation: &mut Conversation,
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
-        for text in self.take_steering() {
-            // An empty steer is only a wake-up signal used to interrupt a turn;
-            // it carries no user message and must not appear in the transcript.
-            if text.trim().is_empty() {
-                continue;
+        for input in self.take_steering() {
+            // The notice and the text are separate messages, so the notice stays
+            // the parseable envelope the display decodes into a board card.
+            for text in input.messages() {
+                let message = Message::user_text(text.clone());
+
+                self.journal
+                    .record_message(&message)
+                    .await
+                    .map_err(|error| AgentError::Journal(error.0))?;
+                conversation.push(message);
+
+                events.send(AgentEvent::UserMessage {
+                    text,
+                    source: crate::event::UserMessageSource::Steered,
+                    images: Vec::new(),
+                });
             }
 
-            let message = Message::user_text(text.clone());
-
-            self.journal
-                .record_message(&message)
-                .await
-                .map_err(|error| AgentError::Journal(error.0))?;
-            conversation.push(message);
-            events.send(AgentEvent::UserMessage {
-                text,
-                source: crate::event::UserMessageSource::Steered,
-                images: Vec::new(),
-            });
+            // Journaled and in the conversation, so the board post it carries is
+            // read from now on: a notice rendered before this turn ends must not
+            // hand it over a second time.
+            if let Some(upto) = input.notice_upto() {
+                self.steering.mark_delivered_board(upto);
+            }
         }
 
         Ok(())
@@ -2627,5 +2790,144 @@ mod tests {
             ],
             "one barrier per step boundary, and one for the turn's last records"
         );
+    }
+
+    /// A board notice queued for a running turn is replaced by the next one, so
+    /// the same post is never handed to the model twice, while steer text always
+    /// runs and keeps its order.
+    #[test]
+    fn steering_coalesces_undelivered_board_notices_and_keeps_text() {
+        let steering = Steering::default();
+
+        steering.push("first instruction");
+        steering.push_board("<board_notice>#1</board_notice>".to_owned(), 1);
+        steering.push_board_message(
+            "<board_notice>#1 #2</board_notice>".to_owned(),
+            2,
+            "second instruction".to_owned(),
+        );
+        steering.push("");
+        steering.push("  ");
+        steering.push_board("<board_notice>#1 #2 #3</board_notice>".to_owned(), 3);
+
+        let inputs = steering.drain();
+        let sent: Vec<String> = inputs.iter().flat_map(|input| input.messages()).collect();
+
+        assert_eq!(
+            sent,
+            vec![
+                "first instruction".to_owned(),
+                "second instruction".to_owned(),
+                "<board_notice>#1 #2 #3</board_notice>".to_owned(),
+            ],
+            "an empty steer is no message, and the newest notice supersedes every earlier one"
+        );
+        assert_eq!(inputs[2].notice_upto(), Some(3));
+
+        // The reverse order too: a steer carrying a newer notice drops a
+        // standalone older notice so the earlier post is never shown twice.
+        steering.push_board("<board_notice>#4</board_notice>".to_owned(), 4);
+        steering.push_board_message(
+            "<board_notice>#4 #5</board_notice>".to_owned(),
+            5,
+            "third instruction".to_owned(),
+        );
+
+        let sent: Vec<String> = steering
+            .drain()
+            .iter()
+            .flat_map(|input| input.messages())
+            .collect();
+
+        assert_eq!(
+            sent,
+            vec![
+                "<board_notice>#4 #5</board_notice>".to_owned(),
+                "third instruction".to_owned(),
+            ]
+        );
+    }
+
+    /// The watermark only moves forward, so an out-of-order delivery cannot make
+    /// the runtime hand the same post to the model again.
+    #[test]
+    fn the_delivered_board_watermark_only_grows() {
+        let steering = Steering::default();
+
+        steering.mark_delivered_board(4);
+        steering.mark_delivered_board(2);
+
+        assert_eq!(steering.delivered_board(), 4);
+    }
+
+    /// A board notice and the steer text that rode with it reach the turn as two
+    /// user messages. One message carrying both would draw as raw escaped XML:
+    /// a board envelope with anything after its closing tag does not parse.
+    #[tokio::test]
+    async fn a_board_notice_and_steer_text_are_delivered_as_two_messages() {
+        const NOTICE: &str = "<board_notice swarm=\"calc\">\n<post id=\"7\" \
+            from=\"coordinator\" to=\"lexer\" at=\"1\">run &quot;tests&quot; -&gt; \
+            green</post>\nReply with board_post. Posts are shared with the whole \
+            swarm.\n</board_notice>";
+        const STEER: &str = "also check the tests";
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let provider = WatchingProvider::new(
+            vec![vec![
+                Ok(ProviderEvent::TextDelta("on it".to_owned())),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ]],
+            Arc::clone(&ops),
+        );
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent
+            .steering
+            .push_board_message(NOTICE.to_owned(), 7, STEER.to_owned());
+
+        let (emitter, mut events) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("turn");
+
+        let delivered = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| event.event)
+            .filter_map(|event| match event {
+                AgentEvent::UserMessage { text, source, .. } => Some((text, source)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            delivered,
+            vec![
+                (NOTICE.to_owned(), crate::event::UserMessageSource::Steered),
+                (STEER.to_owned(), crate::event::UserMessageSource::Steered),
+            ],
+            "the notice and the text are separate messages"
+        );
+
+        let user: Vec<String> = conversation
+            .messages()
+            .iter()
+            .filter(|message| message.role == crate::Role::User)
+            .map(|message| message.text())
+            .collect();
+
+        assert_eq!(user, vec![NOTICE.to_owned(), STEER.to_owned()]);
+        assert!(
+            crate::notice::parse_notice(&user[0]).is_some(),
+            "the notice keeps the envelope the display decodes"
+        );
+        assert_eq!(agent.delivered_board(), 7);
     }
 }

@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::{SteerInput, Steering};
 use crate::journal::AgentJournal;
 use crate::message::Conversation;
 use crate::policy::Mode;
@@ -1038,20 +1039,24 @@ impl ChildSnapshot {
 /// One command a runtime's member loop acts on.
 #[derive(Debug)]
 pub enum MemberCommand {
-    /// Run one turn with `input` as the user message; `cancel` cancels only
-    /// this turn, so cancelling it leaves the member alive.
+    /// Run one turn whose messages are `notice` and then `input`; `cancel`
+    /// cancels only this turn, so cancelling it leaves the member alive.
     ///
     /// `soft_stop` ends the turn at its next step boundary without interrupting
     /// a running tool, which is how a budget stops working members.
     Turn {
-        input: String,
-        cancel: CancellationToken,
-        soft_stop: CancellationToken,
-        /// The newest board post this input carries, when it is a board wake.
+        /// The board notice the turn hands over, and the newest post it
+        /// carries, when it is a board wake. It is its own message so the
+        /// display decodes the envelope instead of reading escaped XML: notice
+        /// text followed by steer text in one message parses as neither.
         ///
         /// The runtime journals the member's read cursor with it, so a post
         /// counts as read only once a turn actually starts with it.
-        board_upto: Option<u64>,
+        notice: Option<(u64, String)>,
+        /// The message that always runs, journaled after the notice.
+        input: String,
+        cancel: CancellationToken,
+        soft_stop: CancellationToken,
     },
     /// Replace the member's model profile before its next turn, which is why
     /// the registry sends it only while the member is not working.
@@ -1086,7 +1091,11 @@ pub enum WakeOutcome {
     /// The member is waiting for a concurrency slot; this input runs when one
     /// frees.
     Queued,
-    /// The member was working, so this input runs after the current turn ends.
+    /// The member was working and its turn was handed this input at its next
+    /// step boundary, so the member acts on it in the same turn.
+    Steered,
+    /// The member was working but its turn could not take the input yet, so it
+    /// runs after the current turn ends.
     Buffered,
 }
 
@@ -1113,6 +1122,15 @@ struct BufferedInput {
     notice: Option<(u64, String)>,
 }
 
+impl From<SteerInput> for BufferedInput {
+    fn from(input: SteerInput) -> Self {
+        Self {
+            text: input.text,
+            notice: input.notice,
+        }
+    }
+}
+
 impl BufferedInput {
     fn text(text: String) -> Self {
         Self { text, notice: None }
@@ -1132,17 +1150,19 @@ impl BufferedInput {
         }
     }
 
-    /// The newest board post this input carries, when it carries a notice.
-    fn notice_upto(&self) -> Option<u64> {
-        self.notice.as_ref().map(|(upto, _)| *upto)
+    /// The two messages one turn receives: the notice it hands over, then the
+    /// text that always runs.
+    fn into_parts(self) -> (Option<(u64, String)>, String) {
+        (self.notice, self.text)
     }
 
-    /// What one turn's message is: the notice it hands over, then the text.
-    fn message(&self) -> String {
-        match &self.notice {
-            Some((_, notice)) if self.text.is_empty() => notice.clone(),
-            Some((_, notice)) => format!("{notice}\n\n{}", self.text),
-            None => self.text.clone(),
+    /// Hand this input to a running turn, which takes it at its next step
+    /// boundary.
+    fn steer(self, steering: &Steering) {
+        match self.notice {
+            Some((upto, notice)) if self.text.is_empty() => steering.push_board(notice, upto),
+            Some((upto, notice)) => steering.push_board_message(notice, upto, self.text),
+            None => steering.push(self.text),
         }
     }
 }
@@ -1170,6 +1190,11 @@ struct ChildEntry {
     /// The live member loop's channel. `None` means no loop is running: a
     /// restored member, or one that was never launched.
     commands: Option<mpsc::UnboundedSender<MemberCommand>>,
+    /// The running turn's input queue, shared with the member's own agent.
+    ///
+    /// `None` before the loop builds its agent, so a wake that arrives then is
+    /// buffered for the next turn instead of being lost.
+    steering: Option<Steering>,
     /// Ends the member loop and every turn it started.
     lifetime: CancellationToken,
     /// Cancels the turn in flight and nothing else.
@@ -1443,6 +1468,7 @@ impl AgentRegistry {
                     turns: 0,
                     report: None,
                     commands: Some(commands),
+                    steering: None,
                     lifetime: lifetime.clone(),
                     turn_cancel: None,
                     turn_stop: None,
@@ -1529,22 +1555,24 @@ impl AgentRegistry {
 
         let cancel = entry.lifetime.child_token();
         let soft_stop = CancellationToken::new();
-        let board_upto = input.notice_upto();
+        let (notice, text) = input.into_parts();
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
         // the loop is gone, so the turn never ran and the member cannot continue;
         // the input goes back to the inbox instead of being lost.
-        if commands
-            .send(MemberCommand::Turn {
-                input: input.message(),
-                cancel: cancel.clone(),
-                soft_stop: soft_stop.clone(),
-                board_upto,
-            })
-            .is_err()
-        {
-            entry.inbox.push(input);
+        let sent = commands.send(MemberCommand::Turn {
+            notice,
+            input: text,
+            cancel: cancel.clone(),
+            soft_stop: soft_stop.clone(),
+        });
+
+        if let Err(mpsc::error::SendError(MemberCommand::Turn { notice, input, .. })) = sent {
+            entry.inbox.push(BufferedInput {
+                text: input,
+                notice,
+            });
 
             entry.status = ChildStatus::Failed;
             entry.queued = false;
@@ -1688,9 +1716,44 @@ impl AgentRegistry {
     pub fn board_seen(&self, id: &AgentId, upto: u64) {
         let mut inner = self.lock_inner();
 
-        if let Some(entry) = inner.children.get_mut(id) {
-            entry.board_seen = entry.board_seen.max(upto);
+        let Some(entry) = inner.children.get_mut(id) else {
+            return;
+        };
+
+        entry.board_seen = entry.board_seen.max(upto);
+
+        // The member read those posts itself, so a notice queued for its next
+        // step boundary carries nothing new: delivering it would show the same
+        // post twice in one turn.
+        if let Some(steering) = entry.steering.as_ref() {
+            steering.drop_notices_upto(upto);
         }
+    }
+
+    /// Give the registry the running turn's input queue.
+    ///
+    /// The member loop calls this once its agent exists. Until then a wake is
+    /// buffered for the next turn; from then on a wake is handed to the turn the
+    /// member is running.
+    pub fn attach_steering(&self, id: &AgentId, steering: Steering) {
+        let mut inner = self.lock_inner();
+
+        if let Some(entry) = inner.children.get_mut(id) {
+            entry.steering = Some(steering);
+        }
+    }
+
+    /// The newest board post a member's running turn was handed mid-turn.
+    ///
+    /// It is not the persisted read cursor: the member's turn marks the cursor
+    /// when it ends. This is what keeps a notice rendered in the meantime from
+    /// carrying a post the turn already holds.
+    pub fn delivered_board(&self, id: &AgentId) -> u64 {
+        self.lock_inner()
+            .children
+            .get(id)
+            .and_then(|entry| entry.steering.as_ref())
+            .map_or(0, Steering::delivered_board)
     }
 
     fn wake_with(&self, id: &AgentId, input: BufferedInput) -> Result<WakeOutcome, String> {
@@ -1711,11 +1774,30 @@ impl AgentRegistry {
                     return Err(format!("`{id}` failed; it cannot be woken"));
                 }
                 ChildStatus::Working => {
-                    if let Some(entry) = inner.children.get_mut(id) {
-                        entry.inbox.push(input);
-                    }
+                    // A working member takes the input mid-turn: the live turn
+                    // drains the same steering queue the root's `Ctrl-Q` uses at
+                    // its next step boundary, so nothing interrupts a tool. A
+                    // member whose loop has not built its agent yet has no
+                    // queue to hand it to and keeps it for the next turn.
+                    let steering = inner
+                        .children
+                        .get(id)
+                        .and_then(|entry| entry.steering.clone());
 
-                    (WakeOutcome::Buffered, None)
+                    match steering {
+                        Some(steering) => {
+                            input.steer(&steering);
+
+                            (WakeOutcome::Steered, None)
+                        }
+                        None => {
+                            if let Some(entry) = inner.children.get_mut(id) {
+                                entry.inbox.push(input);
+                            }
+
+                            (WakeOutcome::Buffered, None)
+                        }
+                    }
                 }
                 ChildStatus::Sleeping | ChildStatus::Paused if queued => {
                     if let Some(entry) = inner.children.get_mut(id) {
@@ -1826,11 +1908,30 @@ impl AgentRegistry {
         entry.turn_stop = None;
         entry.finished = Some(Instant::now());
 
+        // What the closing turn never took from its step-boundary queue was
+        // queued for a boundary that never came. A turn that ended normally owes
+        // it the next turn, exactly as a wake buffered behind it would be; an
+        // interrupted or failed turn drops it, like every other input queued
+        // behind work that will not continue.
+        let steered: Vec<BufferedInput> = entry
+            .steering
+            .as_ref()
+            .map(|steering| {
+                steering
+                    .drain()
+                    .into_iter()
+                    .map(BufferedInput::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         if status == ChildStatus::Paused {
             // The turn was interrupted, so the input that was queued behind it
             // was queued against work that will never finish: it is dropped, not
             // run after the next wake.
             entry.inbox.clear();
+        } else if status == ChildStatus::Sleeping {
+            entry.inbox.extend(steered);
         }
 
         // Published and queued under the same guard: an `agent_wait` that sees
@@ -2076,6 +2177,7 @@ impl AgentRegistry {
                     turns: member.turns,
                     report: member.report,
                     commands: None,
+                    steering: None,
                     lifetime: CancellationToken::new(),
                     turn_cancel: None,
                     turn_stop: None,
@@ -2518,6 +2620,7 @@ mod tests {
         SpawnRequest, ToolEdit, ToolSelection, WakeOutcome, Worktree, escape_inline,
         unescape_inline, validate_member_name,
     };
+    use crate::agent::Steering;
     use crate::usage::Usage;
 
     /// The member loop a runtime would run, kept inside the test.
@@ -2622,17 +2725,30 @@ mod tests {
             board_upto
         }
 
+        /// The next turn as one text, and the board posts it carries, or `None`
+        /// for input that is not a board wake.
+        ///
+        /// The runtime journals the notice and the text as separate messages;
+        /// these tests judge what the registry sent, so they read them joined.
         fn turn_with_marks(
             &self,
             id: &str,
         ) -> (String, CancellationToken, CancellationToken, Option<u64>) {
             match self.next(id) {
                 Some(MemberCommand::Turn {
+                    notice,
                     input,
                     cancel,
                     soft_stop,
-                    board_upto,
-                }) => (input, cancel, soft_stop, board_upto),
+                }) => {
+                    let (input, upto) = match notice {
+                        Some((upto, notice)) if input.is_empty() => (notice, Some(upto)),
+                        Some((upto, notice)) => (format!("{notice}\n\n{input}"), Some(upto)),
+                        None => (input, None),
+                    };
+
+                    (input, cancel, soft_stop, upto)
+                }
                 other => panic!("{id} was not sent a turn: {other:?}"),
             }
         }
@@ -3154,6 +3270,188 @@ mod tests {
         assert_eq!(launcher.turn("a1").0, "first");
     }
 
+    /// A wake that arrives while the member works goes to the running turn's
+    /// steering queue, which is the same queue root steering uses, so the member
+    /// acts on it in the turn it is about. Nothing is buffered for a later turn.
+    #[test]
+    fn a_wake_while_working_goes_to_the_running_turns_steering_queue() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(launcher.turn("a1").0, "look around");
+
+        // The live loop shares the queue its agent drains at a step boundary.
+        let steering = Steering::default();
+
+        registry.attach_steering(&id, steering.clone());
+
+        assert_eq!(
+            registry.wake(&id, "and look here".to_owned()),
+            Ok(WakeOutcome::Steered)
+        );
+        assert_eq!(
+            registry.wake_board(&id, "<board_notice>#3</board_notice>".to_owned(), 3),
+            Ok(WakeOutcome::Steered)
+        );
+        assert!(
+            launcher.next("a1").is_none(),
+            "a mid-turn wake does not start a turn"
+        );
+
+        let inputs = steering.drain();
+
+        assert_eq!(
+            inputs
+                .iter()
+                .flat_map(|input| input.messages())
+                .collect::<Vec<_>>(),
+            vec![
+                "and look here".to_owned(),
+                "<board_notice>#3</board_notice>".to_owned(),
+            ],
+            "the input is queued for the running turn, in arrival order"
+        );
+        assert_eq!(
+            inputs[1].notice_upto(),
+            Some(3),
+            "the notice keeps its mark"
+        );
+
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(
+            launcher.next("a1").is_none(),
+            "a turn that was handed the input owes no second turn"
+        );
+        assert!(registry.pending(std::slice::from_ref(&id)).is_empty());
+    }
+
+    /// A queued notice is dropped when the member reads those posts itself
+    /// before its next step boundary: the same post is never handed over twice
+    /// in one turn. A steer that rode with the notice still runs.
+    #[test]
+    fn a_queued_notice_the_member_reads_mid_turn_is_dropped() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+
+        let steering = Steering::default();
+
+        registry.attach_steering(&id, steering.clone());
+
+        assert_eq!(
+            registry.wake_board(&id, "<board_notice>#8</board_notice>".to_owned(), 8),
+            Ok(WakeOutcome::Steered)
+        );
+        assert_eq!(
+            registry.wake_board_message(
+                &id,
+                "<board_notice>#9</board_notice>".to_owned(),
+                9,
+                "steer: use the lexer".to_owned(),
+            ),
+            Ok(WakeOutcome::Steered)
+        );
+
+        // The step the member is running reads the board itself, so it has
+        // already been shown both posts.
+        registry.board_seen(&id, 9);
+
+        let inputs = steering.drain();
+
+        assert_eq!(
+            inputs
+                .iter()
+                .flat_map(|input| input.messages())
+                .collect::<Vec<_>>(),
+            vec!["steer: use the lexer".to_owned()],
+            "a notice the member read itself is not delivered again"
+        );
+        assert_eq!(inputs[0].notice_upto(), None);
+    }
+
+    /// A queued notice survives a partial read: it still carries a post the
+    /// member has not seen, and dropping it would lose that post.
+    #[test]
+    fn a_queued_notice_with_newer_posts_survives_a_partial_read() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+
+        let steering = Steering::default();
+
+        registry.attach_steering(&id, steering.clone());
+
+        assert_eq!(
+            registry.wake_board(&id, "<board_notice>#8 #9</board_notice>".to_owned(), 9),
+            Ok(WakeOutcome::Steered)
+        );
+        registry.board_seen(&id, 8);
+
+        let inputs = steering.drain();
+
+        assert_eq!(inputs.len(), 1, "the notice still carries post #9");
+        assert_eq!(inputs[0].notice_upto(), Some(9));
+    }
+
+    /// A wake that is steered as the turn ends reached no step boundary, so the
+    /// member still owes it: it becomes the next turn's input instead of sitting
+    /// in a queue nobody will drain.
+    #[test]
+    fn a_wake_steered_as_the_turn_ends_starts_the_next_one() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(launcher.turn("a1").0, "look around");
+
+        registry.attach_steering(&id, Steering::default());
+        assert_eq!(
+            registry.wake(&id, "one more thing".to_owned()),
+            Ok(WakeOutcome::Steered)
+        );
+
+        // The turn ends without another boundary: the input is still owed.
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+
+        assert_eq!(launcher.turn("a1").0, "one more thing");
+    }
+
+    /// A turn that was interrupted drops what it never delivered, exactly as it
+    /// drops the input buffered behind it: the posts stay unread and are carried
+    /// by the next wake.
+    #[test]
+    fn a_wake_steered_into_an_interrupted_turn_is_dropped() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(launcher.turn("a1").0, "look around");
+
+        registry.attach_steering(&id, Steering::default());
+        assert_eq!(
+            registry.wake_board(&id, "<board_notice>#4</board_notice>".to_owned(), 4),
+            Ok(WakeOutcome::Steered)
+        );
+
+        registry.end_turn(report("a1", ChildStatus::Paused), &AgentId::root());
+
+        assert!(
+            launcher.next("a1").is_none(),
+            "an interrupted turn was rescheduled instead of dropped"
+        );
+        assert!(
+            registry.pending(std::slice::from_ref(&id)).is_empty(),
+            "a dropped steer leaves nothing pending"
+        );
+    }
+
+    /// A member that is working before its loop attached the steering queue has
+    /// nowhere to take the input, so it waits for the next turn rather than being
+    /// lost or interrupting the turn.
     #[test]
     fn a_wake_while_working_is_buffered_and_runs_as_the_next_turn() {
         let (registry, launcher) = registry_with(AgentLimits::default());

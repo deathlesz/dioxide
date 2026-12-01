@@ -397,6 +397,12 @@ fn wake_report(registry: &AgentRegistry, id: &AgentId, outcome: WakeOutcome) -> 
     match outcome {
         WakeOutcome::Started => format!("@{label} is working on your message"),
         WakeOutcome::Queued => format!("@{label} is queued; it starts when a slot frees"),
+        WakeOutcome::Steered => {
+            format!(
+                "@{label} is working; your message reaches it at its next step, or as its next \
+                 turn's input if this one is finishing"
+            )
+        }
         WakeOutcome::Buffered => {
             format!("@{label} is working; your message becomes its next turn's input")
         }

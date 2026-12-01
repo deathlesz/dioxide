@@ -290,8 +290,11 @@ impl SessionChildFactory {
                  there — then post the question to them and @coordinator and get on with whatever \
                  is not blocked, or end your turn: never poll or sleep in a shell loop waiting for \
                  another member. If you have a worktree of your own, land finished work with \
-                 swarm_land: the landing posts itself to the board, so do not announce it again; \
-                 then end your turn — you sleep until mentioned.\n\
+                 swarm_land and put anything the coordinator must know about the landing — \
+                 deviations from your brief, what you verified, what it must act on — in the \
+                 `report` argument: the landing and its report post themselves to the board, so \
+                 do not post separately about a landing. Then end your turn — you sleep until \
+                 mentioned.\n\
                  </swarm>"
             ));
         }
@@ -571,6 +574,14 @@ pub async fn run_member(
     // mode: a plan-mode child stays sandboxed and a coding child stays coding
     // whatever the user switches to afterwards.
 
+    // A wake that arrives while the member works is handed to the running turn
+    // at its next step boundary, exactly as root steering is. The registry needs
+    // the queue the agent drains for that, and it keeps it across turns because
+    // the agent does.
+    runtime
+        .registry
+        .attach_steering(&request.id, child.agent.steering_handle());
+
     // The child's stream is nested under its id, so the parent card stays the
     // only root-level trace of the child.
     let usage = std::sync::Arc::clone(&child.usage);
@@ -596,10 +607,10 @@ pub async fn run_member(
 
         match command {
             MemberCommand::Turn {
+                notice,
                 input,
                 cancel,
                 soft_stop,
-                board_upto,
             } => {
                 // A turn that starts after the budget is spent would outspend
                 // it before its first step boundary, so the member pauses here
@@ -626,29 +637,43 @@ pub async fn run_member(
 
                 record_state(&runtime, &request, ChildStatus::Working).await;
 
-                // The input is recorded before it is run, so a member that is
-                // restored continues from the turn it was given rather than from
-                // an assistant-first fragment. The child journal is
+                // The turn's messages are recorded before they run, so a member
+                // that is restored continues from the turn it was given rather
+                // than from an assistant-first fragment. The child journal is
                 // authoritative for the conversation, so a failed write warns
-                // instead of stopping the turn.
-                let message = dx_core::message::Message::user_text(input);
+                // instead of stopping the turn. The board notice and the text
+                // are two messages: a notice followed by steer text in one
+                // message parses as neither, and draws as raw XML.
+                let mut messages = Vec::with_capacity(2);
 
-                if let Err(error) = child.journal.record_message(&message).await {
-                    tracing::warn!(
-                        target: "dx::agents",
-                        agent = %request.id,
-                        "cannot journal the turn input: {error}"
-                    );
+                if let Some((_, notice)) = &notice {
+                    messages.push(notice.clone());
                 }
 
-                child.conversation.push(message);
+                if !input.trim().is_empty() {
+                    messages.push(input);
+                }
+
+                for text in messages {
+                    let message = dx_core::message::Message::user_text(text);
+
+                    if let Err(error) = child.journal.record_message(&message).await {
+                        tracing::warn!(
+                            target: "dx::agents",
+                            agent = %request.id,
+                            "cannot journal the turn input: {error}"
+                        );
+                    }
+
+                    child.conversation.push(message);
+                }
 
                 // The turn now carries every post a board wake brought, so the
                 // member has read them: this is the only place a member's read
                 // cursor moves for a delivered notice. A notice buffered behind
                 // a turn that is interrupted stays unread, and the next wake
                 // carries it again.
-                if let Some(upto) = board_upto {
+                if let Some((upto, _)) = notice {
                     runtime.swarm.mark_member_read(&request.id, upto).await;
                 }
 
@@ -675,6 +700,17 @@ pub async fn run_member(
                     && handle.lifetime.is_cancelled()
                 {
                     return;
+                }
+
+                // The posts the turn was handed at a step boundary are read: its
+                // notice was journaled into the conversation before it reached
+                // the model. The cursor moves here, when the turn is over, so a
+                // notice rendered in the meantime cannot carry them twice and a
+                // turn that never delivered one leaves it unread.
+                let delivered = child.agent.delivered_board();
+
+                if delivered > 0 {
+                    runtime.swarm.mark_member_read(&request.id, delivered).await;
                 }
 
                 // An interrupted turn still took real steps: the report must not
@@ -1703,10 +1739,15 @@ pub(crate) mod tests {
             system.contains("Every member reads every post"),
             "the member is told how the board reads: {system}"
         );
-        // The landing already announced itself on the board.
+        // The landing already announced itself on the board, and its report is
+        // where anything the coordinator must know goes.
         assert!(
-            system.contains("do not announce it again"),
+            system.contains("do not post separately about a landing"),
             "a landing owes no second post: {system}"
+        );
+        assert!(
+            system.contains("`report` argument"),
+            "the member is told where a landing's details go: {system}"
         );
         // And the general posting rule agrees with it, so the member does not
         // read "post when you finish" first and do it anyway.
@@ -2227,6 +2268,173 @@ mod member_tests {
             notices[1]
         );
         assert!(notices[1].contains("then the lexer"), "{}", notices[1]);
+    }
+
+    /// A post that mentions a working member reaches it in the turn it is
+    /// running, before the next model request, and is not handed over again
+    /// afterwards. A post that does not mention it is not injected at all, and a
+    /// second post in the same turn carries only what the turn has not been
+    /// handed.
+    #[tokio::test]
+    async fn a_member_takes_a_board_post_mid_turn_and_only_once() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut tools = ToolRegistry::new();
+
+        tools.register(HeldTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+
+        // One turn of three steps: two tools the test holds, each followed by
+        // the request that must already carry what arrived while it ran. A
+        // later turn answers the last mention.
+        let first = ToolCall::new("call-1", "hold", serde_json::json!({}));
+        let second = ToolCall::new("call-2", "hold", serde_json::json!({}));
+        let (runtime, requests) = scripted_runtime_with(
+            dir.path(),
+            tools,
+            vec![
+                vec![
+                    ProviderEvent::TextDelta("working".to_owned()),
+                    ProviderEvent::ToolCallComplete(first),
+                    ProviderEvent::Finished(FinishReason::ToolCalls),
+                ],
+                vec![
+                    ProviderEvent::TextDelta("still working".to_owned()),
+                    ProviderEvent::ToolCallComplete(second),
+                    ProviderEvent::Finished(FinishReason::ToolCalls),
+                ],
+                text_turn("landed it"),
+                text_turn("on it"),
+            ],
+        );
+        let swarm = runtime
+            .swarm
+            .start(
+                "fix the auth flow",
+                dx_core::usage::Decimal::parse("5").expect("a budget"),
+            )
+            .await
+            .expect("started");
+        let id = AgentId::new("a1");
+        let mut member = request(Isolation::Shared, None);
+
+        member.swarm = Some(swarm);
+        member.name = Some("parser".to_owned());
+        runtime
+            .registry
+            .register(member)
+            .expect("the member starts");
+
+        // The turn is inside its tool: a tool is never interrupted by a wake.
+        started.notified().await;
+
+        runtime
+            .swarm
+            .post(
+                dx_core::board::COORDINATOR,
+                "@parser land now".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        // This one mentions nobody in the swarm, so no member is handed it.
+        runtime
+            .swarm
+            .post(
+                dx_core::board::COORDINATOR,
+                "@coordinator note to self".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        release.notify_one();
+
+        // The next step holds a tool of its own, and a second post arrives while
+        // it runs: that notice must not repeat the post the turn already holds.
+        started.notified().await;
+
+        runtime
+            .swarm
+            .post(
+                dx_core::board::COORDINATOR,
+                "@parser check the tests".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        release.notify_one();
+        wait_until_idle(&runtime, &id).await;
+
+        // The turn is over and both posts are read, so a later mention carries
+        // only what is newer.
+        runtime
+            .swarm
+            .post(
+                dx_core::board::COORDINATOR,
+                "@parser keep going".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        wait_until_idle(&runtime, &id).await;
+
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        let sent = requests
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .last()
+                    .map(|message| message.text())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            sent.len(),
+            4,
+            "three steps, then one turn for the last post"
+        );
+        assert!(
+            !sent[0].contains("<board_notice"),
+            "the first request precedes the post: {}",
+            sent[0]
+        );
+        assert!(
+            sent[1].contains("<board_notice") && sent[1].contains("land now"),
+            "the running turn takes the post before its next request: {}",
+            sent[1]
+        );
+        assert!(
+            !sent[1].contains("note to self"),
+            "a post that mentions nobody here is not injected: {}",
+            sent[1]
+        );
+        assert!(
+            sent[2].contains("check the tests"),
+            "a post that arrives during the next step is handed over at its boundary: {}",
+            sent[2]
+        );
+        assert!(
+            !sent[2].contains("land now"),
+            "the post the turn was already handed is not delivered twice: {}",
+            sent[2]
+        );
+        assert!(
+            sent[3].contains("keep going") && !sent[3].contains("check the tests"),
+            "the posts the turn was handed are read, not delivered twice: {}",
+            sent[3]
+        );
+        assert_eq!(
+            runtime.swarm.read(None, None, None).len(),
+            4,
+            "the board keeps every post"
+        );
     }
 
     /// Run one member for `turns` turns, returning its own journal directory.
