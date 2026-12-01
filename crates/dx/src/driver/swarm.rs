@@ -448,7 +448,9 @@ not touch, and what done means.\n\
 2. Spawn writers with spawn_agents, each with a `name`, a `brief`, and `isolation: \"worktree\"`: \
 their checkout is cut from the integration branch and they land finished work with swarm_land. A \
 `verifier` runs inside the integration worktree by default, so it checks what the swarm actually \
-assembled; other read-only roles stay \"shared\". Add a verifier per two to four workers.\n\
+assembled; other read-only roles stay \"shared\". Add a verifier per two to four workers, and spawn it once \
+work has landed (each landing posts to you), not with the writers: with nothing landed it has \
+nothing to check.\n\
 3. Coordinate only through board_post; there are no private messages. Every member a post \
 addresses is woken and pays for a turn, so address only the members who must act, and use @all \
 only when every member must; an acknowledgement or a status note to a finished member is not a \
@@ -510,6 +512,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("done: true"), "{prompt}");
+        assert!(prompt.contains("spawn it once work has landed"), "{prompt}");
         assert!(
             prompt.contains("address only the members who must act"),
             "{prompt}"

@@ -75,7 +75,9 @@ impl Tool for SwarmLandTool {
         ToolSpec {
             name: "swarm_land".to_owned(),
             description: "Land the work in your own worktree on the swarm's integration branch. \
-                          Everything you changed is committed as `@you: summary`, replayed on top \
+                          Everything you changed is committed as `@you: summary`, untracked files \
+                          included, so delete build artifacts (`__pycache__`, `target/`) or \
+                          ignore them first. It is replayed on top \
                           of the integration branch, and fast-forwarded onto it, so the other \
                           members and the verifier see it. The user's checkout and branch are \
                           never touched, and nothing is merged into them. Land when a piece is \
