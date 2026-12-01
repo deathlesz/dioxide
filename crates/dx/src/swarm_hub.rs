@@ -158,6 +158,9 @@ pub struct SwarmHub {
     /// Whether the user stopped the swarm themselves. A pause-all is a decision,
     /// not a stall, so the watchdog stays quiet until someone posts again.
     user_paused: std::sync::atomic::AtomicBool,
+    /// Whether the coordinator's turn is blocked in `agent_wait`. Such a turn
+    /// waits for the post the watchdog would send, so it counts as quiet.
+    root_waiting: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
 }
 
@@ -195,6 +198,7 @@ impl SwarmHub {
             posts: tokio::sync::Notify::new(),
             root_turn: std::sync::atomic::AtomicBool::new(false),
             user_paused: std::sync::atomic::AtomicBool::new(false),
+            root_waiting: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         }
     }
@@ -214,14 +218,44 @@ impl SwarmHub {
         self.root_turn.load(Ordering::SeqCst)
     }
 
+    /// Note that the coordinator's turn is blocked in `agent_wait`.
+    ///
+    /// A turn that waits for a report or a post is a turn the watchdog can end
+    /// with its own post, so the swarm is chased while it waits. The tool marks
+    /// it and takes the mark off with a drop guard, so a cancelled wait clears it
+    /// too.
+    pub fn set_root_waiting(&self, waiting: bool) {
+        if self.root_waiting.swap(waiting, Ordering::SeqCst) != waiting {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Whether the coordinator's turn is blocked in `agent_wait` right now.
+    pub fn root_waiting(&self) -> bool {
+        self.root_waiting.load(Ordering::SeqCst)
+    }
+
     /// Note that the user stopped the members themselves: Ctrl-C, quit, or an
     /// interrupt while the session cannot record anything.
     ///
     /// A swarm the user paused is not a swarm that is stuck, so the watchdog
     /// does not chase it. The next post that moves the swarm — a member's, or
-    /// the user's own message to one — takes the hold off again.
+    /// the user's own message to one — takes the hold off again, and so does any
+    /// wake that hands a member work.
     pub fn note_user_pause(&self) {
         self.user_paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Note that the swarm moved again, which takes the hold off a pause the
+    /// user caused.
+    ///
+    /// A member's post says so, and so does a wake that hands a member work — a
+    /// turn that starts now, one that waits for a slot, one behind the running
+    /// turn: a coordinator that posts `@all` after a `Ctrl-C` has restarted the
+    /// swarm, so it is no longer a swarm the user stopped, and the chase has to
+    /// come back for the turn that wake buys.
+    pub fn note_swarm_moved(&self) {
+        self.user_paused.store(false, Ordering::SeqCst);
     }
 
     /// Whether the user's own pause is still holding the watchdog off.
@@ -1058,8 +1092,11 @@ impl SwarmHub {
     /// The cursor moves here, before the tool's result reaches the conversation:
     /// a call cancelled in that window, or a process that dies in it, leaves the
     /// posts marked read without the model having acted on them. That is the
-    /// same trade the reports make in `AgentRegistry::consume_notices`, and the
-    /// window is one tool call wide.
+    /// same trade the reports make in `AgentRegistry::consume_notices`, but not
+    /// the same window: the notice there is dropped last, with no write behind
+    /// it, while the cursor costs one journal append every time it moves — once
+    /// for the take `agent_wait` starts with, and again for each take in its
+    /// wait loop.
     pub async fn take_coordinator_posts(&self) -> Vec<Post> {
         let posts = self.unread_for_coordinator();
         let Some(upto) = posts.last().map(|post| post.id) else {
@@ -1160,8 +1197,12 @@ impl SwarmHub {
                 // The cursor moves when a turn starts with the notice, not here:
                 // a post buffered behind a working turn that is then interrupted
                 // has not been read, and the next wake must carry it again.
-                if let Err(error) = self.registry.wake_board(&member.id, notice, upto) {
-                    errors.push(error);
+                match self.registry.wake_board(&member.id, notice, upto) {
+                    // An accepted wake is work the member now owes — a turn that
+                    // starts, one that waits for a slot, or one behind the turn
+                    // already running — so the swarm moved again.
+                    Ok(_) => self.note_swarm_moved(),
+                    Err(error) => errors.push(error),
                 }
             }
         }
@@ -1262,8 +1303,10 @@ impl SwarmHub {
     /// chased: its exhaustion notice has already said what to do about it. The
     /// swarm also has to have been quiet for [`dx_core::swarm::QUIET_GRACE`],
     /// and the coordinator's own turn has to be over: neither a coordinator that
-    /// is thinking nor a member that just stopped is a stuck swarm. A swarm the
-    /// user paused is never chased, however long it stays quiet.
+    /// is thinking nor a member that just stopped is a stuck swarm. A turn
+    /// blocked in `agent_wait` is over for this purpose — it waits for a report
+    /// or a post, and the chase's own post is one. A swarm the user paused is
+    /// never chased, however long it stays quiet.
     pub(crate) async fn watchdog_step(&self) -> bool {
         let roster = self.roster();
 
@@ -1271,7 +1314,7 @@ impl SwarmHub {
             return false;
         }
 
-        let quiet = self.members_quiet() && !self.root_turn_running();
+        let quiet = self.members_quiet() && (!self.root_turn_running() || self.root_waiting());
         let owed = {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard
@@ -1308,7 +1351,7 @@ impl SwarmHub {
             // The same rule that re-arms the watchdog takes the hold off a
             // pause the user made: the swarm moved again.
             if re_arms_watchdog(&post.from) {
-                self.user_paused.store(false, Ordering::SeqCst);
+                self.note_swarm_moved();
             }
         }
 
@@ -1366,6 +1409,10 @@ impl dx_tools::board_tools::SwarmBoard for SwarmHub {
 
     async fn take_coordinator_posts(&self) -> Vec<Post> {
         SwarmHub::take_coordinator_posts(self).await
+    }
+
+    fn note_root_waiting(&self, waiting: bool) {
+        self.set_root_waiting(waiting);
     }
 }
 
@@ -1592,7 +1639,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
-    use super::{COORDINATOR, DX, SwarmHub, derive_swarm_name};
+    use super::{ALL, COORDINATOR, DX, SwarmHub, derive_swarm_name};
     use crate::children::SessionBinding;
 
     fn dollars(value: &str) -> dx_core::usage::Decimal {
@@ -2639,6 +2686,55 @@ mod tests {
                 AgentEvent::BoardPosted { from, .. } if from == DX
             )),
             "the watchdog post is announced"
+        );
+    }
+
+    /// A coordinator post that restarts the paused members is the swarm moving
+    /// again: the hold a `Ctrl-C` took off the watchdog comes off with it.
+    ///
+    /// Without that, a swarm the coordinator restarted after a pause runs, ends
+    /// its turns without posting, and is never chased again — the exact state the
+    /// watchdog exists for.
+    #[tokio::test(start_paused = true)]
+    async fn a_coordinator_post_that_restarts_a_paused_member_takes_the_user_pause_off() {
+        let fixture = Fixture::running();
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        // What `Ctrl-C` leaves behind: the members paused, the chase on hold.
+        fixture.registry.pause(&[AgentId::new("a1")]);
+        fixture.hub.note_user_pause();
+
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec![ALL.to_owned()],
+                "carry on with the lexer".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        assert!(
+            !fixture.hub.user_paused(),
+            "the pause outlived the post that restarted the swarm"
+        );
+
+        // The restarted member does its work and ends its turn without posting,
+        // which is what a member is allowed to do: the chase has to come back.
+        fixture.quiet().await;
+
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "the fresh quiet period is not over yet"
+        );
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        assert!(
+            fixture.hub.watchdog_step().await,
+            "a swarm restarted after a pause was never chased again"
         );
     }
 

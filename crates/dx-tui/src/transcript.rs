@@ -2586,6 +2586,20 @@ impl TranscriptLayout {
 
         self.sync(&view, width);
     }
+
+    /// Sync against the member view on screen, the way the renderer does.
+    pub(crate) fn sync_member(&mut self, state: &mut crate::state::AppState, width: usize) {
+        let session_id = state.header.session_id.clone();
+        let theme = state.theme;
+        let show_reasoning = state.reasoning.show_reasoning;
+        let Some(member) = state.member.as_mut() else {
+            return;
+        };
+
+        let view = member.view(theme, show_reasoning, &session_id, 0);
+
+        self.sync(&view, width);
+    }
 }
 
 #[cfg(test)]

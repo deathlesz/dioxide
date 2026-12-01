@@ -329,7 +329,9 @@ async fn run_interface<S: Screen>(
             urgent = true;
         }
 
-        if let Some(started) = state.turn.started {
+        // The glyph follows whichever turn is on screen: the root's own while it
+        // runs, the viewed member's work while the root sits idle at the prompt.
+        if let Some(started) = state.spinner_anchor() {
             let phase = crate::spinner::frame_phase(started.elapsed());
 
             if phase != state.turn.spinner_phase {

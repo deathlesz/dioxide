@@ -9,10 +9,12 @@
 use dx_core::event::ProcessState;
 use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
+use ratatui::text::Line;
 use tokio::sync::mpsc;
 
 use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::{AppState, PostView, SwarmView, format_elapsed};
+use crate::theme::Theme;
 
 /// The pane the board's movement keys act in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,6 +151,26 @@ pub struct Board {
     selected: Option<String>,
     /// Selected post number.
     post: Option<u64>,
+    /// The selected post's markdown, kept between frames.
+    detail_lines: Option<DetailLines>,
+    /// Frames that rendered the markdown again, for the cache's test.
+    #[cfg(test)]
+    pub(crate) detail_renders: usize,
+}
+
+/// One board post's markdown as the drawer last rendered it.
+///
+/// The drawer redraws at least once a second while any member works, and parsing
+/// a post that is a few kilobytes of markdown is the most expensive part of that
+/// frame. The lines are kept until one of the inputs they were built from
+/// changes; the height and the scroll only window them, so they are not part of
+/// the key.
+#[derive(Debug, Clone)]
+struct DetailLines {
+    post: u64,
+    width: usize,
+    theme: Theme,
+    lines: Vec<Line<'static>>,
 }
 
 /// Open the board drawer, which `/swarm board` and a `↓` press both do.
@@ -287,6 +309,31 @@ impl Board {
     /// The selected post.
     pub fn selected_post<'a>(&self, posts: &[&'a PostView]) -> Option<&'a PostView> {
         self.post_index(posts).map(|index| posts[index])
+    }
+
+    /// The selected post's markdown as it was last rendered, if that rendering is
+    /// still current for this post, width, and theme.
+    pub fn cached_detail(&self, post: u64, width: usize, theme: Theme) -> Option<&[Line<'static>]> {
+        self.detail_lines
+            .as_ref()
+            .filter(|cache| cache.post == post && cache.width == width && cache.theme == theme)
+            .map(|cache| cache.lines.as_slice())
+    }
+
+    /// Keep `lines` as the selected post's rendering for this width and theme.
+    pub fn cache_detail(
+        &mut self,
+        post: u64,
+        width: usize,
+        theme: Theme,
+        lines: Vec<Line<'static>>,
+    ) {
+        self.detail_lines = Some(DetailLines {
+            post,
+            width,
+            theme,
+            lines,
+        });
     }
 
     /// The index of the selected roster row.

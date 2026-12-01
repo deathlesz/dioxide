@@ -78,6 +78,14 @@ pub trait SwarmBoard: Send + Sync {
     /// `agent_wait` hands these to the model, so the same posts must not also be
     /// delivered as a notice at the next turn boundary or again after a resume.
     async fn take_coordinator_posts(&self) -> Vec<Post>;
+
+    /// Note that the coordinator is blocked in `agent_wait`, or no longer is.
+    ///
+    /// A root that is blocked there is waiting for exactly the post the swarm
+    /// watchdog would send, so a runtime that chases a quiet swarm treats the
+    /// wait as quiet rather than as a turn in flight. Only the runtime that owns
+    /// the watchdog needs it; the default ignores it.
+    fn note_root_waiting(&self, _waiting: bool) {}
 }
 
 /// Where `board_read` reports the posts it handed its caller.

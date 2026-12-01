@@ -153,7 +153,7 @@ impl AppState {
         }
         self.input.set_text(steering.join("\n\n"));
         self.refresh_completions();
-        self.jump_to_latest();
+        self.transcript.jump_to_latest();
         self.set_status(format!(
             "restored {count} pending message{} to the composer",
             if count == 1 { "" } else { "s" }

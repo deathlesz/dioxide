@@ -1036,6 +1036,30 @@ impl AgentWaitTool {
     }
 }
 
+/// Marks the coordinator as blocked in `agent_wait` for as long as it lives.
+///
+/// The mark is dropped with the tool call, so a cancelled wait leaves the swarm
+/// reading as a coordinator mid-turn again instead of a coordinator waiting.
+struct RootWaiting(Option<Arc<dyn SwarmBoard>>);
+
+impl RootWaiting {
+    fn mark(board: &Option<Arc<dyn SwarmBoard>>) -> Self {
+        if let Some(board) = board {
+            board.note_root_waiting(true);
+        }
+
+        Self(board.clone())
+    }
+}
+
+impl Drop for RootWaiting {
+    fn drop(&mut self) {
+        if let Some(board) = &self.0 {
+            board.note_root_waiting(false);
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for AgentWaitTool {
     fn spec(&self) -> ToolSpec {
@@ -1105,6 +1129,12 @@ impl Tool for AgentWaitTool {
             .board
             .clone()
             .filter(|board| board.active_name().is_some());
+
+        // A coordinator blocked here is waiting for a report or a post, and the
+        // watchdog's own post is one of them: the wait is marked on the board for
+        // as long as it lasts, and the guard takes the mark off when the tool
+        // returns or the call is cancelled.
+        let _waiting = RootWaiting::mark(&board);
 
         // The ticket is read before the posts: a post that lands in between is
         // then either inside the take or newer than the ticket, so none is left
@@ -1190,7 +1220,15 @@ impl Tool for AgentWaitTool {
             .filter(|id| !running.contains(id) || reported.contains(id))
             .cloned()
             .collect::<Vec<_>>();
-        let reports = registry.reports(&done);
+
+        // A wait that ended on a board post has nothing to report when every
+        // named member is still working, and `reports` reads an empty list as
+        // "every member": that would hand over the report of a turn from before
+        // the wait, and drop the notice that still owes it.
+        let reports = match done.is_empty() {
+            true => Vec::new(),
+            false => registry.reports(&done),
+        };
 
         // The reports and posts below are the model's copy. Drop their notices
         // so the same content cannot also start a paid turn at the next
@@ -3506,6 +3544,65 @@ mod tests {
         assert!(
             board.unread().is_empty(),
             "the posts are consumed, so no later delivery repeats them"
+        );
+    }
+
+    /// A wait that ends on a board post with every named member still working
+    /// has no report to return. A member that finished an earlier turn is not
+    /// this wait's news: handing its report over would break "a report is never
+    /// returned twice" and drop the queued notice that still owes it.
+    #[tokio::test]
+    async fn waiting_on_a_working_member_does_not_return_an_earlier_members_report() {
+        let spawner = FakeSpawner::new();
+        let board = WaitBoard::active("audit");
+
+        let a1 = spawner.start_member(Some("worker-1"));
+        let a2 = spawner.start_member(Some("worker-2"));
+
+        spawner.finish(&a2, ChildStatus::Sleeping, "the lexer is clean", 2);
+        board.post(&["coordinator"], "the loader is fixed");
+
+        let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
+        let output = AgentWaitTool::new(spawner.clone())
+            .with_board(board_tool)
+            .execute(
+                &call(json!({ "agents": [a1.as_str()], "timeout_ms": 500 })),
+                &context(),
+            )
+            .await
+            .expect("waited");
+
+        assert!(
+            output.content.contains("the loader is fixed"),
+            "the post the wait ended on is returned: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("the lexer is clean"),
+            "a member that finished before the wait is not its report: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("still working: a1"),
+            "{}",
+            output.content
+        );
+        assert_eq!(
+            output
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata["finished"].as_u64()),
+            Some(0),
+            "nothing finished during the wait"
+        );
+        assert_eq!(
+            spawner
+                .registry()
+                .notices_for(&AgentId::root())
+                .drain()
+                .len(),
+            1,
+            "the earlier report still owes the coordinator its notice"
         );
     }
 

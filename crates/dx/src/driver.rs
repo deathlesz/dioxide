@@ -1612,7 +1612,7 @@ mod tests {
         temp: &std::path::Path,
         in_swarm: bool,
     ) -> (crate::compose::Session, dx_core::subagent::AgentId) {
-        use dx_core::subagent::{AgentId, Isolation, SpawnRequest};
+        use dx_core::subagent::AgentId;
 
         let session = mode_test_session(temp).await;
         let state = session.agents.as_ref().unwrap().clone();
@@ -1637,6 +1637,21 @@ mod tests {
 
         let id = AgentId::new("a1");
 
+        register_child(&state, &id, "worker-1", swarm);
+
+        (session, id)
+    }
+
+    /// Register a second child that works and never finishes, so a tool can block
+    /// on it. In `swarm` when one is named, a plain child otherwise.
+    fn register_child(
+        state: &crate::spawner::SpawnerState,
+        id: &dx_core::subagent::AgentId,
+        name: &str,
+        swarm: Option<String>,
+    ) {
+        use dx_core::subagent::{Isolation, SpawnRequest};
+
         state
             .registry
             .register(SpawnRequest {
@@ -1660,14 +1675,12 @@ mod tests {
                 mode: dx_core::Mode::Coding,
                 session_id: "test".into(),
                 worktree: None,
-                name: Some("worker-1".into()),
+                name: Some(name.into()),
                 group: None,
                 swarm,
                 brief: None,
             })
             .unwrap();
-
-        (session, id)
     }
 
     /// Esc stops the coordinator's own turn; the members are independent and
@@ -1789,6 +1802,81 @@ mod tests {
             chased(&swarm),
             "the chase never came back after the swarm moved: {:?}",
             swarm.read(None, None, None)
+        );
+    }
+
+    /// The watchdog's own post is the only thing that can end a wait in a quiet
+    /// swarm, so a coordinator blocked in `agent_wait` must not read as a turn in
+    /// flight: the chase is delivered into the wait it was sent to end.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_chases_a_coordinator_blocked_in_agent_wait() {
+        use dx_core::subagent::{AgentId, AgentReport, ChildStatus};
+        use dx_core::tool::{Tool, ToolCall, ToolContext};
+        use dx_tools::agent_tools::{AgentSpawner, AgentWaitTool};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (session, member) = session_with_a_working_member(temp.path(), true).await;
+        let state = session.agents.as_ref().unwrap().clone();
+        let swarm = state.swarm.clone();
+
+        // The member's turn ends, so the swarm has nothing working: what the
+        // coordinator waits for is a plain child beside it, which is quiet too
+        // as far as the swarm is concerned.
+        state.registry.end_turn(
+            AgentReport {
+                agent: member,
+                role: "worker".to_owned(),
+                status: ChildStatus::Sleeping,
+                summary: "landed the parser".to_owned(),
+                steps: 1,
+                usage: Default::default(),
+                task: None,
+                worktree: None,
+                elapsed_ms: 1,
+            },
+            &AgentId::root(),
+        );
+
+        let child = AgentId::new("a2");
+
+        register_child(&state, &child, "outsider", None);
+
+        // The coordinator's own turn covers the whole wait.
+        swarm.set_root_turn(true);
+
+        let spawner = Arc::new(crate::spawner::SessionSpawner::new(Arc::clone(&state)));
+        let tool = AgentWaitTool::new(spawner as Arc<dyn AgentSpawner>)
+            .with_board(Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>);
+        let context = ToolContext::new(temp.path().to_path_buf(), temp.path().to_path_buf());
+        let call = ToolCall::new(
+            "c1",
+            "agent_wait",
+            serde_json::json!({ "agents": [child.as_str()], "timeout_ms": 0 }),
+        );
+        let waiting = tokio::spawn(async move { tool.execute(&call, &context).await });
+
+        let_tasks_run().await;
+
+        assert!(
+            !swarm.watchdog_step().await,
+            "the quiet period starts with this look"
+        );
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        assert!(
+            swarm.watchdog_step().await,
+            "a quiet swarm was not chased while its coordinator was blocked in agent_wait"
+        );
+
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the chase ended the wait")
+            .expect("the wait task finished")
+            .expect("the wait succeeded");
+
+        assert!(
+            output.content.contains("quiet but not done"),
+            "the chase is handed to the coordinator that was waiting for it: {}",
+            output.content
         );
     }
 

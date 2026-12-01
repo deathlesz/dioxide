@@ -951,6 +951,11 @@ impl AgentSpawner for SessionSpawner {
             None => state.registry.wake(agent, message)?,
         };
 
+        // A steer that restarts a paused member is the swarm moving again, so a
+        // hold a `Ctrl-C` took off the watchdog comes off with it. The user asked
+        // for this turn; the swarm is no longer one they stopped.
+        state.swarm.note_swarm_moved();
+
         // A wake that waits for a slot has no turn to announce it, so the
         // transition is recorded here. Without it the member would look idle
         // in every frontend until a slot freed.
@@ -3055,6 +3060,40 @@ mod member_tests {
         );
         assert!(input.contains("then the lexer"), "{input}");
         assert_eq!(board_upto, Some(1), "the turn carries the post's mark");
+    }
+
+    /// A steer that restarts a paused member is the swarm moving again, so the
+    /// hold a `Ctrl-C` took off the watchdog comes off with it.
+    #[tokio::test]
+    async fn steering_a_paused_member_takes_the_user_pause_off() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_, journal) = pending_journal(dir.path());
+        let (state, _launcher) = spawner(dir.path(), journal);
+        let id = AgentId::new("a1");
+        let budget = crate::config::SwarmSettings::default().budget;
+        let swarm = state
+            .swarm
+            .start("fix the auth flow", budget)
+            .await
+            .expect("started");
+        let mut member = request("a1");
+
+        member.swarm = Some(swarm);
+        member.name = Some("worker-1".to_owned());
+        state.registry.register(member).expect("a1 starts");
+        assert_eq!(state.registry.pause(std::slice::from_ref(&id)).len(), 1);
+
+        state.swarm.note_user_pause();
+
+        SessionSpawner::new(Arc::clone(&state))
+            .steer(&id, "then the lexer".to_owned())
+            .await
+            .expect("the member wakes");
+
+        assert!(
+            !state.swarm.user_paused(),
+            "the pause outlived the steer that restarted the member"
+        );
     }
 
     #[tokio::test]

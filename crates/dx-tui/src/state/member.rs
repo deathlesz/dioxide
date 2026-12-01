@@ -30,6 +30,12 @@ pub struct MemberView {
     pub status: Option<ChildStatus>,
     pub elapsed_ms: u128,
     pub queued: bool,
+    /// When the member's current stretch of work started, while it is working.
+    ///
+    /// The live tool-card glyph and the `Thinking` spinner follow the root's own
+    /// turn clock, which is stopped while a member is watched at an idle prompt:
+    /// this is the clock that keeps them moving.
+    pub working_since: Option<std::time::Instant>,
     /// Set until the driver answers with the member's history.
     pub loading: bool,
     /// The member's conversation, with its own scroll and selection.
@@ -120,6 +126,7 @@ impl Clone for MemberView {
             status: self.status,
             elapsed_ms: self.elapsed_ms,
             queued: self.queued,
+            working_since: self.working_since,
             loading: self.loading,
             transcript: self.transcript.clone(),
             tools: self.tools.clone(),
@@ -195,10 +202,11 @@ impl MemberView {
                 .any(|entry| matches!(entry, Entry::Tool { call_id: id, .. } if id == call_id))
     }
 
-    /// Tell the layout cache that an entry it already rendered changed in place.
+    /// Tell the layout cache that the member's conversation is a new one.
     ///
-    /// An append needs no bump: the cache detects it from the entry count, so a
-    /// long conversation is never laid out again for one more row.
+    /// A replacement bumps the revision; an entry rewritten in place goes
+    /// through [`Transcript::mark_entry`](crate::state::Transcript::mark_entry)
+    /// instead, so one card that changed never lays out the rest again.
     fn touch(&mut self) {
         self.transcript.generation = self.transcript.generation.wrapping_add(1);
     }
@@ -301,7 +309,9 @@ impl MemberView {
         match existing {
             Some(index) => {
                 self.transcript.entries[index] = entry;
-                self.touch();
+                // One card changed in place: the layout rebuilds that entry, not
+                // every card of the member's conversation.
+                self.transcript.mark_entry(index);
             }
             None => self.transcript.entries.push(entry),
         }
@@ -371,6 +381,7 @@ impl AppState {
             status: Some(agent.status),
             elapsed_ms: agent.elapsed_ms,
             queued: agent.queued,
+            working_since: agent.status.is_working().then(std::time::Instant::now),
             loading: true,
             transcript: Transcript::default(),
             tools: ToolRuns::default(),
@@ -476,6 +487,15 @@ impl AppState {
         if let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) {
             member.status = Some(status);
             member.queued = queued;
+
+            // Each stretch of work gets its own clock, so the glyph starts from
+            // the first frame of the turn that is running now.
+            member.working_since = match status.is_working() {
+                true => member
+                    .working_since
+                    .or_else(|| Some(std::time::Instant::now())),
+                false => None,
+            };
         }
     }
 
@@ -612,6 +632,21 @@ mod tests {
             truncated: false,
             call_id: Some(call_id.to_owned()),
             running: true,
+        }
+    }
+
+    /// A tool row the view replay produced: a call the journal already answered.
+    fn answered(call_id: &str, content: &str) -> HistoryEntry {
+        HistoryEntry {
+            role: HistoryRole::Tool,
+            text: content.to_owned(),
+            images: Vec::new(),
+            tool: Some("bash".to_owned()),
+            arguments: Some(serde_json::json!({ "command": "cargo test" })),
+            status: Some(ToolStatus::Ok),
+            truncated: false,
+            call_id: Some(call_id.to_owned()),
+            running: false,
         }
     }
 
@@ -1047,6 +1082,141 @@ mod tests {
         assert_eq!(
             state.transcript.scroll, 7,
             "closing the member moved the root transcript"
+        );
+    }
+
+    /// Watching a working member at an idle prompt still animates its live tool
+    /// cards: the glyph's clock is the member's own work, not only the root turn.
+    #[test]
+    fn the_spinner_follows_the_viewed_member_while_the_root_is_idle() {
+        use std::time::{Duration, Instant};
+
+        let mut state = state();
+
+        assert_eq!(state.spinner_anchor(), None, "nothing is running");
+
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        let anchor = state
+            .spinner_anchor()
+            .expect("the viewed member is working, so a glyph animates");
+
+        // The member has been working for ten frames: the glyph is not stuck on
+        // its first frame because the root's own turn is over.
+        let working = anchor - Duration::from_millis(1_200);
+
+        state.member.as_mut().expect("a member view").working_since = Some(working);
+
+        assert_eq!(
+            state.spinner_anchor(),
+            Some(working),
+            "the glyph does not follow the member's work"
+        );
+        assert!(
+            crate::spinner::frame_phase(state.spinner_anchor().expect("a clock").elapsed()) >= 10,
+            "the member's work does not advance the glyph"
+        );
+
+        // The member stops working: the glyph stops with it.
+        state.member_status("a2", ChildStatus::Sleeping, false);
+
+        assert_eq!(
+            state.spinner_anchor(),
+            None,
+            "a sleeping member kept the glyph animating"
+        );
+
+        // A root turn of its own is the clock again, even with a member on screen.
+        let started = Instant::now();
+
+        state.turn.started = Some(started);
+
+        assert_eq!(state.spinner_anchor(), Some(started));
+    }
+
+    #[test]
+    fn a_member_card_that_takes_its_result_in_place_is_the_only_entry_laid_out_again() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: vec![
+                history(HistoryRole::User, "check the parser"),
+                answered("call-1", "exit 0"),
+                history(HistoryRole::Assistant, "on it"),
+            ],
+        });
+
+        let mut layout = crate::transcript::TranscriptLayout::default();
+
+        layout.sync_member(&mut state, 40);
+        let builds = layout.entry_builds();
+
+        // The result for the restored row lands after the view was drawn: the
+        // card that is already there takes it instead of a second card.
+        state.apply_event(result("call-1", "exit 0"));
+
+        layout.sync_member(&mut state, 40);
+
+        assert_eq!(
+            layout.entry_builds(),
+            builds + 1,
+            "completing one member card laid the whole member transcript out again"
+        );
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries
+                .len(),
+            3,
+            "the result added a card instead of completing the one it belongs to"
+        );
+    }
+
+    #[test]
+    fn a_root_info_line_does_not_move_the_member_view() {
+        let mut state = state();
+
+        for index in 0..40 {
+            state.push_info(format!("root entry {index}"));
+        }
+
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            entries: (0..40)
+                .map(|index| history(HistoryRole::Assistant, &format!("member entry {index}")))
+                .collect(),
+        });
+
+        // Both views are scrolled up, as the user left them.
+        state.transcript.scroll = 7;
+        state
+            .member
+            .as_mut()
+            .expect("a member view")
+            .transcript
+            .scroll = 3;
+
+        // A line the session appends: `/swarm status`, `/tasks`, a warning.
+        state.push_info("swarm audit · live");
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .scroll,
+            3,
+            "a line in the session's transcript yanked the member view to its tail"
+        );
+        assert_eq!(
+            state.transcript.scroll, 0,
+            "the root transcript did not follow the line it appended"
         );
     }
 

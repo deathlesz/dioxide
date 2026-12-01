@@ -101,6 +101,15 @@ impl Transcript {
         self.detached_at_tail = false;
     }
 
+    /// Mark one entry rewritten in place, so a layout rebuilds that entry alone.
+    ///
+    /// An append is already detected by length, and bumping the whole-transcript
+    /// revision instead would lay out every markdown block and tool body again.
+    pub(crate) fn mark_entry(&mut self, index: usize) {
+        self.dirty_entries.insert(index);
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
     /// Whether the view is not following the tail.
     pub(crate) fn detached(&self) -> bool {
         self.scroll > 0 || self.detached_at_tail
@@ -142,9 +151,12 @@ impl AppState {
     }
 
     /// Append one informational line and scroll to it.
+    ///
+    /// The line belongs to the session's transcript, so that is the one that
+    /// follows it: a member on screen keeps the reading position the user left.
     pub fn push_info(&mut self, text: impl Into<String>) {
         self.transcript.entries.push(Entry::Info(text.into()));
-        self.jump_to_latest();
+        self.transcript.jump_to_latest();
     }
 
     /// Mark one committed entry rewritten in place.
@@ -153,8 +165,7 @@ impl AppState {
     /// length, and bumping the whole-transcript revision instead would lay out
     /// every markdown block and tool body again.
     pub(crate) fn touch_entry(&mut self, index: usize) {
-        self.transcript.dirty_entries.insert(index);
-        self.transcript.dirty_generation = self.transcript.dirty_generation.wrapping_add(1);
+        self.transcript.mark_entry(index);
     }
 
     /// Show or hide full tool output in the transcript on screen.
@@ -181,6 +192,18 @@ impl AppState {
 
     pub(crate) fn jump_to_latest(&mut self) {
         self.active_transcript_mut().jump_to_latest();
+    }
+
+    /// The clock the spinner glyph follows: the root's own turn while it runs,
+    /// the viewed member's work otherwise.
+    ///
+    /// A member is watched at an idle prompt as often as mid-turn, and its live
+    /// tool cards have to keep moving then: the run loop advances the frame from
+    /// this clock.
+    pub(crate) fn spinner_anchor(&self) -> Option<Instant> {
+        self.turn
+            .started
+            .or_else(|| self.member.as_ref().and_then(|member| member.working_since))
     }
 
     pub(crate) fn detached(&self) -> bool {

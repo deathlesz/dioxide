@@ -1057,7 +1057,7 @@ impl AppState {
         self.agents.published_at = std::time::Instant::now();
         self.clear_steering();
         self.transcript.selection = None;
-        self.jump_to_latest();
+        self.transcript.jump_to_latest();
         self.transcript.expanded = false;
         self.busy = false;
         self.turn.awaiting = false;
@@ -1153,7 +1153,7 @@ impl AppState {
         self.adopt_restored_prompts(&entries);
         self.transcript.generation = self.transcript.generation.wrapping_add(1);
         self.transcript.dirty_entries.clear();
-        self.jump_to_latest();
+        self.transcript.jump_to_latest();
         let restored = entries.len();
         self.transcript.entries = entries_from_history(entries, self.header.mode);
 

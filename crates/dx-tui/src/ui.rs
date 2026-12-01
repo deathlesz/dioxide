@@ -523,9 +523,9 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
 
 /// The swarm board drawer: header, roster, posts feed, and the selected post in
 /// full.
-fn board_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
-    let board = &state.board;
+fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     let theme = &state.theme;
+    let board = &state.board;
     let width = width.saturating_sub(1).max(1) as usize;
     let max_rows = max_rows.max(3);
 
@@ -617,11 +617,8 @@ fn board_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
         ));
     }
 
-    if let Some(post) = board.selected_post(&posts) {
-        for line in detail_lines(post, detail_height, board.detail_scroll, width, theme) {
-            body.push(line);
-        }
-    }
+    let selected = board.selected_post(&posts);
+    let scroll = board.detail_scroll;
 
     let hint = if board.filtering {
         format!("filter: {}▏ · enter keep · esc clear", board.filter)
@@ -633,6 +630,20 @@ fn board_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
             board.pane.label()
         )
     };
+
+    // Last, because the cache is the one part of the drawer that needs the board
+    // mutably. The height is the detail pane's share; the rows themselves are the
+    // cached rendering windowed to it.
+    if let Some(post) = selected {
+        body.extend(detail_lines(
+            &mut state.board,
+            post,
+            detail_height,
+            scroll,
+            width,
+            theme,
+        ));
+    }
 
     MenuPanel {
         body,
@@ -662,8 +673,14 @@ fn row_style(theme: &Theme, selected: bool) -> Style {
     }
 }
 
-/// The selected post in full, rendered as markdown and windowed to `height`.
+/// The selected post in full, windowed to `height`.
+///
+/// The markdown is cached on the board by post, width, and theme: the drawer
+/// redraws at least once a second while members work, and re-parsing a post of a
+/// few kilobytes for the few rows that fit is the most expensive part of that
+/// frame. The height and the scroll only window the cached lines.
 fn detail_lines(
+    board: &mut crate::board::Board,
     post: &crate::state::PostView,
     height: usize,
     scroll: usize,
@@ -674,6 +691,26 @@ fn detail_lines(
         return Vec::new();
     }
 
+    if board.cached_detail(post.id, width, *theme).is_none() {
+        board.cache_detail(post.id, width, *theme, render_detail(post, width, theme));
+
+        #[cfg(test)]
+        {
+            board.detail_renders += 1;
+        }
+    }
+
+    let lines = board
+        .cached_detail(post.id, width, *theme)
+        .expect("the detail was just cached");
+    let visible = height.saturating_sub(1);
+    let first = scroll.min(lines.len().saturating_sub(1));
+
+    lines.iter().skip(first).take(visible).cloned().collect()
+}
+
+/// One post's header and markdown, as the detail pane draws it.
+fn render_detail(post: &crate::state::PostView, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(
         elide(&format!("#{} {}", post.id, post.route()), width),
         Style::default().fg(theme.dim),
@@ -689,10 +726,7 @@ fn detail_lines(
         lines.push(row);
     }
 
-    let visible = height.saturating_sub(1);
-    let first = scroll.min(lines.len().saturating_sub(1));
-
-    lines.into_iter().skip(first).take(visible).collect()
+    lines
 }
 
 fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
@@ -2554,7 +2588,8 @@ mod tests {
         swarm_status_rows,
     };
     use crate::bridge::AgentView;
-    use crate::state::{AppState, Header, SwarmView};
+    use crate::state::{AppState, Header, PostView, SwarmView};
+    use crate::transcript::TranscriptLayout;
 
     #[test]
     fn composer_wrapping_is_linear_and_agrees_with_the_cursor_row() {
@@ -2654,6 +2689,10 @@ mod tests {
         }
     }
 
+    /// Both clock tests below assert the minute the row reads, not the second:
+    /// the row recomputes from `Instant::now()`, so a stall of one second between
+    /// the publish and the draw would roll `15m00s` to `15m01s` and fail a test
+    /// that pinned the second.
     #[test]
     fn the_status_rows_keep_a_working_members_clock_running() {
         let mut state = state();
@@ -2671,7 +2710,7 @@ mod tests {
 
         // Only a working member gets a row; its clock counts from the publish.
         assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(rows[1].contains("@planner · 15m00s"), "{}", rows[1]);
+        assert!(rows[1].contains("@planner · 15m"), "{}", rows[1]);
         assert!(!rows[1].contains("scribe"), "{}", rows[1]);
     }
 
@@ -2701,9 +2740,104 @@ mod tests {
 
         // The view was opened from a 13m snapshot; the banner counts on.
         assert!(
-            banner.contains("viewing @planner · working · 15m00s"),
+            banner.contains("viewing @planner · working · 15m"),
             "{banner}"
         );
+    }
+
+    fn post(id: u64, text: &str) -> PostView {
+        PostView {
+            id,
+            from: "parser".to_owned(),
+            to: vec!["coordinator".to_owned()],
+            text: text.to_owned(),
+            at_ms: 1_796_000_000_000,
+            done: false,
+        }
+    }
+
+    fn draw_board(state: &mut AppState, width: u16, height: u16) -> String {
+        let mut layout = TranscriptLayout::default();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| super::render(frame, state, &mut layout))
+            .expect("draw succeeds");
+
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "));
+            }
+
+            screen.push('\n');
+        }
+
+        screen
+    }
+
+    /// The drawer follows a live swarm, so it is drawn at least once a second:
+    /// the selected post's markdown is parsed once per post, width, and theme,
+    /// not once per frame.
+    #[test]
+    fn the_board_detail_parses_the_selected_post_once_per_post_and_width() {
+        let mut state = state();
+
+        state.swarm.as_mut().expect("a swarm").posts = vec![
+            post(1, "## first\n\nthe parser compiles"),
+            post(
+                2,
+                &format!("## second\n\n{}", "line of detail ".repeat(200)),
+            ),
+        ];
+        crate::board::open_board(&mut state);
+        // `Enter`: the pane takes half the drawer, so its rows are on screen.
+        state.board.detail = true;
+
+        let screen = draw_board(&mut state, 100, 40);
+
+        assert!(
+            screen.contains("line of detail"),
+            "the detail pane is empty: {screen}"
+        );
+        assert_eq!(
+            state.board.detail_renders, 1,
+            "the first frame renders the selected post's markdown"
+        );
+
+        for _ in 0..5 {
+            draw_board(&mut state, 100, 40);
+        }
+
+        assert_eq!(
+            state.board.detail_renders, 1,
+            "a following frame parsed the same post again"
+        );
+
+        draw_board(&mut state, 90, 40);
+
+        assert_eq!(
+            state.board.detail_renders, 2,
+            "a narrower drawer re-renders the post at its new width"
+        );
+
+        state
+            .swarm
+            .as_mut()
+            .expect("a swarm")
+            .posts
+            .push(post(3, "## third\n\nanother post"));
+
+        let screen = draw_board(&mut state, 90, 40);
+
+        assert_eq!(
+            state.board.detail_renders, 3,
+            "the newly selected post was served from the previous post's cache"
+        );
+        assert!(screen.contains("another post"), "{screen}");
     }
 
     #[test]
