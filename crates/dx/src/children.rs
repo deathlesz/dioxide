@@ -746,7 +746,7 @@ pub async fn run_member(
                     agent: request.id.clone(),
                     role: request.role.clone(),
                     status,
-                    summary: summary_for(&mut child.conversation, status, failure, steps),
+                    summary: summary_for(&child.conversation, status, failure, steps),
                     steps,
                     // What this member has spent in THIS process. A restored
                     // member starts from zero here: its earlier turns are in the
@@ -787,7 +787,7 @@ pub async fn run_member(
 /// is a preamble such as "Now the tests:", and quoting it alone reads as a
 /// finished member that did nothing.
 fn summary_for(
-    conversation: &mut Conversation,
+    conversation: &Conversation,
     status: ChildStatus,
     failure: Option<String>,
     steps: u32,
@@ -814,13 +814,12 @@ fn summary_for(
         };
     }
 
+    // Every interrupted turn reports itself above, so what is left here is a
+    // finished turn, a failed one, or neither.
     match (summary.is_empty(), failure) {
         (false, _) => summary,
         (true, Some(error)) => format!("the agent failed: {error}"),
-        (true, None) => match status {
-            ChildStatus::Paused => "the agent was interrupted before it reported".to_owned(),
-            _ => String::new(),
-        },
+        (true, None) => String::new(),
     }
 }
 

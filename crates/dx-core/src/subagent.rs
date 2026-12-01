@@ -1095,21 +1095,49 @@ pub struct RestoredMember {
 }
 
 /// One input waiting for a member's next turn.
+///
+/// It carries text that always runs — a steer message, the member's first prompt
+/// — and at most one board notice, which is dropped when the member has already
+/// read it. The two are separate because a wake that arrives while the member is
+/// working is only buffered: the notice must be droppable without taking the
+/// message with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BufferedInput {
     text: String,
-    /// The newest board post the text carries, when the input is a board wake.
-    /// A turn that ends drops a wake the member has already read instead of
-    /// buying another turn with it; steer text carries no mark and is never
-    /// dropped.
-    board_upto: Option<u64>,
+    /// A board notice, and the newest post id it carries.
+    notice: Option<(u64, String)>,
 }
 
 impl BufferedInput {
     fn text(text: String) -> Self {
+        Self { text, notice: None }
+    }
+
+    fn board(notice: String, upto: u64) -> Self {
+        Self {
+            text: String::new(),
+            notice: Some((upto, notice)),
+        }
+    }
+
+    fn board_and_text(notice: String, upto: u64, text: String) -> Self {
         Self {
             text,
-            board_upto: None,
+            notice: Some((upto, notice)),
+        }
+    }
+
+    /// The newest board post this input carries, when it carries a notice.
+    fn notice_upto(&self) -> Option<u64> {
+        self.notice.as_ref().map(|(upto, _)| *upto)
+    }
+
+    /// What one turn's message is: the notice it hands over, then the text.
+    fn message(&self) -> String {
+        match &self.notice {
+            Some((_, notice)) if self.text.is_empty() => notice.clone(),
+            Some((_, notice)) => format!("{notice}\n\n{}", self.text),
+            None => self.text.clone(),
         }
     }
 }
@@ -1496,24 +1524,22 @@ impl AgentRegistry {
 
         let cancel = entry.lifetime.child_token();
         let soft_stop = CancellationToken::new();
-        let board_upto = input.board_upto;
+        let board_upto = input.notice_upto();
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
         // the loop is gone, so the turn never ran and the member cannot continue;
         // the input goes back to the inbox instead of being lost.
-        if let Err(error) = commands.send(MemberCommand::Turn {
-            input: input.text,
-            cancel: cancel.clone(),
-            soft_stop: soft_stop.clone(),
-            board_upto,
-        }) {
-            if let MemberCommand::Turn { input, .. } = error.0 {
-                entry.inbox.push(BufferedInput {
-                    text: input,
-                    board_upto,
-                });
-            }
+        if commands
+            .send(MemberCommand::Turn {
+                input: input.message(),
+                cancel: cancel.clone(),
+                soft_stop: soft_stop.clone(),
+                board_upto,
+            })
+            .is_err()
+        {
+            entry.inbox.push(input);
 
             entry.status = ChildStatus::Failed;
             entry.queued = false;
@@ -1535,10 +1561,16 @@ impl AgentRegistry {
 
     /// The member's buffered inputs as one turn's message.
     ///
-    /// A board wake the member has already seen is dropped here rather than run
+    /// A board notice the member has already seen is dropped here rather than run
     /// as another turn: the turn it just finished started with those posts, or it
-    /// read them off the board itself. Steer text and posts it has not seen are
-    /// kept, in the order they arrived.
+    /// read them off the board itself. Text that always runs — a steer message —
+    /// is kept.
+    ///
+    /// Only the newest notice is kept: every notice is rendered from the cursor
+    /// the member has not passed yet, so the newest one already carries every post
+    /// the earlier ones carry. A post an earlier notice had and the newest lacks
+    /// is one the member read itself in the meantime, so keeping both would only
+    /// repeat the same 8 KB post in one turn's input.
     fn take_input(entry: &mut ChildEntry) -> Option<BufferedInput> {
         if entry.inbox.is_empty() {
             return None;
@@ -1547,25 +1579,29 @@ impl AgentRegistry {
         entry.queued = false;
 
         let seen = entry.board_seen;
-        let mut upto = None;
+        let mut notice: Option<(u64, String)> = None;
         let mut texts = Vec::new();
 
         for item in std::mem::take(&mut entry.inbox) {
-            if item.board_upto.is_some_and(|id| id <= seen) {
-                continue;
+            if let Some((upto, text)) = item.notice
+                && upto > seen
+                && notice.as_ref().is_none_or(|(kept, _)| *kept < upto)
+            {
+                notice = Some((upto, text));
             }
 
-            upto = upto.max(item.board_upto);
-            texts.push(item.text);
+            if !item.text.is_empty() {
+                texts.push(item.text);
+            }
         }
 
-        if texts.is_empty() {
+        if notice.is_none() && texts.is_empty() {
             return None;
         }
 
         Some(BufferedInput {
             text: texts.join("\n\n"),
-            board_upto: upto,
+            notice,
         })
     }
 
@@ -1623,13 +1659,23 @@ impl AgentRegistry {
         input: String,
         upto: u64,
     ) -> Result<WakeOutcome, String> {
-        self.wake_with(
-            id,
-            BufferedInput {
-                text: input,
-                board_upto: Some(upto),
-            },
-        )
+        self.wake_with(id, BufferedInput::board(input, upto))
+    }
+
+    /// Wake a member with a message that also hands over the board notice it
+    /// still owes.
+    ///
+    /// The message always runs; the notice is dropped when the member turns out
+    /// to have read it already, so steering a member never repeats posts its own
+    /// turn delivered.
+    pub fn wake_board_message(
+        &self,
+        id: &AgentId,
+        notice: String,
+        upto: u64,
+        message: String,
+    ) -> Result<WakeOutcome, String> {
+        self.wake_with(id, BufferedInput::board_and_text(notice, upto, message))
     }
 
     /// Record that a member has seen the board up to `upto`, which is how a
@@ -3560,6 +3606,91 @@ mod tests {
             Some(9),
             "the turn carries the newest post it was given"
         );
+    }
+
+    #[test]
+    fn buffered_wakes_do_not_repeat_the_posts_they_share() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(
+            launcher.turn("a1").0,
+            "look around",
+            "the first turn is the prompt"
+        );
+
+        // Three posts arrive during one turn, and every notice renders every
+        // post the member has not read yet.
+        for (notice, upto) in [
+            ("<post>#5</post>", 5),
+            ("<post>#5</post>\n\n<post>#6</post>", 6),
+            ("<post>#5</post>\n\n<post>#6</post>\n\n<post>#8</post>", 8),
+        ] {
+            registry
+                .wake_board(&id, notice.to_owned(), upto)
+                .expect("buffered");
+        }
+
+        registry
+            .wake(&id, "steer: use the lexer".to_owned())
+            .expect("buffered");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        let (input, _, _, upto) = launcher.turn_with_marks("a1");
+
+        assert_eq!(upto, Some(8), "the turn carries the newest post");
+        assert!(input.contains("steer: use the lexer"), "{input}");
+        assert!(input.contains("#8</post>"), "{input}");
+
+        for post in ["#5</post>", "#6</post>", "#8</post>"] {
+            assert_eq!(
+                input.matches(post).count(),
+                1,
+                "{post} is handed over once: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_steer_survives_a_notice_the_member_already_read() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+
+        registry.register(request("a1")).expect("registered");
+        assert_eq!(
+            launcher.turn("a1").0,
+            "look around",
+            "the first turn is the prompt"
+        );
+
+        // The steer arrives while the member is working, and the member reads the
+        // board itself before the turn ends: the notice is redundant, the message
+        // is not.
+        registry
+            .wake_board_message(
+                &id,
+                "<post>#8</post>".to_owned(),
+                8,
+                "steer: use the lexer".to_owned(),
+            )
+            .expect("buffered");
+        registry.board_seen(&id, 8);
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        let (input, _, _, upto) = launcher.turn_with_marks("a1");
+
+        assert!(
+            !input.contains("#8</post>"),
+            "a notice the member already read is not repeated: {input}"
+        );
+        assert!(
+            input.contains("steer: use the lexer"),
+            "the message always runs: {input}"
+        );
+        assert_eq!(upto, None, "the turn hands over no post");
     }
 
     #[test]

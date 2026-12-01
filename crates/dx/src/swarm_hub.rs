@@ -489,10 +489,13 @@ impl SwarmHub {
             .await?;
 
         // Its first turn already carries the prompt, so the brief is read, not
-        // delivered: a wake here would burn a whole extra turn.
+        // delivered: a wake here would burn a whole extra turn. Marking it read
+        // is still a claim about what the member has seen, so it obeys the same
+        // rule as any other read: a post that arrived while the member was
+        // registering stays unread, and the end of its first turn hands it over.
         if let Ok(ids) = self.registry.resolve(&target) {
             for id in ids {
-                self.mark_member_read(&id, posted.post.id).await;
+                self.record_board_read(&id, &[posted.post.id]).await;
             }
         }
 
@@ -545,8 +548,9 @@ impl SwarmHub {
         // One record per request is one record too many: a request whose cost is
         // zero, or that the provider reports no cost for, leaves the total where
         // it was, and every record rebuilds the whole board in every frontend.
-        // Only a spend that moved is worth either.
-        if cost.is_some() && changed {
+        // Only a spend that moved is worth either, and only a reported cost can
+        // move it.
+        if changed {
             self.append(JournalRecord::SwarmSpend {
                 name: name.clone(),
                 spent_usd: spent.render(),
@@ -810,37 +814,58 @@ impl SwarmHub {
         self.registry.board_seen(agent, upto);
     }
 
-    /// Move a reader's cursor past the posts `board_read` showed it.
+    /// Move a reader's cursor past the posts it has seen itself.
     ///
-    /// The cursor moves only across the contiguous run of posts above it: a read
-    /// narrowed by `from`, paged past a gap with `since`, or cut off by `limit`
-    /// shows part of the board, and marking the rest read would skip posts the
-    /// reader never saw.
+    /// The cursor moves to the newest id seen only when every post addressed to
+    /// the reader up to it has been seen: a read narrowed by `from`, paged past a
+    /// gap with `since`, or cut off by `limit` shows part of the board, and
+    /// marking the rest read would skip posts the reader never saw. The same rule
+    /// keeps a member's joining brief from marking read a post that arrived while
+    /// the member was registering and is still waiting in its inbox.
     pub async fn record_board_read(&self, reader: &AgentId, seen: &[u64]) {
+        // The roster is read before the board lock: the registry lock is never
+        // taken while the swarm lock is held.
+        let addressee = if reader.is_root() {
+            None
+        } else {
+            match self
+                .roster()
+                .into_iter()
+                .find(|member| &member.id == reader)
+            {
+                Some(addressee) => Some(addressee),
+                None => return,
+            }
+        };
+        let key = addressee
+            .as_ref()
+            .map_or(COORDINATOR, |addressee| addressee.id.as_str());
+        let keys = addressee
+            .as_ref()
+            .map_or_else(|| vec![COORDINATOR.to_owned()], reader_keys);
+
         let upto = {
             let guard = self.lock_swarm();
             let Some(swarm) = guard.as_ref() else {
                 return;
             };
 
-            let key = if reader.is_root() {
-                COORDINATOR
-            } else {
-                reader.as_str()
+            let board = swarm.board();
+            let cursor = board.last_read(key);
+            let Some(highest) = seen.iter().copied().filter(|id| *id > cursor).max() else {
+                return;
             };
-            let cursor = swarm.board().last_read(key);
-            let highest = seen.iter().copied().max().unwrap_or(cursor);
-            let mut upto = cursor;
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let skipped = board
+                .unread_for(key, &keys)
+                .into_iter()
+                .any(|post| post.id <= highest && !seen.contains(&post.id));
 
-            while upto < highest && seen.contains(&(upto + 1)) {
-                upto += 1;
-            }
-
-            if upto == cursor {
+            if skipped {
                 return;
             }
 
-            upto
+            highest
         };
 
         if reader.is_root() {
@@ -875,6 +900,21 @@ impl SwarmHub {
             upto,
         })
         .await;
+    }
+
+    /// The board notice a member still owes, and its newest post id.
+    ///
+    /// A wake that is not a board post — `agent_steer` — carries it, so a member
+    /// woken by a message is handed the posts it never saw instead of finding
+    /// them only when someone posts next. `None` when nothing is unread.
+    pub fn unread_notice(&self, agent: &AgentId) -> Option<(String, u64)> {
+        let swarm = self.active_name()?;
+        let reader = self
+            .roster()
+            .into_iter()
+            .find(|member| &member.id == agent)?;
+
+        self.notice_for(&swarm, &reader)
     }
 
     /// The board notice for one reader, and its newest post id.
@@ -1798,6 +1838,48 @@ mod tests {
         assert_eq!(fixture.woken("a1").len(), 3);
         assert_eq!(fixture.woken("a2").len(), 2);
         assert_eq!(fixture.woken("a3").len(), 1);
+    }
+
+    /// A post that arrives between a member's registration and its brief must
+    /// not be swallowed: marking the brief read may only move the cursor when
+    /// nothing addressed to the member is left unseen below it.
+    #[tokio::test]
+    async fn a_post_addressed_while_a_member_joins_is_not_marked_read_by_the_brief() {
+        let fixture = Fixture::holding();
+
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.held(1).await;
+
+        // A post to the whole swarm arrives while the member is still joining and
+        // waits in its inbox.
+        fixture
+            .hub
+            .post(
+                COORDINATOR,
+                vec!["all".to_owned()],
+                "read the parser first".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let mut join = request("a1", Some("worker-1"), Some(&swarm));
+        join.brief = Some("owns src/auth".to_owned());
+
+        fixture.hub.member_joined(&join).await.expect("joined");
+
+        fixture
+            .registry
+            .end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        fixture.held(2).await;
+
+        let woken = fixture.last_held("a1");
+
+        assert!(
+            woken.contains("read the parser first"),
+            "the post that arrived while the member joined is handed over: {woken}"
+        );
     }
 
     #[tokio::test]

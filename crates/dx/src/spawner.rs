@@ -939,7 +939,17 @@ impl AgentSpawner for SessionSpawner {
             .snapshots_of(std::slice::from_ref(agent))
             .first()
             .is_some_and(|snapshot| snapshot.queued);
-        let outcome = state.registry.wake(agent, message)?;
+
+        // A member that still owes board posts is woken with them: a pause drops
+        // the notice that carried them, and the message is its next turn either
+        // way. The notice is dropped again if the member turns out to have read
+        // it, and the message always runs.
+        let outcome = match state.swarm.unread_notice(agent) {
+            Some((notice, upto)) => state
+                .registry
+                .wake_board_message(agent, notice, upto, message)?,
+            None => state.registry.wake(agent, message)?,
+        };
 
         // A wake that waits for a slot has no turn to announce it, so the
         // transition is recorded here. Without it the member would look idle
@@ -2515,6 +2525,21 @@ mod member_tests {
         }
     }
 
+    impl HoldingMembers {
+        /// The next command the registry sent `agent`, if one is waiting.
+        fn next(&self, agent: &str) -> Option<dx_core::subagent::MemberCommand> {
+            let mut handles = self
+                .handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let handle = handles
+                .iter_mut()
+                .find(|handle| handle.agent.as_str() == agent)?;
+
+            handle.commands.try_recv().ok()
+        }
+    }
+
     /// A spawner over one journal, with a registry whose members never run.
     fn spawner(
         dir: &std::path::Path,
@@ -2967,6 +2992,69 @@ mod member_tests {
             "{}",
             reported[0].1
         );
+    }
+
+    /// A steer is a wake like any other, so it hands over the board posts the
+    /// member never saw: a pause dropped the notice that carried them.
+    #[tokio::test]
+    async fn steering_a_member_with_unread_posts_carries_them() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (_, journal) = pending_journal(dir.path());
+        let (state, launcher) = spawner(dir.path(), journal);
+        let id = AgentId::new("a1");
+        let budget = crate::config::SwarmSettings::default().budget;
+        let swarm = state
+            .swarm
+            .start("fix the auth flow", budget)
+            .await
+            .expect("started");
+        let mut member = request("a1");
+
+        member.swarm = Some(swarm);
+        member.name = Some("worker-1".to_owned());
+        state.registry.register(member).expect("a1 starts");
+        assert!(
+            matches!(
+                launcher.next("a1"),
+                Some(dx_core::subagent::MemberCommand::Turn { .. })
+            ),
+            "the first turn is the prompt"
+        );
+
+        // The post waits in the working member's inbox, and the pause drops it
+        // without moving the read cursor.
+        state
+            .swarm
+            .post(
+                dx_core::board::COORDINATOR,
+                vec!["worker-1".to_owned()],
+                "read the parser first".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        assert_eq!(state.registry.pause(std::slice::from_ref(&id)).len(), 1);
+
+        let spawner = SessionSpawner::new(Arc::clone(&state));
+
+        spawner
+            .steer(&id, "then the lexer".to_owned())
+            .await
+            .expect("the member wakes");
+
+        let Some(dx_core::subagent::MemberCommand::Turn {
+            input, board_upto, ..
+        }) = launcher.next("a1")
+        else {
+            panic!("the steer started a turn");
+        };
+
+        assert!(
+            input.contains("read the parser first"),
+            "the posts the member never saw ride with the steer: {input}"
+        );
+        assert!(input.contains("then the lexer"), "{input}");
+        assert_eq!(board_upto, Some(1), "the turn carries the post's mark");
     }
 
     #[tokio::test]
