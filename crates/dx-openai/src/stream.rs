@@ -429,7 +429,7 @@ fn map_finish_reason(reason: &str) -> FinishReason {
 
 #[derive(Debug, Deserialize)]
 struct Chunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<UsagePayload>,
@@ -480,8 +480,20 @@ struct Delta {
     reasoning: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     tool_calls: Vec<ToolCallDelta>,
+}
+
+/// Read an array that a route may also send as `null`.
+///
+/// OpenAI-compatible routes spell "no items" both ways (OpenCode Go sends
+/// `"tool_calls": null`), and `#[serde(default)]` only covers the missing key.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +635,53 @@ mod tests {
         event(serde_json::json!({
             "choices": [{ "index": 0, "delta": { "tool_calls": [call] } }]
         }))
+    }
+
+    /// OpenAI-compatible routes spell an absent array as `null` as well as by
+    /// leaving it out: OpenCode Go sent `"tool_calls": null` mid-swarm. Both
+    /// mean "nothing", so neither may end the turn as a malformed stream, and
+    /// the calls and text around them still arrive.
+    #[test]
+    fn a_null_array_reads_as_an_empty_one() {
+        let frames = [
+            serde_json::json!({ "choices": null, "usage": { "prompt_tokens": 3 } }),
+            serde_json::json!({
+                "choices": [{ "index": 0, "delta": { "content": "hi", "tool_calls": null } }]
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": { "tool_calls": [{
+                        "index": 0,
+                        "id": "call_a",
+                        "function": { "name": "read_file", "arguments": "{}" }
+                    }] }
+                }]
+            }),
+            serde_json::json!({
+                "choices": [{ "index": 0, "delta": { "tool_calls": null }, "finish_reason": "tool_calls" }]
+            }),
+        ];
+
+        let mut assembler = Assembler::new();
+        let mut text = String::new();
+        let mut calls = Vec::new();
+
+        for frame in frames {
+            for provider_event in assembler
+                .on_sse(&event(frame))
+                .expect("a null array is accepted")
+            {
+                match provider_event {
+                    ProviderEvent::TextDelta(delta) => text.push_str(&delta),
+                    ProviderEvent::ToolCallComplete(call) => calls.push(call.name),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(text, "hi");
+        assert_eq!(calls, vec!["read_file".to_owned()]);
     }
 
     fn finish_frame() -> SseEvent {
