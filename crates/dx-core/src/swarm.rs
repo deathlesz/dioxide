@@ -214,35 +214,65 @@ impl Swarm {
     }
 }
 
+/// How long a swarm has to stay quiet before the watchdog chases it.
+///
+/// A quiet swarm is not a finished one: a member's turn can end a moment before
+/// something wakes it again, the coordinator's own turn leaves every member
+/// idle, and a pause-all is a user's decision rather than a stalled swarm. The
+/// chase is a paid coordinator turn, so it waits out all of those.
+pub const QUIET_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Fires the "everyone is quiet but the swarm is not done" post, once per quiet
 /// period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Watchdog {
     armed: bool,
+    /// When the current quiet period began, while it is still too young to
+    /// chase.
+    quiet_since: Option<tokio::time::Instant>,
 }
 
 impl Default for Watchdog {
     fn default() -> Self {
-        Self { armed: true }
+        Self {
+            armed: true,
+            quiet_since: None,
+        }
     }
 }
 
 impl Watchdog {
     /// Whether to post now: only while armed, only when every member is quiet
-    /// and nothing is queued, and never once the swarm is done.
-    pub fn check(&mut self, quiescent: bool, done: bool) -> bool {
+    /// and nothing is queued, never once the swarm is done, and only after the
+    /// swarm has stayed quiet for [`QUIET_GRACE`].
+    ///
+    /// `now` is passed in so a caller can drive the clock: the hub reads it from
+    /// the runtime's own clock, which a test can pause and advance.
+    pub fn check(&mut self, quiescent: bool, done: bool, now: tokio::time::Instant) -> bool {
         if !self.armed || !quiescent || done {
+            // A swarm that is working, or done, has no quiet period running.
+            self.quiet_since = None;
+
+            return false;
+        }
+
+        let since = *self.quiet_since.get_or_insert(now);
+
+        if now.saturating_duration_since(since) < QUIET_GRACE {
             return false;
         }
 
         self.armed = false;
+        self.quiet_since = None;
 
         true
     }
 
-    /// Re-arm after a member posts.
+    /// Re-arm after a member posts: the swarm moved, so its next quiet period
+    /// starts from there.
     pub fn rearm(&mut self) {
         self.armed = true;
+        self.quiet_since = None;
     }
 }
 
@@ -472,19 +502,73 @@ mod tests {
     #[test]
     fn the_watchdog_fires_once_per_quiet_period() {
         let mut watchdog = Watchdog::default();
+        let quiet = tokio::time::Instant::now();
+        let chased = quiet + QUIET_GRACE;
 
-        assert!(!watchdog.check(false, false), "members are still working");
-        assert!(watchdog.check(true, false));
         assert!(
-            !watchdog.check(true, false),
+            !watchdog.check(false, false, quiet),
+            "members are still working"
+        );
+        assert!(
+            !watchdog.check(true, false, quiet),
+            "a quiet period that just started is not chased"
+        );
+        assert!(watchdog.check(true, false, chased));
+        assert!(
+            !watchdog.check(true, false, chased + QUIET_GRACE),
             "it already posted this period"
         );
 
         watchdog.rearm();
-        assert!(!watchdog.check(true, true), "a done swarm is not chased");
+        assert!(
+            !watchdog.check(true, true, chased + QUIET_GRACE),
+            "a done swarm is not chased"
+        );
 
         watchdog.rearm();
-        assert!(watchdog.check(true, false), "a member post re-arms it");
+        assert!(
+            !watchdog.check(true, false, chased + QUIET_GRACE),
+            "a member post starts a fresh quiet period"
+        );
+        assert!(
+            watchdog.check(true, false, chased + QUIET_GRACE + QUIET_GRACE),
+            "and the chase comes back once that period is over"
+        );
+    }
+
+    /// A swarm is chased only after it stayed quiet for the whole grace period,
+    /// and any work in between restarts the wait.
+    #[test]
+    fn the_watchdog_waits_out_a_quiet_period_and_starts_it_again_when_work_arrives() {
+        let mut watchdog = Watchdog::default();
+        let start = tokio::time::Instant::now();
+
+        // Short of the grace period: nothing, however often it is asked.
+        for elapsed in [0u64, 1, 29] {
+            assert!(
+                !watchdog.check(true, false, start + std::time::Duration::from_secs(elapsed)),
+                "{elapsed}s of quiet is not a chase"
+            );
+        }
+
+        // A member starts working again, then the swarm quiets down anew: the
+        // grace period counts from the second quiet start, not the first. Without
+        // the reset, the 40 seconds below would already be over the grace.
+        let working = start + std::time::Duration::from_secs(40);
+
+        assert!(!watchdog.check(false, false, working));
+        assert!(
+            !watchdog.check(true, false, working),
+            "the earlier quiet period does not count"
+        );
+        assert!(
+            !watchdog.check(true, false, working + QUIET_GRACE / 2),
+            "half a grace period is still not a chase"
+        );
+        assert!(
+            watchdog.check(true, false, working + QUIET_GRACE),
+            "the swarm is chased once it has been quiet for the grace period"
+        );
     }
 
     /// The hub's watchdog and a headless run's clock read the same rule: a post

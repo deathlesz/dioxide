@@ -403,9 +403,12 @@ pub(super) async fn execute_turn(
     }
 
     // Every turn gets a fresh spawn budget: user turns and idle wake turns
-    // alike, because the limit is per turn, not per session.
+    // alike, because the limit is per turn, not per session. The swarm's
+    // watchdog also has to know the coordinator is busy: a swarm whose members
+    // are quiet is not stuck while this turn is thinking.
     if let Some(agents) = &session.agents {
         agents.registry.begin_turn();
+        agents.swarm.set_root_turn(true);
     }
 
     let cancel = CancellationToken::new();
@@ -453,6 +456,10 @@ pub(super) async fn execute_turn(
 
     session.conversation = conversation;
 
+    if let Some(agents) = &session.agents {
+        agents.swarm.set_root_turn(false);
+    }
+
     let late_steering = session.agent.take_pending_steering();
 
     for text in late_steering
@@ -492,6 +499,14 @@ async fn handle_while_running(
             cancel.cancel();
             // Latch before cancelling the children: their reports arrive later
             // and must not wake a new turn.
+            runtime.cancelled_by_user = true;
+            // Esc stops the coordinator's own turn, not the swarm: the members
+            // work in their own contexts, and Ctrl-C is the interrupt that
+            // pauses them with it.
+            interrupt_turn(session, events);
+        }
+        TuiCommand::CancelAll => {
+            cancel.cancel();
             runtime.cancelled_by_user = true;
             pause_children(session, events).await;
         }
@@ -680,6 +695,37 @@ pub(super) async fn handle_turn_end(
     runtime
         .frontend
         .refresh_project_files(&runtime.project_root);
+}
+
+/// Say what an interrupt of the coordinator's own turn left running.
+///
+/// The members are independent: they work in their own contexts and their
+/// reports arrive at the next boundary. A silent interrupt reads as "the swarm
+/// stopped too", so the one line names what does stop them.
+pub(super) fn interrupt_turn(session: &Session, events: &Events) {
+    let Some(state) = &session.agents else {
+        return;
+    };
+
+    let working = state.registry.working();
+
+    if working == 0 {
+        return;
+    }
+
+    let message = match state.swarm.active_name() {
+        Some(_) => format!(
+            "{working} member{} still working · ctrl-c stops them too · /swarm finish ends the swarm",
+            if working == 1 { "" } else { "s" }
+        ),
+        None => format!(
+            "{working} child agent{} still working · ctrl-c stops {} too",
+            if working == 1 { "" } else { "s" },
+            if working == 1 { "it" } else { "them" }
+        ),
+    };
+
+    events.send(AgentEvent::Warning { message });
 }
 
 /// Pause every member the session started, and say how many were paused.

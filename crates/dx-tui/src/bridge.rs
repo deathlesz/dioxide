@@ -42,7 +42,15 @@ pub enum TuiCommand {
     Logout {
         provider: String,
     },
+    /// Interrupt the running turn. The members keep working: they run in their
+    /// own contexts, and stopping them is Ctrl-C or `/swarm finish`.
     Cancel,
+    /// Interrupt the running turn and pause every working member.
+    ///
+    /// Ctrl-C says stop everything: the coordinator's turn is cancelled and the
+    /// members are paused with it. Esc sends [`TuiCommand::Cancel`] instead and
+    /// leaves them working.
+    CancelAll,
     /// Apply a model from the merged catalog. The chosen provider travels with
     /// the id because the same id can exist in both catalogs.
     SelectModel(ModelRow),

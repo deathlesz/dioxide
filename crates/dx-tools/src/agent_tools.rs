@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dx_core::board::{Post, render_notice};
 use dx_core::provider::ReasoningEffort;
 use dx_core::subagent::{
     AgentId, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation, RoleProfile,
@@ -26,6 +27,8 @@ use dx_core::tool::{
 use dx_core::worktree::Worktrees;
 use serde::Deserialize;
 use serde_json::json;
+
+use crate::board_tools::SwarmBoard;
 
 /// One spawn spec's model selection, before resolution.
 ///
@@ -994,9 +997,14 @@ fn member_label(registry: &AgentRegistry, agent: &AgentId) -> String {
     }
 }
 
-/// Block until the named children stop.
+/// Block until a named child reports, or a board post arrives for the caller.
 pub struct AgentWaitTool {
     spawner: Arc<dyn AgentSpawner>,
+    /// The swarm's board, when the session has one. A post addressed to the
+    /// coordinator ends the wait exactly like a member's report does: otherwise
+    /// a coordinator that blocks here cannot be reached by the question it is
+    /// waiting for.
+    board: Option<Arc<dyn SwarmBoard>>,
 }
 
 impl std::fmt::Debug for AgentWaitTool {
@@ -1013,7 +1021,18 @@ impl AgentWaitTool {
     pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
     pub fn new(spawner: Arc<dyn AgentSpawner>) -> Self {
-        Self { spawner }
+        Self {
+            spawner,
+            board: None,
+        }
+    }
+
+    /// Also wait on the swarm's board, so a post addressed to the coordinator
+    /// ends the wait with the members still working.
+    pub fn with_board(mut self, board: Arc<dyn SwarmBoard>) -> Self {
+        self.board = Some(board);
+
+        self
     }
 }
 
@@ -1022,12 +1041,13 @@ impl Tool for AgentWaitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_wait".to_owned(),
-            description: "Wait until the members you name report, then return their reports. Use \
-                          it when your next step depends on what they produced. A member that is \
-                          already idle returns its latest report immediately; a working one waits \
-                          for its next end-of-turn report, so the same report is never returned \
-                          twice. A timeout returns whatever arrived plus which members are still \
-                          working, so you can go back to your own work."
+            description: "Wait until a member you name reports, then return its report. Use it \
+                          when your next step depends on what that member produced. The wait ends \
+                          with the first report, not the last: members that are still working are \
+                          listed, so you can go back to your own work. A member that is already \
+                          idle returns its latest report immediately, and a report is never \
+                          returned twice. In a swarm the wait also ends when a board post \
+                          addressed to you arrives, and those posts are returned with it."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -1079,20 +1099,71 @@ impl Tool for AgentWaitTool {
             None => Some(AgentWaitTool::DEFAULT_TIMEOUT),
         };
 
+        // A post that was already waiting is handed over at once, like a report
+        // of a member that owes nothing: the caller has work to do on it.
+        let board = self
+            .board
+            .clone()
+            .filter(|board| board.active_name().is_some());
+        let mut posts = match &board {
+            Some(board) => board.take_coordinator_posts().await,
+            None => Vec::new(),
+        };
+
         // A member that owes nothing at call time already has a report to read;
         // only the ones still working (or queued) have a next report to wait
         // for.
         let outstanding = registry.pending(&wanted);
 
-        if !outstanding.is_empty() {
-            // The wait either ends when nothing outstanding is pending any more
-            // or when the deadline passes; both leave the next step deciding
-            // what still counts as working.
-            registry.wait_for_change(&outstanding, timeout).await;
+        if posts.is_empty() && !outstanding.is_empty() {
+            // Whichever comes first ends the wait: the first outstanding member
+            // that reports, a board post for the coordinator, or the deadline.
+            // A wake that does neither (a post for other readers) waits again
+            // under the same deadline.
+            let mut version = board.as_ref().map_or(0, |board| board.version());
+            let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+
+            loop {
+                let reported = registry.wait_for_any(&outstanding, None);
+                let posted = async {
+                    match &board {
+                        Some(board) => board.wait_for_post(version).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let wait = async {
+                    tokio::select! {
+                        _ = reported => {}
+                        _ = posted => {}
+                    }
+                };
+
+                let expired = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, wait).await.is_err(),
+                    None => {
+                        wait.await;
+
+                        false
+                    }
+                };
+
+                if expired {
+                    break;
+                }
+
+                if let Some(board) = &board {
+                    posts = board.take_coordinator_posts().await;
+                    version = board.version();
+                }
+
+                if !posts.is_empty() || registry.any_settled(&outstanding) {
+                    break;
+                }
+            }
         }
 
-        // `wait_for_change` returns when nothing outstanding is pending any
-        // more: every one of them either reported or became terminal.
+        // Whoever owes nothing any more either reported, or became terminal, so
+        // the rest is what is still working.
         let running = registry.pending(&wanted);
         let done = wanted
             .iter()
@@ -1101,8 +1172,9 @@ impl Tool for AgentWaitTool {
             .collect::<Vec<_>>();
         let reports = registry.reports(&done);
 
-        // The reports below are the model's copy. Drop their notices so the
-        // same content cannot also start a paid turn at the next boundary.
+        // The reports and posts below are the model's copy. Drop their notices
+        // so the same content cannot also start a paid turn at the next
+        // boundary; the board's read cursor moved with the posts.
         let returned = reports
             .iter()
             .map(|report| report.agent.clone())
@@ -1110,7 +1182,7 @@ impl Tool for AgentWaitTool {
 
         registry.consume_notices(&AgentId::root(), &returned);
 
-        if reports.is_empty() && running.is_empty() {
+        if reports.is_empty() && running.is_empty() && posts.is_empty() {
             return Ok(ToolOutput::text(match args.agents.is_empty() {
                 true => "no child agents have been started in this session",
                 false => "those agents have not produced a report",
@@ -1118,6 +1190,21 @@ impl Tool for AgentWaitTool {
         }
 
         let mut sections = reports.iter().map(render_report).collect::<Vec<_>>();
+
+        if !posts.is_empty() {
+            let swarm = board
+                .as_ref()
+                .and_then(|board| board.active_name())
+                .unwrap_or_default();
+            let references: Vec<&Post> = posts.iter().collect();
+
+            sections.push(format!(
+                "{} board post{} for @coordinator:\n{}",
+                posts.len(),
+                if posts.len() == 1 { "" } else { "s" },
+                render_notice(&swarm, &references)
+            ));
+        }
 
         if !running.is_empty() {
             sections.push(format!(
@@ -1138,6 +1225,7 @@ impl Tool for AgentWaitTool {
             metadata: Some(json!({
                 "finished": reports.len(),
                 "running": running.iter().map(AgentId::as_str).collect::<Vec<_>>(),
+                "board_posts": posts.iter().map(|post| post.id).collect::<Vec<_>>(),
             })),
             images: Vec::new(),
         })
@@ -1608,6 +1696,7 @@ impl Tool for AgentUpdateTool {
 mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use dx_core::provider::{ReasoningEffort, ReasoningProfile};
     use dx_core::subagent::{
         AgentId, AgentLimits, AgentRegistry, AgentReport, ChildProfile, ChildStatus, Isolation,
@@ -2049,6 +2138,164 @@ mod tests {
 
     fn call(arguments: serde_json::Value) -> ToolCall {
         ToolCall::new("c1", "spawn_agents", arguments)
+    }
+
+    /// A swarm board holding the coordinator's posts, with a signal a test can
+    /// use to deliver one while `agent_wait` is blocked.
+    struct WaitBoard {
+        name: String,
+        state: std::sync::Mutex<WaitBoardState>,
+        posted: tokio::sync::Notify,
+    }
+
+    #[derive(Default)]
+    struct WaitBoardState {
+        posts: Vec<dx_core::board::Post>,
+        read: u64,
+    }
+
+    impl WaitBoard {
+        fn active(name: &str) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_owned(),
+                state: std::sync::Mutex::new(WaitBoardState::default()),
+                posted: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn post(&self, to: &[&str], text: &str) {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let id = state.posts.len() as u64 + 1;
+
+            state.posts.push(dx_core::board::Post {
+                id,
+                at_ms: 1_000,
+                from: "worker-1".to_owned(),
+                to: to.iter().map(|target| (*target).to_owned()).collect(),
+                text: text.to_owned(),
+                done: false,
+            });
+
+            drop(state);
+            self.posted.notify_one();
+        }
+
+        /// The posts the coordinator has not been handed yet.
+        fn unread(&self) -> Vec<dx_core::board::Post> {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            state
+                .posts
+                .iter()
+                .filter(|post| post.id > state.read)
+                .filter(|post| {
+                    post.to
+                        .iter()
+                        .any(|target| target == "coordinator" || target == "all")
+                })
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl crate::board_tools::SwarmBoard for WaitBoard {
+        fn active_name(&self) -> Option<String> {
+            Some(self.name.clone())
+        }
+
+        fn offered_to(&self, _caller: &AgentId) -> bool {
+            true
+        }
+
+        fn sender_of(&self, caller: &AgentId) -> String {
+            caller.to_string()
+        }
+
+        async fn post(
+            &self,
+            from: &str,
+            to: Vec<String>,
+            text: String,
+            done: bool,
+        ) -> Result<crate::board_tools::Posted, String> {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let post = dx_core::board::Post {
+                id: state.posts.len() as u64 + 1,
+                at_ms: 1_000,
+                from: from.to_owned(),
+                to,
+                text,
+                done,
+            };
+
+            state.posts.push(post.clone());
+
+            Ok(crate::board_tools::Posted {
+                post,
+                errors: Vec::new(),
+            })
+        }
+
+        fn read(
+            &self,
+            since: Option<u64>,
+            _from: Option<&str>,
+            limit: Option<usize>,
+        ) -> Vec<dx_core::board::Post> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .posts
+                .iter()
+                .filter(|post| since.is_none_or(|since| post.id > since))
+                .take(limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect()
+        }
+
+        fn version(&self) -> u64 {
+            self.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .posts
+                .last()
+                .map_or(0, |post| post.id)
+        }
+
+        async fn wait_for_post(&self, version: u64) {
+            loop {
+                let signalled = self.posted.notified();
+
+                if self.version() != version {
+                    return;
+                }
+
+                signalled.await;
+            }
+        }
+
+        async fn take_coordinator_posts(&self) -> Vec<dx_core::board::Post> {
+            let unread = self.unread();
+
+            if let Some(upto) = unread.last().map(|post| post.id) {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .read = upto;
+            }
+
+            unread
+        }
     }
 
     #[tokio::test]
@@ -3099,6 +3346,150 @@ mod tests {
             .expect("waited");
 
         assert!(started.elapsed() >= std::time::Duration::from_millis(30));
+        assert!(
+            output.content.contains("still working: a1"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_with_the_first_report_and_lists_who_is_still_working() {
+        let spawner = FakeSpawner::new();
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({
+                    "agents": [{ "prompt": "read the parser" }, { "prompt": "read the lexer" }]
+                })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        // The first member reports while the second keeps working.
+        let finishing = spawner.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            finishing.finish(
+                &AgentId::new("a1"),
+                ChildStatus::Sleeping,
+                "three call sites",
+                2,
+            );
+        });
+
+        // An unbounded wait, so only the first report can end it: a wait that
+        // insists on both members would still be running here.
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            AgentWaitTool::new(spawner).execute(
+                &call(json!({ "agents": ["a1", "a2"], "timeout_ms": 0 })),
+                &context(),
+            ),
+        )
+        .await
+        .expect("the wait ends with the first report")
+        .expect("waited");
+
+        assert!(
+            output.content.contains("three call sites"),
+            "the report that did arrive is returned: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("still working: a2"),
+            "the member that is still working is named: {}",
+            output.content
+        );
+    }
+
+    /// A post addressed to the coordinator is a reason to stop waiting: the
+    /// report of a member that is still working is not the only news, and a
+    /// coordinator blocked in `agent_wait` cannot be reached any other way.
+    #[tokio::test]
+    async fn waiting_ends_on_a_board_post_for_the_coordinator_and_consumes_it() {
+        let spawner = FakeSpawner::new();
+        let board = WaitBoard::active("audit");
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "build the login" }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let posting = Arc::clone(&board);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            posting.post(&["coordinator"], "the loader is fixed");
+        });
+
+        let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
+        let output = AgentWaitTool::new(spawner)
+            .with_board(board_tool)
+            .execute(&call(json!({ "timeout_ms": 500 })), &context())
+            .await
+            .expect("waited");
+
+        assert!(
+            output.content.contains("the loader is fixed"),
+            "the post the wait ended on is returned: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("<board_notice swarm=\"audit\">"),
+            "a post is rendered exactly as a board notice renders it: {}",
+            output.content
+        );
+        assert!(
+            output.content.contains("still working: a1"),
+            "{}",
+            output.content
+        );
+        assert!(
+            board.unread().is_empty(),
+            "the posts are consumed, so no later delivery repeats them"
+        );
+    }
+
+    /// A member's post is news for its author, not for the coordinator: the
+    /// wait goes back to waiting instead of ending on it.
+    #[tokio::test]
+    async fn waiting_ignores_a_board_post_that_is_not_addressed_to_the_coordinator() {
+        let spawner = FakeSpawner::new();
+        let board = WaitBoard::active("audit");
+
+        SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({ "agents": [{ "prompt": "build the login" }] })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let posting = Arc::clone(&board);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            posting.post(&["verifier"], "please check the loader");
+        });
+
+        let board_tool: Arc<dyn crate::board_tools::SwarmBoard> = board.clone();
+        let output = AgentWaitTool::new(spawner)
+            .with_board(board_tool)
+            .execute(&call(json!({ "timeout_ms": 100 })), &context())
+            .await
+            .expect("waited");
+
+        assert!(
+            !output.content.contains("please check the loader"),
+            "{}",
+            output.content
+        );
         assert!(
             output.content.contains("still working: a1"),
             "{}",

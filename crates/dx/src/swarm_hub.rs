@@ -147,6 +147,14 @@ pub struct SwarmHub {
     /// watchdog waits without polling. Shared so the task can wait on it without
     /// holding the hub alive.
     changed: Arc<tokio::sync::Notify>,
+    /// Signalled when a post lands on the board, for `agent_wait`: a coordinator
+    /// blocked in that tool has to hear about the posts it is waiting for, and
+    /// the watchdog's own signal is not its to consume.
+    posts: tokio::sync::Notify,
+    /// Whether the coordinator's own turn is running. The watchdog does not
+    /// chase a swarm whose coordinator is working: the report or post that turn
+    /// is about to produce is the chase, and a quiet swarm mid-turn is not stuck.
+    root_turn: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
 }
 
@@ -181,8 +189,25 @@ impl SwarmHub {
             root_seen: AtomicU64::new(0),
             root_from: AtomicU64::new(0),
             changed: Arc::new(tokio::sync::Notify::new()),
+            posts: tokio::sync::Notify::new(),
+            root_turn: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Note whether the coordinator's own turn is running.
+    ///
+    /// A turn ending is what makes a quiet swarm chaseable, so the watchdog is
+    /// told to look again instead of finding out on its next tick.
+    pub fn set_root_turn(&self, running: bool) {
+        if self.root_turn.swap(running, Ordering::SeqCst) != running {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Whether the coordinator's own turn is running right now.
+    pub fn root_turn_running(&self) -> bool {
+        self.root_turn.load(Ordering::SeqCst)
     }
 
     /// The budget a `/swarm start` without a budget of its own begins with.
@@ -951,6 +976,85 @@ impl SwarmHub {
         Some((render_notice(swarm, &references), upto))
     }
 
+    /// The newest post id on the active swarm's board, or zero.
+    ///
+    /// A waiter reads this before it waits, so a post that lands in between is
+    /// part of the next wake instead of being missed.
+    pub fn board_version(&self) -> u64 {
+        self.lock_swarm()
+            .as_ref()
+            .and_then(|swarm| swarm.board().posts().last().map(|post| post.id))
+            .unwrap_or(0)
+    }
+
+    /// The posts addressed to the coordinator that it has not read yet.
+    pub fn unread_for_coordinator(&self) -> Vec<Post> {
+        self.lock_swarm()
+            .as_ref()
+            .map(|swarm| {
+                swarm
+                    .board()
+                    .unread_for(COORDINATOR, &[COORDINATOR])
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Wait until the board holds a post newer than `version`.
+    ///
+    /// A post signals this before anything else happens with it, so a caller
+    /// that read the cursor first cannot miss one that landed in between: the
+    /// signal is stored until somebody waits for it.
+    pub async fn wait_for_post(&self, version: u64) {
+        loop {
+            let signalled = self.posts.notified();
+
+            if self.board_version() != version {
+                return;
+            }
+
+            signalled.await;
+        }
+    }
+
+    /// Take the posts addressed to the coordinator that it has not read, and
+    /// move its read cursor past them.
+    ///
+    /// This is `agent_wait`'s delivery: the tool hands the text to the model, so
+    /// the same posts must not also be delivered as a notice at the next turn
+    /// boundary, and a resumed session must not hand them over again. Both come
+    /// from the persisted cursor, and the notice queued for the boundary is
+    /// dropped with them.
+    pub async fn take_coordinator_posts(&self) -> Vec<Post> {
+        let posts = self.unread_for_coordinator();
+        let Some(upto) = posts.last().map(|post| post.id) else {
+            return Vec::new();
+        };
+
+        self.mark_coordinator_read(upto).await;
+
+        // The queued notice only says "the coordinator has posts it has not been
+        // handed": that is no longer true for this swarm, and leaving it queued
+        // would keep the next post from waking an idle parent. The swarm lock is
+        // taken inside the notices lock; nothing takes them the other way round.
+        let active = self.active_name();
+
+        {
+            let mut notices = self
+                .notices
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            if *notices == active && self.unread_for_coordinator().is_empty() {
+                *notices = None;
+            }
+        }
+
+        posts
+    }
+
     /// Number, journal, announce, and deliver one post.
     async fn publish(
         &self,
@@ -1099,11 +1203,22 @@ impl SwarmHub {
             .collect()
     }
 
+    /// Whether every member of the active swarm is asleep, paused, or waiting
+    /// for a slot: nothing is running and nothing is queued.
+    fn members_quiet(&self) -> bool {
+        self.member_snapshots()
+            .iter()
+            .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued)
+    }
+
     /// Fire the watchdog once if the swarm is quiet, live, not done, and still
     /// has money.
     ///
     /// A chased coordinator is a paid turn, so an exhausted swarm is never
-    /// chased: its exhaustion notice has already said what to do about it.
+    /// chased: its exhaustion notice has already said what to do about it. The
+    /// swarm also has to have been quiet for [`dx_core::swarm::QUIET_GRACE`],
+    /// and the coordinator's own turn has to be over: neither a coordinator that
+    /// is thinking nor a member that just stopped is a stuck swarm.
     async fn watchdog_step(&self) -> bool {
         let roster = self.roster();
 
@@ -1111,10 +1226,7 @@ impl SwarmHub {
             return false;
         }
 
-        let quiet = self
-            .member_snapshots()
-            .iter()
-            .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued);
+        let quiet = self.members_quiet() && !self.root_turn_running();
         let owed = {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard
@@ -1124,7 +1236,10 @@ impl SwarmHub {
                 return false;
             };
 
-            if !swarm.watchdog_mut().check(quiet, false) {
+            if !swarm
+                .watchdog_mut()
+                .check(quiet, false, tokio::time::Instant::now())
+            {
                 return false;
             }
 
@@ -1139,6 +1254,13 @@ impl SwarmHub {
     }
 
     async fn append(&self, record: JournalRecord) {
+        // A post is on the board before it is journaled, and a coordinator
+        // blocked in `agent_wait` is waiting for exactly that: it is signalled
+        // whether or not this session has a journal to write.
+        if matches!(record, JournalRecord::BoardPost { .. }) {
+            self.posts.notify_one();
+        }
+
         let Some(journal) = self.journal() else {
             return;
         };
@@ -1181,6 +1303,18 @@ impl dx_tools::board_tools::SwarmBoard for SwarmHub {
 
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post> {
         SwarmHub::read(self, since, from, limit)
+    }
+
+    fn version(&self) -> u64 {
+        SwarmHub::board_version(self)
+    }
+
+    async fn wait_for_post(&self, version: u64) {
+        SwarmHub::wait_for_post(self, version).await
+    }
+
+    async fn take_coordinator_posts(&self) -> Vec<Post> {
+        SwarmHub::take_coordinator_posts(self).await
     }
 }
 
@@ -1336,7 +1470,10 @@ fn now_ms() -> u64 {
 /// Run the swarm watchdog until the hub is dropped.
 ///
 /// It waits on the registry for members to go quiet and on the hub's signal for a
-/// post, so a quiet swarm costs nothing. The task never holds the hub across a
+/// post, so a quiet swarm costs nothing. A quiet swarm is chased only after it has
+/// been quiet for [`dx_core::swarm::QUIET_GRACE`], so the timer is a third reason
+/// to wake: every wake re-evaluates, and the watchdog itself decides whether the
+/// quiet period is old enough to chase. The task never holds the hub across a
 /// wait: it upgrades a `Weak` for one step and drops it again, so a session that
 /// is closed releases its journal instead of staying alive behind the watchdog.
 /// A dropped hub cancels the shutdown token, which ends the task.
@@ -1354,22 +1491,30 @@ pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
                 };
 
                 let ids: Vec<AgentId> = hub.roster().into_iter().map(|member| member.id).collect();
-                let quiet = hub
-                    .member_snapshots()
-                    .iter()
-                    .all(|snapshot| !snapshot.status.is_working() && !snapshot.queued);
 
-                if !ids.is_empty() && quiet {
+                if !ids.is_empty() {
+                    // Every wake asks again: this arms the quiet period, keeps it
+                    // running, or posts the chase once it is old enough.
                     hub.watchdog_step().await;
                 }
+
+                let quiet = hub.members_quiet();
 
                 (ids, quiet)
             };
 
-            if ids.is_empty() || quiet {
+            if ids.is_empty() {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = changed.notified() => {}
+                }
+            } else if quiet {
+                // The grace period is the boundary a quiet swarm is chased at,
+                // so the timer is a third reason to look again.
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = changed.notified() => {}
+                    _ = tokio::time::sleep(dx_core::swarm::QUIET_GRACE) => {}
                 }
             } else {
                 tokio::select! {
@@ -2241,7 +2386,99 @@ mod tests {
             .expect("the idle parent is woken");
     }
 
+    /// A coordinator blocked in `agent_wait` is woken by the post it is waiting
+    /// for, not only by its members' reports.
     #[tokio::test]
+    async fn a_post_wakes_a_coordinator_that_is_waiting_on_the_board() {
+        let fixture = Fixture::running();
+
+        fixture.start().await;
+
+        let version = fixture.hub.board_version();
+        let hub = Arc::clone(&fixture.hub);
+
+        tokio::spawn(async move {
+            hub.post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "the loader is fixed".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), fixture.hub.wait_for_post(version))
+            .await
+            .expect("the waiter is woken by the post");
+    }
+
+    /// The posts `agent_wait` returns are the coordinator's copy: the cursor
+    /// moves with them, so neither the next boundary nor a resume hands them
+    /// over again, and the next post still wakes an idle parent.
+    #[tokio::test]
+    async fn taking_the_coordinators_posts_moves_the_cursor_and_drops_the_queued_notice() {
+        let fixture = Fixture::running_with_journal();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "half done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let posts = fixture.hub.take_coordinator_posts().await;
+
+        assert_eq!(posts.len(), 1, "the unread post is taken");
+        assert_eq!(posts[0].text, "half done");
+        assert!(
+            fixture.hub.drain_notices().is_empty(),
+            "the same post must not also start a paid turn"
+        );
+        assert!(
+            fixture.hub.take_coordinator_posts().await.is_empty(),
+            "the posts were taken once"
+        );
+
+        let kinds = fixture.journal_kinds();
+
+        assert!(
+            kinds.iter().filter(|kind| *kind == "board_read").count() == 1,
+            "the coalesced cursor move is journaled once: {kinds:?}"
+        );
+
+        // The next post is delivered normally: the queued notice was not left
+        // behind to swallow it.
+        fixture
+            .hub
+            .post(
+                "a1",
+                vec!["coordinator".to_owned()],
+                "all done".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+
+        let next = fixture.hub.drain_notices();
+
+        assert_eq!(next.len(), 1, "the next post still reaches the parent");
+        assert!(next[0].text.contains("all done"), "{}", next[0].text);
+        assert!(!next[0].text.contains("half done"), "{}", next[0].text);
+    }
+
+    /// The chase needs a quiet period behind it, so a swarm that just went quiet
+    /// is asked twice: once when the period starts, and once when it is over.
+    #[tokio::test(start_paused = true)]
     async fn the_watchdog_posts_once_per_quiet_period_and_rearms_only_on_a_member_post() {
         let mut fixture = Fixture::running();
 
@@ -2262,6 +2499,11 @@ mod tests {
             .expect("posted");
         fixture.quiet().await;
 
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "a swarm that just went quiet is not chased yet"
+        );
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
         assert!(fixture.hub.watchdog_step().await, "the quiet swarm fires");
 
         let watchdog = fixture
@@ -2318,7 +2560,7 @@ mod tests {
             "a dx post does not re-arm the watchdog"
         );
 
-        // A member post does.
+        // A member post does, with its own quiet period behind it.
         fixture
             .hub
             .post(
@@ -2331,6 +2573,11 @@ mod tests {
             .expect("posted");
         fixture.quiet().await;
 
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "the post starts a fresh quiet period"
+        );
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
         assert!(
             fixture.hub.watchdog_step().await,
             "a member post re-arms it"
@@ -2789,7 +3036,7 @@ mod tests {
 
     /// A chase is a paid coordinator turn, so a swarm that has spent its budget
     /// is never chased: the exhaustion notice has already said what to do.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_watchdog_never_chases_a_swarm_that_spent_its_budget() {
         let fixture = Fixture::running();
 
@@ -2797,6 +3044,7 @@ mod tests {
 
         fixture.register("a1", Some("worker-1"), Some(&swarm));
         fixture.quiet().await;
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
 
         // The coordinator spends the whole budget on its own turns.
         fixture
@@ -2824,7 +3072,15 @@ mod tests {
             .await
             .expect("a raise");
 
-        assert!(fixture.hub.watchdog_step().await, "the chase resumes");
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "the swarm has to be quiet for a grace period again"
+        );
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        assert!(
+            fixture.hub.watchdog_step().await,
+            "the chase resumes once the swarm has money again"
+        );
     }
 
     /// Finishing reports the branch the user reviews, and a finished swarm is
@@ -3164,7 +3420,7 @@ mod tests {
         assert!(fixture.hub.drain_notices().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_watchdog_task_fires_once_when_quiet_and_ends_with_the_hub() {
         let fixture = Fixture::running();
 
@@ -3181,19 +3437,24 @@ mod tests {
 
         let handle = super::spawn_watchdog(&fixture.hub);
 
-        let fired = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if fixture
-                    .posts()
-                    .iter()
-                    .any(|post| post.from == DX && post.text.contains("quiet but not done"))
-                {
-                    return;
-                }
+        // The task waits out the quiet period before it chases, so the deadline
+        // here is the period plus room for the round trip.
+        let fired = tokio::time::timeout(
+            dx_core::swarm::QUIET_GRACE + Duration::from_secs(5),
+            async {
+                loop {
+                    if fixture
+                        .posts()
+                        .iter()
+                        .any(|post| post.from == DX && post.text.contains("quiet but not done"))
+                    {
+                        return;
+                    }
 
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
         .await;
 
         fired.expect("the quiet swarm fires without a post to nudge the task");
@@ -3215,5 +3476,44 @@ mod tests {
             .await
             .expect("the watchdog ends when the hub is dropped")
             .expect("the task did not panic");
+    }
+
+    /// A coordinator that is thinking is not a stuck swarm: the chase waits
+    /// until the coordinator's own turn is over.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_does_not_chase_a_swarm_while_the_coordinator_is_working() {
+        let fixture = Fixture::running();
+
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture.hub.set_root_turn(true);
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+
+        assert!(
+            !fixture.hub.watchdog_step().await,
+            "the coordinator is mid-turn"
+        );
+        assert!(
+            !fixture
+                .posts()
+                .iter()
+                .any(|post| post.from == DX && post.text.contains("quiet but not done")),
+            "no chase was posted while the coordinator was working"
+        );
+
+        // The turn ends, and the swarm has to be quiet for the grace period
+        // before it is chased.
+        fixture.hub.set_root_turn(false);
+
+        assert!(!fixture.hub.watchdog_step().await, "the period starts now");
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+
+        assert!(
+            fixture.hub.watchdog_step().await,
+            "the chase comes back once the coordinator is idle"
+        );
     }
 }

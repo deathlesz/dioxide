@@ -2175,11 +2175,7 @@ impl AgentRegistry {
             .children
             .values()
             .filter(|entry| ids.is_empty() || ids.contains(&entry.request.id))
-            .filter(|entry| match entry.status {
-                ChildStatus::Working => true,
-                ChildStatus::Sleeping => entry.queued || !entry.inbox.is_empty(),
-                ChildStatus::Paused | ChildStatus::Failed | ChildStatus::Removed => false,
-            })
+            .filter(|entry| owes_a_turn(entry))
             .map(|entry| entry.request.id.clone())
             .collect()
     }
@@ -2372,6 +2368,77 @@ impl AgentRegistry {
                 true
             }
         }
+    }
+
+    /// Wait until at least one of `agents` is no longer pending, or the timeout
+    /// elapses.
+    ///
+    /// The difference from [`Self::wait_for_change`] is what a caller waits for:
+    /// that one waits for every member in the set to settle, this one for the
+    /// first report. `agent_wait` uses it, because a coordinator that blocks
+    /// until all of its members are done cannot answer the one that already
+    /// finished. Returns `true` when a member of the set settled; `false` when
+    /// the deadline passed with all of them still owing something.
+    pub async fn wait_for_any(&self, agents: &[AgentId], timeout: Option<Duration>) -> bool {
+        // Subscribed before the check for the same reason as the all-members
+        // wait: a transition between the check and the wait must not be missed.
+        let mut version = self.version_tx.subscribe();
+
+        if self.any_settled(agents) {
+            return true;
+        }
+
+        let changed = async {
+            loop {
+                if version.changed().await.is_err() {
+                    return;
+                }
+
+                if self.any_settled(agents) {
+                    return;
+                }
+            }
+        };
+
+        match timeout {
+            Some(limit) => tokio::time::timeout(limit, changed).await.is_ok(),
+            None => {
+                changed.await;
+
+                true
+            }
+        }
+    }
+
+    /// Whether any of `agents` owes nothing any more: it reported, or it became
+    /// paused, failed, or removed.
+    ///
+    /// The predicate behind [`Self::wait_for_any`], public because a caller that
+    /// woke on something else (a board post) has to know whether a member
+    /// settled as well.
+    pub fn any_settled(&self, agents: &[AgentId]) -> bool {
+        let inner = self.lock_inner();
+
+        agents.iter().any(|agent| {
+            inner
+                .children
+                .get(agent)
+                .is_none_or(|entry| !owes_a_turn(entry))
+        })
+    }
+}
+
+/// Whether this member still owes a turn: one in flight, one queued, or input a
+/// future turn will carry.
+///
+/// The one predicate behind [`AgentRegistry::pending`] and
+/// [`AgentRegistry::wait_for_any`], so "still working" means the same thing to
+/// both.
+fn owes_a_turn(entry: &ChildEntry) -> bool {
+    match entry.status {
+        ChildStatus::Working => true,
+        ChildStatus::Sleeping => entry.queued || !entry.inbox.is_empty(),
+        ChildStatus::Paused | ChildStatus::Failed | ChildStatus::Removed => false,
     }
 }
 
@@ -4068,6 +4135,68 @@ mod tests {
         assert!(!woke);
         assert!(started.elapsed() >= std::time::Duration::from_millis(40));
         assert_eq!(registry.working(), 1);
+    }
+
+    /// A coordinator waiting on several members acts on the first answer: the
+    /// wait ends with the one that reported, not with the slowest.
+    #[tokio::test]
+    async fn waiting_for_any_member_ends_with_the_first_report() {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+        registry.register(request("a3")).expect("third");
+
+        let waiter = registry.clone();
+        let wanted = [AgentId::new("a1"), AgentId::new("a2"), AgentId::new("a3")];
+
+        let handle = tokio::spawn(async move { waiter.wait_for_any(&wanted, None).await });
+
+        // Give the waiter a moment to subscribe before the report lands.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &AgentId::root());
+
+        assert!(
+            handle.await.expect("joined"),
+            "the wait ignored the one member that reported"
+        );
+        assert_eq!(
+            registry.working(),
+            2,
+            "the other members were still working, and the wait ended anyway"
+        );
+    }
+
+    /// A member that owes nothing at call time ends the wait at once, and the
+    /// deadline still applies while every member keeps working.
+    #[tokio::test]
+    async fn waiting_for_any_member_is_immediate_when_one_owes_nothing_and_bounded_by_the_deadline()
+    {
+        let (registry, _launcher) = registry_with(AgentLimits::default());
+
+        registry.register(request("a1")).expect("first");
+        registry.register(request("a2")).expect("second");
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &AgentId::root());
+
+        let wanted = [AgentId::new("a1"), AgentId::new("a2")];
+
+        assert!(
+            registry.wait_for_any(&wanted, None).await,
+            "a member that already reported ends the wait"
+        );
+
+        let started = std::time::Instant::now();
+
+        assert!(
+            !registry
+                .wait_for_any(
+                    &[AgentId::new("a1")],
+                    Some(std::time::Duration::from_millis(50))
+                )
+                .await,
+            "a deadline with everyone still working reports nothing"
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40));
     }
 
     #[test]

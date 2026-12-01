@@ -28,10 +28,15 @@ const USAGE: &str = "usage: dx run \"/swarm [--budget <usd>] <task>\"";
 
 /// How long a quiet swarm gets to produce its watchdog post.
 ///
-/// The watchdog posts as soon as nothing is working, so this bounds a lost wake
-/// rather than scheduling anything: a headless run must never wait forever on a
-/// swarm that has nothing left to do.
-const WATCHDOG_GRACE: Duration = Duration::from_secs(10);
+/// The hub chases a swarm that has been quiet for `QUIET_GRACE`, so the run has
+/// to outlast that chase to give the coordinator its last chance. On top of it
+/// this bounds a lost wake, so a run never waits forever on a swarm that has
+/// nothing left to do.
+const WATCHDOG_GRACE: Duration =
+    Duration::from_secs(dx_core::swarm::QUIET_GRACE.as_secs() + LOST_WAKE_SLACK.as_secs());
+
+/// How much longer than the hub's own quiet period a run waits for its chase.
+const LOST_WAKE_SLACK: Duration = Duration::from_secs(10);
 
 /// The `[--budget <usd>] <task>` a headless prompt asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,10 +267,12 @@ impl<'a> SwarmRun<'a> {
     async fn turn(&mut self) -> Result<TurnOutcome, AgentError> {
         // The spawn limit is per turn, and a wake turn is a turn: without this
         // the coordinator could spawn `agents.max_spawns_per_turn` members for
-        // the whole run instead of for each turn.
+        // the whole run instead of for each turn. The hub's watchdog reads the
+        // same window: a quiet swarm is not stuck while this turn is thinking.
         self.state.registry.begin_turn();
+        self.state.swarm.set_root_turn(true);
 
-        crate::drive_turn(
+        let outcome = crate::drive_turn(
             self.session,
             self.emitter,
             self.output,
@@ -274,7 +281,11 @@ impl<'a> SwarmRun<'a> {
             self.write_error,
             &mut self.watchdog,
         )
-        .await
+        .await;
+
+        self.state.swarm.set_root_turn(false);
+
+        outcome
     }
 
     /// What the run does between turns: another turn, or a stop.

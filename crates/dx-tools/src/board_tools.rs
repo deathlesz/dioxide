@@ -33,9 +33,9 @@ pub struct Posted {
 
 /// The board of the active swarm, as the tools see it.
 ///
-/// Implemented by the swarm runtime in dx. Methods are synchronous reads apart
-/// from [`SwarmBoard::post`], which journals before it delivers and therefore
-/// awaits the journal.
+/// Implemented by the swarm runtime in dx. Reads are synchronous apart from
+/// [`SwarmBoard::post`], which journals before it delivers and therefore awaits
+/// the journal, and the two wait methods, which block until the board moves.
 #[async_trait]
 pub trait SwarmBoard: Send + Sync {
     /// The name of the active swarm, or `None` when there is none.
@@ -62,6 +62,22 @@ pub trait SwarmBoard: Send + Sync {
 
     /// The posts after `since`, sent by `from`, at most `limit`.
     fn read(&self, since: Option<u64>, from: Option<&str>, limit: Option<usize>) -> Vec<Post>;
+
+    /// A ticket for the board's posts, which a waiter reads before it waits.
+    ///
+    /// Post ids only grow, so a post that lands between reading the ticket and
+    /// waiting is seen by the waiter when [`Self::wait_for_post`] returns.
+    fn version(&self) -> u64;
+
+    /// Wait until a post newer than `version` is on the board.
+    async fn wait_for_post(&self, version: u64);
+
+    /// Take the posts addressed to the coordinator that it has not read, and
+    /// move its read cursor past them.
+    ///
+    /// `agent_wait` hands these to the model, so the same posts must not also be
+    /// delivered as a notice at the next turn boundary or again after a resume.
+    async fn take_coordinator_posts(&self) -> Vec<Post>;
 }
 
 /// Where `board_read` reports the posts it handed its caller.
@@ -433,6 +449,35 @@ mod tests {
                 .filter(|post| since.is_none_or(|since| post.id > since))
                 .filter(|post| from.is_none_or(|from| post.from == from))
                 .take(limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect()
+        }
+
+        fn version(&self) -> u64 {
+            self.posts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .last()
+                .map_or(0, |post| post.id)
+        }
+
+        async fn wait_for_post(&self, _version: u64) {
+            std::future::pending().await
+        }
+
+        async fn take_coordinator_posts(&self) -> Vec<Post> {
+            let posts = self
+                .posts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            posts
+                .iter()
+                .filter(|post| {
+                    post.to
+                        .iter()
+                        .any(|target| target == "coordinator" || target == "all")
+                })
                 .cloned()
                 .collect()
         }

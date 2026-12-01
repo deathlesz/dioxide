@@ -310,9 +310,12 @@ impl ChildInputs<'_> {
         registry.register(dx_tools::agent_tools::SpawnAgentsTool::new(
             spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
         ));
-        registry.register(dx_tools::agent_tools::AgentWaitTool::new(
-            spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
-        ));
+        registry.register(
+            dx_tools::agent_tools::AgentWaitTool::new(
+                spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
+            )
+            .with_board(Arc::clone(&swarm) as Arc<dyn dx_tools::board_tools::SwarmBoard>),
+        );
         registry.register(dx_tools::agent_tools::AgentStatusTool::new(
             spawner.clone() as Arc<dyn dx_tools::agent_tools::AgentSpawner>
         ));

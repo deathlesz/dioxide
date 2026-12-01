@@ -558,7 +558,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
         // Any real user intent ends the cancelled state, so notices waiting from
         // before the cancel are delivered with the next prompt.
-        if !matches!(command, TuiCommand::Cancel) {
+        if !matches!(command, TuiCommand::Cancel | TuiCommand::CancelAll) {
             runtime.cancelled_by_user = false;
         }
 
@@ -605,7 +605,9 @@ async fn handle_command(
 ) -> bool {
     if runtime.report_journal_failure(session, events) {
         match &command {
-            TuiCommand::Cancel => {
+            // With the journal blocked, neither interrupt can report what it
+            // left running, so both stop the members outright.
+            TuiCommand::Cancel | TuiCommand::CancelAll => {
                 turn::pause_children(session, events).await;
             }
             TuiCommand::Submit(_)
@@ -638,7 +640,7 @@ async fn handle_command(
         }
         // A cancel with nothing running is already satisfied. It stays a no-op
         // rather than an error, because a user pressing ctrl+c twice is normal.
-        TuiCommand::Cancel => true,
+        TuiCommand::Cancel | TuiCommand::CancelAll => true,
         TuiCommand::Submit(prompt) | TuiCommand::Steer(prompt) => {
             turn::submit(session, runtime, discovery, command_rx, prompt, events).await;
 
@@ -1554,6 +1556,120 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// A session with one member whose turn never ends, so a cancel can be
+    /// observed on the registry.
+    async fn session_with_a_working_member(
+        temp: &std::path::Path,
+    ) -> (crate::compose::Session, dx_core::subagent::AgentId) {
+        use dx_core::subagent::{AgentId, Isolation, SpawnRequest};
+
+        let session = mode_test_session(temp).await;
+        let state = session.agents.as_ref().unwrap().clone();
+
+        state
+            .registry
+            .set_launcher(Arc::new(HoldingMembers::default()));
+
+        let id = AgentId::new("a1");
+
+        state
+            .registry
+            .register(SpawnRequest {
+                id: id.clone(),
+                role: "worker".into(),
+                prompt: "work".into(),
+                system_prompt: None,
+                task: None,
+                isolation: Isolation::Shared,
+                tools: None,
+                profile: dx_core::subagent::ChildProfile {
+                    route: None,
+                    model: "test/model".into(),
+                    context_limit: 4096,
+                    max_output_tokens: None,
+                    supports_images: None,
+                    supports_reasoning: None,
+                    reasoning_effort: Default::default(),
+                    reasoning_profile: Default::default(),
+                },
+                mode: dx_core::Mode::Coding,
+                session_id: "test".into(),
+                worktree: None,
+                name: Some("worker-1".into()),
+                group: None,
+                swarm: None,
+                brief: None,
+            })
+            .unwrap();
+
+        (session, id)
+    }
+
+    /// Esc stops the coordinator's own turn; the members are independent and
+    /// keep working, and the user is told what does stop them.
+    #[tokio::test]
+    async fn interrupting_the_coordinators_turn_leaves_the_members_working() {
+        use dx_core::subagent::ChildStatus;
+        use dx_core::{AgentEvent, EventEmitter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (session, member) = session_with_a_working_member(temp.path()).await;
+        let state = session.agents.as_ref().unwrap().clone();
+
+        state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").unwrap(),
+            )
+            .await
+            .expect("a swarm starts");
+
+        let (emitter, mut rx) = EventEmitter::channel();
+        let events = test_events(&emitter);
+
+        super::turn::interrupt_turn(&session, &events);
+
+        assert_eq!(
+            state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
+            ChildStatus::Working,
+            "an interrupt of the coordinator's turn paused a member"
+        );
+        assert!(
+            matches!(
+                rx.try_recv().map(|stamped| stamped.event),
+                Ok(AgentEvent::Warning { message })
+                    if message
+                        == "1 member still working · ctrl-c stops them too · /swarm finish ends the swarm"
+            ),
+            "the user is told the members kept working"
+        );
+
+        // Ctrl-C is the interrupt that stops them with the turn.
+        super::turn::pause_children(&session, &events).await;
+
+        assert_eq!(
+            state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
+            ChildStatus::Paused,
+            "ctrl-c left a member working"
+        );
+    }
+
+    /// An interrupt with nothing to report says nothing.
+    #[tokio::test]
+    async fn an_interrupt_of_an_idle_session_is_silent() {
+        use dx_core::EventEmitter;
+
+        let temp = tempfile::tempdir().unwrap();
+        let session = mode_test_session(temp.path()).await;
+        let (emitter, mut rx) = EventEmitter::channel();
+        let events = test_events(&emitter);
+
+        super::turn::interrupt_turn(&session, &events);
+
+        assert!(rx.try_recv().is_err(), "nothing was running to report");
     }
 
     #[tokio::test]

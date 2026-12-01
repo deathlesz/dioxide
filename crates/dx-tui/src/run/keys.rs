@@ -211,7 +211,9 @@ pub(super) fn handle_key(
         }
         KeyCode::Char('c') if control => {
             if state.busy {
-                let _ = commands.send(TuiCommand::Cancel);
+                // Ctrl-C is the one interrupt that also stops the members: Esc
+                // stops the coordinator's own turn and leaves them running.
+                let _ = commands.send(TuiCommand::CancelAll);
                 // "cancelling" is a request; `turn finished (cancelled)` from the
                 // driver is what confirms it actually stopped.
                 state.set_status("cancelling…".to_owned());
@@ -263,6 +265,8 @@ pub(super) fn handle_key(
                 state.transcript.selection = None;
                 state.set_status("selection cleared".to_owned());
             } else if state.busy {
+                // Esc interrupts the coordinator's own turn only: the members
+                // keep working, and Ctrl-C is how they are stopped with it.
                 let _ = commands.send(TuiCommand::Cancel);
                 state.set_status("cancelling…".to_owned());
             } else if !state.input().is_empty() {
@@ -1172,6 +1176,45 @@ mod tests {
             labels,
             vec!["/process list", "/process view", "/process stop"]
         );
+    }
+
+    #[test]
+    fn escape_interrupts_the_turn_and_ctrl_c_stops_the_members_with_it() {
+        // (key, modifiers, the command the driver receives, what it means)
+        let cases = [
+            (KeyCode::Esc, KeyModifiers::NONE, TuiCommand::Cancel, "esc"),
+            (
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+                TuiCommand::CancelAll,
+                "ctrl-c",
+            ),
+        ];
+
+        for (code, modifiers, expected, named) in cases {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            state.busy = true;
+            press_with(&mut state, &commands, code, modifiers);
+
+            assert_eq!(received.try_recv(), Ok(expected), "{named} while busy");
+            assert!(state.busy, "{named} only asks; the driver confirms it");
+        }
+
+        // An idle ctrl-c still quits instead of sending anything.
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        );
+
+        assert!(state.should_quit);
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

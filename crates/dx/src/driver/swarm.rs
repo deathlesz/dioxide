@@ -450,12 +450,15 @@ their checkout is cut from the integration branch and they land finished work wi
 `verifier` runs inside the integration worktree by default, so it checks what the swarm actually \
 assembled; other read-only roles stay \"shared\". Add a verifier per two to four workers.\n\
 3. Coordinate only through board_post, mentioning @name, @group, @all, or @coordinator. There are \
-no private messages, and you are woken when a post is addressed to @coordinator.\n\
+no private messages.\n\
 4. Members land finished work on the integration branch themselves with swarm_land. Nothing is \
 merged into the user's branch for them.\n\
-5. Keep the board honest: when a member is quiet, ask it for status; when a piece is blocked, say \
+5. After you spawn and post, end your turn instead of blocking in agent_wait: a post to \
+@coordinator or a member's report wakes you. Answer a member's question immediately and \
+decisively; a swarm waiting on you is a swarm not working.\n\
+6. Keep the board honest: when a member is quiet, ask it for status; when a piece is blocked, say \
 so there.\n\
-6. When everything is verified, post to @all with done: true. The user then reviews the \
+7. When everything is verified, post to @all with done: true. The user then reviews the \
 integration branch and merges it by hand.\n\
 </swarm_start>"
     )
@@ -493,6 +496,17 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("board_post"), "{prompt}");
+        // A coordinator that blocks in `agent_wait` cannot be reached by the
+        // posts it is waiting for, so the guidance says to end its turn.
+        assert!(
+            prompt.contains("end your turn instead of blocking in agent_wait"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("a member's report wakes you"), "{prompt}");
+        assert!(
+            prompt.contains("Answer a member's question immediately"),
+            "{prompt}"
+        );
         assert!(prompt.contains("done: true"), "{prompt}");
         assert!(prompt.contains("merges it by hand"), "{prompt}");
         assert!(prompt.ends_with("</swarm_start>"), "{prompt}");
