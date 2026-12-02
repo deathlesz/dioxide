@@ -66,6 +66,19 @@ pub fn binding(key: &KeyEvent) -> Option<Edit> {
     }
 }
 
+/// One inline pending image in a draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    /// Stable identity of the stored image: its path, never a display label.
+    pub id: String,
+    /// Draft-local number shown as `[image #N]` and reused only while no
+    /// token holds it.
+    pub label: usize,
+    /// Character range of the token in the displayed text.
+    start: usize,
+    end: usize,
+}
+
 /// A text buffer with a character cursor and one kill ring entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Editor {
@@ -74,6 +87,11 @@ pub struct Editor {
     cursor: usize,
     /// Last killed text; `ctrl+y` inserts it again.
     kill: String,
+    /// Pending image tokens, ordered by their position in `text`.
+    attachments: Vec<DraftAttachment>,
+    /// Stable identities removed by recent edits, drained by the owner so the
+    /// driver can forget exactly those images.
+    removed: Vec<String>,
 }
 
 impl Editor {
@@ -88,11 +106,182 @@ impl Editor {
             cursor: text.chars().count(),
             text,
             kill: String::new(),
+            attachments: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
+    /// The displayed draft, including inline image tokens.
+    ///
+    /// This is what the composer draws. Command routing, history, and provider
+    /// prompts read [`Editor::typed_text`] so a token never becomes literal
+    /// prompt text.
     pub fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// The typed text with every inline image token removed.
+    pub fn typed_text(&self) -> String {
+        let mut typed = String::with_capacity(self.text.len());
+        let mut last = 0;
+        let mut previous_end = 0;
+
+        for token in &self.attachments {
+            debug_assert!(
+                token.start >= previous_end,
+                "attachment ranges overlap at {previous_end}"
+            );
+
+            let start = self.byte(token.start);
+            let end = self.byte(token.end);
+
+            typed.push_str(&self.text[last..start]);
+            last = end;
+            previous_end = token.end;
+        }
+
+        typed.push_str(&self.text[last..]);
+
+        typed
+    }
+
+    /// Pending image tokens in draft order.
+    pub fn attachments(&self) -> &[DraftAttachment] {
+        &self.attachments
+    }
+
+    /// Stable identities of the pending images, in draft order.
+    pub fn attachment_ids(&self) -> Vec<String> {
+        self.attachments
+            .iter()
+            .map(|token| token.id.clone())
+            .collect()
+    }
+
+    /// Identities removed since the last call, oldest first.
+    pub fn take_removed_attachments(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.removed)
+    }
+
+    /// Insert one pending image token at the cursor and return its label.
+    pub fn insert_attachment(&mut self, id: impl Into<String>) -> usize {
+        self.set_cursor(self.cursor);
+
+        let label = self
+            .attachments
+            .iter()
+            .map(|token| token.label)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let literal = format!("[image #{label}]");
+        let length = literal.chars().count();
+        let start = self.cursor;
+        let at = self.byte(start);
+
+        self.text.insert_str(at, &literal);
+
+        for token in &mut self.attachments {
+            if token.start >= start {
+                token.start += length;
+                token.end += length;
+            }
+        }
+
+        self.attachments.push(DraftAttachment {
+            id: id.into(),
+            label,
+            start,
+            end: start + length,
+        });
+        self.attachments.sort_by_key(|token| token.start);
+        self.cursor += length;
+
+        label
+    }
+
+    /// Remove a token by stable identity, leaving its backing image alone.
+    ///
+    /// The driver uses the same identity, so this is also how an
+    /// `AttachmentRemoved` acknowledgement is applied.
+    pub fn remove_attachment(&mut self, id: &str) -> bool {
+        let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+
+        let start = token.start;
+        let end = token.end;
+        let cursor = self.cursor;
+
+        if !self.remove_range(start, end) {
+            return false;
+        }
+
+        // Other tokens stay in the display text, so map the caret through the
+        // removed token's own length rather than through all hidden literals.
+        self.cursor = if cursor >= end {
+            cursor - (end - start)
+        } else if cursor > start {
+            start
+        } else {
+            cursor
+        };
+        self.cursor = self.cursor.min(self.len());
+
+        true
+    }
+
+    /// Drop every token while keeping the typed text.
+    pub fn clear_attachments(&mut self) -> Vec<String> {
+        let ids = self.attachment_ids();
+        if self.attachments.is_empty() {
+            return ids;
+        }
+
+        let cursor = self.typed_position(self.cursor);
+        let mut remaining = String::with_capacity(self.text.len());
+        let mut last = 0;
+
+        for token in &self.attachments {
+            let start = self.byte(token.start);
+            let end = self.byte(token.end);
+
+            remaining.push_str(&self.text[last..start]);
+            last = end;
+        }
+
+        remaining.push_str(&self.text[last..]);
+        self.text = remaining;
+        self.attachments.clear();
+        self.cursor = cursor.min(self.len());
+
+        ids
+    }
+
+    /// Character index in the typed text corresponding to a display index.
+    ///
+    /// A display index inside a token maps to the position its removed literal
+    /// would leave, so clearing or removing tokens keeps the caret on the same
+    /// typed character even with several tokens.
+    fn typed_position(&self, cursor: usize) -> usize {
+        let mut hidden = 0;
+
+        for token in &self.attachments {
+            if token.end <= cursor {
+                hidden += token.end - token.start;
+            } else if token.start < cursor {
+                return token.start - hidden;
+            } else {
+                break;
+            }
+        }
+
+        cursor - hidden
     }
 
     pub fn is_empty(&self) -> bool {
@@ -109,25 +298,106 @@ impl Editor {
     }
 
     /// Move the cursor to a character index, clamped to the buffer.
+    ///
+    /// A position inside a token snaps to the nearer edge: editing commands
+    /// never start inside one.
     pub fn set_cursor(&mut self, cursor: usize) {
-        self.cursor = cursor.min(self.len());
+        let mut cursor = cursor.min(self.len());
+
+        if let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.start < cursor && cursor < token.end)
+        {
+            cursor = if cursor - token.start <= token.end - cursor {
+                token.start
+            } else {
+                token.end
+            };
+        }
+
+        self.cursor = cursor;
     }
 
     /// Take the buffer contents, leaving it empty.
     pub fn take(&mut self) -> String {
+        self.clear_attachments();
         self.cursor = 0;
         std::mem::take(&mut self.text)
     }
 
-    pub fn clear(&mut self) {
+    /// Empty the draft and report every token it held.
+    pub fn clear(&mut self) -> Vec<String> {
+        let removed = self.clear_attachments();
+
         self.text.clear();
         self.cursor = 0;
+
+        removed
     }
 
-    /// Replace the buffer and place the cursor at the end.
+    /// Replace the typed text and place the cursor at the end.
+    ///
+    /// Pending images are not text, so a recall or completion keeps them,
+    /// anchored at their typed offset clamped into the new text rather than
+    /// dropping or duplicating them.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = text.into();
-        self.cursor = self.len();
+        let text = text.into();
+
+        if self.attachments.is_empty() {
+            self.text = text;
+            self.cursor = self.len();
+
+            return;
+        }
+
+        let total = text.chars().count();
+        let anchors = self
+            .attachments
+            .iter()
+            .map(|token| (token.clone(), self.typed_offset(token).min(total)))
+            .collect::<Vec<_>>();
+        let mut rebuilt = String::with_capacity(text.len());
+        let mut attachments = Vec::with_capacity(anchors.len());
+        let mut chars = text.chars();
+        let mut written = 0;
+
+        for (mut token, anchor) in anchors {
+            while written < anchor {
+                if let Some(character) = chars.next() {
+                    rebuilt.push(character);
+                    written += 1;
+                }
+            }
+
+            let start = written;
+            let literal = format!("[image #{}]", token.label);
+            let length = literal.chars().count();
+
+            rebuilt.push_str(&literal);
+            written += length;
+            token.start = start;
+            token.end = start + length;
+            attachments.push(token);
+        }
+
+        rebuilt.extend(chars);
+        self.cursor = rebuilt.chars().count();
+        self.text = rebuilt;
+        self.attachments = attachments;
+    }
+
+    /// Typed characters before a token, used to keep its place across a
+    /// replacement of the text.
+    fn typed_offset(&self, token: &DraftAttachment) -> usize {
+        let hidden = self
+            .attachments
+            .iter()
+            .filter(|other| other.start < token.start)
+            .map(|other| other.end - other.start)
+            .sum::<usize>();
+
+        token.start - hidden
     }
 
     /// Byte offset of a character index.
@@ -140,30 +410,53 @@ impl Editor {
     }
 
     pub fn insert(&mut self, character: char) {
+        self.set_cursor(self.cursor);
+
         let at = self.byte(self.cursor);
 
         self.text.insert(at, character);
+        self.shift_after_insert(1);
         self.cursor += 1;
     }
 
     pub fn insert_str(&mut self, text: &str) {
+        self.set_cursor(self.cursor);
+
         let at = self.byte(self.cursor);
+        let inserted = text.chars().count();
 
         self.text.insert_str(at, text);
-        self.cursor += text.chars().count();
+        self.shift_after_insert(inserted);
+        self.cursor += inserted;
+    }
+
+    fn shift_after_insert(&mut self, inserted: usize) {
+        let at = self.cursor;
+
+        for token in &mut self.attachments {
+            if token.start >= at {
+                token.start += inserted;
+                token.end += inserted;
+            }
+        }
     }
 
     /// Remove the character before the cursor. Returns whether anything changed.
+    ///
+    /// Immediately after a token this removes the whole token, so backspace can
+    /// never leave a partial label or a detached image.
     pub fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
 
-        let start = self.byte(self.cursor - 1);
-        let end = self.byte(self.cursor);
+        let range = self.expanded_range(self.cursor - 1, self.cursor);
 
-        self.text.replace_range(start..end, "");
-        self.cursor -= 1;
+        if !self.remove_range(range.0, range.1) {
+            return false;
+        }
+
+        self.cursor = range.0;
 
         true
     }
@@ -174,20 +467,106 @@ impl Editor {
             return false;
         }
 
-        let start = self.byte(self.cursor);
-        let end = self.byte(self.cursor + 1);
+        let range = self.expanded_range(self.cursor, self.cursor + 1);
 
-        self.text.replace_range(start..end, "");
+        if !self.remove_range(range.0, range.1) {
+            return false;
+        }
+
+        self.cursor = range.0;
 
         true
     }
 
     pub fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        if self.cursor == 0 {
+            return;
+        }
+
+        let mut index = self.cursor - 1;
+
+        if let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.start <= index && index < token.end)
+        {
+            index = token.start;
+        }
+
+        self.cursor = index;
     }
 
     pub fn right(&mut self) {
+        if let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.start <= self.cursor && self.cursor < token.end)
+        {
+            self.cursor = token.end;
+
+            return;
+        }
+
         self.cursor = (self.cursor + 1).min(self.len());
+    }
+
+    /// Expand a character range to whole tokens wherever it touches one.
+    fn expanded_range(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        loop {
+            let mut changed = false;
+
+            for token in &self.attachments {
+                if token.start < end && start < token.end {
+                    let next = (start.min(token.start), end.max(token.end));
+
+                    if next != (start, end) {
+                        (start, end) = next;
+                        changed = true;
+                    }
+                }
+            }
+
+            if !changed {
+                return (start, end);
+            }
+        }
+    }
+
+    /// Delete a character range, recording every token it removes.
+    ///
+    /// The range must already cover whole tokens; every caller runs it through
+    /// [`Editor::expanded_range`] first.
+    fn remove_range(&mut self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+
+        let from = self.byte(start);
+        let to = self.byte(end);
+
+        self.text.replace_range(from..to, "");
+
+        let mut position = 0;
+
+        while position < self.attachments.len() {
+            let token = &self.attachments[position];
+
+            if token.start >= start && token.end <= end {
+                let id = token.id.clone();
+
+                self.attachments.remove(position);
+                self.removed.push(id);
+            } else {
+                if token.start >= end {
+                    self.attachments[position].start -= end - start;
+                    self.attachments[position].end -= end - start;
+                }
+
+                position += 1;
+            }
+        }
+
+        true
     }
 
     /// Character range of the line containing `cursor`.
@@ -219,13 +598,13 @@ impl Editor {
     pub fn line_start(&mut self) {
         let (start, _) = self.line_bounds(self.cursor);
 
-        self.cursor = start;
+        self.set_cursor(start);
     }
 
     pub fn line_end(&mut self) {
         let (_, end) = self.line_bounds(self.cursor);
 
-        self.cursor = end;
+        self.set_cursor(end);
     }
 
     /// Column of the cursor within its line.
@@ -247,7 +626,7 @@ impl Editor {
         let (previous_start, _) = self.line_bounds(previous_end);
         let column = self.column();
 
-        self.cursor = (previous_start + column).min(previous_end);
+        self.set_cursor((previous_start + column).min(previous_end));
     }
 
     /// Move down one line, keeping the column where the line is long enough.
@@ -262,7 +641,7 @@ impl Editor {
         let (_, next_end) = self.line_bounds(next_start);
         let column = self.column();
 
-        self.cursor = (next_start + column).min(next_end);
+        self.set_cursor((next_start + column).min(next_end));
     }
 
     /// Kill from the cursor to the end of the line. Returns whether the text
@@ -274,11 +653,13 @@ impl Editor {
             return false;
         }
 
-        let start = self.byte(self.cursor);
-        let stop = self.byte(end);
+        let range = self.expanded_range(self.cursor, end);
+        let start = self.byte(range.0);
+        let stop = self.byte(range.1);
 
         self.kill = self.text[start..stop].to_owned();
-        self.text.replace_range(start..stop, "");
+        self.remove_range(range.0, range.1);
+        self.cursor = range.0;
 
         true
     }
@@ -292,12 +673,13 @@ impl Editor {
             return false;
         }
 
-        let from = self.byte(start);
-        let to = self.byte(self.cursor);
+        let range = self.expanded_range(start, self.cursor);
+        let from = self.byte(range.0);
+        let to = self.byte(range.1);
 
         self.kill = self.text[from..to].to_owned();
-        self.text.replace_range(from..to, "");
-        self.cursor = start;
+        self.remove_range(range.0, range.1);
+        self.cursor = range.0;
 
         true
     }
@@ -320,12 +702,13 @@ impl Editor {
             return false;
         }
 
-        let from = self.byte(start);
-        let to = self.byte(self.cursor);
+        let range = self.expanded_range(start, self.cursor);
+        let from = self.byte(range.0);
+        let to = self.byte(range.1);
 
         self.kill = self.text[from..to].to_owned();
-        self.text.replace_range(from..to, "");
-        self.cursor = start;
+        self.remove_range(range.0, range.1);
+        self.cursor = range.0;
 
         true
     }
@@ -355,7 +738,17 @@ impl Editor {
             index -= 1;
         }
 
-        self.cursor = index;
+        // A token is one word even though its literal contains a space. The
+        // scan can stop inside it; land on its leading edge instead.
+        if let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.start < index && index < token.end)
+        {
+            index = token.start;
+        }
+
+        self.set_cursor(index);
     }
 
     pub fn word_right(&mut self) {
@@ -370,7 +763,17 @@ impl Editor {
             index += 1;
         }
 
-        self.cursor = index;
+        // Cross the whole token rather than stopping at the space inside its
+        // literal.
+        if let Some(token) = self
+            .attachments
+            .iter()
+            .find(|token| token.start < index && index < token.end)
+        {
+            index = token.end;
+        }
+
+        self.set_cursor(index);
     }
 
     /// Apply one editing command. Returns whether the text changed.
@@ -524,6 +927,159 @@ mod tests {
         assert_eq!(editor.cursor(), 12, "the column is measured after clamping");
         editor.move_up();
         assert_eq!(editor.cursor(), 9);
+    }
+
+    #[test]
+    fn composer_attachment_is_one_edit_and_never_provider_text() {
+        let mut draft = editor("héllo wörld");
+        draft.set_cursor(5);
+
+        assert_eq!(draft.insert_attachment("/state/one.png"), 1);
+        assert_eq!(draft.insert_attachment("/state/two.png"), 2);
+
+        // The token is display projection only: provider text, command routing,
+        // and history all read the typed text around it.
+        assert_eq!(draft.as_str(), "héllo[image #1][image #2] wörld");
+        assert_eq!(draft.typed_text(), "héllo wörld");
+
+        // One left or right crosses a whole token, never landing inside one.
+        draft.left();
+        assert_eq!(draft.cursor(), "héllo[image #1]".chars().count());
+        draft.left();
+        assert_eq!(draft.cursor(), 5);
+        draft.right();
+        assert_eq!(draft.cursor(), "héllo[image #1]".chars().count());
+        draft.right();
+        assert_eq!(draft.cursor(), "héllo[image #1][image #2]".chars().count());
+
+        // A single backspace immediately after a token removes the whole image
+        // and reports its identity; the other token keeps its label and id.
+        assert!(draft.take_removed_attachments().is_empty());
+        assert!(draft.backspace());
+        assert_eq!(draft.as_str(), "héllo[image #1] wörld");
+        assert_eq!(draft.typed_text(), "héllo wörld");
+        assert_eq!(
+            draft.take_removed_attachments(),
+            vec!["/state/two.png".to_owned()]
+        );
+        assert_eq!(draft.attachments().len(), 1);
+        assert_eq!(draft.attachments()[0].id, "/state/one.png");
+        assert_eq!(draft.attachments()[0].label, 1);
+
+        // A range kill that crosses a token removes the whole token, never a
+        // fragment, and a yank brings back plain text rather than an image.
+        draft.set_cursor(0);
+        assert!(draft.kill_to_end());
+        assert!(draft.as_str().is_empty());
+        assert_eq!(
+            draft.take_removed_attachments(),
+            vec!["/state/one.png".to_owned()]
+        );
+        assert!(draft.attachments().is_empty());
+        assert!(draft.yank());
+        assert_eq!(draft.typed_text(), "héllo[image #1] wörld");
+        assert!(draft.attachments().is_empty());
+
+        // Delete at a token's leading edge also removes the whole token.
+        let mut deleting = Editor::new();
+        deleting.insert_attachment("/state/three.png");
+        deleting.insert_str(" tail");
+        deleting.set_cursor(0);
+        assert!(deleting.delete());
+        assert_eq!(deleting.typed_text(), " tail");
+        assert_eq!(
+            deleting.take_removed_attachments(),
+            vec!["/state/three.png".to_owned()]
+        );
+
+        // Replacing the text, as a history recall does, keeps a pending token
+        // anchored at its typed offset instead of dropping or duplicating it.
+        let mut recalled = editor("héllo wörld");
+        recalled.set_cursor(5);
+        recalled.insert_attachment("/state/four.png");
+        recalled.set_text("new");
+        assert_eq!(recalled.typed_text(), "new");
+        assert_eq!(recalled.as_str(), "new[image #1]");
+        assert_eq!(recalled.attachments()[0].id, "/state/four.png");
+        assert_eq!(recalled.attachments()[0].label, 1);
+
+        // A typed literal is ordinary text: it is not a token, it survives into
+        // the outgoing text, and nothing tries to remove an image for it.
+        let mut typed = editor("typed [image #1] stays");
+
+        assert_eq!(typed.typed_text(), "typed [image #1] stays");
+        assert!(typed.attachments().is_empty());
+        assert!(typed.take_removed_attachments().is_empty());
+    }
+
+    #[test]
+    fn word_motion_and_insertion_never_enter_a_token() {
+        let mut draft = editor("ab");
+        draft.set_cursor(2);
+        draft.insert_attachment("/state/one.png");
+
+        // The literal contains a space, but Alt-B still lands before the whole
+        // token, and typing there leaves the token intact and visible in text.
+        draft.word_left();
+        assert_eq!(draft.cursor(), 2);
+        draft.insert('X');
+        assert_eq!(draft.typed_text(), "abX");
+        assert_eq!(draft.attachments().len(), 1);
+        assert!(draft.as_str().contains("[image #1]"));
+
+        // Alt-F from before the token crosses it as one word.
+        draft.set_cursor(2);
+        draft.word_right();
+        assert_eq!(draft.cursor(), draft.attachments()[0].end);
+        assert_eq!(draft.typed_text(), "abX");
+
+        // A word kill that reaches a token removes the whole token, never a
+        // fragment, and reports its identity.
+        let mut killed = Editor::new();
+        killed.insert_str("tail ");
+        killed.set_cursor(5);
+        killed.insert_attachment("/state/two.png");
+        assert!(killed.kill_word_back());
+        assert!(killed.attachments().is_empty());
+        assert_eq!(
+            killed.take_removed_attachments(),
+            vec!["/state/two.png".to_owned()]
+        );
+        assert_eq!(killed.typed_text(), "tail ");
+    }
+
+    #[test]
+    fn clearing_several_tokens_keeps_the_typed_caret_and_removals_are_not_stale() {
+        let mut draft = Editor::new();
+        draft.insert_attachment("/state/one.png");
+        draft.insert_attachment("/state/two.png");
+        draft.insert_str("abc");
+
+        let removed = draft.clear_attachments();
+
+        assert_eq!(removed.len(), 2);
+        assert_eq!(draft.typed_text(), "abc");
+        assert_eq!(draft.cursor(), 3, "the caret stays after the typed text");
+        assert!(!draft.remove_attachment("/state/one.png"));
+
+        // Removing one of several tokens maps the caret through that token
+        // only; the other literal stays in the display text.
+        let mut caret = Editor::new();
+        caret.insert_attachment("/state/a.png");
+        caret.insert_attachment("/state/b.png");
+        caret.insert_str("abc");
+        caret.remove_attachment("/state/b.png");
+        assert_eq!(caret.cursor(), caret.len());
+        assert_eq!(caret.typed_text(), "abc");
+
+        // Clearing a whole draft reports its identities once; the next edit
+        // does not replay them as stale removals.
+        let mut replaced = Editor::new();
+        replaced.insert_attachment("/state/three.png");
+        assert_eq!(replaced.clear().len(), 1);
+        replaced.insert('x');
+        assert!(replaced.take_removed_attachments().is_empty());
+        assert!(!replaced.remove_attachment("/state/three.png"));
     }
 
     #[test]

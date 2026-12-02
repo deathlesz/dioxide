@@ -609,6 +609,7 @@ pub async fn run_member(
             MemberCommand::Turn {
                 notice,
                 input,
+                delivered,
                 cancel,
                 soft_stop,
             } => {
@@ -647,15 +648,22 @@ pub async fn run_member(
                 let mut messages = Vec::with_capacity(2);
 
                 if let Some((_, notice)) = &notice {
-                    messages.push(notice.clone());
+                    messages.push((notice.clone(), false));
                 }
 
                 if !input.trim().is_empty() {
-                    messages.push(input);
+                    messages.push((input, delivered));
                 }
 
-                for text in messages {
-                    let message = dx_core::message::Message::user_text(text);
+                for (text, delivered) in messages {
+                    let delivery_id = delivered.then(dx_core::message::new_delivery_id);
+                    let message = match delivered {
+                        true => dx_core::message::Message::delivered_user_text_with_id(
+                            text.clone(),
+                            delivery_id.clone(),
+                        ),
+                        false => dx_core::message::Message::user_text(text.clone()),
+                    };
 
                     if let Err(error) = child.journal.record_message(&message).await {
                         tracing::warn!(
@@ -666,6 +674,20 @@ pub async fn run_member(
                     }
 
                     child.conversation.push(message);
+
+                    // The view watching this member gets the input at the
+                    // point the turn receives it, not only on a later journal
+                    // rebuild. The notice stays a notice and the text keeps its
+                    // delivery provenance.
+                    child_events.send(AgentEvent::UserMessage {
+                        text,
+                        source: match delivered {
+                            true => dx_core::event::UserMessageSource::Delivered,
+                            false => dx_core::event::UserMessageSource::Steered,
+                        },
+                        delivery_id,
+                        images: Vec::new(),
+                    });
                 }
 
                 // The turn now carries every post a board wake brought, so the
@@ -707,10 +729,13 @@ pub async fn run_member(
                 // the model. The cursor moves here, when the turn is over, so a
                 // notice rendered in the meantime cannot carry them twice and a
                 // turn that never delivered one leaves it unread.
-                let delivered = child.agent.delivered_board();
+                let delivered_posts = child.agent.delivered_board();
 
-                if delivered > 0 {
-                    runtime.swarm.mark_member_read(&request.id, delivered).await;
+                if delivered_posts > 0 {
+                    runtime
+                        .swarm
+                        .mark_member_read(&request.id, delivered_posts)
+                        .await;
                 }
 
                 // An interrupted turn still took real steps: the report must not
@@ -961,6 +986,18 @@ struct NestedEmitter {
 }
 
 impl NestedEmitter {
+    /// Publish one event attributed to this member outside its agent loop.
+    ///
+    /// The turn input is journaled by the runtime, not produced by the agent, so
+    /// a member view watching this member needs the same nested event the loop
+    /// would have published for a step-boundary delivery.
+    fn send(&self, event: AgentEvent) {
+        self.inner.send(AgentEvent::AgentEvent {
+            agent: self.agent.to_string(),
+            event: Box::new(event),
+        });
+    }
+
     fn event_emitter(&self) -> EventEmitter {
         // The core emitter is a plain channel; nesting is done by the forwarder
         // this returns, so `Agent` keeps its single `send` path.
@@ -1929,7 +1966,7 @@ mod member_tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use dx_core::event::EventEmitter;
+    use dx_core::event::{AgentEvent, EventEmitter};
     use dx_core::journal::AgentJournal;
     use dx_core::message::Message;
     use dx_core::policy::Mode;
@@ -2052,6 +2089,22 @@ mod member_tests {
         Arc<ChildRuntime>,
         Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
     ) {
+        let (runtime, requests, _emitted) =
+            scripted_runtime_with_events(state, tool_registry, turns);
+
+        (runtime, requests)
+    }
+
+    /// The same runtime, with the events it published left readable.
+    fn scripted_runtime_with_events(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        turns: Vec<Vec<ProviderEvent>>,
+    ) -> (
+        Arc<ChildRuntime>,
+        Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+        tokio::sync::mpsc::UnboundedReceiver<dx_core::event::SequencedEvent>,
+    ) {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider {
             turns: std::sync::Mutex::new(turns.into()),
@@ -2059,7 +2112,7 @@ mod member_tests {
         });
         let registry = AgentRegistry::new(AgentLimits::default());
 
-        let (events, _emitted) = EventEmitter::channel();
+        let (events, emitted) = EventEmitter::channel();
         let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
             id: "session-1".to_owned(),
             journal: None,
@@ -2103,7 +2156,7 @@ mod member_tests {
             runtime: Arc::clone(&runtime),
         }));
 
-        (runtime, requests)
+        (runtime, requests, emitted)
     }
 
     fn text_turn(text: &str) -> Vec<ProviderEvent> {
@@ -2268,6 +2321,81 @@ mod member_tests {
             notices[1]
         );
         assert!(notices[1].contains("then the lexer"), "{}", notices[1]);
+    }
+
+    /// A wake that starts an idle member's next turn is journaled with delivery
+    /// provenance and published live, so an open member view gets the message at
+    /// the point the turn receives it and a rebuilt view draws the same block.
+    #[tokio::test]
+    async fn an_idle_wake_publishes_and_journals_a_delivered_message() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, _requests, mut emitted) = scripted_runtime_with_events(
+            dir.path(),
+            ToolRegistry::new(),
+            vec![text_turn("first turn"), text_turn("second turn")],
+        );
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member starts");
+        wait_until_idle(&runtime, &id).await;
+
+        assert_eq!(
+            runtime
+                .registry
+                .wake(&id, "from the coordinator".to_owned()),
+            Ok(dx_core::subagent::WakeOutcome::Started)
+        );
+        wait_until_idle(&runtime, &id).await;
+
+        let events = std::iter::from_fn(|| emitted.try_recv().ok())
+            .map(|sequenced| sequenced.event)
+            .collect::<Vec<_>>();
+
+        let live_delivery = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AgentEvent { agent, event }
+                    if agent == "a1"
+                        && matches!(
+                            event.as_ref(),
+                            AgentEvent::UserMessage { text, source, .. }
+                                if text == "from the coordinator"
+                                    && *source == dx_core::event::UserMessageSource::Delivered
+                        ) =>
+                {
+                    match event.as_ref() {
+                        AgentEvent::UserMessage { delivery_id, .. } => delivery_id.clone(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("the idle wake was not published live");
+
+        let conversation =
+            ChildJournal::load_conversation(&runtime.paths.session_dir("session-1"), "a1")
+                .expect("the journal rebuilds");
+        let delivered = conversation
+            .messages()
+            .iter()
+            .find(|message| {
+                message.role == dx_core::message::Role::User
+                    && message.text() == "from the coordinator"
+            })
+            .expect("the delivered message is journaled");
+
+        assert_eq!(
+            delivered.source(),
+            Some(dx_core::message::MessageSource::Delivered)
+        );
+        assert_eq!(
+            delivered.delivery_id(),
+            Some(live_delivery.as_str()),
+            "the live event and the journal record describe one delivery"
+        );
     }
 
     /// A post that mentions a working member reaches it in the turn it is

@@ -8,8 +8,6 @@ pub struct Queue {
     pub paused: bool,
     /// Steering text the driver has accepted but not yet delivered.
     pub(crate) steering: Vec<String>,
-    /// Validated images waiting to be submitted with the next prompt.
-    pub(crate) attachments: Vec<dx_core::content::ImageInput>,
 }
 
 impl AppState {
@@ -38,7 +36,6 @@ impl AppState {
         }
 
         if !images.is_empty() {
-            self.confirm_attachments(&images);
             self.transcript.entries.push(Entry::Images(images));
         }
 
@@ -82,15 +79,7 @@ impl AppState {
         self.queue.steering.clear();
     }
 
-    /// The driver confirmed these submissions, so their tray entries become
-    /// transcript content instead of being requeued.
-    pub(super) fn confirm_attachments(&mut self, images: &[dx_core::content::ImageInput]) {
-        self.queue
-            .attachments
-            .retain(|pending| !images.iter().any(|image| image.path == pending.path));
-    }
-
-    /// Validate an attachment into the tray, once per path.
+    /// Validate an attachment into the composer at the cursor.
     pub(super) fn attach_image(
         &mut self,
         path: String,
@@ -111,17 +100,91 @@ impl AppState {
             height,
             bytes,
         );
+        let id = image.path.display().to_string();
 
-        if !self
-            .queue
-            .attachments
-            .iter()
-            .any(|pending| pending.path == image.path)
-        {
-            self.queue.attachments.push(image);
+        // The driver can restore a pending image after a recovery pass, and a
+        // duplicated event must not create two tokens with one identity.
+        if let Some(token) = self.input.attachments().iter().find(|token| token.id == id) {
+            self.set_status(format!("{name} is already [image #{}]", token.label));
+
+            return;
         }
 
-        self.set_status(format!("attached {name}"));
+        let label = self.input.insert_attachment(id);
+
+        self.note_composer_activity();
+        self.refresh_completions();
+        self.set_status(format!("attached {name} as [image #{label}]"));
+    }
+
+    /// Drop one inline image the driver no longer holds.
+    pub(super) fn remove_attachment(&mut self, path: &str) {
+        if self.input.remove_attachment(path) {
+            let _ = self.input.take_removed_attachments();
+            self.set_status("image removed from the draft".to_owned());
+        }
+    }
+
+    /// Why the draft cannot leave by a route other than a normal coordinator
+    /// submission, if it carries inline images.
+    ///
+    /// Queued follow-ups, steering, and member sends call this before taking
+    /// the draft, and so does the member-target route decision.
+    pub fn attachment_route_refusal(&self) -> Option<String> {
+        (!self.input.attachments().is_empty()).then(|| {
+            "images can only be sent with a normal coordinator prompt; remove them from the draft first"
+                .to_owned()
+        })
+    }
+
+    /// Refuse a non-submit route that carries images, and show why.
+    ///
+    /// Returns true when the draft must be kept. Member-target routing calls
+    /// this before taking the draft, exactly as Ctrl-Q, a busy Enter, and a
+    /// member send do.
+    pub fn refuse_attachment_route(&mut self) -> bool {
+        let Some(message) = self.attachment_route_refusal() else {
+            return false;
+        };
+
+        self.set_status(message.clone());
+        self.active_transcript_mut()
+            .entries
+            .push(Entry::Info(message));
+        self.active_transcript_mut().jump_to_latest();
+
+        true
+    }
+
+    /// Why an ordinary image submission must wait for discovery to settle.
+    ///
+    /// The driver holds gated prompts in the queue, and a queued turn never
+    /// carries images; refusing here keeps the token and the image together
+    /// instead of leaving an invisible pending image behind.
+    pub fn attachment_submit_refusal(&self) -> Option<String> {
+        if self.input.attachments().is_empty() {
+            return None;
+        }
+
+        (self.catalog_pending() || self.mcp_pending()).then(|| {
+            "the model or MCP startup is still settling; the image prompt was not sent and the draft was kept"
+                .to_owned()
+        })
+    }
+
+    /// Refuse an image submission deferred by discovery, and show why.
+    pub fn refuse_attachment_submit(&mut self) -> bool {
+        let Some(message) = self.attachment_submit_refusal() else {
+            return false;
+        };
+
+        self.set_status(message.clone());
+        self.active_transcript_mut()
+            .entries
+            .push(Entry::Info(message));
+        self.active_transcript_mut().jump_to_latest();
+
+        true
     }
 
     /// The driver acknowledges exactly what it retracted, which may differ
@@ -149,7 +212,7 @@ impl AppState {
         }
 
         steering.extend(follow_ups);
-        let draft = self.input.as_str();
+        let draft = self.input.typed_text();
         if !draft.is_empty() {
             steering.push(draft.to_owned());
         }

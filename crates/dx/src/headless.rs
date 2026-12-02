@@ -1229,6 +1229,7 @@ mod tests {
                 text: "hi".to_owned(),
                 source: dx_core::event::UserMessageSource::Submitted,
                 images: Vec::new(),
+                delivery_id: None,
             },
             AgentEvent::TurnFinished {
                 turn: 1,

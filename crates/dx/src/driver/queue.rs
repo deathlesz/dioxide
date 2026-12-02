@@ -2,7 +2,7 @@
 //!
 //! Both belong to the session and are replaced together when the session
 //! changes, so one module owns the journaled queue operations, the attachment
-//! intake, and the events that keep the tray and the queue panel honest.
+//! intake, and the events that keep the composer and the queue panel honest.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -116,7 +116,11 @@ impl Queue {
     }
 }
 
-/// Images that will ride the next submitted prompt.
+/// Images that will ride the next ordinary submitted prompt.
+///
+/// The draft names them by stable identity, never by display position: a
+/// submission selects exactly the images it names, queued and background turns
+/// select none, and an identity the driver no longer holds fails closed.
 pub(super) struct Attachments {
     pending: Vec<ImageInput>,
     max_encoded_bytes: usize,
@@ -130,16 +134,68 @@ impl Attachments {
         }
     }
 
-    pub(super) fn images(&self) -> &[ImageInput] {
-        &self.pending
-    }
-
-    pub(super) fn take(&mut self) -> Vec<ImageInput> {
-        std::mem::take(&mut self.pending)
-    }
-
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+    }
+
+    /// Stable identity of a pending image: its stored path.
+    fn id(image: &ImageInput) -> String {
+        image.path.display().to_string()
+    }
+
+    /// The named images, in the requested order, without taking them.
+    ///
+    /// Resolution happens before anything is removed, so one stale identity
+    /// refuses the whole submission instead of silently substituting whatever
+    /// is pending now. The images are forgotten only after the submission's
+    /// journal record is accepted, so a failed write keeps them pending.
+    pub(super) fn select(&self, ids: &[String]) -> Result<Vec<ImageInput>, String> {
+        let mut positions = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let Some(position) = self.pending.iter().position(|image| Self::id(image) == *id)
+            else {
+                return Err(format!(
+                    "the image {id} is no longer pending; the prompt was not sent"
+                ));
+            };
+
+            if positions.contains(&position) {
+                return Err(format!(
+                    "the image {id} was named twice; the prompt was not sent"
+                ));
+            }
+
+            positions.push(position);
+        }
+
+        Ok(positions
+            .iter()
+            .map(|position| self.pending[*position].clone())
+            .collect())
+    }
+
+    /// Forget images a successful submission named.
+    pub(super) fn consume(&mut self, ids: &[String]) {
+        self.pending
+            .retain(|image| !ids.iter().any(|id| Self::id(image) == *id));
+    }
+
+    /// Forget one image by stable identity.
+    pub(super) fn remove(&mut self, id: &str, events: &Events) -> bool {
+        let before = self.pending.len();
+
+        self.pending.retain(|image| Self::id(image) != id);
+
+        if self.pending.len() == before {
+            return false;
+        }
+
+        events.control(UiControl::AttachmentRemoved {
+            path: id.to_owned(),
+        });
+
+        true
     }
 
     /// Show the images a resumed session had already attached.
@@ -321,4 +377,112 @@ pub(super) async fn paste(runtime: &mut Runtime, session: &Session, events: &Eve
         .attachments
         .paste(&runtime.paths, &session.journal, events)
         .await;
+}
+
+/// `TuiCommand::RemoveAttachment`: durably forget one inline image by identity.
+///
+/// The removal record is written before the pending image is dropped, so a
+/// resume agrees with the draft. If the journal refuses it, the image stays
+/// pending and its token is restored instead of detaching the two.
+pub(super) async fn remove(
+    runtime: &mut Runtime,
+    journal: &Option<Arc<SessionJournal>>,
+    id: &str,
+    events: &Events,
+) {
+    let Ok(images) = runtime.attachments.select(&[id.to_owned()]) else {
+        return;
+    };
+    let Some(image) = images.into_iter().next() else {
+        return;
+    };
+
+    if let Some(journal) = journal
+        && let Err(error) = journal.record_attachment_removed(id.to_owned()).await
+    {
+        events.send(AgentEvent::Error {
+            message: format!("could not record the image removal: {error}"),
+        });
+        emit_attachment(events, &image);
+
+        return;
+    }
+
+    runtime.attachments.remove(id, events);
+}
+
+/// Put the images a deferred submission named back into the draft.
+///
+/// A queued prompt cannot carry images; the driver keeps them pending and
+/// re-publishes their tokens so the user can see, remove, or submit them again.
+pub(super) fn restore_selected(runtime: &Runtime, ids: &[String], events: &Events) {
+    let Ok(images) = runtime.attachments.select(ids) else {
+        return;
+    };
+
+    for image in &images {
+        emit_attachment(events, image);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Attachments;
+    use dx_core::content::ImageInput;
+
+    fn image(path: &std::path::Path) -> ImageInput {
+        ImageInput::new("image/png", path.to_owned(), 1, 1, 3)
+    }
+
+    /// Only a submission that names an image by identity may take it. Queued
+    /// and background turns name none, and one stale identity refuses the
+    /// submission rather than substituting whatever is pending now.
+    #[test]
+    fn only_the_explicit_normal_submit_consumes_attachments() {
+        let directory = tempfile::tempdir().expect("temp images");
+        let one_path = directory.path().join("one.png");
+        let two_path = directory.path().join("two.png");
+        let late_path = directory.path().join("late.png");
+        let one = image(&one_path);
+        let two = image(&two_path);
+        let late = image(&late_path);
+        let mut attachments = Attachments::new(1024);
+
+        attachments.pending = vec![one.clone(), two.clone()];
+
+        // An unrelated queued or background turn passes no identities: it
+        // consumes nothing.
+        assert!(attachments.select(&[]).expect("no ids").is_empty());
+        assert_eq!(attachments.pending, vec![one.clone(), two.clone()]);
+
+        // An identity the driver does not hold fails closed, and nothing is
+        // removed or replaced by the image that happens to be pending.
+        let stale = late.path.display().to_string();
+
+        assert!(attachments.select(&[stale]).is_err());
+        assert_eq!(attachments.pending, vec![one.clone(), two.clone()]);
+
+        // A deleted image is gone even if its old identity is submitted.
+        let removed = two.path.display().to_string();
+
+        attachments.pending.retain(|image| image.path != two.path);
+        assert!(attachments.select(&[removed]).is_err());
+        assert_eq!(attachments.pending, vec![one.clone()]);
+
+        // A normal submission selects exactly the named images in its own
+        // order, and only the accepted submission forgets them.
+        attachments.pending = vec![one.clone(), two.clone()];
+
+        let ids = [
+            two.path.display().to_string(),
+            one.path.display().to_string(),
+        ];
+        let selected = attachments.select(&ids).expect("both pending");
+
+        assert_eq!(selected, vec![two, one]);
+        assert_eq!(attachments.pending.len(), 2);
+
+        attachments.consume(&ids);
+        assert!(attachments.pending.is_empty());
+    }
 }

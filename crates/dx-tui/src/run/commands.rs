@@ -421,7 +421,7 @@ fn report_swarm(state: &mut AppState) {
         .agents
         .views
         .iter()
-        .filter(|agent| agent.swarm)
+        .filter(|agent| agent.swarm.as_deref() == Some(swarm.name.as_str()))
         .map(|agent| (agent.address(), agent.status_label().to_owned()))
         .collect::<Vec<_>>();
     let report = swarm.status_report(&members);
@@ -574,9 +574,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{apply_skill_snapshot, run_command};
-    use crate::bridge::{SkillsSnapshot, TuiCommand};
+    use crate::bridge::{SkillsSnapshot, TaskView, TuiCommand};
     use crate::run::test_support::{live_swarm, load_sessions, load_skills, session, skill, state};
-    use crate::state::Entry;
+    use crate::state::{AppState, Entry};
+    use dx_core::task::TaskState;
 
     #[test]
     fn mode_and_model_commands_wait_for_the_driver_before_updating_the_header() {
@@ -1075,6 +1076,7 @@ mod tests {
             text: "check the diff".to_owned(),
             source: dx_core::event::UserMessageSource::Submitted,
             images: Vec::new(),
+            delivery_id: None,
         });
 
         assert_eq!(
@@ -1345,5 +1347,109 @@ mod tests {
         };
 
         assert_eq!(report, "no skills installed");
+    }
+
+    fn screen(state: &mut AppState, width: u16, height: u16) -> String {
+        let mut layout = crate::ui::TranscriptLayout::default();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| crate::ui::render(frame, state, &mut layout))
+            .expect("draw succeeds");
+
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()));
+            }
+
+            screen.push('\n');
+        }
+
+        screen
+    }
+
+    /// The sidebar row leads with the state glyph, the task id, and the tasks
+    /// it waits on; `/tasks` stays the complete listing when the column elides.
+    #[test]
+    fn task_sidebar_shows_ids_and_prerequisites_before_title() {
+        let mut state = state();
+
+        state.agents.tasks = vec![
+            TaskView {
+                id: "t4".to_owned(),
+                title: "Run tests".to_owned(),
+                state: TaskState::Pending,
+                blocked: true,
+                deps: vec!["t2".to_owned(), "t3".to_owned()],
+            },
+            TaskView {
+                id: "t1".to_owned(),
+                title: "Write parser".to_owned(),
+                state: TaskState::InProgress,
+                blocked: false,
+                deps: Vec::new(),
+            },
+            TaskView {
+                id: "t7".to_owned(),
+                title: "Land the whole integration branch without losing commits".to_owned(),
+                state: TaskState::Pending,
+                blocked: true,
+                deps: vec!["t2".to_owned(), "t3".to_owned()],
+            },
+        ];
+
+        let screen = screen(&mut state, 110, 20);
+        let row = |id: &str| {
+            screen
+                .lines()
+                .find(|line| line.contains(id))
+                .unwrap_or_else(|| panic!("no task row for {id}: {screen}"))
+        };
+
+        let linked = row("t4");
+        let link = linked
+            .find("⊘ t4 ← t2,t3")
+            .expect("the link is missing from the row");
+        let title = linked.find("Run tests").expect("the title is missing");
+
+        assert!(
+            link < title,
+            "the link does not precede the title: {linked}"
+        );
+
+        let plain = row("t1");
+
+        assert!(plain.contains("● t1 Write parser"), "{plain}");
+        assert!(
+            !plain.contains('←'),
+            "a task without prerequisites has no arrow: {plain}"
+        );
+
+        // The 30-column sidebar leaves 28 cells: the long title elides after
+        // the link, so what the task waits on survives the narrow column.
+        let long = row("t7");
+
+        assert!(
+            long.contains("⊘ t7 ← t2,t3"),
+            "the elision lost the link: {long}"
+        );
+        assert!(long.contains('…'), "the title was not elided: {long}");
+
+        let (commands, _received) = mpsc::unbounded_channel();
+
+        run_command(&mut state, &commands, "/tasks");
+
+        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
+            panic!("not an info entry");
+        };
+
+        assert!(
+            report.contains("t4 Run tests after t2, t3 [blocked]"),
+            "/tasks lost the prerequisite list: {report}"
+        );
     }
 }

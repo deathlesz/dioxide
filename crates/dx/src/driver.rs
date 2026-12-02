@@ -635,7 +635,7 @@ async fn handle_command(
             TuiCommand::Cancel | TuiCommand::CancelAll => {
                 turn::pause_children(session, events).await;
             }
-            TuiCommand::Submit(_)
+            TuiCommand::Submit { .. }
             | TuiCommand::Steer(_)
             | TuiCommand::Btw { .. }
             | TuiCommand::Handoff
@@ -666,8 +666,39 @@ async fn handle_command(
         // A cancel with nothing running is already satisfied. It stays a no-op
         // rather than an error, because a user pressing ctrl+c twice is normal.
         TuiCommand::Cancel | TuiCommand::CancelAll => true,
-        TuiCommand::Submit(prompt) | TuiCommand::Steer(prompt) => {
-            turn::submit(session, runtime, discovery, command_rx, prompt, events).await;
+        TuiCommand::Submit {
+            prompt,
+            attachments,
+        } => {
+            turn::submit(
+                session,
+                runtime,
+                discovery,
+                command_rx,
+                prompt,
+                attachments,
+                events,
+            )
+            .await;
+
+            true
+        }
+        TuiCommand::Steer(prompt) => {
+            turn::submit(
+                session,
+                runtime,
+                discovery,
+                command_rx,
+                prompt,
+                Vec::new(),
+                events,
+            )
+            .await;
+
+            true
+        }
+        TuiCommand::RemoveAttachment { id } => {
+            queue::remove(runtime, &session.journal, &id, events).await;
 
             true
         }
@@ -841,6 +872,7 @@ async fn open_member(session: &Session, runtime: &Runtime, agent: String, events
         .unwrap_or_else(|poison| poison.into_inner().clone());
     let paths = runtime.paths.clone();
     let target = agent.clone();
+    let view_session = session_id.clone().unwrap_or_default();
 
     let transcript = tokio::task::spawn_blocking(move || {
         member_transcript(&paths, session_id.as_deref(), known, &target, working)
@@ -852,7 +884,7 @@ async fn open_member(session: &Session, runtime: &Runtime, agent: String, events
         Err(error) => Err(format!("cannot show @{agent}: {error}")),
     };
 
-    answer_member_view(agent, transcript, events);
+    answer_member_view(agent, view_session, transcript, events);
 }
 
 /// Whether the session knows `agent`, and whether it is inside a turn.
@@ -874,25 +906,38 @@ fn member_state(session: &Session, agent: &str) -> (bool, bool) {
     (true, member.status == ChildStatus::Working)
 }
 
+/// A member view's answer: its transcript, and the usage records from the same
+/// journal read.
+type MemberViewCapture = (
+    Vec<dx_core::event::HistoryEntry>,
+    Vec<dx_core::journal::UsageRecord>,
+);
+
 /// Answer one member-view request with its history, or with why there is none.
 ///
 /// A refusal still answers the view: an empty history clears the row that says
 /// the transcript is loading, and the warning says why the transcript is empty.
 fn answer_member_view(
     agent: String,
-    transcript: Result<Vec<dx_core::event::HistoryEntry>, String>,
+    session_id: String,
+    transcript: Result<MemberViewCapture, String>,
     events: &Events,
 ) {
-    let entries = match transcript {
-        Ok(entries) => entries,
+    let (entries, usage) = match transcript {
+        Ok(view) => view,
         Err(message) => {
             events.send(AgentEvent::Warning { message });
 
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     };
 
-    events.control(dx_tui::bridge::UiControl::MemberHistory { agent, entries });
+    events.control(dx_tui::bridge::UiControl::MemberHistory {
+        session_id,
+        agent,
+        entries,
+        usage,
+    });
 }
 
 /// The transcript of one member, or the warning that explains why there is none.
@@ -906,7 +951,7 @@ fn member_transcript(
     known: bool,
     agent: &str,
     working: bool,
-) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
+) -> Result<MemberViewCapture, String> {
     if !known {
         return Err(format!("@{agent} is not a member of this session"));
     }
@@ -922,20 +967,24 @@ fn member_transcript(
 }
 
 /// The transcript of one member, rebuilt from the journal that member wrote.
+///
+/// The usage records come with the same journal read, so the view's footer is
+/// the member's own spend rather than the coordinator's, and the request ids in
+/// them are what a live event for the same request is merged against.
 fn member_history(
     paths: &StatePaths,
     session_id: &str,
     agent: &str,
     working: bool,
-) -> Result<Vec<dx_core::event::HistoryEntry>, String> {
-    let conversation = crate::child_journal::ChildJournal::load_view(
+) -> Result<MemberViewCapture, String> {
+    let view = crate::child_journal::ChildJournal::load_view(
         &paths.session_dir(session_id),
         agent,
         working,
     )
     .map_err(|error| error.to_string())?;
 
-    Ok(frontend::history_entries(&conversation))
+    Ok((frontend::history_entries(&view.conversation), view.usage))
 }
 
 #[cfg(test)]
@@ -1315,6 +1364,221 @@ mod tests {
         let loaded = crate::session::load_read_only(&paths, &id).unwrap();
         assert!(loaded.conversation.messages().is_empty());
         assert_eq!(loaded.queued, [item]);
+        assert_eq!(loaded.attachments, [image]);
+    }
+
+    /// A refused submission after the driver selected its images puts their
+    /// tokens back in the composer instead of orphaning them in the runtime.
+    #[tokio::test]
+    async fn a_refused_submission_restores_its_attachment_tokens() {
+        use crate::session::SessionJournal;
+        use dx_core::Mode;
+        use dx_core::content::ImageInput;
+        use dx_core::event::{AgentEvent, EventEmitter};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().to_owned();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project_root,
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                Default::default(),
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let session_id = journal.id().clone();
+        let image = ImageInput::new("image/png", temp.path().join("pending.png"), 1, 1, 20);
+        let image_path = image.path.display().to_string();
+        journal.record_attachment(image.clone()).await.unwrap();
+
+        let mut session = mode_test_session(temp.path()).await;
+        session.journal = Some(Arc::clone(&journal));
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger,
+                project_root,
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![image.clone()],
+                session_id: session_id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        journal.fail_next_write_for_test();
+
+        let mut initial = false;
+        let mut restored = false;
+        let mut refused = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = bridge.event_rx.recv().await {
+                match event {
+                    UiEvent::Control(UiControl::AttachmentAdded { path, .. })
+                        if path == image_path =>
+                    {
+                        if initial {
+                            restored = true;
+                        } else {
+                            initial = true;
+                            bridge
+                                .command_tx
+                                .send(TuiCommand::Submit {
+                                    prompt: "describe it".to_owned(),
+                                    attachments: vec![image_path.clone()],
+                                })
+                                .unwrap();
+                        }
+                    }
+                    UiEvent::Agent(AgentEvent::Error { message })
+                        if message.contains("stopped accepting input") =>
+                    {
+                        refused = true;
+                    }
+                    UiEvent::Agent(AgentEvent::UserMessage { .. })
+                    | UiEvent::Agent(AgentEvent::TurnStarted { .. }) => {
+                        panic!("a refused submission ran or was acknowledged")
+                    }
+                    _ => {}
+                }
+
+                if initial && restored && refused {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(initial && restored && refused);
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &session_id).unwrap();
+        assert!(loaded.conversation.messages().is_empty());
+        assert_eq!(loaded.attachments, [image]);
+    }
+
+    /// A select that fails closed starts no turn, so it must report the normal
+    /// error that releases the composer's waiting state, not a warning.
+    #[tokio::test]
+    async fn a_stale_selected_image_is_an_error_and_starts_no_turn() {
+        use crate::session::SessionJournal;
+        use dx_core::Mode;
+        use dx_core::content::ImageInput;
+        use dx_core::event::{AgentEvent, EventEmitter};
+        use dx_tui::bridge::{TuiCommand, UiEvent};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().to_owned();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project_root,
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                Default::default(),
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let session_id = journal.id().clone();
+        let image = ImageInput::new("image/png", temp.path().join("pending.png"), 1, 1, 20);
+        journal.record_attachment(image.clone()).await.unwrap();
+
+        let mut session = mode_test_session(temp.path()).await;
+        session.journal = Some(Arc::clone(&journal));
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger,
+                project_root,
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![image.clone()],
+                session_id: session_id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        let stale = temp.path().join("stale.png").display().to_string();
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "describe it".to_owned(),
+                attachments: vec![stale],
+            })
+            .unwrap();
+
+        let mut refused = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = bridge.event_rx.recv().await {
+                match event {
+                    UiEvent::Agent(AgentEvent::Error { message })
+                        if message.contains("no longer pending") =>
+                    {
+                        refused = true;
+                        break;
+                    }
+                    UiEvent::Agent(AgentEvent::Warning { message })
+                        if message.contains("no longer pending") =>
+                    {
+                        panic!("a failed select was only a warning: {message}")
+                    }
+                    UiEvent::Agent(AgentEvent::UserMessage { .. })
+                    | UiEvent::Agent(AgentEvent::TurnStarted { .. }) => {
+                        panic!("a failed select ran or acknowledged a turn")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(refused, "the stale select was never reported as an error");
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &session_id).unwrap();
+        assert!(loaded.conversation.messages().is_empty());
         assert_eq!(loaded.attachments, [image]);
     }
 
@@ -2058,23 +2322,57 @@ mod tests {
             ))
             .await
             .unwrap();
+        // A delivered message records its provenance, so the rebuilt view draws
+        // a received block instead of a prompt the member typed.
+        journal
+            .record_message(&Message::delivered_user_text("also check the lexer"))
+            .await
+            .unwrap();
+        journal
+            .record_usage(&dx_core::journal::UsageRecord {
+                request_id: "member-1".to_owned(),
+                model: "test/model".to_owned(),
+                agent: "a2".to_owned(),
+                kind: "turn".to_owned(),
+                usage: dx_core::usage::Usage {
+                    input_tokens: Some(120),
+                    output_tokens: Some(8),
+                    cost_usd: Some("0.20".to_owned()),
+                    ..dx_core::usage::Usage::default()
+                },
+            })
+            .await
+            .unwrap();
 
-        let entries = super::member_history(&paths, "session-1", "a2", false).unwrap();
+        let (entries, usage) = super::member_history(&paths, "session-1", "a2", false).unwrap();
 
         let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
         assert_eq!(
             texts,
-            vec!["check the parser", "the parser is clean"],
+            vec![
+                "check the parser",
+                "the parser is clean",
+                "also check the lexer"
+            ],
             "{entries:?}"
         );
+        assert_eq!(
+            entries[2].role,
+            dx_core::event::HistoryRole::Message,
+            "a delivered message was rebuilt as input the member typed: {entries:?}"
+        );
+        // The usage comes from the same journal read as the transcript, so the
+        // view's footer describes the conversation it is showing.
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(usage[0].request_id, "member-1");
+        assert_eq!(usage[0].usage.cost_usd.as_deref(), Some("0.20"));
 
         // A member that never ran a turn answers with an empty transcript
         // instead of failing the view.
-        assert!(
-            super::member_history(&paths, "session-1", "a9", false)
-                .unwrap()
-                .is_empty()
-        );
+        let (entries, usage) = super::member_history(&paths, "session-1", "a9", false).unwrap();
+
+        assert!(entries.is_empty());
+        assert!(usage.is_empty());
     }
 
     #[tokio::test]
@@ -2096,17 +2394,18 @@ mod tests {
             .await
             .unwrap();
 
-        let entries =
+        let (entries, usage) =
             super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+
         assert_eq!(entries.len(), 1);
+        assert!(usage.is_empty());
 
         // A member the session never gave a turn answers with an empty
         // transcript, not a warning.
-        assert!(
-            super::member_transcript(&paths, Some("session-1"), true, "a1", false)
-                .unwrap()
-                .is_empty()
-        );
+        let (entries, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a1", false).unwrap();
+
+        assert!(entries.is_empty());
 
         assert_eq!(
             super::member_transcript(&paths, Some("session-1"), false, "a9", false).unwrap_err(),
@@ -2142,6 +2441,7 @@ mod tests {
 
         super::answer_member_view(
             "a9".to_owned(),
+            "session-1".to_owned(),
             Err("@a9 is not a member of this session".to_owned()),
             &events,
         );
@@ -2149,7 +2449,11 @@ mod tests {
         let (_, answer) = control.try_recv().expect("a member history answer");
 
         assert!(
-            matches!(&answer, UiControl::MemberHistory { agent, entries } if agent == "a9" && entries.is_empty()),
+            matches!(
+                &answer,
+                UiControl::MemberHistory { session_id, agent, entries, .. }
+                    if session_id == "session-1" && agent == "a9" && entries.is_empty()
+            ),
             "{answer:?}"
         );
         assert!(
@@ -2178,14 +2482,41 @@ mod tests {
             truncated: false,
             call_id: None,
             running: false,
+            delivery_id: None,
+        }];
+        let usage = vec![dx_core::journal::UsageRecord {
+            request_id: "member-1".to_owned(),
+            model: "test/model".to_owned(),
+            agent: "a2".to_owned(),
+            kind: "turn".to_owned(),
+            usage: dx_core::usage::Usage {
+                cost_usd: Some("0.20".to_owned()),
+                ..dx_core::usage::Usage::default()
+            },
         }];
 
-        super::answer_member_view("a2".to_owned(), Ok(entries.clone()), &events);
+        super::answer_member_view(
+            "a2".to_owned(),
+            "session-1".to_owned(),
+            Ok((entries.clone(), usage.clone())),
+            &events,
+        );
 
         let (_, answer) = control.try_recv().expect("a member history answer");
 
         assert!(
-            matches!(&answer, UiControl::MemberHistory { agent, entries: sent } if agent == "a2" && sent == &entries),
+            matches!(
+                &answer,
+                UiControl::MemberHistory {
+                    session_id,
+                    agent,
+                    entries: sent,
+                    usage: sent_usage,
+                } if session_id == "session-1"
+                    && agent == "a2"
+                    && sent == &entries
+                    && sent_usage == &usage
+            ),
             "{answer:?}"
         );
     }
@@ -2261,7 +2592,7 @@ mod tests {
         journal.record_dispatch(&call).await.unwrap();
 
         let (known, working) = super::member_state(&session, "a2");
-        let entries =
+        let (entries, _) =
             super::member_transcript(&paths, Some("session-1"), known, "a2", working).unwrap();
 
         assert!(
@@ -2272,7 +2603,8 @@ mod tests {
         );
 
         // The same journal for a member that is not working reads as interrupted.
-        let idle = super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+        let (idle, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
 
         assert!(idle.iter().all(|entry| !entry.running), "{idle:?}");
         assert!(
@@ -3309,6 +3641,25 @@ mod tests {
         assert!(entries[1].text.contains("</process_notice>"));
     }
 
+    /// A message another agent delivered carries its provenance in the journal,
+    /// so a rebuilt member transcript draws a received block. Input recorded
+    /// before that provenance existed stays the user row it was recorded as.
+    #[test]
+    fn a_delivered_message_renders_as_a_received_block_not_a_user_prompt() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::delivered_user_text("also check the lexer"));
+        conversation.push(Message::user_text("a legacy steer"));
+
+        let entries = history_entries(&conversation);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, HistoryRole::Message);
+        assert_eq!(entries[0].text, "also check the lexer");
+        assert_eq!(entries[1].role, HistoryRole::User);
+        assert_eq!(entries[1].text, "a legacy steer");
+    }
+
     #[test]
     fn a_resumed_continuation_renders_only_its_assistant_text() {
         // Resume rebuilds the transcript from messages, and a signature can ride
@@ -4080,7 +4431,7 @@ mod tests {
     /// this test pins the transition itself.
     ///
     /// Startup restoration and `/resume` are different code paths, and drifting
-    /// apart here is what left the tray, the picker, and the context footer
+    /// apart here is what left the composer, the picker, and the context footer
     /// disagreeing after a switch (M1, C7, E7).
     #[tokio::test]
     async fn a_resume_publishes_what_a_fresh_start_of_that_session_publishes() {

@@ -28,9 +28,10 @@ impl AppState {
         // Borrowing the saved rows avoids cloning every session title on each
         // keystroke; the completion table only reads them.
         let sessions = self.resumable_sessions().collect::<Vec<_>>();
+        let typed = self.input.typed_text();
 
         self.completions.items = commands::suggestions(
-            self.input.as_str(),
+            &typed,
             &sessions,
             &self.discovery.skills,
             &self.discovery.files,

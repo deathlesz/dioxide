@@ -135,8 +135,9 @@ impl ChildInputs<'_> {
     ///
     /// The task tools are registered before the child runtime snapshots the
     /// registry: `tools_for` intersects a role's tool names with that snapshot,
-    /// so registering them afterwards silently denied every child the ability to
-    /// claim the task its own spawn created.
+    /// so registering them afterwards would silently leave `task_*` out of every
+    /// child's registry. Spawning creates no task; the tools only serve the
+    /// model's own checklist.
     pub(super) async fn install(self, registry: &mut ToolRegistry) -> ChildTools {
         let ChildInputs {
             settings,

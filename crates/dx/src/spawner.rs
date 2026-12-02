@@ -22,7 +22,7 @@ use dx_tools::task_tools::{SharedTasks, TaskSink};
 
 use crate::children::{ChildRuntime, SessionBinding, run_member};
 use crate::session::SessionJournal;
-use crate::worktrees::{GitWorktrees, SessionWorktrees};
+use crate::worktrees::SessionWorktrees;
 
 /// Shared state the spawn tools and the driver both read.
 pub struct SpawnerState {
@@ -757,7 +757,16 @@ impl AgentSpawner for SessionSpawner {
         Arc::<SessionWorktrees>::clone(&self.state.worktrees)
     }
 
-    async fn allocate(&self) -> Result<AgentId, String> {
+    async fn allocate(&self, isolation: Isolation) -> Result<AgentId, String> {
+        // A repository can appear after this session started: the user or an
+        // agent may initialize one. Probe again before the branch scan for an
+        // isolated child, so its id is allocated above the branches that now
+        // exist and a worktree can be cut from the commit that now exists.
+        // Shared children need no worktree, so they never pay for the probe.
+        if isolation.is_worktree() {
+            self.state.worktrees.refresh_if_unavailable().await;
+        }
+
         // The registry restarts at zero in every process, while a resumed
         // session keeps its children's journals, worktrees, and branches.
         let session_dir = self
@@ -1110,8 +1119,10 @@ impl TaskSink for JournalTaskSink {
 ///
 /// A project outside Git is not an error here: read-only children can still run
 /// shared. Only a child that asks for `worktree` isolation is refused, and it is
-/// refused with an error rather than silently sharing the tree. The returned
-/// source is rebound to each new session by [`SpawnerState::rebind`].
+/// refused with an error rather than silently sharing the tree. The inputs are
+/// kept on the handle, so an isolated spawn probes again after the user or an
+/// agent initializes a repository; the returned source is rebound to each new
+/// session by [`SpawnerState::rebind`].
 ///
 /// Runs on the blocking pool: `discover` executes `git rev-parse`, and doing that
 /// inline in an async function would block a runtime worker. The pty tests run on
@@ -1126,36 +1137,11 @@ pub async fn discover_worktrees(
         .worktree_root
         .clone()
         .unwrap_or_else(|| paths.root.clone());
-    let project = settings.root.path.clone();
-    let identity = session.to_owned();
-    let discovered = tokio::task::spawn_blocking(move || {
-        GitWorktrees::discover(&project, &state_root, &identity)
-    })
-    .await;
+    let worktrees = SessionWorktrees::discovering(&settings.root.path, &state_root, session);
 
-    let discovered = match discovered {
-        Ok(result) => result,
-        Err(error) => {
-            tracing::debug!(
-                target: "dx::agents",
-                "worktree discovery task failed: {error}"
-            );
+    worktrees.refresh_if_unavailable().await;
 
-            return Arc::new(SessionWorktrees::unavailable());
-        }
-    };
-
-    match discovered {
-        Ok(trees) => Arc::new(SessionWorktrees::discovered(trees)),
-        Err(error) => {
-            tracing::debug!(
-                target: "dx::agents",
-                "worktree isolation is unavailable: {error}"
-            );
-
-            Arc::new(SessionWorktrees::unavailable())
-        }
-    }
+    Arc::new(worktrees)
 }
 
 #[cfg(test)]
@@ -1270,11 +1256,15 @@ mod tests {
             id: first.id().to_string(),
             journal: Some(Arc::clone(&first)),
         }));
+        // The sink and the spawner share one writer, as they do in production.
+        // A barrier then drains every queued task record, whichever seam queued
+        // it, so a test can read the journal without polling.
+        let task_records = spawn_task_writer();
         let tasks = Arc::new(SharedTasks::new(
             TaskGraph::new(),
             first.id().to_string(),
             Arc::new(JournalTaskSink {
-                records: spawn_task_writer(),
+                records: task_records.clone(),
                 binding: Arc::clone(&binding),
                 events: EventEmitter::channel().0,
             }),
@@ -1347,7 +1337,7 @@ mod tests {
             roles: std::collections::BTreeMap::new(),
             wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
-            task_writer: spawn_task_writer(),
+            task_writer: task_records,
         });
 
         // The real launcher: a fixture that starts a member runs the same loop
@@ -1527,6 +1517,92 @@ mod tests {
                 updated("task-1", TaskState::Pending),
                 updated("task-1", TaskState::InProgress),
             ]
+        );
+    }
+
+    /// A spawn starts a member and touches nothing else: the dependency-linked
+    /// graph the dashboard publishes and the task records the journal keeps are
+    /// exactly what the model left before the spawn.
+    #[tokio::test]
+    async fn spawning_a_real_member_leaves_the_task_graph_unchanged() {
+        let fixture = fixture().await;
+        let create = TaskCreateTool::new(Arc::clone(&fixture.tasks));
+        let update = TaskUpdateTool::new(Arc::clone(&fixture.tasks));
+
+        run(
+            &create,
+            &fixture.context,
+            json!({ "title": "write parser" }),
+        )
+        .await;
+        run(
+            &create,
+            &fixture.context,
+            json!({ "title": "run tests", "deps": ["task-1"] }),
+        )
+        .await;
+        run(
+            &create,
+            &fixture.context,
+            json!({ "title": "land", "deps": ["task-1", "task-2"] }),
+        )
+        .await;
+        run(
+            &update,
+            &fixture.context,
+            json!({ "id": "task-1", "state": "in_progress" }),
+        )
+        .await;
+
+        fixture
+            .state
+            .flush_task_writer()
+            .await
+            .expect("the task writer drains");
+
+        let published = fixture.tasks.graph().rows();
+        let recorded = fixture.journaled(&fixture.first);
+
+        // The barrier drained every queued seed record, so this is the model's
+        // whole linked graph, not a partially written one.
+        assert_eq!(published.len(), 3, "the seeded graph is incomplete");
+        assert_eq!(
+            published[2].deps,
+            vec![TaskId::new("task-1"), TaskId::new("task-2")],
+            "the seeded graph lost its link"
+        );
+        assert_eq!(
+            recorded.last(),
+            Some(&updated("task-1", TaskState::InProgress)),
+            "the last seeded record did not reach the journal"
+        );
+
+        SessionSpawner::new(Arc::clone(&fixture.state))
+            .start(spawn_request("a1", fixture.first.id().as_str()))
+            .await
+            .expect("the member starts");
+
+        // Anything the spawn queued is on disk before the journal is read.
+        fixture
+            .state
+            .flush_task_writer()
+            .await
+            .expect("the task writer drains");
+
+        assert_eq!(
+            fixture.state.registry.snapshots().len(),
+            1,
+            "the fixture's normal spawn path did not start a member"
+        );
+        assert_eq!(
+            fixture.tasks.graph().rows(),
+            published,
+            "a spawn changed the task graph the dashboard publishes"
+        );
+        assert_eq!(
+            fixture.journaled(&fixture.first),
+            recorded,
+            "a spawn recorded a task change"
         );
     }
 
@@ -1780,7 +1856,7 @@ mod tests {
         crate::worktrees::tests::git(&fixture.project, &["branch", &format!("dx/{second}/a4")]);
 
         let before = spawner
-            .allocate()
+            .allocate(Isolation::Worktree)
             .await
             .expect("the first session has room");
 
@@ -1808,7 +1884,10 @@ mod tests {
             .rebind(Some(Arc::clone(&fixture.second)), &[], Vec::new(), None)
             .await;
 
-        let after = spawner.allocate().await.expect("the new session has room");
+        let after = spawner
+            .allocate(Isolation::Worktree)
+            .await
+            .expect("the new session has room");
 
         assert_eq!(
             after.as_str(),
@@ -2363,8 +2442,12 @@ mod member_tests {
     use dx_tools::agent_tools::AgentSpawner;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use super::{SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, spawn_task_writer};
+    use super::{
+        SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, discover_worktrees,
+        spawn_task_writer,
+    };
     use crate::children::{ChildRuntime, RootView};
+    use crate::state::StatePaths;
 
     /// A provider these tests never run: they drive the registry and the
     /// journal, not a model.
@@ -3491,16 +3574,27 @@ mod member_tests {
         project: &std::path::Path,
         state_dir: &std::path::Path,
     ) -> (Arc<SpawnerState>, Arc<crate::worktrees::SessionWorktrees>) {
+        let worktrees = Arc::new(crate::worktrees::SessionWorktrees::discovered(
+            crate::worktrees::GitWorktrees::discover(project, state_dir, "s1")
+                .expect("a repository"),
+        ));
+        let state = landing_spawner_with(project, state_dir, Arc::clone(&worktrees));
+
+        (state, worktrees)
+    }
+
+    /// The same spawner over an already discovered worktree source.
+    fn landing_spawner_with(
+        project: &std::path::Path,
+        state_dir: &std::path::Path,
+        worktrees: Arc<crate::worktrees::SessionWorktrees>,
+    ) -> Arc<SpawnerState> {
         let registry = AgentRegistry::new(AgentLimits::default());
         let (events, _received) = EventEmitter::channel();
         let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
             id: "s1".to_owned(),
             journal: None,
         }));
-        let worktrees = Arc::new(crate::worktrees::SessionWorktrees::discovered(
-            crate::worktrees::GitWorktrees::discover(project, state_dir, "s1")
-                .expect("a repository"),
-        ));
         let wake = Arc::new(std::sync::Mutex::new(None));
         let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
             registry.clone(),
@@ -3568,7 +3662,7 @@ mod member_tests {
             )),
             runtime,
             swarm,
-            worktrees: Arc::clone(&worktrees),
+            worktrees,
             events,
             roles,
             catalog: std::sync::RwLock::new(Vec::new()).into(),
@@ -3581,7 +3675,140 @@ mod member_tests {
             .registry
             .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
 
-        (state, worktrees)
+        state
+    }
+
+    /// A session that starts outside Git can run isolated children once the
+    /// project becomes a repository with a commit, and the existing refusals
+    /// still hold until it does.
+    #[tokio::test]
+    async fn isolated_spawn_discovers_a_repository_initialized_during_the_session() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        // The source the composition root builds, before the project is a repo.
+        let mut settings = crate::children::tests::test_settings();
+        settings.root.path = project.path().to_path_buf();
+        let paths = StatePaths {
+            root: state_dir.path().to_path_buf(),
+            sessions: state_dir.path().join("sessions"),
+            usage: state_dir.path().join("usage"),
+        };
+        let worktrees = discover_worktrees(&settings, &paths, "s1").await;
+        let state = landing_spawner_with(project.path(), state_dir.path(), worktrees);
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let tool = dx_tools::agent_tools::SpawnAgentsTool::new(
+            spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
+        );
+        let context = ToolContext::new(project.path().to_path_buf(), project.path().to_path_buf());
+        let spawn_isolated = || {
+            ToolCall::new(
+                "call-spawn",
+                "spawn_agents",
+                serde_json::json!({
+                    "agents": [{
+                        "prompt": "own the parser",
+                        "name": "worker-a",
+                        "isolation": "worktree"
+                    }]
+                }),
+            )
+        };
+
+        let refused = tool
+            .execute(&spawn_isolated(), &context)
+            .await
+            .expect_err("a directory outside Git has no worktree to offer");
+
+        assert!(
+            refused.to_string().contains("isolation \"shared\""),
+            "the refusal still offers the shared tree: {refused}"
+        );
+
+        // A repository with no commit has no HEAD to cut a worktree from.
+        crate::worktrees::tests::git(project.path(), &["init", "--initial-branch=main"]);
+
+        let refused = tool
+            .execute(&spawn_isolated(), &context)
+            .await
+            .expect_err("an unborn HEAD has no worktree base");
+
+        assert!(
+            refused.to_string().contains("isolation \"shared\""),
+            "the refusal still offers the shared tree: {refused}"
+        );
+        assert!(
+            !project.path().join(".git/refs/heads/dx").exists(),
+            "a refused spawn creates no branch"
+        );
+
+        // The user's first commit is the base the session could not have earlier.
+        crate::worktrees::tests::commit_project(project.path());
+        std::fs::write(project.path().join("fixture.txt"), "fixture\n").expect("write");
+        crate::worktrees::tests::git(project.path(), &["add", "fixture.txt"]);
+        crate::worktrees::tests::git(project.path(), &["commit", "-m", "fixture"]);
+        let head = git_stdout(project.path(), &["rev-parse", "HEAD"]);
+
+        // An isolated spawn from HEAD still refuses a tree whose work it would miss.
+        std::fs::write(project.path().join("fixture.txt"), "uncommitted\n").expect("write");
+
+        let refused = tool
+            .execute(&spawn_isolated(), &context)
+            .await
+            .expect_err("a dirty tree is refused");
+
+        assert!(
+            refused.to_string().contains("local changes")
+                && refused.to_string().contains("fixture.txt"),
+            "the dirty-tree refusal is preserved: {refused}"
+        );
+        crate::worktrees::tests::git(project.path(), &["checkout", "--", "fixture.txt"]);
+
+        // The same session now has an isolated member and an integration base.
+        let swarm_name = state
+            .swarm
+            .start(
+                "fix the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+
+        tool.execute(&spawn_isolated(), &context)
+            .await
+            .expect("the isolated spawn starts after the first commit");
+
+        let member = state.registry.snapshots().pop().expect("the member");
+        let member_branch = format!("dx/s1/{}", member.id);
+        let worktree = member.worktree.expect("the member has a worktree");
+        let integration = state.swarm.integration().expect("the integration base");
+        let integration_branch = format!("dx/s1/swarm-{swarm_name}");
+
+        assert_eq!(
+            worktree.branch.as_deref(),
+            Some(member_branch.as_str()),
+            "{worktree:?}"
+        );
+        assert_eq!(
+            worktree.base_commit.as_deref(),
+            Some(head.as_str()),
+            "the member starts at the commit the session now has: {worktree:?}"
+        );
+        assert_eq!(
+            integration.branch.as_deref(),
+            Some(integration_branch.as_str()),
+            "{integration:?}"
+        );
+        assert_eq!(
+            integration.base_commit.as_deref(),
+            Some(head.as_str()),
+            "the integration base is the current HEAD: {integration:?}"
+        );
+        assert_eq!(git_stdout(&integration.path, &["rev-parse", "HEAD"]), head);
+        assert!(
+            worktree.path.join("fixture.txt").exists(),
+            "the worktree holds the committed fixture"
+        );
     }
 
     /// The trimmed stdout of one git query, with the developer's global

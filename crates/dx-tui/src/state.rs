@@ -43,7 +43,7 @@ use gates::SessionGates;
 use history::PromptHistory;
 pub use login::{Login, LoginModal};
 pub use member::MemberView;
-pub use mention::{PromptRoute, route_prompt};
+pub use mention::{ComposerRoute, PromptRoute, route_composer, route_prompt};
 pub use overlays::{Overlays, PlanAction, PlanChoice};
 use processes::Processes;
 use queue::Queue;
@@ -63,6 +63,14 @@ pub enum DownView {
     Activity,
     /// The swarm board drawer.
     Board,
+}
+
+/// An ordinary coordinator submission: typed text plus the stable identities
+/// of the inline images it carries, in draft order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedPrompt {
+    pub text: String,
+    pub attachments: Vec<String>,
 }
 
 /// Static information shown in the header.
@@ -583,6 +591,19 @@ impl AppState {
         self.status = status.into();
     }
 
+    /// The usage figures of the conversation on screen.
+    ///
+    /// A member view is a conversation of its own with its own journal, so the
+    /// footer follows it while it is open and returns to the session's own
+    /// totals when it closes. The two are never mixed: a member's spend is not
+    /// the coordinator's, and the coordinator's context is not the member's.
+    pub fn active_usage(&self) -> &UsageTotals {
+        match &self.member {
+            Some(member) => &member.usage,
+            None => &self.usage,
+        }
+    }
+
     /// The drawer `↓` opens for the state on screen: the board while a swarm is
     /// live or done, the activity menu when anything ran or is running, and
     /// nothing at all otherwise.
@@ -685,6 +706,7 @@ impl AppState {
                 text,
                 source,
                 images,
+                ..
             } => {
                 self.user_message(text, source, images);
             }
@@ -995,6 +1017,9 @@ impl AppState {
             } => {
                 self.attach_image(path, media_type, width, height, bytes);
             }
+            UiControl::AttachmentRemoved { path } => {
+                self.remove_attachment(&path);
+            }
             UiControl::QueueUpdated { items, paused } => {
                 self.apply_queue(items, paused);
             }
@@ -1033,8 +1058,13 @@ impl AppState {
             UiControl::HistoryRestored { entries } => {
                 self.restore_history(entries);
             }
-            UiControl::MemberHistory { agent, entries } => {
-                self.apply_member_history(agent, entries);
+            UiControl::MemberHistory {
+                session_id,
+                agent,
+                entries,
+                usage,
+            } => {
+                self.apply_member_history(&session_id, agent, entries, usage);
             }
             UiControl::MemberMessage { target, text } => {
                 self.transcript.entries.push(Entry::MemberCard {
@@ -1098,7 +1128,7 @@ impl AppState {
         self.turn.awaiting = false;
         self.turn.started = None;
         self.dismiss_plan_choice();
-        self.queue.attachments.clear();
+        self.input.clear_attachments();
         // The side panel and the prompt ring belong to the session that was
         // current when they were built.
         self.close_btw();
@@ -1113,9 +1143,12 @@ impl AppState {
         self.dismiss_plan_choice();
     }
 
-    /// The composer text.
-    pub fn input(&self) -> &str {
-        self.input.as_str()
+    /// The typed draft, without inline image tokens.
+    ///
+    /// Command routing, member addressing, history, and submission all read
+    /// this; the composer draws [`AppState::input_editor`]'s displayed text.
+    pub fn input(&self) -> String {
+        self.input.typed_text()
     }
 
     pub fn input_editor(&self) -> &Editor {
@@ -1128,23 +1161,31 @@ impl AppState {
         self.refresh_completions();
     }
 
-    pub fn clear_input(&mut self) {
-        self.input.clear();
+    /// Empty the draft and report the stable identities of any images it held,
+    /// so the caller can tell the driver to forget them.
+    pub fn clear_input(&mut self) -> Vec<String> {
+        let removed = self.input.clear();
+
         self.refresh_completions();
+
+        removed
     }
 
     /// Apply one editing command to the composer.
     ///
     /// Cursor movement leaves the text alone, so it must not rerun the
     /// completion scan: an `@` mention over a large tree is the most expensive
-    /// thing the composer can ask for.
-    pub fn edit_input(&mut self, edit: crate::edit::Edit) {
+    /// thing the composer can ask for. Returns the stable identities of any
+    /// images the edit removed.
+    pub fn edit_input(&mut self, edit: crate::edit::Edit) -> Vec<String> {
         if self.input.apply(edit) {
             // Any typing ends a recall: the recalled text is now the user's own.
             self.end_history();
             self.note_composer_activity();
             self.refresh_completions();
         }
+
+        self.input.take_removed_attachments()
     }
 
     /// Insert pasted text as one edit.
@@ -1222,22 +1263,32 @@ impl AppState {
     ///
     /// No transcript entry is written here: the driver emits
     /// [`AgentEvent::UserMessage`] once the prompt is journaled, so a failed
-    /// submission never leaves a phantom line.
-    pub fn submit(&mut self) -> Option<String> {
-        let text = self.input.as_str().trim().to_owned();
+    /// submission never leaves a phantom line. The images are named by stable
+    /// identity, in draft order, and only this ordinary submission path carries
+    /// them.
+    pub fn submit(&mut self) -> Option<SubmittedPrompt> {
+        let text = self.input.typed_text().trim().to_owned();
         self.note_composer_activity();
 
         if text.is_empty() {
-            self.clear_input();
+            // An image-only draft is not a prompt: keep both the token and the
+            // image rather than silently dropping what the user attached.
+            if self.input.attachments().is_empty() {
+                self.clear_input();
+            }
 
             return None;
         }
 
-        self.clear_input();
+        let attachments = self.input.attachment_ids();
+
+        let _ = self.input.clear();
+        let _ = self.input.take_removed_attachments();
+        self.refresh_completions();
         self.jump_to_latest();
         self.request_turn("requesting the model…");
 
-        Some(text)
+        Some(SubmittedPrompt { text, attachments })
     }
 
     pub fn push_char(&mut self, character: char) {
@@ -1480,9 +1531,80 @@ fn entries_from_history(
                 dx_core::event::HistoryRole::Info => {
                     notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
                 }
+                dx_core::event::HistoryRole::Message => {
+                    if entry.text.trim().is_empty() {
+                        return Vec::new();
+                    }
+
+                    Entry::MemberCard {
+                        heading: "Message received".to_owned(),
+                        body: entry.text,
+                        placement: CardPlacement::default(),
+                    }
+                }
             }]
         })
         .collect()
+}
+
+/// Turn one member's journal entries into transcript entries.
+///
+/// A board notice delivered to a member reads as one block per post it carried,
+/// not as the single decoded card the session shows for the notice addressed to
+/// the coordinator. Everything else takes the shared rebuild.
+fn member_entries_from_history(
+    entries: Vec<dx_core::event::HistoryEntry>,
+    mode: dx_core::policy::Mode,
+) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .flat_map(|entry| {
+            if entry.role == dx_core::event::HistoryRole::Info
+                && let Some(cards) = board_post_cards(&entry.text)
+            {
+                return cards;
+            }
+
+            entries_from_history(vec![entry], mode)
+        })
+        .collect()
+}
+
+/// One block per post a delivered board notice carries, in the order the notice
+/// carries them.
+///
+/// The body is the post text exactly as the notice delivered it, which may be
+/// the notice's truncation of a longer post; the board keeps the full text. The
+/// heading carries the post's id and sender, so a member's transcript reads as
+/// the messages it received rather than as the publication event that queued
+/// them.
+fn board_post_cards(text: &str) -> Option<Vec<Entry>> {
+    board_post_rows(text).map(|rows| rows.into_iter().map(|(_, card)| card).collect())
+}
+
+/// One block per post with the id that identifies it, so a live event can skip a
+/// post the history snapshot already drew.
+fn board_post_rows(text: &str) -> Option<Vec<(u64, Entry)>> {
+    let dx_core::notice::NoticeRow::Board(notice) = dx_core::notice::parse_notice(text)? else {
+        return None;
+    };
+
+    Some(
+        notice
+            .posts
+            .into_iter()
+            .map(|post| {
+                (
+                    post.id,
+                    Entry::MemberCard {
+                        heading: format!("Post #{} · @{}", post.id, post.from),
+                        body: post.text,
+                        placement: CardPlacement::default(),
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The short, human-facing tool label.
@@ -2258,6 +2380,7 @@ mod tests {
                     truncated: false,
                     call_id: Some("call-1".to_owned()),
                     running: false,
+                    delivery_id: None,
                 }],
                 dx_core::policy::Mode::Coding,
             );
@@ -2328,6 +2451,7 @@ mod tests {
                     truncated: false,
                     call_id: Some("call-1".to_owned()),
                     running: true,
+                    delivery_id: None,
                 }],
                 dx_core::policy::Mode::Coding,
             );
@@ -2356,6 +2480,7 @@ mod tests {
                     truncated: false,
                     call_id: Some("call-1".to_owned()),
                     running: true,
+                    delivery_id: None,
                 }],
                 dx_core::policy::Mode::Coding,
             )
@@ -2566,7 +2691,7 @@ mod tests {
                 status: ChildStatus::Working,
                 elapsed_ms: 0,
                 steps: 0,
-                swarm: false,
+                swarm: None,
                 worktree: None,
                 branch: None,
                 report: None,
@@ -2660,6 +2785,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -2685,6 +2811,7 @@ mod tests {
             text: "steer".to_owned(),
             source: dx_core::event::UserMessageSource::Steered,
             images: Vec::new(),
+            delivery_id: None,
         });
         state.remember_steering("queued steer".to_owned());
         state.transcript.scroll = 3;
@@ -2809,6 +2936,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -2870,6 +2998,7 @@ mod tests {
                     truncated: false,
                     call_id: None,
                     running: false,
+                    delivery_id: None,
                 }],
             });
 
@@ -2921,6 +3050,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -2952,6 +3082,7 @@ mod tests {
                     truncated: false,
                     call_id: None,
                     running: false,
+                    delivery_id: None,
                 }],
             });
 
@@ -2978,6 +3109,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -3029,6 +3161,35 @@ mod tests {
             vec![Entry::Assistant("partial".to_owned())]
         );
         assert!(!state.busy);
+    }
+
+    /// A submission refused before a turn starts is reported as an error; the
+    /// normal error path must release the busy/awaiting state it left behind.
+    #[test]
+    fn an_error_before_a_turn_start_releases_the_awaiting_composer() {
+        let mut state = state();
+
+        state.set_input("describe it");
+
+        let submitted = state.submit().expect("the prompt is submitted");
+
+        assert_eq!(submitted.text, "describe it");
+        assert!(state.busy, "the submission did not mark a waiting turn");
+        assert!(state.turn.awaiting);
+
+        state.apply_event(AgentEvent::Error {
+            message: "the image /state/stale.png is no longer pending; the prompt was not sent"
+                .to_owned(),
+        });
+
+        assert!(!state.busy, "the refused submission left the composer busy");
+        assert!(!state.turn.awaiting);
+        assert!(
+            state.transcript.entries.iter().any(|entry| {
+                matches!(entry, Entry::Error(message) if message.contains("no longer pending"))
+            }),
+            "the error never reached the transcript"
+        );
     }
 
     #[test]
@@ -3209,6 +3370,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -3618,6 +3780,7 @@ mod tests {
             text: "first".to_owned(),
             source: dx_core::event::UserMessageSource::Submitted,
             images: Vec::new(),
+            delivery_id: None,
         });
         state.apply_event(AgentEvent::ToolCallStarted {
             call_id: "call-1".to_owned(),
@@ -3782,10 +3945,12 @@ mod tests {
     }
 
     #[test]
-    fn an_attachment_stays_in_the_tray_until_the_driver_confirms_it() {
+    fn an_attachment_is_inline_until_the_journaled_submission_confirms_it() {
         let mut state = state();
         let image = image_input("image/png", "/state/images/one.png");
 
+        state.set_input("look at this".to_owned());
+        state.input.set_cursor(7);
         state.apply_event(UiControl::AttachmentAdded {
             path: image.path.display().to_string(),
             media_type: image.media_type.clone(),
@@ -3794,16 +3959,30 @@ mod tests {
             bytes: image.bytes,
         });
 
-        assert_eq!(state.queue.attachments, vec![image.clone()]);
+        assert_eq!(state.input_editor().attachments().len(), 1);
+        assert_eq!(
+            state.input_editor().attachments()[0].id,
+            image.path.display().to_string()
+        );
         assert!(state.transcript.entries.is_empty());
+        assert_eq!(state.input(), "look at this");
+
+        let submitted = state.submit().expect("the typed prompt");
+
+        assert_eq!(submitted.text, "look at this");
+        assert_eq!(
+            submitted.attachments,
+            vec![image.path.display().to_string()]
+        );
+        assert!(state.input_editor().attachments().is_empty());
 
         state.apply_event(AgentEvent::UserMessage {
             text: "look at this".to_owned(),
             source: dx_core::event::UserMessageSource::Submitted,
             images: vec![image],
+            delivery_id: None,
         });
 
-        assert!(state.queue.attachments.is_empty());
         assert_eq!(
             state.transcript.entries,
             vec![
@@ -3830,6 +4009,7 @@ mod tests {
                     truncated: false,
                     call_id: None,
                     running: false,
+                    delivery_id: None,
                 },
                 HistoryEntry {
                     role: dx_core::event::HistoryRole::Assistant,
@@ -3841,6 +4021,7 @@ mod tests {
                     truncated: false,
                     call_id: None,
                     running: false,
+                    delivery_id: None,
                 },
             ],
         });
@@ -3852,7 +4033,7 @@ mod tests {
                 Entry::Assistant("described".to_owned()),
             ]
         );
-        assert!(state.queue.attachments.is_empty());
+        assert!(state.input_editor().attachments().is_empty());
     }
 
     #[test]
@@ -3990,6 +4171,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -4099,6 +4281,7 @@ mod tests {
             text: "look at the tests".to_owned(),
             source: dx_core::event::UserMessageSource::Steered,
             images: Vec::new(),
+            delivery_id: None,
         });
 
         assert!(state.pending_steering().is_empty());
@@ -4220,7 +4403,10 @@ mod tests {
 
         state.set_input("  explain this  ".to_owned());
 
-        assert_eq!(state.submit().as_deref(), Some("explain this"));
+        assert_eq!(
+            state.submit().map(|submitted| submitted.text),
+            Some("explain this".to_owned())
+        );
         assert!(state.busy);
         assert!(state.input().is_empty());
         assert!(
@@ -4493,6 +4679,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -4566,6 +4753,7 @@ mod tests {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             }],
         });
 
@@ -5128,6 +5316,7 @@ mod tests {
                     truncated: false,
                     call_id: Some("call-1".to_owned()),
                     running: true,
+                    delivery_id: None,
                 },
                 HistoryEntry {
                     role: HistoryRole::Assistant,
@@ -5139,6 +5328,7 @@ mod tests {
                     truncated: false,
                     call_id: None,
                     running: false,
+                    delivery_id: None,
                 },
             ],
             dx_core::policy::Mode::Coding,
@@ -5159,6 +5349,7 @@ mod tests {
             truncated: false,
             call_id: None,
             running: false,
+            delivery_id: None,
         }
     }
 

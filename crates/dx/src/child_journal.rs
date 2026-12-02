@@ -44,6 +44,18 @@ struct Line<'a, T: serde::Serialize> {
     record: &'a T,
 }
 
+/// One member's journal, read once for its transcript view.
+///
+/// The conversation and the usage records come from the same bytes: a view's
+/// footer and the cards it shows describe one journal, and a request identity
+/// lets the live event for the same request merge without counting twice.
+pub struct ChildView {
+    /// The member's conversation as its transcript view shows it.
+    pub conversation: dx_core::message::Conversation,
+    /// Every usage record the journal carries, in the order it recorded them.
+    pub usage: Vec<UsageRecord>,
+}
+
 /// The journal one child agent writes to.
 pub struct ChildJournal {
     path: PathBuf,
@@ -158,15 +170,24 @@ impl ChildJournal {
     /// except that a call the journal dispatched and never answered is reported as
     /// running while `working`. A view knows the member is inside the call; a
     /// resume cannot, which is why it keeps the strict classifier.
+    ///
+    /// The usage records come from the same bytes as the conversation, so the
+    /// view's footer describes the transcript it is shown with and a request is
+    /// never counted from two different reads of the journal.
     pub fn load_view(
         session_dir: &Path,
         agent: &str,
         working: bool,
-    ) -> Result<dx_core::message::Conversation, JournalError> {
+    ) -> Result<ChildView, JournalError> {
         let (path, bytes) = Self::read(session_dir, agent)?;
+        let conversation = crate::session::load::replay_child_journal_for_view(&bytes, working)
+            .map_err(|error| {
+                JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+            })?;
 
-        crate::session::load::replay_child_journal_for_view(&bytes, working).map_err(|error| {
-            JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+        Ok(ChildView {
+            conversation,
+            usage: scanned_usage(&bytes),
         })
     }
 
@@ -442,6 +463,18 @@ fn decoded_usage(line: &[u8]) -> Option<UsageRecord> {
     }
 
     scanned.record
+}
+
+/// Every usage record in one journal the caller already read into memory.
+///
+/// A record the file did not terminate is still a record when it decodes whole,
+/// which is the rule [`load_usage`] applies to the file it streams. A torn write
+/// fails to decode and is skipped.
+fn scanned_usage(bytes: &[u8]) -> Vec<UsageRecord> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(decoded_usage)
+        .collect()
 }
 
 /// Read every usage record from this session's child journals.
@@ -796,6 +829,38 @@ mod tests {
 
         assert_eq!(requested(&usage), ["r1", "r2"]);
         assert_eq!(total_input(&usage), 30);
+    }
+
+    /// A member's view reads its conversation and its usage from one capture of
+    /// the journal, so the footer it shows and the cards it shows describe the
+    /// same records; a torn usage tail is skipped like any other torn record.
+    #[tokio::test]
+    async fn a_member_view_reads_usage_from_the_same_journal_capture() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+
+        journal
+            .record_message(&Message::user_text("check the parser"))
+            .await
+            .expect("message");
+        journal
+            .record_usage(&usage_record("r1", "a1", 100))
+            .await
+            .expect("usage");
+        journal
+            .record_message(&Message::user_text("one more thing"))
+            .await
+            .expect("message");
+        append_raw(
+            journal.path(),
+            "{\"v\":1,\"at\":0,\"kind\":\"usage\",\"record\":{\"request_id\":\"torn\"",
+        );
+
+        let view = ChildJournal::load_view(dir.path(), "a1", false).expect("view");
+
+        assert_eq!(view.conversation.messages().len(), 2);
+        assert_eq!(requested(&view.usage), ["r1"]);
+        assert_eq!(total_input(&view.usage), 100);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //!
 //! The agent loop and the tools write [`AgentEvent`]s: that stream is the public
 //! schema a headless reader sees, so the driver never adds a frontend-only
-//! message to it. Its own state — the session on screen, the queue, the tray,
+//! message to it. Its own state — the session on screen, the queue, the pending images,
 //! display progress — travels on the separate control channel, which only the
 //! TUI's bus carries.
 //!

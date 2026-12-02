@@ -2607,7 +2607,6 @@ mod tests {
     };
     use crate::state::ToolPreview;
     use crate::state::{AppState, BusyTurn, CardPlacement, Entry, Header, PostView, SwarmView};
-    use crate::ui::attachment_tray_lines;
     use dx_core::event::AgentEvent;
     use dx_core::subagent::ChildStatus;
     use dx_core::tool::ToolStatus;
@@ -3227,14 +3226,17 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Working,
             elapsed_ms: 1_000,
             steps: 1,
-            swarm: false,
+            swarm: None,
             worktree: None,
             branch: None,
             report: None,
         });
         state.apply_event(crate::bridge::UiControl::MemberHistory {
             agent: "a1".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
     }
 
@@ -3315,6 +3317,7 @@ mod tests {
         viewing_member(&mut state);
         state.apply_event(crate::bridge::UiControl::MemberHistory {
             agent: "a1".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![dx_core::event::HistoryEntry {
                 role: dx_core::event::HistoryRole::Tool,
                 text: String::new(),
@@ -3325,7 +3328,10 @@ mod tests {
                 truncated: false,
                 call_id: Some("call-1".to_owned()),
                 running: true,
+                delivery_id: None,
             }],
+
+            usage: Vec::new(),
         });
 
         let drawn = sync_member(&mut state, 60).join("\n");
@@ -3551,27 +3557,6 @@ mod tests {
         );
 
         assert_eq!(layout.lines.len(), 1 + rows as usize);
-
-        let mut state = state(vec![Entry::Images(vec![image])]);
-
-        state
-            .queue
-            .attachments
-            .push(dx_core::content::ImageInput::new(
-                "image/gif",
-                PathBuf::from("/state/images/two.gif"),
-                32,
-                32,
-                512,
-            ));
-
-        let tray = attachment_tray_lines(&state, 80)
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(tray.contains("1 GIF 32x32 512 B two.gif"), "{tray}");
     }
 
     #[test]
@@ -3674,7 +3659,7 @@ mod tests {
                 status: ChildStatus::Working,
                 elapsed_ms: 12_000,
                 steps: 3,
-                swarm: true,
+                swarm: Some("audit".to_owned()),
                 worktree: None,
                 branch: None,
                 report: None,

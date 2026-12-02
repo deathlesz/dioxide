@@ -183,7 +183,9 @@ pub(super) fn handle_key(
                     } else {
                         let text = completion.completed_input();
 
-                        state.clear_input();
+                        // A command is not a submission: keep pending images in
+                        // the draft while the typed text is consumed.
+                        state.set_input(String::new());
                         run_command(state, commands, text.trim_end());
 
                         return;
@@ -228,25 +230,17 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Char('d') if control => {
-            if state.input().is_empty() {
+            if state.input_editor().is_empty() {
                 state.should_quit = true;
             } else {
-                state.edit_input(crate::edit::Edit::Delete);
+                apply_edit(state, commands, crate::edit::Edit::Delete);
             }
         }
         KeyCode::Char('v') if control => {
             let _ = commands.send(TuiCommand::PasteClipboard);
         }
         KeyCode::Char('q') if control && !state.input().trim().is_empty() => {
-            let text = state.input.take();
-            state.dismiss_plan_choice();
-            state.refresh_completions();
-
-            // A follow-up addressed to a member is that member's message, not a
-            // prompt for the session's own agent, exactly as a submitted one is.
-            if !deliver_member_message(state, commands, text.trim()) {
-                let _ = commands.send(TuiCommand::Queue(text));
-            }
+            deliver_composer(state, commands, ComposerIntent::Queue);
         }
         KeyCode::Tab => {
             let next = match state.header.mode {
@@ -265,14 +259,14 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Char('?') if !control && !alt => {
-            if state.input().is_empty() {
+            if state.input_editor().is_empty() {
                 open_palette(state);
             } else {
-                state.edit_input(crate::edit::Edit::Insert('?'));
+                apply_edit(state, commands, crate::edit::Edit::Insert('?'));
             }
         }
         KeyCode::Esc => {
-            if state.member.is_some() && (state.input().is_empty() || state.member_prefill_only()) {
+            if state.member.is_some() && state.input().is_empty() {
                 state.close_member();
             } else if state.active_transcript().selection.is_some() {
                 state.active_transcript_mut().selection = None;
@@ -282,8 +276,8 @@ pub(super) fn handle_key(
                 // keep working, and Ctrl-C is how they are stopped with it.
                 let _ = commands.send(TuiCommand::Cancel);
                 state.set_status("cancelling…".to_owned());
-            } else if !state.input().is_empty() {
-                state.clear_input();
+            } else if !state.input_editor().is_empty() {
+                clear_draft(state, commands);
             }
         }
         KeyCode::Enter => {
@@ -295,53 +289,168 @@ pub(super) fn handle_key(
         KeyCode::PageDown => state.scroll_down(state.page_step()),
         _ => {
             if let Some(edit) = crate::edit::binding(&key) {
-                state.edit_input(edit);
+                apply_edit(state, commands, edit);
             }
         }
     }
 }
 
-/// Deliver a prompt that addresses a member, and answer whatever it asked.
+/// Who the composer is sending for: Enter submits or steers, Ctrl-Q queues a
+/// follow-up. Both take the same destination decision.
+#[derive(Clone, Copy)]
+enum ComposerIntent {
+    Submit,
+    Queue,
+}
+
+/// Deliver the composer's text to the destination its visible recipient and its
+/// leading address decide.
 ///
-/// Returns `true` when the text was handled — it was a member message, or a name
-/// that addresses nobody — so it must not become a root prompt. A prompt that
-/// begins with a member's address is a message to that member, not a turn for
-/// the session's own agent, and a name that addresses nobody is refused instead
-/// of sent: the user was writing to someone.
-fn deliver_member_message(
+/// A viewed member is the default for plain text, including while the
+/// coordinator is busy; an explicit address overrides it. A refused address or
+/// a member that has left the roster keeps the draft so it can be corrected.
+fn deliver_composer(
     state: &mut AppState,
     commands: &mpsc::UnboundedSender<TuiCommand>,
-    text: &str,
-) -> bool {
-    let swarm_live = state.swarm.as_ref().is_some_and(|swarm| swarm.is_active());
+    intent: ComposerIntent,
+) {
+    let active_swarm = state
+        .swarm
+        .as_ref()
+        .filter(|swarm| swarm.is_active())
+        .map(|swarm| swarm.name.as_str());
+    let route = crate::state::route_composer(
+        &state.input(),
+        &state.agents.views,
+        active_swarm,
+        state.member.as_ref(),
+    );
 
-    match crate::state::route_prompt(text, &state.agents.views, swarm_live) {
-        crate::state::PromptRoute::Prompt => false,
-        crate::state::PromptRoute::Member {
-            target,
-            text: message,
-        } => {
-            state.clear_input();
+    match route {
+        crate::state::ComposerRoute::Root { text } => match intent {
+            ComposerIntent::Queue => {
+                // A queued follow-up cannot carry images: keep the draft whole.
+                if state.refuse_attachment_route() {
+                    return;
+                }
+
+                clear_draft(state, commands);
+                state.dismiss_plan_choice();
+                let _ = commands.send(TuiCommand::Queue(text));
+            }
+            ComposerIntent::Submit => {
+                // A submitted or steered prompt is the text without its
+                // incidental edge whitespace; a queued one keeps the draft it
+                // was taken from, as it always has.
+                let text = text.trim().to_owned();
+
+                // A session can start without a model (so `/model` and `/login`
+                // are reachable), but a prompt must never be sent before one is
+                // selected.
+                if state.header.model.trim().is_empty() {
+                    state.set_status("no model selected — use /model or /model <id>".to_owned());
+
+                    return;
+                }
+
+                if state.busy {
+                    // Steering cannot carry images: take the draft only when it
+                    // has none.
+                    if state.refuse_attachment_route() {
+                        return;
+                    }
+
+                    // The steer is only a transcript line once the agent delivers
+                    // it, so the composer text moves to the pending list instead
+                    // of the log.
+                    clear_draft(state, commands);
+                    state.dismiss_plan_choice();
+                    state.remember_steering(text.clone());
+                    state.record_prompt(&text);
+                    let _ = commands.send(TuiCommand::Steer(text));
+                    state.set_status("steering after the current step".to_owned());
+
+                    return;
+                }
+
+                // A normal coordinator prompt is the only route that may
+                // carry images, and a discovery gate must refuse before the
+                // draft is touched.
+                if state.refuse_attachment_submit() {
+                    return;
+                }
+
+                // The routed text may have had its explicit address stripped.
+                state.set_input(text);
+
+                if let Some(submitted) = state.submit() {
+                    state.record_prompt(&submitted.text);
+                    let _ = commands.send(TuiCommand::Submit {
+                        prompt: submitted.text,
+                        attachments: submitted.attachments,
+                    });
+                }
+            }
+        },
+        crate::state::ComposerRoute::Member { target, text } => {
+            // A member message cannot carry images: take the draft only when it
+            // has none.
+            if state.refuse_attachment_route() {
+                return;
+            }
+
+            clear_draft(state, commands);
             let _ = commands.send(TuiCommand::MessageMember {
                 target: target.clone(),
-                text: message,
+                text,
             });
             state.set_status(format!("sending to @{target}…"));
-
-            true
         }
-        crate::state::PromptRoute::Unknown { token } => {
-            state.set_status(format!(
-                "no agent named @{token}; nothing was sent. Use /agents to see who exists"
-            ));
-
-            true
+        crate::state::ComposerRoute::Unknown { token } => {
+            refuse_route(
+                state,
+                format!(
+                    "cannot send: no agent named @{token}; nothing was sent. Use /agents to see who exists"
+                ),
+            );
         }
-        crate::state::PromptRoute::Empty { target } => {
-            state.set_status(format!("nothing to send to @{target}"));
-
-            true
+        crate::state::ComposerRoute::Empty { target } => {
+            refuse_route(state, format!("cannot send: nothing to send to @{target}"));
         }
+        crate::state::ComposerRoute::Stale { target } => {
+            refuse_route(
+                state,
+                format!("cannot send: @{target} is no longer available; nothing was sent"),
+            );
+        }
+    }
+}
+
+/// Refuse a destination without taking its draft, and put the reason on screen.
+fn refuse_route(state: &mut AppState, message: String) {
+    state.set_status(message.clone());
+    state
+        .active_transcript_mut()
+        .entries
+        .push(crate::state::Entry::Info(message));
+    state.active_transcript_mut().jump_to_latest();
+}
+
+/// Remove the draft and tell the driver to forget exactly the images it held.
+fn clear_draft(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    for id in state.clear_input() {
+        let _ = commands.send(TuiCommand::RemoveAttachment { id });
+    }
+}
+
+/// Apply one editing command and report any image it removed.
+fn apply_edit(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    edit: crate::edit::Edit,
+) {
+    for id in state.edit_input(edit) {
+        let _ = commands.send(TuiCommand::RemoveAttachment { id });
     }
 }
 
@@ -349,47 +458,24 @@ fn enter(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
     let text = state.input().trim().to_owned();
 
     if text.is_empty() {
-        state.clear_input();
+        if state.input_editor().attachments().is_empty() {
+            clear_draft(state, commands);
+        }
 
         return;
     }
 
     if text.starts_with('/') {
-        state.clear_input();
+        // Slash commands do not submit a turn. Keep pending images in the
+        // draft and clear only the typed command text; `/attach` can then
+        // accumulate images and `/model` can switch to a vision route.
+        state.set_input(String::new());
         run_command(state, commands, &text);
 
         return;
     }
 
-    if deliver_member_message(state, commands, &text) {
-        return;
-    }
-
-    // A session can start without a model (so `/model` and `/login` are
-    // reachable), but a prompt must never be sent before one is selected.
-    if state.header.model.trim().is_empty() {
-        state.set_status("no model selected — use /model or /model <id>".to_owned());
-
-        return;
-    }
-
-    if state.busy {
-        // The steer is only a transcript line once the agent delivers it, so
-        // the composer text moves to the pending list instead of the log.
-        state.clear_input();
-        state.dismiss_plan_choice();
-        state.remember_steering(text.clone());
-        state.record_prompt(&text);
-        let _ = commands.send(TuiCommand::Steer(text));
-        state.set_status("steering after the current step".to_owned());
-
-        return;
-    }
-
-    if let Some(prompt) = state.submit() {
-        state.record_prompt(&prompt);
-        let _ = commands.send(TuiCommand::Submit(prompt));
-    }
+    deliver_composer(state, commands, ComposerIntent::Submit);
 }
 
 #[cfg(test)]
@@ -407,6 +493,13 @@ mod tests {
         draw, live_swarm, load_skills, press, press_with, row, skill, state, type_text,
     };
     use crate::state::{AppState, Entry};
+
+    /// Whether a route refusal reached the visible transcript.
+    fn refusal_is_visible(state: &AppState) -> bool {
+        state.transcript.entries.iter().any(|entry| {
+            matches!(entry, Entry::Info(text) if text.contains("normal coordinator prompt"))
+        })
+    }
 
     #[test]
     fn escape_closes_the_side_panel_before_cancelling_the_turn() {
@@ -559,7 +652,7 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Sleeping,
             elapsed_ms: 1_000,
             steps: 1,
-            swarm: false,
+            swarm: None,
             worktree: None,
             branch: None,
             report: None,
@@ -580,7 +673,7 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Working,
             elapsed_ms: 1_000,
             steps: 1,
-            swarm: true,
+            swarm: Some("audit".to_owned()),
             worktree: None,
             branch: None,
             report: None,
@@ -752,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_leaves_a_member_view_once_the_composer_is_back_to_the_prefill() {
+    fn escape_leaves_a_member_view_once_the_composer_is_empty() {
         let mut state = state();
         let (commands, _received) = mpsc::unbounded_channel();
 
@@ -766,7 +859,7 @@ mod tests {
         assert_eq!(state.input(), "");
 
         press(&mut state, &commands, KeyCode::Esc);
-        assert!(state.member.is_none(), "the composer prefill stayed open");
+        assert!(state.member.is_none(), "the empty composer changed view");
     }
 
     #[test]
@@ -1328,13 +1421,14 @@ mod tests {
         );
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit(prompt)) if prompt == "read @src/main.rs"
+            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "read @src/main.rs" && attachments.is_empty()
         ));
 
         state.apply_event(AgentEvent::UserMessage {
             text: "read @src/main.rs".to_owned(),
             source: dx_core::event::UserMessageSource::Submitted,
             images: Vec::new(),
+            delivery_id: None,
         });
 
         assert_eq!(
@@ -1424,6 +1518,673 @@ mod tests {
 
         assert!(state.should_quit);
         assert!(received.try_recv().is_err());
+    }
+
+    #[derive(Clone, Copy)]
+    enum ComposerKey {
+        Enter,
+        Queue,
+    }
+
+    enum ComposerExpected {
+        Message {
+            target: &'static str,
+            text: &'static str,
+        },
+        Submit(&'static str),
+        Steer(&'static str),
+        Queue(&'static str),
+        Refused(&'static str),
+    }
+
+    struct ComposerCase {
+        label: &'static str,
+        key: ComposerKey,
+        viewed: bool,
+        stale: bool,
+        busy: bool,
+        empty_roster: bool,
+        input: &'static str,
+        expected: ComposerExpected,
+    }
+
+    fn composer_roster() -> Vec<crate::bridge::AgentView> {
+        [("a1", "worker"), ("a2", "verifier")]
+            .into_iter()
+            .map(|(id, name)| crate::bridge::AgentView {
+                id: id.to_owned(),
+                name: Some(name.to_owned()),
+                group: None,
+                role: "worker".to_owned(),
+                model: "vendor/model".to_owned(),
+                turns: 1,
+                queued: false,
+                status: dx_core::subagent::ChildStatus::Sleeping,
+                elapsed_ms: 1_000,
+                steps: 1,
+                swarm: Some("audit".to_owned()),
+                worktree: None,
+                branch: None,
+                report: None,
+            })
+            .collect()
+    }
+
+    /// The composer has one destination decision: a viewed member's visible
+    /// target is the default for plain text on Enter and Ctrl-Q, an explicit
+    /// address overrides it, and every refusal keeps the draft.
+    #[test]
+    fn member_composer_routes_plain_text_and_explicit_overrides() {
+        use ComposerExpected::{Message, Queue, Refused, Steer, Submit};
+        use ComposerKey::{Enter, Queue as CtrlQ};
+
+        let cases = [
+            ComposerCase {
+                label: "viewed worker, idle Enter",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Message {
+                    target: "worker",
+                    text: "check the loader",
+                },
+            },
+            ComposerCase {
+                label: "viewed worker, busy Enter",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Message {
+                    target: "worker",
+                    text: "check the loader",
+                },
+            },
+            ComposerCase {
+                label: "viewed worker, idle Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Message {
+                    target: "worker",
+                    text: "check the loader",
+                },
+            },
+            ComposerCase {
+                label: "viewed worker, busy Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Message {
+                    target: "worker",
+                    text: "check the loader",
+                },
+            },
+            ComposerCase {
+                label: "explicit other worker overrides the view",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@verifier review it",
+                expected: Message {
+                    target: "verifier",
+                    text: "review it",
+                },
+            },
+            ComposerCase {
+                label: "explicit other worker overrides the view on Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@verifier review it",
+                expected: Message {
+                    target: "verifier",
+                    text: "review it",
+                },
+            },
+            ComposerCase {
+                label: "explicit coordinator on an idle Enter",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@coordinator take this",
+                expected: Submit("take this"),
+            },
+            ComposerCase {
+                label: "explicit coordinator steers a busy Enter",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@coordinator take this",
+                expected: Steer("take this"),
+            },
+            ComposerCase {
+                label: "explicit coordinator queues on Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@coordinator take this",
+                expected: Queue("take this"),
+            },
+            ComposerCase {
+                label: "explicit coordinator outside a swarm",
+                key: Enter,
+                viewed: false,
+                stale: false,
+                busy: false,
+                empty_roster: true,
+                input: "@coordinator take this",
+                expected: Submit("take this"),
+            },
+            ComposerCase {
+                label: "unknown address",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@nobody look here",
+                expected: Refused("no agent named @nobody"),
+            },
+            ComposerCase {
+                label: "unknown address on Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@nobody look here",
+                expected: Refused("no agent named @nobody"),
+            },
+            ComposerCase {
+                label: "empty address",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@verifier",
+                expected: Refused("nothing to send to @verifier"),
+            },
+            ComposerCase {
+                label: "empty address on Ctrl-Q",
+                key: CtrlQ,
+                viewed: true,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@verifier",
+                expected: Refused("nothing to send to @verifier"),
+            },
+            ComposerCase {
+                label: "empty coordinator address",
+                key: Enter,
+                viewed: false,
+                stale: false,
+                busy: false,
+                empty_roster: true,
+                input: "@coordinator",
+                expected: Refused("nothing to send to @coordinator"),
+            },
+            ComposerCase {
+                label: "stale viewed member refuses plain text",
+                key: Enter,
+                viewed: true,
+                stale: true,
+                busy: false,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Refused("no longer available"),
+            },
+            ComposerCase {
+                label: "stale viewed member refuses a queued plain text",
+                key: CtrlQ,
+                viewed: true,
+                stale: true,
+                busy: true,
+                empty_roster: false,
+                input: "check the loader",
+                expected: Refused("no longer available"),
+            },
+            ComposerCase {
+                label: "stale view still lets an explicit coordinator through",
+                key: Enter,
+                viewed: true,
+                stale: true,
+                busy: false,
+                empty_roster: false,
+                input: "@coordinator take this",
+                expected: Submit("take this"),
+            },
+            ComposerCase {
+                label: "stale view still lets an explicit member through",
+                key: Enter,
+                viewed: true,
+                stale: true,
+                busy: false,
+                empty_roster: false,
+                input: "@verifier review it",
+                expected: Message {
+                    target: "verifier",
+                    text: "review it",
+                },
+            },
+            ComposerCase {
+                label: "root file mention keeps its text",
+                key: Enter,
+                viewed: false,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@src/main.rs read this",
+                expected: Submit("@src/main.rs read this"),
+            },
+            ComposerCase {
+                label: "root file mention queues its text",
+                key: CtrlQ,
+                viewed: false,
+                stale: false,
+                busy: true,
+                empty_roster: false,
+                input: "@src/main.rs read this",
+                expected: Queue("@src/main.rs read this"),
+            },
+            ComposerCase {
+                label: "a file mention in a member view stays in the message",
+                key: Enter,
+                viewed: true,
+                stale: false,
+                busy: false,
+                empty_roster: false,
+                input: "@src/main.rs read this",
+                expected: Message {
+                    target: "worker",
+                    text: "@src/main.rs read this",
+                },
+            },
+        ];
+
+        for case in cases {
+            let mut state = state();
+            let roster = composer_roster();
+            state.agents.views = match case.empty_roster {
+                true => Vec::new(),
+                false => roster.clone(),
+            };
+
+            if case.viewed {
+                state.open_member(&roster[0]);
+                if case.stale {
+                    state.agents.views.retain(|view| view.id != roster[0].id);
+                }
+            }
+
+            state.busy = case.busy;
+            state.set_input(case.input);
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            match case.key {
+                ComposerKey::Enter => press(&mut state, &commands, KeyCode::Enter),
+                ComposerKey::Queue => press_with(
+                    &mut state,
+                    &commands,
+                    KeyCode::Char('q'),
+                    KeyModifiers::CONTROL,
+                ),
+            }
+
+            match case.expected {
+                Message { target, text } => {
+                    assert_eq!(
+                        received.try_recv(),
+                        Ok(TuiCommand::MessageMember {
+                            target: target.to_owned(),
+                            text: text.to_owned(),
+                        }),
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(state.input(), "", "{}: the draft was kept", case.label);
+                }
+                Submit(text) => {
+                    assert_eq!(
+                        received.try_recv(),
+                        Ok(TuiCommand::Submit {
+                            prompt: text.to_owned(),
+                            attachments: Vec::new(),
+                        }),
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(state.input(), "", "{}: the draft was kept", case.label);
+                }
+                Steer(text) => {
+                    assert_eq!(
+                        received.try_recv(),
+                        Ok(TuiCommand::Steer(text.to_owned())),
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(state.input(), "", "{}: the draft was kept", case.label);
+                }
+                Queue(text) => {
+                    assert_eq!(
+                        received.try_recv(),
+                        Ok(TuiCommand::Queue(text.to_owned())),
+                        "{}",
+                        case.label
+                    );
+                    assert_eq!(state.input(), "", "{}: the draft was kept", case.label);
+                }
+                Refused(status) => {
+                    assert!(
+                        received.try_recv().is_err(),
+                        "{}: something was sent",
+                        case.label
+                    );
+                    assert_eq!(
+                        state.input(),
+                        case.input,
+                        "{}: the draft changed",
+                        case.label
+                    );
+                    assert!(
+                        state.status.contains(status),
+                        "{}: status was {:?}",
+                        case.label,
+                        state.status
+                    );
+                }
+            }
+        }
+
+        // Slash commands are commands in a member view too: Enter runs one
+        // instead of posting it to the visible member or the coordinator.
+        let mut slash_state = state();
+        let roster = composer_roster();
+        slash_state.agents.views = roster.clone();
+        slash_state.open_member(&roster[0]);
+        slash_state.set_input("/help");
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        press(&mut slash_state, &commands, KeyCode::Enter);
+
+        assert!(slash_state.help, "the command did not run");
+        assert_eq!(
+            slash_state.input(),
+            "",
+            "a command left its text in the composer"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "a command was sent as a message"
+        );
+
+        // The destination is composer chrome: the recipient is visible, but the
+        // editable draft is only what the user typed.
+        let mut render_state = state();
+        let roster = composer_roster();
+        render_state.agents.views = roster.clone();
+        render_state.open_member(&roster[0]);
+        render_state.set_input("check the loader");
+
+        let screen = draw_screen(&mut render_state, 100, 30);
+        let destination = screen
+            .lines()
+            .find(|row| row.contains("→ @worker"))
+            .unwrap_or_else(|| panic!("no visible recipient: {screen}"));
+        let destination_at = destination.find("→ @worker").expect("the recipient");
+        let draft_at = destination
+            .find("check the loader")
+            .unwrap_or_else(|| panic!("the draft is not beside the recipient: {screen}"));
+
+        assert!(
+            destination_at < draft_at,
+            "the recipient is not ahead of the draft: {destination}"
+        );
+        assert_eq!(render_state.input(), "check the loader");
+        assert!(
+            !render_state.input().contains("@worker"),
+            "the recipient was prefilled into the editable draft"
+        );
+    }
+
+    /// A refused send must be visible, not only in hidden status state, and it
+    /// must leave the draft untouched. The stale-view notice must not point at
+    /// an Esc path that would clear that draft or cancel the coordinator.
+    #[test]
+    fn refused_member_composer_sends_keep_the_draft_and_show_their_notice() {
+        for (label, stale, input, expected) in [
+            (
+                "unknown",
+                false,
+                "@nobody look here",
+                "cannot send: no agent named @nobody",
+            ),
+            (
+                "empty",
+                false,
+                "@verifier",
+                "cannot send: nothing to send to @verifier",
+            ),
+            (
+                "stale",
+                true,
+                "check the loader",
+                "cannot send: @worker is no longer available",
+            ),
+        ] {
+            let mut state = state();
+            let roster = composer_roster();
+            state.agents.views = roster.clone();
+            state.open_member(&roster[0]);
+
+            if stale {
+                state.agents.views.retain(|view| view.id != roster[0].id);
+            }
+
+            state.set_input(input);
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            press(&mut state, &commands, KeyCode::Enter);
+
+            assert!(
+                received.try_recv().is_err(),
+                "{label}: a refused send was dispatched"
+            );
+            assert_eq!(state.input(), input, "{label}: the draft changed");
+            assert!(
+                state.status.starts_with(expected),
+                "{label}: status was {:?}",
+                state.status
+            );
+
+            if stale {
+                assert!(
+                    !state.status.contains("Esc"),
+                    "{label}: the notice points at the draft-clearing Esc path: {}",
+                    state.status
+                );
+            }
+
+            let screen = draw_screen(&mut state, 100, 30);
+
+            assert!(
+                screen.contains(expected),
+                "{label}: the refusal is not on screen: {screen}"
+            );
+        }
+    }
+
+    /// A failed plain child has no board publication: both keys must refuse
+    /// before taking the draft, for the visible default and an explicit address.
+    #[test]
+    fn a_failed_plain_member_keeps_the_draft_on_enter_and_ctrl_q() {
+        for (label, queue, input) in [
+            ("default Enter", false, "check the loader"),
+            ("default Ctrl-Q", true, "check the loader"),
+            ("explicit Enter", false, "@verifier review it"),
+            ("explicit Ctrl-Q", true, "@verifier review it"),
+        ] {
+            let mut state = state();
+            let mut roster = composer_roster();
+
+            for view in &mut roster {
+                view.swarm = None;
+                view.status = dx_core::subagent::ChildStatus::Failed;
+            }
+
+            state.agents.views = roster.clone();
+            state.open_member(&roster[0]);
+            state.set_input(input);
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            if queue {
+                press_with(
+                    &mut state,
+                    &commands,
+                    KeyCode::Char('q'),
+                    KeyModifiers::CONTROL,
+                );
+            } else {
+                press(&mut state, &commands, KeyCode::Enter);
+            }
+
+            assert!(
+                received.try_recv().is_err(),
+                "{label}: a failed direct send was dispatched"
+            );
+            assert_eq!(state.input(), input, "{label}: the draft changed");
+            assert!(
+                state.status.contains("no longer available"),
+                "{label}: status was {:?}",
+                state.status
+            );
+            assert!(
+                state.member.as_ref().is_some_and(|member| {
+                    member.transcript.entries.iter().any(|entry| {
+                        matches!(entry, Entry::Info(text) if text.contains("cannot send: @"))
+                    })
+                }),
+                "{label}: the refusal is not visible"
+            );
+        }
+    }
+
+    /// The failed member belongs to the active swarm, so the send is a board
+    /// publication that succeeds even though its wake is reported as failed.
+    #[test]
+    fn a_failed_active_swarm_member_still_publishes_on_enter_and_ctrl_q() {
+        for (label, queue, input, target, text) in [
+            (
+                "default Enter",
+                false,
+                "check the loader",
+                "worker",
+                "check the loader",
+            ),
+            (
+                "default Ctrl-Q",
+                true,
+                "check the loader",
+                "worker",
+                "check the loader",
+            ),
+            (
+                "explicit Enter",
+                false,
+                "@verifier review it",
+                "verifier",
+                "review it",
+            ),
+            (
+                "explicit Ctrl-Q",
+                true,
+                "@verifier review it",
+                "verifier",
+                "review it",
+            ),
+        ] {
+            let mut state = state();
+            let mut roster = composer_roster();
+
+            for view in &mut roster {
+                view.swarm = Some("audit".to_owned());
+                view.status = dx_core::subagent::ChildStatus::Failed;
+            }
+
+            state.agents.views = roster.clone();
+            swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+            state.open_member(&roster[0]);
+            state.set_input(input);
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            if queue {
+                press_with(
+                    &mut state,
+                    &commands,
+                    KeyCode::Char('q'),
+                    KeyModifiers::CONTROL,
+                );
+            } else {
+                press(&mut state, &commands, KeyCode::Enter);
+            }
+
+            assert_eq!(
+                received.try_recv(),
+                Ok(TuiCommand::MessageMember {
+                    target: target.to_owned(),
+                    text: text.to_owned(),
+                }),
+                "{label}: the publication target was refused"
+            );
+            assert_eq!(state.input(), "", "{label}: the draft was kept");
+        }
+    }
+
+    /// The whole rendered screen, for the composer destination assertion.
+    fn draw_screen(state: &mut AppState, width: u16, height: u16) -> String {
+        let mut layout = crate::ui::TranscriptLayout::default();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| crate::ui::render(frame, state, &mut layout))
+            .expect("draw succeeds");
+
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "));
+            }
+
+            screen.push('\n');
+        }
+
+        screen
     }
 
     #[test]
@@ -1519,7 +2280,7 @@ mod tests {
 
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit(prompt)) if prompt == "@src/main.rs explain this"
+            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "@src/main.rs explain this" && attachments.is_empty()
         ));
     }
 
@@ -1533,7 +2294,7 @@ mod tests {
         sleeping_agent(&mut state);
         // The status report lists the swarm's own members, which the roster flag
         // marks at spawn.
-        state.agents.views.last_mut().expect("the member").swarm = true;
+        state.agents.views.last_mut().expect("the member").swarm = Some("audit".to_owned());
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
 
         run_command(&mut state, &commands, "/swarm board");
@@ -1725,6 +2486,278 @@ mod tests {
             state.status.contains("not a dollar amount"),
             "{}",
             state.status
+        );
+    }
+
+    #[test]
+    fn only_the_explicit_normal_submit_can_consume_its_attachment() {
+        let directory = tempfile::tempdir().expect("temp images");
+        let one = directory.path().join("one.png");
+        let two = directory.path().join("two.png");
+        let three = directory.path().join("three.png");
+        for path in [&one, &two, &three] {
+            std::fs::write(path, b"png").expect("write image");
+        }
+
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        fn attach(state: &mut AppState, path: &std::path::Path) {
+            state.apply_event(UiControl::AttachmentAdded {
+                path: path.display().to_string(),
+                media_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                bytes: 3,
+            });
+        }
+
+        attach(&mut state, &one);
+        attach(&mut state, &two);
+        type_text(&mut state, &commands, "describe them");
+
+        assert_eq!(state.input(), "describe them", "a token is not typed text");
+        assert_eq!(state.input_editor().attachments().len(), 2);
+        assert!(
+            state
+                .input_editor()
+                .as_str()
+                .contains("[image #1][image #2]describe them")
+        );
+
+        // Deleting one token tells the driver which identity went away and
+        // leaves the other token's label and id alone.
+        state
+            .input
+            .set_cursor("[image #1][image #2]".chars().count());
+        press(&mut state, &commands, KeyCode::Backspace);
+
+        assert_eq!(
+            received.try_recv(),
+            Ok(TuiCommand::RemoveAttachment {
+                id: two.display().to_string(),
+            })
+        );
+        assert_eq!(state.input_editor().attachments().len(), 1);
+        assert_eq!(
+            state.input_editor().attachments()[0].id,
+            one.display().to_string()
+        );
+        assert_eq!(state.input_editor().attachments()[0].label, 1);
+        assert_eq!(state.input(), "describe them");
+
+        // A fresh image gets a distinct label and joins the ordinary
+        // submission.
+        attach(&mut state, &three);
+        assert_eq!(state.input_editor().attachments()[1].label, 2);
+        assert_eq!(state.input_editor().attachments().len(), 2);
+
+        // Ctrl-Q, a busy Enter (steer), and a member send may not take the
+        // draft while it carries images.
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        );
+        assert!(received.try_recv().is_err(), "ctrl-q queued an image draft");
+        assert_eq!(state.input(), "describe them");
+        assert!(
+            state.status.contains("normal coordinator prompt"),
+            "{}",
+            state.status
+        );
+        assert!(
+            refusal_is_visible(&state),
+            "the Ctrl-Q refusal was not visible"
+        );
+
+        state.busy = true;
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(
+            received.try_recv().is_err(),
+            "a busy enter steered an image draft"
+        );
+        assert_eq!(state.input(), "describe them");
+        assert!(
+            state.status.contains("normal coordinator prompt"),
+            "{}",
+            state.status
+        );
+        assert!(
+            refusal_is_visible(&state),
+            "the busy-Enter refusal was not visible"
+        );
+        assert!(state.pending_steering().is_empty());
+        state.busy = false;
+
+        sleeping_agent(&mut state);
+        state.set_input("@worker look");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(
+            received.try_recv().is_err(),
+            "a member send took an image draft"
+        );
+        assert_eq!(state.input(), "@worker look");
+        assert!(
+            state.status.contains("normal coordinator prompt"),
+            "{}",
+            state.status
+        );
+        assert!(
+            refusal_is_visible(&state),
+            "the member-send refusal was not visible"
+        );
+
+        // Only the ordinary coordinator submission carries the explicit,
+        // ordered identities; the transcript stays empty until the driver
+        // confirms the journaled message. The refusal explanations above are
+        // transcript lines too, so start counting from an empty transcript.
+        state.transcript.entries.clear();
+        state.set_input("send both");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert_eq!(
+            received.try_recv(),
+            Ok(TuiCommand::Submit {
+                prompt: "send both".to_owned(),
+                attachments: vec![one.display().to_string(), three.display().to_string()],
+            })
+        );
+        assert!(state.transcript.entries.is_empty());
+        assert_eq!(state.input(), "");
+        assert!(state.input_editor().attachments().is_empty());
+
+        let images = vec![
+            dx_core::content::ImageInput::new("image/png", one.clone(), 1, 1, 3),
+            dx_core::content::ImageInput::new("image/png", three.clone(), 1, 1, 3),
+        ];
+
+        state.apply_event(AgentEvent::UserMessage {
+            text: "send both".to_owned(),
+            source: dx_core::event::UserMessageSource::Submitted,
+            images: images.clone(),
+            delivery_id: None,
+        });
+
+        assert_eq!(
+            state.transcript.entries,
+            vec![
+                Entry::User("send both".to_owned(), Mode::Coding),
+                Entry::Images(images),
+            ]
+        );
+    }
+
+    #[test]
+    fn slash_commands_keep_pending_images_and_attach_accumulates() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let one = "/state/one.png";
+        let two = "/state/two.png";
+
+        state.apply_event(UiControl::AttachmentAdded {
+            path: one.to_owned(),
+            media_type: "image/png".to_owned(),
+            width: 1,
+            height: 1,
+            bytes: 3,
+        });
+
+        type_text(&mut state, &commands, "/attach /state/two.png");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Attach { path: Some(path), .. }) if path == two
+        ));
+        assert_eq!(state.input_editor().attachments().len(), 1);
+        assert_eq!(state.input_editor().attachments()[0].id, one);
+
+        state.apply_event(UiControl::AttachmentAdded {
+            path: two.to_owned(),
+            media_type: "image/png".to_owned(),
+            width: 1,
+            height: 1,
+            bytes: 3,
+        });
+
+        assert_eq!(state.input_editor().attachments().len(), 2);
+
+        // A vision-model switch is another unrelated command: it must not
+        // consume either pending image.
+        type_text(&mut state, &commands, "/model vendor/vision");
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::SelectModel(model)) if model.id == "vendor/vision"
+        ));
+        assert_eq!(state.input_editor().attachments().len(), 2);
+        assert!(received.try_recv().is_err(), "a command removed an image");
+    }
+
+    #[test]
+    fn a_duplicate_attachment_event_keeps_one_token() {
+        let mut state = state();
+
+        for _ in 0..2 {
+            state.apply_event(UiControl::AttachmentAdded {
+                path: "/state/one.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                bytes: 3,
+            });
+        }
+
+        assert_eq!(state.input_editor().attachments().len(), 1);
+        assert_eq!(
+            state.input_editor().attachments()[0].label,
+            1,
+            "the duplicate was renumbered"
+        );
+
+        // A repeated removal acknowledgement after the token is gone is a
+        // no-op, not a second deletion or a panic.
+        for _ in 0..2 {
+            state.apply_event(UiControl::AttachmentRemoved {
+                path: "/state/one.png".to_owned(),
+            });
+        }
+
+        assert!(state.input_editor().attachments().is_empty());
+    }
+
+    #[test]
+    fn an_image_submit_waits_for_discovery_and_keeps_the_draft() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        state.discovery.mcp_pending = true;
+        state.apply_event(UiControl::AttachmentAdded {
+            path: "/state/one.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            width: 1,
+            height: 1,
+            bytes: 3,
+        });
+        type_text(&mut state, &commands, "describe");
+
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(received.try_recv().is_err(), "a gated submit was sent");
+        assert_eq!(state.input(), "describe");
+        assert_eq!(state.input_editor().attachments().len(), 1);
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Info(text) if text.contains("still settling"))),
+            "the deferred-submit refusal was not rendered"
         );
     }
 }

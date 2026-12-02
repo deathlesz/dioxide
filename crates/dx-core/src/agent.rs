@@ -382,6 +382,9 @@ pub(crate) struct SteerInput {
     pub(crate) text: String,
     /// The newest board post this message carries, when it carries a notice.
     pub(crate) notice: Option<(u64, String)>,
+    /// The text was delivered to a member by another agent or the user, not
+    /// typed into the conversation it is reaching.
+    pub(crate) delivered: bool,
 }
 
 impl SteerInput {
@@ -441,7 +444,27 @@ impl Steering {
             return;
         }
 
-        self.enqueue(SteerInput { text, notice: None });
+        self.enqueue(SteerInput {
+            text,
+            notice: None,
+            delivered: false,
+        });
+    }
+
+    /// Hand the running turn a message delivered to it by another agent or the
+    /// user, which is how a member receives one mid-turn.
+    pub(crate) fn push_delivered(&self, text: impl Into<String>) {
+        let text = text.into();
+
+        if text.trim().is_empty() {
+            return;
+        }
+
+        self.enqueue(SteerInput {
+            text,
+            notice: None,
+            delivered: true,
+        });
     }
 
     /// Hand the running turn a board notice it has not been given yet.
@@ -457,6 +480,7 @@ impl Steering {
         queue.push_back(SteerInput {
             text: String::new(),
             notice: Some((upto, notice)),
+            delivered: false,
         });
     }
 
@@ -469,6 +493,19 @@ impl Steering {
         queue.push_back(SteerInput {
             text: message,
             notice: Some((upto, notice)),
+            delivered: false,
+        });
+    }
+
+    /// The delivered counterpart of [`Self::push_board_message`].
+    pub(crate) fn push_delivered_board_message(&self, notice: String, upto: u64, message: String) {
+        let mut queue = self.queue();
+
+        drop_notices_upto_locked(&mut queue, upto);
+        queue.push_back(SteerInput {
+            text: message,
+            notice: Some((upto, notice)),
+            delivered: true,
         });
     }
 
@@ -1833,10 +1870,28 @@ impl Agent {
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
         for input in self.take_steering() {
+            let delivered = input.delivered;
+            let mut messages = Vec::with_capacity(2);
+
+            if let Some((_, notice)) = &input.notice {
+                messages.push((notice.clone(), false));
+            }
+
+            if !input.text.trim().is_empty() {
+                messages.push((input.text.clone(), true));
+            }
+
             // The notice and the text are separate messages, so the notice stays
-            // the parseable envelope the display decodes into a board card.
-            for text in input.messages() {
-                let message = Message::user_text(text.clone());
+            // the parseable envelope the display decodes into a board card. Only
+            // the delivered text carries a delivery identity; a notice is still
+            // a notice.
+            for (text, is_input) in messages {
+                let delivered_here = delivered && is_input;
+                let delivery_id = delivered_here.then(crate::message::new_delivery_id);
+                let message = match delivered_here {
+                    true => Message::delivered_user_text_with_id(text.clone(), delivery_id.clone()),
+                    false => Message::user_text(text.clone()),
+                };
 
                 self.journal
                     .record_message(&message)
@@ -1846,7 +1901,11 @@ impl Agent {
 
                 events.send(AgentEvent::UserMessage {
                     text,
-                    source: crate::event::UserMessageSource::Steered,
+                    source: match delivered_here {
+                        true => crate::event::UserMessageSource::Delivered,
+                        false => crate::event::UserMessageSource::Steered,
+                    },
+                    delivery_id,
                     images: Vec::new(),
                 });
             }
@@ -2929,5 +2988,74 @@ mod tests {
             "the notice keeps the envelope the display decodes"
         );
         assert_eq!(agent.delivered_board(), 7);
+    }
+
+    /// A message delivered to a member keeps its provenance: the event says so,
+    /// so a live member view draws a received block, and the journaled message
+    /// says so, so a rebuilt one draws the same block.
+    #[tokio::test]
+    async fn a_delivered_message_carries_its_provenance_into_the_conversation() {
+        const MESSAGE: &str = "also check the lexer";
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let provider = WatchingProvider::new(
+            vec![vec![
+                Ok(ProviderEvent::TextDelta("on it".to_owned())),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ]],
+            Arc::clone(&ops),
+        );
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.steering.push_delivered(MESSAGE.to_owned());
+
+        let (emitter, mut events) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("turn");
+
+        let delivered = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| event.event)
+            .filter_map(|event| match event {
+                AgentEvent::UserMessage {
+                    text,
+                    source,
+                    delivery_id,
+                    ..
+                } => Some((text, source, delivery_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, MESSAGE);
+        assert_eq!(delivered[0].1, crate::event::UserMessageSource::Delivered);
+        let event_delivery = delivered[0].2.clone().expect("the live delivery has an id");
+
+        let delivered = conversation
+            .messages()
+            .iter()
+            .find(|message| message.role == crate::Role::User)
+            .expect("the delivered message reached the conversation");
+
+        assert_eq!(delivered.text(), MESSAGE);
+        assert_eq!(
+            delivered.source(),
+            Some(crate::message::MessageSource::Delivered)
+        );
+        assert_eq!(
+            delivered.delivery_id(),
+            Some(event_delivery.as_str()),
+            "the journal and the live event describe one delivery"
+        );
     }
 }

@@ -47,6 +47,7 @@ pub(super) async fn submit(
     discovery: &mut Discovery,
     command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
     prompt: String,
+    attachments: Vec<String>,
     events: &Events,
 ) {
     submit_from(
@@ -54,8 +55,11 @@ pub(super) async fn submit(
         runtime,
         discovery,
         command_rx,
-        prompt,
-        dx_core::event::UserMessageSource::Submitted,
+        Submission {
+            prompt,
+            attachments: &attachments,
+            source: dx_core::event::UserMessageSource::Submitted,
+        },
         events,
     )
     .await;
@@ -81,11 +85,22 @@ pub(super) async fn submit_swarm(
         runtime,
         discovery,
         command_rx,
-        prompt,
-        dx_core::event::UserMessageSource::Swarm,
+        Submission {
+            prompt,
+            attachments: &[],
+            source: dx_core::event::UserMessageSource::Swarm,
+        },
         events,
     )
     .await;
+}
+
+/// One prompt on its way to a turn: the typed text, the stable image
+/// identities an ordinary submission names, and the origin the frontend needs.
+struct Submission<'a> {
+    prompt: String,
+    attachments: &'a [String],
+    source: dx_core::event::UserMessageSource,
 }
 
 /// Submit one prompt with the origin its frontend needs.
@@ -94,39 +109,81 @@ async fn submit_from(
     runtime: &mut Runtime,
     discovery: &mut Discovery,
     command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
-    prompt: String,
-    source: dx_core::event::UserMessageSource,
+    submission: Submission<'_>,
     events: &Events,
 ) {
+    let Submission {
+        prompt,
+        attachments,
+        source,
+    } = submission;
+
     if prompt.trim().is_empty() {
         return;
     }
 
     if !session_has_model(session) {
-        // Keep the prompt so it runs as soon as `/model` applies one.
-        runtime.queue.add(prompt, &session.journal, events).await;
-        events.send(AgentEvent::Warning {
-            message: "no model is selected: choose one with /model before sending a prompt"
-                .to_owned(),
-        });
+        defer_prompt(
+            runtime,
+            session,
+            prompt,
+            attachments,
+            "no model is selected: choose one with /model before sending a prompt".to_owned(),
+            events,
+        )
+        .await;
 
         return;
     }
 
     if let Some(pending) = discovery.pending() {
-        runtime.queue.add(prompt, &session.journal, events).await;
-        events.send(AgentEvent::Warning {
-            message: pending.message().to_owned(),
-        });
+        defer_prompt(
+            runtime,
+            session,
+            prompt,
+            attachments,
+            pending.message().to_owned(),
+            events,
+        )
+        .await;
 
         return;
     }
 
-    if !submit_prompt(session, runtime, prompt, None, source, events).await {
+    if !submit_prompt(session, runtime, prompt, attachments, None, source, events).await {
         return;
     }
 
     run(session, runtime, discovery, command_rx, events).await;
+}
+
+/// Hold a prompt the driver cannot run yet and keep its images visible.
+///
+/// The queue carries text only. The pending images stay in [`Runtime`], so
+/// their tokens are republished for the draft with a warning that says the
+/// queued prompt did not carry them.
+async fn defer_prompt(
+    runtime: &mut Runtime,
+    session: &Session,
+    prompt: String,
+    attachments: &[String],
+    message: String,
+    events: &Events,
+) {
+    runtime.queue.add(prompt, &session.journal, events).await;
+
+    if attachments.is_empty() {
+        events.send(AgentEvent::Warning { message });
+
+        return;
+    }
+
+    queue::restore_selected(runtime, attachments, events);
+    events.send(AgentEvent::Warning {
+        message: format!(
+            "{message}; the prompt was queued without its images, which are back in the draft"
+        ),
+    });
 }
 
 /// `TuiCommand::Handoff`: run the briefing turn and seed the next session.
@@ -157,6 +214,7 @@ pub(super) async fn handoff(
         session,
         runtime,
         HANDOFF_INSTRUCTION.to_owned(),
+        &[],
         None,
         dx_core::event::UserMessageSource::Submitted,
         events,
@@ -203,6 +261,7 @@ pub(super) async fn activate_skill_command(
         session,
         runtime,
         prompt,
+        &[],
         None,
         dx_core::event::UserMessageSource::Submitted,
         events,
@@ -286,6 +345,7 @@ pub(super) async fn run_queued(
         session,
         runtime,
         text,
+        &[],
         queue_id,
         dx_core::event::UserMessageSource::Submitted,
         events,
@@ -311,21 +371,37 @@ async fn submit_prompt(
     session: &mut Session,
     runtime: &mut Runtime,
     text: String,
+    attachment_ids: &[String],
     queue_id: Option<String>,
     source: dx_core::event::UserMessageSource,
     events: &Events,
 ) -> bool {
+    let images = match runtime.attachments.select(attachment_ids) {
+        Ok(images) => images,
+        Err(message) => {
+            // The composer already marked this submission as a turn. A select
+            // that fails closed starts no turn, so the frontend must receive the
+            // normal error that abandons that waiting state.
+            events.send(AgentEvent::Error { message });
+
+            return false;
+        }
+    };
+
     // A notice queued behind a cancel, or while the idle wake was disabled, is
     // delivered with this prompt rather than never or one turn late.
     if deliver_queued_notices(session, runtime, events, true)
         .await
         .is_err()
     {
+        // The prompt was refused before the model saw it; republish the tokens
+        // so the images the draft named stay visible and removable.
+        queue::restore_selected(runtime, attachment_ids, events);
+
         return false;
     }
 
-    let message =
-        Message::user_with_images(Some(text.clone()), runtime.attachments.images().to_vec());
+    let message = Message::user_with_images(Some(text.clone()), images.clone());
     let queued = queue_id.is_some();
 
     if let Some(journal) = &session.journal {
@@ -343,6 +419,9 @@ async fn submit_prompt(
             events.send(AgentEvent::Error {
                 message: format!("the session journal stopped accepting input: {error}"),
             });
+            // Nothing was journaled, so the named images never left the draft:
+            // restore their tokens before reporting the refusal.
+            queue::restore_selected(runtime, attachment_ids, events);
 
             return false;
         }
@@ -355,11 +434,16 @@ async fn submit_prompt(
     } else {
         source
     };
+
+    // Only the accepted submission forgets its images: a refused journal write
+    // left the draft's pending images untouched above.
+    runtime.attachments.consume(attachment_ids);
     session.conversation.push(message);
     events.send(AgentEvent::UserMessage {
         text,
         source,
-        images: runtime.attachments.take(),
+        images,
+        delivery_id: None,
     });
 
     true
@@ -558,8 +642,22 @@ async fn handle_while_running(
         TuiCommand::PasteClipboard => {
             queue::paste(runtime, session, events).await;
         }
-        TuiCommand::Submit(text) => {
-            runtime.queue.add(text, journal, events).await;
+        TuiCommand::Submit {
+            prompt,
+            attachments,
+        } => {
+            if !attachments.is_empty() {
+                queue::restore_selected(runtime, &attachments, events);
+                events.send(AgentEvent::Warning {
+                    message: "a prompt queued during a turn cannot carry images; the images are back in the draft"
+                        .to_owned(),
+                });
+            }
+
+            runtime.queue.add(prompt, journal, events).await;
+        }
+        TuiCommand::RemoveAttachment { id } => {
+            queue::remove(runtime, journal, &id, events).await;
         }
         TuiCommand::NewSession { mode, seed } => {
             runtime.boundary.new_session = Some((mode, seed));

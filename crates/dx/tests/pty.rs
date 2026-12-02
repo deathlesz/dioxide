@@ -657,6 +657,31 @@ impl Session {
         (success, screen)
     }
 
+    /// Quit an idle session that intentionally keeps a draft: a pending image
+    /// token is composer content, so Ctrl-D would only delete it. Ctrl-C quits
+    /// from an idle session and leaves the driver's pending image for resume.
+    fn quit_with_draft(mut self) -> (bool, String) {
+        self.send(b"\x03");
+
+        let status = self.wait_for_exit(QUIT_TIMEOUT);
+
+        if status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+
+        self.drain();
+
+        let status = status.unwrap_or_else(|| {
+            panic!(
+                "dx did not exit {:?} after Ctrl-C while idle with a draft: {:?}",
+                QUIT_TIMEOUT, self.visible
+            )
+        });
+
+        (status.success(), self.screen)
+    }
+
     /// Send `Ctrl-D` and wait for exit, bounded.
     ///
     /// `Ctrl-D` only quits from an empty composer, so a test that leaves text
@@ -3182,7 +3207,7 @@ async fn an_invalid_resume_pin_keeps_the_current_dashboard_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resume_restores_only_the_pending_image_and_consumes_it_on_queued_submission() {
+async fn resume_restores_only_the_pending_image_and_only_a_normal_submission_sends_it() {
     for in_app in [false, true] {
         let server = FakeServer::start(vec![
             Reply::body(text_stream("IMAGE_FIRST_ANSWER")),
@@ -3199,14 +3224,21 @@ async fn resume_restores_only_the_pending_image_and_consumes_it_on_queued_submis
 
         let mut first = Session::start(&fixture);
         assert!(first.wait_for_ready(Duration::from_secs(20)));
+        // Discovery gates an image submission: wait for the catalog footer
+        // before typing a prompt, not just for the first frame.
+        assert!(
+            first.wait_for("?/128", Duration::from_secs(20)),
+            "the catalog never settled: {:?}",
+            first.screen
+        );
         first.send(format!("/attach {}\r", consumed.display()).as_bytes());
-        assert!(first.wait_for("attach: 1 PNG 1x1", Duration::from_secs(20)));
+        assert!(first.wait_for("[image #1]", Duration::from_secs(20)));
         first.send(b"FIRST_IMAGE_PROMPT\r");
         assert!(first.wait_for("IMAGE_FIRST_ANSWER", Duration::from_secs(20)));
         wait_for_journal(&fixture, "IMAGE_FIRST_ANSWER").await;
         first.send(format!("/attach {}\r", pending.display()).as_bytes());
         wait_for_journal_count(&fixture, "\"kind\":\"attachment\"", 2).await;
-        assert!(first.quit().0);
+        assert!(first.quit_with_draft().0);
 
         let id = single_session_id(&fixture);
         let mut command = fixture.command();
@@ -3219,8 +3251,23 @@ async fn resume_restores_only_the_pending_image_and_consumes_it_on_queued_submis
         if in_app {
             resumed.send(format!("/resume {id}\r").as_bytes());
         }
-        assert!(resumed.wait_for("attach: 1 PNG 1x1", Duration::from_secs(20)));
+        assert!(resumed.wait_for("[image #1]", Duration::from_secs(20)));
+        assert!(
+            resumed.wait_for("?/128", Duration::from_secs(20)),
+            "the resumed catalog never settled: {:?}",
+            resumed.screen
+        );
+        // Ctrl-Q cannot take an image draft: the restored token and the typed
+        // prompt stay put until the ordinary Enter submits them.
         resumed.send(b"SECOND_IMAGE_PROMPT\x11");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        resumed.drain();
+        assert!(
+            !resumed.text().contains("IMAGE_SECOND_ANSWER"),
+            "Ctrl-Q queued an image draft: {:?}",
+            resumed.screen
+        );
+        resumed.send(b"\r");
         assert!(resumed.wait_for("IMAGE_SECOND_ANSWER", Duration::from_secs(20)));
         wait_for_journal(&fixture, "IMAGE_SECOND_ANSWER").await;
         resumed.send(b"THIRD_IMAGE_PROMPT\r");
@@ -3291,7 +3338,7 @@ async fn switching_to_a_text_only_model_rejects_images() {
     session.send(format!("/attach {}\r", image.display()).as_bytes());
 
     assert!(
-        session.wait_for("attach: 1 PNG 1x1", Duration::from_secs(20)),
+        session.wait_for("[image #1]", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -5072,8 +5119,8 @@ async fn pasting_a_text_only_clipboard_is_silent() {
     session.drain();
 
     assert!(
-        !session.screen.contains(" attach:"),
-        "a text-only clipboard added a tray entry: {:?}",
+        !session.screen.contains("[image #"),
+        "a text-only clipboard added an inline image: {:?}",
         session.screen
     );
     assert!(
@@ -6461,7 +6508,7 @@ async fn the_spawn_budget_resets_at_the_next_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attachment_moves_from_the_tray_into_the_submitted_transcript() {
+async fn an_attachment_moves_from_the_composer_into_the_submitted_transcript() {
     let server = FakeServer::start(vec![Reply::body(text_stream("described the image"))]).await;
     let fixture = TuiFixture::new(&server);
     let image_path = fixture.project.path().join("one.png");
@@ -6472,12 +6519,17 @@ async fn an_attachment_moves_from_the_tray_into_the_submitted_transcript() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
+    assert!(
+        session.wait_for("?/128", Duration::from_secs(20)),
+        "the catalog never settled: {:?}",
+        session.screen
+    );
 
     session.send(format!("/attach {}\r", image_path.display()).as_bytes());
 
     assert!(
-        session.wait_for("attach: 1 PNG 16x16", Duration::from_secs(20)),
-        "the pending attachment tray never appeared: {:?}",
+        session.wait_for("[image #1]", Duration::from_secs(20)),
+        "the inline attachment token never appeared: {:?}",
         session.screen
     );
 
@@ -6503,8 +6555,8 @@ async fn an_attachment_moves_from_the_tray_into_the_submitted_transcript() {
         "the submitted transcript lost the image entry: {screen:?}"
     );
     assert!(
-        !screen.contains("attach: 1 PNG"),
-        "a submitted attachment stayed in the tray: {screen:?}"
+        !screen.contains("[image #1]"),
+        "a submitted attachment stayed in the composer: {screen:?}"
     );
 
     let requests = server.requests();

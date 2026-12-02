@@ -20,6 +20,10 @@ pub enum UserMessageSource {
     Submitted,
     Steered,
     Queued,
+    /// A message another agent or the user addressed to a member, delivered
+    /// into its conversation. A frontend draws it as a received block, not as a
+    /// turn the member's own user typed.
+    Delivered,
     /// Instructions dx wrote for the conversation, not text the user typed: the
     /// message a `/swarm` starts a coordinator with. A frontend draws it as a
     /// card of its own instead of echoing it as the user's own line.
@@ -33,6 +37,9 @@ pub enum HistoryRole {
     Assistant,
     Tool,
     Info,
+    /// A message another agent or the user delivered to a member, which a
+    /// frontend draws as a received block rather than a user prompt.
+    Message,
 }
 
 /// Lifecycle of a managed background process, as published on
@@ -81,6 +88,10 @@ pub struct HistoryEntry {
     /// A call the journal dispatched and never answered. The member view draws
     /// it as running rather than as an unknown outcome.
     pub running: bool,
+    /// Identity of the delivery that produced a received message, when the
+    /// journal recorded one. It lets the view merge the live event for the
+    /// same delivery without matching on its text.
+    pub delivery_id: Option<String>,
 }
 
 /// Why a usage record was written.
@@ -210,7 +221,7 @@ impl From<InputKind> for String {
 ///
 /// These variants are the public, versioned JSONL schema the headless renderers
 /// write, so keep tag and field names stable and additive. Frontend-only state —
-/// queue, tray, restored transcript, and display progress — travels on the
+/// queue, pending images, restored transcript, and display progress — travels on the
 /// frontend's own bus type instead, so adding a screen feature never changes
 /// this schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,8 +278,13 @@ pub enum AgentEvent {
     UserMessage {
         text: String,
         source: UserMessageSource,
-        /// Images submitted with this message. A frontend uses them to replace
-        /// its pending tray entry and to render the transcript block.
+        /// Identity of the delivery that produced this message, when another
+        /// agent or the user delivered it. A view uses it to recognize the
+        /// journal record it already has instead of matching the text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_id: Option<String>,
+        /// Images submitted with this message. A frontend uses them to render
+        /// the transcript block.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageInput>,
     },

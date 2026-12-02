@@ -523,7 +523,7 @@ fn bench_agent(index: usize) -> AgentView {
         status,
         elapsed_ms: 13 * 60 * 1_000,
         steps: 12,
-        swarm: true,
+        swarm: Some("audit".to_owned()),
         worktree: None,
         branch: None,
         report: None,

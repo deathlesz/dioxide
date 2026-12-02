@@ -22,7 +22,16 @@ use dx_core::Secret;
 /// Commands the TUI sends to the agent driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiCommand {
-    Submit(String),
+    /// An ordinary coordinator submission: the typed prompt plus the stable
+    /// identities of the inline images it carries, in draft order.
+    Submit {
+        prompt: String,
+        attachments: Vec<String>,
+    },
+    /// Forget one pending image the draft removed, by stable identity.
+    RemoveAttachment {
+        id: String,
+    },
     /// Deliver this text at the next safe boundary of the current turn.
     Steer(String),
     /// Queue this text as a follow-up for after a successful turn.
@@ -192,8 +201,10 @@ pub struct AgentView {
     pub status: ChildStatus,
     pub elapsed_ms: u128,
     pub steps: u32,
-    /// Whether the child belongs to the active swarm.
-    pub swarm: bool,
+    /// The swarm this child was spawned into, when it has one. Routing compares
+    /// it with the active swarm's name, so an old failed member cannot be
+    /// mistaken for a target of the swarm running now.
+    pub swarm: Option<String>,
     /// Worktree path when the agent is isolated.
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -698,13 +709,17 @@ pub enum UiControl {
         /// the user did not pick.
         previous: Option<Mode>,
     },
-    /// An image was accepted into the pending tray.
+    /// An image was accepted into the composer draft.
     AttachmentAdded {
         path: String,
         media_type: String,
         width: u32,
         height: u32,
         bytes: u64,
+    },
+    /// The driver dropped a pending image the draft no longer holds.
+    AttachmentRemoved {
+        path: String,
     },
     /// The follow-up queue and whether it is paused.
     QueueUpdated {
@@ -724,10 +739,17 @@ pub enum UiControl {
     HistoryRestored {
         entries: Vec<HistoryEntry>,
     },
-    /// One member's conversation, rebuilt from its own journal.
+    /// One member's conversation, rebuilt from its own journal, with every
+    /// usage record the same journal read carried.
     MemberHistory {
+        /// The session the journal belongs to. A view opened in another session
+        /// never applies an answer from the one it left.
+        session_id: String,
         agent: String,
         entries: Vec<HistoryEntry>,
+        /// The member's recorded usage, in journal order. A live event for a
+        /// request id already in here is not counted again.
+        usage: Vec<dx_core::journal::UsageRecord>,
     },
     /// A user message dispatched at a named member. It is not the session's own
     /// prompt, so it is drawn as a card instead of a user turn.

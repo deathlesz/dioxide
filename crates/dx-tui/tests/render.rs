@@ -421,7 +421,7 @@ fn sidebar_keeps_tasks_in_the_conversation_layout_only_at_wide_and_tall_sizes() 
     ] {
         let screen = draw(&mut app, width, height);
         if expected {
-            assert!(screen.contains("○ Task 1 測"), "{screen}");
+            assert!(screen.contains("○ 1 Task 1 測"), "{screen}");
             assert!(!screen.contains("Task 0"), "{screen}");
             assert!(screen.contains(" more"), "{screen}");
         }
@@ -666,6 +666,7 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
             truncated: false,
             call_id: None,
             running: false,
+            delivery_id: None,
         }],
     });
 
@@ -1216,6 +1217,7 @@ fn pending_steering_renders_as_unsent_input_above_follow_ups() {
         text: "check the failing test".to_owned(),
         source: dx_core::event::UserMessageSource::Steered,
         images: Vec::new(),
+        delivery_id: None,
     });
 
     let delivered = draw(&mut app, 100, 30);
@@ -2190,11 +2192,13 @@ fn the_sidebar_lists_task_states_in_open_then_completed_order() {
     }
 
     let screen = draw(&mut app, 110, 34);
-    let active = screen.find("● Generate seed data").expect("active task");
-    let pending = screen.find("○ Write the reports").expect("pending task");
-    let completed = screen
-        .find("✓ Set up the toolchain")
-        .expect("completed task");
+    let active = screen
+        .find("● task-3 Generate seed data")
+        .expect("active task");
+    let pending = screen
+        .find("○ task-4 Write the reports")
+        .expect("pending task");
+    let completed = screen.find("✓ task-1 Set up").expect("completed task");
 
     assert!(active < pending && pending < completed, "{screen}");
     assert!(
@@ -2226,11 +2230,11 @@ fn the_sidebar_draws_one_icon_per_task_state() {
     let screen = draw(&mut app, 110, 40);
 
     for expected in [
-        "○ Read the schema",
-        "● Write the parser",
-        "✓ Ship it",
-        "✗ Rewrite the lexer",
-        "⊘ Wait on the parser",
+        "○ task-1 Read the schema",
+        "● task-2 Write the parser",
+        "✓ task-3 Ship it",
+        "✗ task-4 Rewrite the lexer",
+        "⊘ task-5 Wait on the parser",
     ] {
         assert!(screen.contains(expected), "{expected} missing: {screen}");
     }
@@ -2632,6 +2636,7 @@ fn resumed_notice() -> dx_core::event::HistoryEntry {
         truncated: false,
         call_id: None,
         running: false,
+        delivery_id: None,
     }
 }
 
@@ -2670,6 +2675,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             },
             resumed_notice(),
             dx_core::event::HistoryEntry {
@@ -2682,6 +2688,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             },
         ],
     });
@@ -3159,6 +3166,7 @@ fn one_blank_row_separates_the_transcript_from_the_member_banner() {
     app.open_member(&view);
     app.apply_event(UiControl::MemberHistory {
         agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
         entries: (0..30)
             .map(|i| dx_core::event::HistoryEntry {
                 role: dx_core::event::HistoryRole::Assistant,
@@ -3170,8 +3178,11 @@ fn one_blank_row_separates_the_transcript_from_the_member_banner() {
                 truncated: false,
                 call_id: None,
                 running: false,
+                delivery_id: None,
             })
             .collect(),
+
+        usage: Vec::new(),
     });
 
     let screen = draw(&mut app, 80, 24);
@@ -3292,6 +3303,7 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
     app.open_member(&view);
     app.apply_event(UiControl::MemberHistory {
         agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
         entries: vec![dx_core::event::HistoryEntry {
             role: dx_core::event::HistoryRole::Assistant,
             text: "the member's own answer".to_owned(),
@@ -3302,7 +3314,10 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
             truncated: false,
             call_id: None,
             running: false,
+            delivery_id: None,
         }],
+
+        usage: Vec::new(),
     });
 
     let screen = draw(&mut app, 110, 24);
@@ -3329,4 +3344,177 @@ fn a_member_message_draws_a_card_in_the_transcript() {
 
     assert!(screen.contains("→ @verifier"), "{screen}");
     assert!(screen.contains("check the parser next"), "{screen}");
+}
+
+/// One member usage record as the journal stores it and the view receives it.
+fn member_usage_record(
+    request: &str,
+    cost: Option<&str>,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> dx_core::journal::UsageRecord {
+    dx_core::journal::UsageRecord {
+        request_id: request.to_owned(),
+        model: "openrouter/test-model".to_owned(),
+        agent: "a1".to_owned(),
+        kind: "turn".to_owned(),
+        usage: dx_core::usage::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost.map(str::to_owned),
+            ..dx_core::usage::Usage::default()
+        },
+    }
+}
+
+/// One usage event as the member's nested stream carries it.
+fn member_usage_event(
+    request: &str,
+    cost: Option<&str>,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> AgentEvent {
+    AgentEvent::AgentEvent {
+        agent: "a1".to_owned(),
+        event: Box::new(AgentEvent::UsageRecorded {
+            request_id: request.to_owned(),
+            model: "openrouter/test-model".to_owned(),
+            agent: "a1".to_owned(),
+            kind: dx_core::event::UsageKind::Turn,
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost.map(str::to_owned),
+            generation_id: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        }),
+    }
+}
+
+/// The footer follows the conversation on screen: a member's spend is its own,
+/// a live event and the journal record for one request count once, and neither
+/// a reopen nor a session switch leaks a total into the other conversation.
+#[test]
+fn member_usage_merges_history_and_live_once_and_never_uses_root_totals() {
+    let mut app = state();
+
+    app.apply_event(AgentEvent::UsageRecorded {
+        request_id: "root-1".to_owned(),
+        model: "openrouter/test-model".to_owned(),
+        agent: "root".to_owned(),
+        kind: dx_core::event::UsageKind::Turn,
+        input_tokens: Some(1_000),
+        output_tokens: Some(100),
+        cost_usd: Some("1.25".to_owned()),
+        generation_id: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+    });
+    app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a1".to_owned(),
+        role: "worker".to_owned(),
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+
+    let view = app.agents.views[0].clone();
+
+    app.open_member(&view);
+
+    // The live event for the request the journal is about to answer arrives
+    // while that read is in flight.
+    app.apply_event(member_usage_event(
+        "member-1",
+        Some("0.20"),
+        Some(10),
+        Some(2),
+    ));
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: Vec::new(),
+        usage: vec![member_usage_record(
+            "member-1",
+            Some("0.20"),
+            Some(10),
+            Some(2),
+        )],
+    });
+
+    // One new request whose provider reported no token counts. Its cost is
+    // exact; its missing context is unknown, not inherited from the coordinator.
+    app.apply_event(member_usage_event("member-2", Some("0.05"), None, None));
+
+    let member = app.active_usage();
+
+    assert_eq!(
+        member.cost_usd.value().map(Decimal::render),
+        Some("0.25".to_owned()),
+        "the overlapping request was counted twice or the new one was missed"
+    );
+    assert!(!member.cost_usd.is_partial());
+    assert_eq!(member.input_tokens.value(), Some(10));
+    assert!(member.input_tokens.is_partial());
+    assert_eq!(member.output_tokens.value(), Some(2));
+    assert!(member.output_tokens.is_partial());
+    assert_eq!(
+        member.context_used, None,
+        "the member inherited the coordinator's context measurement"
+    );
+    assert_eq!(
+        app.usage.cost_usd.value().map(Decimal::render),
+        Some("1.25".to_owned()),
+        "the member's spend changed the coordinator's total"
+    );
+
+    let screen = draw(&mut app, 110, 24);
+
+    assert!(screen.contains("$0.25"), "{screen}");
+    assert!(
+        !screen.contains("$1.25"),
+        "the footer used the coordinator's spend: {screen}"
+    );
+    assert!(
+        !screen.contains("1.1k"),
+        "the footer used the coordinator's context: {screen}"
+    );
+
+    // Returning to the coordinator restores its figures.
+    app.close_member();
+
+    let root = draw(&mut app, 110, 24);
+
+    assert!(root.contains("$1.25"), "{root}");
+    assert!(!root.contains("$0.25"), "{root}");
+
+    // Reopening reads the journal again; both requests are in it now and each
+    // still counts once.
+    app.open_member(&view);
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: Vec::new(),
+        usage: vec![
+            member_usage_record("member-1", Some("0.20"), Some(10), Some(2)),
+            member_usage_record("member-2", Some("0.05"), None, None),
+        ],
+    });
+
+    assert_eq!(
+        app.active_usage().cost_usd.value().map(Decimal::render),
+        Some("0.25".to_owned()),
+        "reopening counted the journal's requests a second time"
+    );
+    assert!(draw(&mut app, 110, 24).contains("$0.25"));
+
+    // A session switch drops the member and the totals that belonged to it.
+    app.apply_event(UiControl::SessionChanged {
+        session_id: "session-2".to_owned(),
+    });
+
+    assert!(app.member.is_none(), "the member survived the switch");
+    assert_eq!(app.active_usage().cost_usd.value(), None);
+    assert!(!draw(&mut app, 110, 24).contains("$0.25"));
 }

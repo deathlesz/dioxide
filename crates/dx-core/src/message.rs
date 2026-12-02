@@ -1,3 +1,7 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 use crate::content::{Content, ImageInput};
@@ -13,15 +17,41 @@ pub enum Role {
     Tool,
 }
 
+/// How a message entered a conversation when it was not typed into it.
+///
+/// Recorded with the message so a rebuilt transcript can tell a message another
+/// agent or the user delivered to a member from input the member's own prompt
+/// contained. A record written before this existed carries none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    /// Delivered to a member by another agent or the user.
+    Delivered,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: Vec<Content>,
+    /// How this message entered the conversation, when it was delivered rather
+    /// than typed. Absent on every ordinary message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<MessageSource>,
+    /// Identity of the one delivery that produced this message, when it was
+    /// delivered. It is durable so a view can match a live delivery to the
+    /// journal record it already read without matching on text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_id: Option<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: Vec<Content>) -> Self {
-        Self { role, content }
+        Self {
+            role,
+            content,
+            source: None,
+            delivery_id: None,
+        }
     }
 
     pub fn system_text(text: impl Into<String>) -> Self {
@@ -30,6 +60,38 @@ impl Message {
 
     pub fn user_text(text: impl Into<String>) -> Self {
         Self::new(Role::User, vec![Content::text(text)])
+    }
+
+    /// A user message another agent or the user delivered to a member.
+    ///
+    /// The text is the delivered text; the source is what lets a rebuilt
+    /// transcript draw it as a received message instead of a prompt the member
+    /// typed.
+    pub fn delivered_user_text(text: impl Into<String>) -> Self {
+        Self::delivered_user_text_with_id(text, None)
+    }
+
+    /// A delivered message carrying the identity of its delivery.
+    pub fn delivered_user_text_with_id(
+        text: impl Into<String>,
+        delivery_id: Option<String>,
+    ) -> Self {
+        Self {
+            source: Some(MessageSource::Delivered),
+            delivery_id,
+            ..Self::user_text(text)
+        }
+    }
+
+    /// How this message entered the conversation, when it was delivered rather
+    /// than typed.
+    pub fn source(&self) -> Option<MessageSource> {
+        self.source
+    }
+
+    /// The identity of the delivery that produced this message, when known.
+    pub fn delivery_id(&self) -> Option<&str> {
+        self.delivery_id.as_deref()
     }
 
     pub fn user_with_images(text: Option<String>, images: Vec<ImageInput>) -> Self {
@@ -184,6 +246,26 @@ impl Conversation {
     }
 }
 
+/// Identity for one delivery into a member conversation.
+///
+/// The process id, the first-call instant, and a counter make the identity
+/// unique among the deliveries this process journals; the value is stored in
+/// the journal and published on the live event, never derived from the text.
+pub fn new_delivery_id() -> String {
+    static START: OnceLock<u128> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let start = *START.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    });
+    let count = NEXT.fetch_add(1, Ordering::Relaxed);
+
+    format!("{:x}-{start:x}-{count:x}", std::process::id())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -195,6 +277,36 @@ mod tests {
 
     fn image() -> ImageInput {
         ImageInput::new("image/png", PathBuf::from("/state/shot.png"), 40, 30, 64)
+    }
+
+    /// Delivery provenance and its identity are additive journal fields: an
+    /// older record without either still decodes, and a new record keeps the
+    /// identity it was journaled with.
+    #[test]
+    fn a_delivery_identity_is_optional_and_round_trips() {
+        let older = Message::delivered_user_text("delivered before identities");
+        let encoded = serde_json::to_value(&older).expect("message encodes");
+
+        assert!(
+            encoded.get("delivery_id").is_none(),
+            "an absent identity must not be written: {encoded}"
+        );
+        assert_eq!(encoded["source"], "delivered");
+
+        let decoded: Message = serde_json::from_value(encoded).expect("the older record decodes");
+
+        assert_eq!(decoded.source(), Some(super::MessageSource::Delivered));
+        assert_eq!(decoded.delivery_id(), None);
+
+        let identified =
+            Message::delivered_user_text_with_id("delivered now", Some("delivery-1".to_owned()));
+        let encoded = serde_json::to_value(&identified).expect("message encodes");
+
+        assert_eq!(encoded["delivery_id"], "delivery-1");
+
+        let decoded: Message = serde_json::from_value(encoded).expect("the record decodes");
+
+        assert_eq!(decoded.delivery_id(), Some("delivery-1"));
     }
 
     #[test]

@@ -1055,6 +1055,10 @@ pub enum MemberCommand {
         notice: Option<(u64, String)>,
         /// The message that always runs, journaled after the notice.
         input: String,
+        /// `input` was delivered to the member by another agent or the user,
+        /// so its journal record says so and a rebuilt transcript draws a
+        /// received message rather than a prompt the member typed.
+        delivered: bool,
         cancel: CancellationToken,
         soft_stop: CancellationToken,
     },
@@ -1120,6 +1124,8 @@ struct BufferedInput {
     text: String,
     /// A board notice, and the newest post id it carries.
     notice: Option<(u64, String)>,
+    /// The text was delivered to the member by another agent or the user.
+    delivered: bool,
 }
 
 impl From<SteerInput> for BufferedInput {
@@ -1127,19 +1133,34 @@ impl From<SteerInput> for BufferedInput {
         Self {
             text: input.text,
             notice: input.notice,
+            delivered: input.delivered,
         }
     }
 }
 
 impl BufferedInput {
     fn text(text: String) -> Self {
-        Self { text, notice: None }
+        Self {
+            text,
+            notice: None,
+            delivered: false,
+        }
+    }
+
+    /// A message another agent or the user addressed to the member.
+    fn message(text: String) -> Self {
+        Self {
+            text,
+            notice: None,
+            delivered: true,
+        }
     }
 
     fn board(notice: String, upto: u64) -> Self {
         Self {
             text: String::new(),
             notice: Some((upto, notice)),
+            delivered: false,
         }
     }
 
@@ -1147,13 +1168,14 @@ impl BufferedInput {
         Self {
             text,
             notice: Some((upto, notice)),
+            delivered: true,
         }
     }
 
     /// The two messages one turn receives: the notice it hands over, then the
-    /// text that always runs.
-    fn into_parts(self) -> (Option<(u64, String)>, String) {
-        (self.notice, self.text)
+    /// text that always runs and whether that text was delivered.
+    fn into_parts(self) -> (Option<(u64, String)>, String, bool) {
+        (self.notice, self.text, self.delivered)
     }
 
     /// Hand this input to a running turn, which takes it at its next step
@@ -1161,7 +1183,11 @@ impl BufferedInput {
     fn steer(self, steering: &Steering) {
         match self.notice {
             Some((upto, notice)) if self.text.is_empty() => steering.push_board(notice, upto),
+            Some((upto, notice)) if self.delivered => {
+                steering.push_delivered_board_message(notice, upto, self.text)
+            }
             Some((upto, notice)) => steering.push_board_message(notice, upto, self.text),
+            None if self.delivered => steering.push_delivered(self.text),
             None => steering.push(self.text),
         }
     }
@@ -1555,7 +1581,7 @@ impl AgentRegistry {
 
         let cancel = entry.lifetime.child_token();
         let soft_stop = CancellationToken::new();
-        let (notice, text) = input.into_parts();
+        let (notice, text, delivered) = input.into_parts();
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
@@ -1564,6 +1590,7 @@ impl AgentRegistry {
         let sent = commands.send(MemberCommand::Turn {
             notice,
             input: text,
+            delivered,
             cancel: cancel.clone(),
             soft_stop: soft_stop.clone(),
         });
@@ -1572,6 +1599,7 @@ impl AgentRegistry {
             entry.inbox.push(BufferedInput {
                 text: input,
                 notice,
+                delivered,
             });
 
             entry.status = ChildStatus::Failed;
@@ -1614,6 +1642,7 @@ impl AgentRegistry {
         let seen = entry.board_seen;
         let mut notice: Option<(u64, String)> = None;
         let mut texts = Vec::new();
+        let mut delivered = false;
 
         for item in std::mem::take(&mut entry.inbox) {
             if let Some((upto, text)) = item.notice
@@ -1625,6 +1654,7 @@ impl AgentRegistry {
 
             if !item.text.is_empty() {
                 texts.push(item.text);
+                delivered |= item.delivered;
             }
         }
 
@@ -1635,6 +1665,7 @@ impl AgentRegistry {
         Some(BufferedInput {
             text: texts.join("\n\n"),
             notice,
+            delivered,
         })
     }
 
@@ -1674,7 +1705,7 @@ impl AgentRegistry {
     /// A member without a live loop (a restored one) gets its loop here, through
     /// the installed launcher, before the turn is sent.
     pub fn wake(&self, id: &AgentId, input: String) -> Result<WakeOutcome, String> {
-        self.wake_with(id, BufferedInput::text(input))
+        self.wake_with(id, BufferedInput::message(input))
     }
 
     /// Wake a member with a board notice that carries the posts up to `upto`.
@@ -2740,6 +2771,7 @@ mod tests {
                     input,
                     cancel,
                     soft_stop,
+                    ..
                 }) => {
                     let (input, upto) = match notice {
                         Some((upto, notice)) if input.is_empty() => (notice, Some(upto)),
@@ -3316,6 +3348,14 @@ mod tests {
             inputs[1].notice_upto(),
             Some(3),
             "the notice keeps its mark"
+        );
+        assert!(
+            inputs[0].delivered,
+            "a direct message keeps its delivery provenance"
+        );
+        assert!(
+            !inputs[1].delivered,
+            "a board notice is not a delivered direct message"
         );
 
         registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());

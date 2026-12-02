@@ -343,7 +343,7 @@ mod tests {
             status: dx_core::subagent::ChildStatus::Working,
             elapsed_ms: 1_000,
             steps: 1,
-            swarm: false,
+            swarm: None,
             worktree: None,
             branch: None,
             report: None,
@@ -547,6 +547,33 @@ mod tests {
         assert_eq!(
             state.transcript.scroll, scrolled,
             "the transcript scrolled behind the drawer"
+        );
+    }
+
+    #[test]
+    fn the_wheel_over_the_open_reader_scrolls_it_and_leaves_the_feed() {
+        let (mut state, layout) = board_state();
+        let clipboard = RecordingClipboard::default();
+        let selected = feed_selection(&state);
+
+        state.board.reader = Some(3);
+        state.board.reader_rows = 3;
+        state
+            .board
+            .cache_reader(3, 40, state.theme, vec![ratatui::text::Line::default(); 12]);
+
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::ScrollDown, 5, 12),
+            &layout,
+            &mut |text| clipboard.enqueue(text),
+        );
+
+        assert_eq!(state.board.reader_offset, 3, "the reader did not scroll");
+        assert_eq!(
+            feed_selection(&state),
+            selected,
+            "the wheel moved the feed under the reader"
         );
     }
 

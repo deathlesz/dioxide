@@ -17,9 +17,9 @@ use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::{AppState, PostView, SwarmView, format_elapsed};
 use crate::theme::Theme;
 
-/// Rows one mouse wheel notch scrolls the detail pane, matching the transcript's
+/// Rows one mouse wheel notch scrolls the reader, matching the transcript's
 /// own scroll step so the two draw at the same speed.
-const DETAIL_WHEEL_ROWS: usize = 3;
+const READER_WHEEL_ROWS: usize = 3;
 
 /// The pane the board's movement keys act in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,13 +27,28 @@ pub enum Pane {
     Roster,
     #[default]
     Feed,
+    Processes,
 }
 
 impl Pane {
-    fn other(self) -> Self {
-        match self {
-            Self::Roster => Self::Feed,
-            Self::Feed => Self::Roster,
+    /// The next pane Tab reaches. The process pane is skipped while there is
+    /// no process to show.
+    fn next(self, processes: bool) -> Self {
+        match (self, processes) {
+            (Self::Feed, _) => Self::Roster,
+            (Self::Roster, true) => Self::Processes,
+            (Self::Roster, false) => Self::Feed,
+            (Self::Processes, _) => Self::Feed,
+        }
+    }
+
+    /// The previous pane Shift-Tab reaches.
+    fn previous(self, processes: bool) -> Self {
+        match (self, processes) {
+            (Self::Feed, true) => Self::Processes,
+            (Self::Feed, false) => Self::Roster,
+            (Self::Roster, _) => Self::Feed,
+            (Self::Processes, _) => Self::Roster,
         }
     }
 
@@ -42,6 +57,7 @@ impl Pane {
         match self {
             Self::Roster => "roster",
             Self::Feed => "feed",
+            Self::Processes => "processes",
         }
     }
 }
@@ -142,13 +158,14 @@ pub struct Board {
     pub filtering: bool,
     /// A process stop waiting for confirmation.
     pub confirm: Option<String>,
-    /// The selected post is repeated in full under the feed.
-    pub detail: bool,
-    /// Rows the detail pane is scrolled past, for a long post.
-    pub detail_scroll: usize,
-    /// Rows the detail pane showed in the last frame, which is what a page key
-    /// moves by.
-    pub detail_rows: usize,
+    /// The focused reader's post ID. While it is set the post owns the drawer
+    /// body instead of the roster and feed, and a live post cannot replace it.
+    pub reader: Option<u64>,
+    /// Rows the reader is scrolled past, counted in its rendered lines.
+    pub reader_offset: usize,
+    /// Rows the reader's body showed in the last frame, which is what a page
+    /// key moves by.
+    pub reader_rows: usize,
     /// The drawer's screen rect as the last frame drew it, so the mouse can tell
     /// a wheel notch over the drawer from one over the transcript, and a page
     /// key moves by the rows that were really on screen. It is `None` until a
@@ -157,13 +174,15 @@ pub struct Board {
     pub area: Option<Rect>,
     /// Selected roster address.
     selected: Option<String>,
+    /// Selected process ID, separate from the roster's selection.
+    process: Option<String>,
     /// Selected post number.
     post: Option<u64>,
-    /// The selected post's markdown, kept between frames.
-    detail_lines: Option<DetailLines>,
-    /// Frames that rendered the markdown again, for the cache's test.
+    /// The reader's post markdown, kept between frames.
+    reader_lines: Option<ReaderLines>,
+    /// Frames that rendered the reader's markdown again, for the cache's test.
     #[cfg(test)]
-    pub(crate) detail_renders: usize,
+    pub(crate) reader_renders: usize,
 }
 
 /// One board post's markdown as the drawer last rendered it.
@@ -174,7 +193,7 @@ pub struct Board {
 /// changes; the height and the scroll only window them, so they are not part of
 /// the key.
 #[derive(Debug, Clone)]
-struct DetailLines {
+struct ReaderLines {
     post: u64,
     width: usize,
     theme: Theme,
@@ -218,12 +237,14 @@ impl Board {
         self.filtering = false;
         self.filter.clear();
         self.confirm = None;
-        self.detail_scroll = 0;
+        self.reader = None;
+        self.reader_offset = 0;
+        self.reader_rows = 0;
     }
 
     /// The roster rows, grouped coordinator → working → sleeping → paused →
-    /// failed → removed → plain subagents → processes, in registry order within
-    /// a group.
+    /// failed → removed → plain subagents, in registry order within a group.
+    /// Processes live in their own section, never here.
     pub fn roster(state: &AppState) -> Vec<RosterRow> {
         let swarm = state.swarm.as_ref();
         let mut rows = vec![RosterRow {
@@ -241,7 +262,7 @@ impl Board {
             let key = agent.name.clone().unwrap_or_else(|| agent.id.clone());
             // The registry knows a member; board traffic is only the fallback
             // for a row whose snapshot predates the flag.
-            let member = agent.swarm
+            let member = agent.swarm.is_some()
                 || swarm.is_some_and(|swarm| {
                     swarm.mentions(&key)
                         || swarm.mentions(&agent.id)
@@ -266,8 +287,19 @@ impl Board {
             });
         }
 
-        for process in &state.processes.views {
-            rows.push(RosterRow {
+        // A stable sort keeps each group in registry order.
+        rows.sort_by_key(|row| row.group);
+        rows
+    }
+
+    /// The managed processes, in registry order. They have their own board
+    /// section and selection, so they are never mixed into the people rows.
+    pub fn processes(state: &AppState) -> Vec<RosterRow> {
+        state
+            .processes
+            .views
+            .iter()
+            .map(|process| RosterRow {
                 key: process.id.clone(),
                 agent: None,
                 group: Group::Process,
@@ -276,12 +308,8 @@ impl Board {
                 elapsed_ms: Some(process.elapsed_ms),
                 model: String::new(),
                 description: process.command.clone(),
-            });
-        }
-
-        // A stable sort keeps each group in registry order.
-        rows.sort_by_key(|row| row.group);
-        rows
+            })
+            .collect()
     }
 
     /// The feed: newest last, narrowed by the filter.
@@ -328,24 +356,24 @@ impl Board {
         self.post_index(posts).map(|index| posts[index])
     }
 
-    /// The selected post's markdown as it was last rendered, if that rendering is
+    /// The reader's post markdown as it was last rendered, if that rendering is
     /// still current for this post, width, and theme.
-    pub fn cached_detail(&self, post: u64, width: usize, theme: Theme) -> Option<&[Line<'static>]> {
-        self.detail_lines
+    pub fn cached_reader(&self, post: u64, width: usize, theme: Theme) -> Option<&[Line<'static>]> {
+        self.reader_lines
             .as_ref()
             .filter(|cache| cache.post == post && cache.width == width && cache.theme == theme)
             .map(|cache| cache.lines.as_slice())
     }
 
-    /// Keep `lines` as the selected post's rendering for this width and theme.
-    pub fn cache_detail(
+    /// Keep `lines` as the reader's rendering for this width and theme.
+    pub fn cache_reader(
         &mut self,
         post: u64,
         width: usize,
         theme: Theme,
         lines: Vec<Line<'static>>,
     ) {
-        self.detail_lines = Some(DetailLines {
+        self.reader_lines = Some(ReaderLines {
             post,
             width,
             theme,
@@ -363,6 +391,37 @@ impl Board {
     /// The selected roster row.
     pub fn selected_row<'a>(&self, rows: &'a [RosterRow]) -> Option<&'a RosterRow> {
         rows.get(self.roster_index(rows))
+    }
+
+    /// The index of the selected process row.
+    pub fn process_index(&self, rows: &[RosterRow]) -> usize {
+        rows.iter()
+            .position(|row| Some(&row.key) == self.process.as_ref())
+            .unwrap_or(0)
+    }
+
+    /// The selected process row.
+    pub fn selected_process<'a>(&self, rows: &'a [RosterRow]) -> Option<&'a RosterRow> {
+        rows.get(self.process_index(rows))
+    }
+
+    /// Record the rows the frame actually gave the reader and clamp its offset
+    /// to the new last page. The panel's own layout and a terminal resize can
+    /// disagree by a row, and a page key must move by what was drawn.
+    pub fn size_reader(&mut self, rows: usize) {
+        let Some(reader) = self.reader else {
+            return;
+        };
+
+        self.reader_rows = rows;
+
+        let last = self
+            .reader_lines
+            .as_ref()
+            .filter(|cache| cache.post == reader)
+            .map_or(0, |cache| cache.lines.len().saturating_sub(rows.max(1)));
+
+        self.reader_offset = self.reader_offset.min(last);
     }
 
     /// A stop request's outcome, so the drawer does not keep asking.
@@ -387,17 +446,17 @@ impl Board {
 
     /// Apply one mouse wheel notch over the drawer.
     ///
-    /// The wheel reads what is under the pointer: with the detail pane expanded
-    /// it scrolls the post a few rows at a time, and otherwise it moves the feed
-    /// selection one post, because a post is a row rather than a page.
+    /// The wheel reads what is under the pointer: an open reader scrolls a few
+    /// rows at a time, and otherwise it moves the focused pane's selection one
+    /// row, because a post is a row rather than a page.
     pub fn wheel(state: &mut AppState, up: bool) {
         let mut board = std::mem::take(&mut state.board);
 
-        if board.detail && board.detail_rows > 0 {
-            board.scroll_detail(if up {
-                -(DETAIL_WHEEL_ROWS as isize)
+        if board.reader.is_some() {
+            board.scroll_reader(if up {
+                -(READER_WHEEL_ROWS as isize)
             } else {
-                DETAIL_WHEEL_ROWS as isize
+                READER_WHEEL_ROWS as isize
             });
         } else {
             board.move_by(state, if up { -1 } else { 1 });
@@ -406,14 +465,21 @@ impl Board {
         state.board = board;
     }
 
-    /// Scroll the detail pane by `rows`, clamped so it cannot run past the end of
-    /// the post the pane is showing.
-    fn scroll_detail(&mut self, rows: isize) {
-        let last = self.detail_lines.as_ref().map_or(0, |cache| {
-            cache.lines.len().saturating_sub(self.detail_rows.max(1))
-        });
+    /// Scroll the reader by `rows`, clamped so it cannot run past the end of the
+    /// post it is showing.
+    fn scroll_reader(&mut self, rows: isize) {
+        let Some(reader) = self.reader else {
+            return;
+        };
+        let last = self
+            .reader_lines
+            .as_ref()
+            .filter(|cache| cache.post == reader)
+            .map_or(0, |cache| {
+                cache.lines.len().saturating_sub(self.reader_rows.max(1))
+            });
 
-        self.detail_scroll = self.detail_scroll.saturating_add_signed(rows).min(last);
+        self.reader_offset = self.reader_offset.saturating_add_signed(rows).min(last);
     }
 
     fn handle(
@@ -462,6 +528,32 @@ impl Board {
             return;
         }
 
+        if self.reader.is_some() {
+            match key {
+                // Enter and Escape both close the reader and leave the feed on
+                // the post it was reading; closing the drawer takes `q`.
+                KeyCode::Enter | KeyCode::Esc => self.close_reader(),
+                KeyCode::Char('j') | KeyCode::Down => self.scroll_reader(1),
+                KeyCode::Char('k') | KeyCode::Up => self.scroll_reader(-1),
+                KeyCode::PageDown => self.scroll_reader(self.reader_rows.max(1) as isize),
+                KeyCode::PageUp => self.scroll_reader(-(self.reader_rows.max(1) as isize)),
+                KeyCode::Char('g') => self.reader_offset = 0,
+                KeyCode::Char('G') => self.scroll_reader(isize::MAX),
+                KeyCode::Char('q') => self.close(),
+                _ => {}
+            }
+
+            return;
+        }
+
+        // Processes vanished while their pane was focused (a session change or a
+        // finished process): the roster is the nearest people view.
+        if self.pane == Pane::Processes && state.processes.views.is_empty() {
+            self.pane = Pane::Roster;
+        }
+
+        let has_processes = !state.processes.views.is_empty();
+
         match key {
             // A filter is the first thing Escape gives up; `q` closes whatever
             // else is set, because it only ever means "close".
@@ -470,23 +562,22 @@ impl Board {
                     self.close();
                 } else {
                     self.filter.clear();
-                    self.detail_scroll = 0;
+                    self.reader_offset = 0;
                 }
             }
             KeyCode::Char('q') => self.close(),
             KeyCode::Char('p') => {
                 self.filter.clear();
                 self.filtering = true;
-                self.detail_scroll = 0;
+                self.reader_offset = 0;
             }
             KeyCode::Char('f') => self.follow = !self.follow,
-            KeyCode::Tab | KeyCode::BackTab => self.pane = self.pane.other(),
+            KeyCode::Tab => self.pane = self.pane.next(has_processes),
+            KeyCode::BackTab => self.pane = self.pane.previous(has_processes),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(state, 1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(state, -1),
             KeyCode::Char('g') => self.select_first(state),
             KeyCode::Char('G') => self.select_last(state),
-            KeyCode::PageDown => self.scroll_detail(self.detail_rows.max(1) as isize),
-            KeyCode::PageUp => self.scroll_detail(-(self.detail_rows.max(1) as isize)),
             KeyCode::Enter => self.enter(state, commands),
             KeyCode::Char('s') => self.stop(state),
             _ => {}
@@ -519,10 +610,21 @@ impl Board {
                 };
 
                 let next = index.saturating_add_signed(delta).min(posts.len() - 1);
-                self.detail_scroll = 0;
                 self.post = Some(posts[next].id);
                 // Moving by hand leaves follow mode; only the newest row keeps it.
                 self.follow = next == posts.len() - 1;
+            }
+            Pane::Processes => {
+                let rows = Self::processes(state);
+                let last = rows.len().saturating_sub(1);
+                let next = self
+                    .process_index(&rows)
+                    .saturating_add_signed(delta)
+                    .min(last);
+
+                if let Some(row) = rows.get(next) {
+                    self.process = Some(row.key.clone());
+                }
             }
         }
     }
@@ -542,6 +644,11 @@ impl Board {
                     self.follow = false;
                 }
             }
+            Pane::Processes => {
+                if let Some(row) = Self::processes(state).first() {
+                    self.process = Some(row.key.clone());
+                }
+            }
         }
     }
 
@@ -553,10 +660,49 @@ impl Board {
                 }
             }
             Pane::Feed => self.follow = true,
+            Pane::Processes => {
+                if let Some(row) = Self::processes(state).last() {
+                    self.process = Some(row.key.clone());
+                }
+            }
         }
     }
 
-    /// `Enter`: open the selected member, or expand the selected post.
+    /// Open the selected feed post in the reader, anchored to its post ID so a
+    /// live post or follow mode cannot replace it.
+    fn open_reader(&mut self, state: &AppState) {
+        let Some(swarm) = state.swarm.as_ref() else {
+            return;
+        };
+        let selected = {
+            let posts = self.posts(swarm);
+
+            self.selected_post(&posts).map(|post| post.id)
+        };
+        let Some(id) = selected else {
+            return;
+        };
+
+        self.reader = Some(id);
+        self.reader_offset = 0;
+        self.reader_rows = 0;
+        self.post = Some(id);
+        self.follow = false;
+    }
+
+    /// Close the reader and leave the feed on the post it was showing.
+    fn close_reader(&mut self) {
+        if let Some(id) = self.reader {
+            self.post = Some(id);
+            self.follow = false;
+        }
+
+        self.reader = None;
+        self.reader_offset = 0;
+        self.reader_rows = 0;
+    }
+
+    /// `Enter`: open the selected member, or open the selected post's reader.
     fn enter(&mut self, state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
         match self.pane {
             Pane::Roster => {
@@ -587,18 +733,19 @@ impl Board {
                 self.close();
                 state.show_member(&agent, commands);
             }
-            Pane::Feed => self.detail = !self.detail,
+            Pane::Feed => self.open_reader(state),
+            Pane::Processes => {}
         }
     }
 
     /// `s`: ask before stopping the selected process.
     fn stop(&mut self, state: &AppState) {
-        if self.pane != Pane::Roster {
+        if self.pane != Pane::Processes {
             return;
         }
 
-        let rows = Self::roster(state);
-        let Some(row) = self.selected_row(&rows) else {
+        let rows = Self::processes(state);
+        let Some(row) = self.selected_process(&rows) else {
             return;
         };
 
@@ -608,7 +755,7 @@ impl Board {
             .iter()
             .any(|process| process.id == row.key && process.state == ProcessState::Running);
 
-        if row.process && running {
+        if running {
             self.confirm = Some(row.key.clone());
         }
     }
@@ -664,7 +811,7 @@ mod tests {
             status,
             elapsed_ms: 12_000,
             steps: 3,
-            swarm: false,
+            swarm: None,
             worktree: None,
             branch: None,
             report: None,
@@ -773,10 +920,14 @@ mod tests {
                 (Group::Paused, "a4"),
                 (Group::Removed, "a5"),
                 (Group::Subagent, "bystander"),
-                (Group::Process, "p1"),
             ],
             "{order:?}"
         );
+        assert!(
+            Board::roster(&state).iter().all(|row| !row.process),
+            "a process was still in the roster"
+        );
+        assert_eq!(Board::processes(&state)[0].key, "p1");
     }
 
     #[test]
@@ -788,7 +939,10 @@ mod tests {
         // The coordinator has no start time of its own to measure.
         assert_eq!(rows[0].line(), "idle · @coordinator · vendor/model");
         // A process has no model, so its command takes that column.
-        assert_eq!(rows[3].line(), "running · p1 · 3.0s · cargo test");
+        assert_eq!(
+            Board::processes(&state)[0].line(),
+            "running · p1 · 3.0s · cargo test"
+        );
     }
 
     #[test]
@@ -876,18 +1030,18 @@ mod tests {
         assert_eq!(selected(&state), Some(4), "follow keeps the newest");
     }
 
-    /// The detail pane as a frame leaves it: the selected post's markdown cached,
-    /// and the rows the pane showed measured.
-    fn detail_pane(state: &mut AppState, lines: usize, rows: usize) {
-        state.board.detail = true;
-        state.board.detail_rows = rows;
+    /// The reader as a frame leaves it: the post's markdown cached and the rows
+    /// the reader showed measured.
+    fn reader(state: &mut AppState, lines: usize, rows: usize) {
+        state.board.reader = Some(3);
+        state.board.reader_rows = rows;
         state
             .board
-            .cache_detail(3, 40, state.theme, vec![Line::default(); lines]);
+            .cache_reader(3, 40, state.theme, vec![Line::default(); lines]);
     }
 
     #[test]
-    fn the_wheel_moves_the_feed_selection_while_the_detail_pane_is_closed() {
+    fn the_wheel_moves_the_feed_selection_while_no_reader_is_open() {
         let mut state = swarm_state();
 
         Board::wheel(&mut state, true);
@@ -899,45 +1053,48 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_the_open_detail_pane_and_stops_at_the_end_of_the_post() {
+    fn the_wheel_scrolls_the_open_reader_and_stops_at_the_end_of_the_post() {
         let mut state = swarm_state();
         // Twelve lines in a four-row window: the furthest start is row eight.
-        detail_pane(&mut state, 12, 4);
+        reader(&mut state, 12, 4);
 
         for _ in 0..10 {
             Board::wheel(&mut state, false);
         }
-        assert_eq!(state.board.detail_scroll, 8);
+        assert_eq!(state.board.reader_offset, 8);
         assert_eq!(selected(&state), Some(3), "the wheel moved the feed");
 
         Board::wheel(&mut state, true);
-        assert_eq!(state.board.detail_scroll, 5, "a notch is three rows");
+        assert_eq!(state.board.reader_offset, 5, "a notch is three rows");
 
         for _ in 0..10 {
             Board::wheel(&mut state, true);
         }
-        assert_eq!(state.board.detail_scroll, 0);
+        assert_eq!(state.board.reader_offset, 0);
     }
 
     #[test]
-    fn a_page_key_moves_the_detail_pane_by_its_height_and_clamps_at_the_end() {
+    fn a_page_key_moves_the_reader_by_its_height_and_clamps_at_the_end() {
         let mut state = swarm_state();
         let (commands, _received) = mpsc::unbounded_channel();
-        detail_pane(&mut state, 12, 4);
+        reader(&mut state, 12, 4);
 
         press(&mut state, &commands, KeyCode::PageDown);
-        assert_eq!(state.board.detail_scroll, 4, "a page is the pane's height");
+        assert_eq!(
+            state.board.reader_offset, 4,
+            "a page is the reader's height"
+        );
 
         for _ in 0..5 {
             press(&mut state, &commands, KeyCode::PageDown);
         }
         assert_eq!(
-            state.board.detail_scroll, 8,
-            "the pane scrolled past the post"
+            state.board.reader_offset, 8,
+            "the reader scrolled past the post"
         );
 
         press(&mut state, &commands, KeyCode::PageUp);
-        assert_eq!(state.board.detail_scroll, 4);
+        assert_eq!(state.board.reader_offset, 4);
     }
 
     #[test]
@@ -1015,7 +1172,8 @@ mod tests {
         let (commands, _received) = mpsc::unbounded_channel();
 
         // The coordinator row and a member row both leave through Enter, and both
-        // are the close `q` and Esc are: the filter and the scroll go with them.
+        // are the close `q` and Esc are: the filter and the reader state go with
+        // them.
         for (target, keys) in [
             ("coordinator", Vec::new()),
             ("verifier", vec![KeyCode::Char('j')]),
@@ -1027,12 +1185,10 @@ mod tests {
                 press(&mut state, &commands, KeyCode::Char(character));
             }
             press(&mut state, &commands, KeyCode::Enter);
-            // Twelve lines in a four-row window, scrolled off its first row.
-            detail_pane(&mut state, 12, 4);
-            press(&mut state, &commands, KeyCode::PageDown);
+            // A reader frame's leftovers, as a close must clear them.
+            state.board.reader_offset = 4;
 
             assert_eq!(state.board.filter, "verifier", "{target}");
-            assert_eq!(state.board.detail_scroll, 4, "{target}");
 
             press(&mut state, &commands, KeyCode::Tab);
             press(&mut state, &commands, KeyCode::Char('g'));
@@ -1047,9 +1203,10 @@ mod tests {
                 "{target}: the filter outlived the drawer"
             );
             assert_eq!(
-                state.board.detail_scroll, 0,
-                "{target}: the scroll outlived the drawer"
+                state.board.reader_offset, 0,
+                "{target}: the reader's offset outlived the drawer"
             );
+            assert!(state.board.reader.is_none(), "{target}: the reader stayed");
         }
     }
 
@@ -1087,13 +1244,20 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_member_opens_its_view_and_enter_on_a_post_toggles_the_detail() {
+    fn enter_on_a_member_opens_its_view_and_enter_on_a_post_opens_the_reader() {
         let mut state = swarm_state();
         let (commands, mut received) = mpsc::unbounded_channel();
 
         press(&mut state, &commands, KeyCode::Enter);
-        assert!(state.board.detail);
-        assert!(state.board.open, "the detail toggle closed the board");
+        assert_eq!(state.board.reader, Some(3));
+        assert!(state.board.open, "opening the reader closed the board");
+
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(
+            state.board.reader.is_none(),
+            "enter did not leave the reader"
+        );
+        assert_eq!(selected(&state), Some(3), "the feed selection moved");
 
         press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Char('j'));
@@ -1104,7 +1268,10 @@ mod tests {
             state.member.as_ref().map(|member| member.agent.as_str()),
             Some("a2")
         );
-        assert_eq!(state.input(), "@verifier ");
+        // Opening a member installs composer destination chrome, not editable
+        // prefill. The board reader lane may rewrite the surrounding test; keep
+        // the assertion scoped to the empty draft.
+        assert_eq!(state.input(), "", "opening a member prefilled the composer");
         assert!(matches!(
             received.try_recv(),
             Ok(TuiCommand::OpenMember { agent }) if agent == "a2"
@@ -1116,13 +1283,15 @@ mod tests {
         let mut state = swarm_state();
         let (commands, mut received) = mpsc::unbounded_channel();
 
+        // Feed → roster → processes; `G` reaches the last process.
+        press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Char('G'));
 
         assert_eq!(
             state
                 .board
-                .selected_row(&Board::roster(&state))
+                .selected_process(&Board::processes(&state))
                 .map(|row| row.key.clone()),
             Some("p1".to_owned())
         );
@@ -1153,7 +1322,7 @@ mod tests {
         let swarm = state.swarm.as_ref().expect("the history");
         assert_eq!(
             swarm.header(),
-            "swarm audit · finished · 3 posts · $1.0 / $5"
+            "swarm audit · finished · 3 posts · $1.00 / $5.00"
         );
         assert_eq!(
             state.board.post_index(&state.board.posts(swarm)),

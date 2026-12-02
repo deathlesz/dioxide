@@ -350,6 +350,10 @@ impl JournalScan {
                     self.attachments.push(attachment);
                 }
             }
+            JournalRecord::AttachmentRemoved { path } => {
+                self.attachments
+                    .retain(|attachment| attachment.path.display().to_string() != path.as_str());
+            }
             JournalRecord::Header { .. } => {
                 return Err(SessionError::Corrupt {
                     line: 1,

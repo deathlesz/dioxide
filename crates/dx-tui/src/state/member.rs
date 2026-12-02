@@ -9,6 +9,7 @@
 
 use dx_core::content::ImageInput;
 use dx_core::event::AgentEvent;
+use dx_core::journal::UsageRecord;
 use dx_core::subagent::ChildStatus;
 use dx_core::tool::ToolStatus;
 use tokio::sync::mpsc;
@@ -17,14 +18,17 @@ use crate::bridge::TuiCommand;
 use crate::transcript::TranscriptLayout;
 
 use super::{
-    AppState, Entry, Streams, ToolRuns, Transcript, TranscriptView, entries_from_history,
-    format_elapsed, preview_from_result, status_label,
+    AppState, Entry, Streams, ToolRuns, Transcript, TranscriptView, UsageTotals, format_elapsed,
+    preview_from_result, status_label,
 };
 
 /// The member whose conversation replaced the transcript.
 #[derive(Debug, Default)]
 pub struct MemberView {
     pub agent: String,
+    /// The session the member belongs to. An answer for another session is not
+    /// this view's history, even when the agent id matches.
+    pub(crate) session: String,
     /// The member's public name, or its id when the spawn gave it none.
     pub name: String,
     pub status: Option<ChildStatus>,
@@ -44,24 +48,36 @@ pub struct MemberView {
     pub tools: ToolRuns,
     /// Assistant text and reasoning still arriving.
     pub streams: Streams,
+    /// The member's own spend and token totals: the journal's records plus the
+    /// live events since this view opened.
+    pub(crate) usage: UsageTotals,
+    /// Request ids already counted. A live event for a request the journal
+    /// snapshot already holds is the same request, not another one.
+    counted_requests: std::collections::HashSet<String>,
+    /// Live usage that arrived while the journal was being read, merged onto
+    /// the snapshot when it lands.
+    pending_usage: Vec<UsageRecord>,
+    /// Board post ids this view already holds, from its history or from live
+    /// notices. One post is one block, even when a late event repeats it.
+    seen_post_ids: std::collections::HashSet<u64>,
+    /// Delivery identities this view already holds, so a live event for a
+    /// delivery the journal snapshot carries is merged instead of drawn twice.
+    seen_deliveries: std::collections::HashSet<String>,
     /// The cached layout of this conversation. It lives with the view so opening
     /// and closing a member never rebuilds the session's own layout.
     pub layout: TranscriptLayout,
-    /// The composer text this view installed, so `Esc` can tell the prefill
-    /// from a draft the user typed.
-    pub prefill: String,
-    /// Tool events that arrived before this view's history did.
-    pending: Vec<PendingCall>,
+    /// Events that arrived before this view's history did.
+    pending: Vec<PendingEvent>,
 }
 
-/// A tool event the view received while its history was still being read.
+/// An event the view received while its history was still being read.
 ///
 /// The history snapshot replaces the entry list outright, so a card the view
 /// applied in that window would be erased, or doubled when the snapshot carries
-/// the same call. These are held here and applied after the snapshot, in the
-/// order they arrived.
+/// the same message or call. These are held here and applied after the snapshot,
+/// in the order they arrived.
 #[derive(Debug)]
-enum PendingCall {
+enum PendingEvent {
     Started {
         call_id: String,
         tool: String,
@@ -73,10 +89,15 @@ enum PendingCall {
         truncated: bool,
     },
     Result(MemberCall),
+    Input {
+        text: String,
+        source: dx_core::event::UserMessageSource,
+        delivery_id: Option<String>,
+    },
 }
 
-impl PendingCall {
-    /// The buffered form of a tool event, or `None` for anything else.
+impl PendingEvent {
+    /// The buffered form of one event, or `None` for anything else.
     fn of(event: &AgentEvent) -> Option<Self> {
         match event {
             AgentEvent::ToolCallStarted {
@@ -113,15 +134,26 @@ impl PendingCall {
                 truncated: *truncated,
                 images: images.clone(),
             })),
+            AgentEvent::UserMessage {
+                text,
+                source,
+                delivery_id,
+                ..
+            } => Some(Self::Input {
+                text: text.clone(),
+                source: *source,
+                delivery_id: delivery_id.clone(),
+            }),
             _ => None,
         }
     }
 
-    /// The call this event belongs to.
-    fn call_id(&self) -> &str {
+    /// The call this event belongs to, when it is a tool event.
+    fn call_id(&self) -> Option<&str> {
         match self {
-            Self::Started { call_id, .. } | Self::Progress { call_id, .. } => call_id,
-            Self::Result(call) => &call.call_id,
+            Self::Started { call_id, .. } | Self::Progress { call_id, .. } => Some(call_id),
+            Self::Result(call) => Some(&call.call_id),
+            Self::Input { .. } => None,
         }
     }
 }
@@ -130,6 +162,7 @@ impl Clone for MemberView {
     fn clone(&self) -> Self {
         Self {
             agent: self.agent.clone(),
+            session: self.session.clone(),
             name: self.name.clone(),
             status: self.status,
             elapsed_ms: self.elapsed_ms,
@@ -139,10 +172,14 @@ impl Clone for MemberView {
             transcript: self.transcript.clone(),
             tools: self.tools.clone(),
             streams: self.streams.clone(),
+            usage: self.usage.clone(),
+            counted_requests: self.counted_requests.clone(),
+            pending_usage: self.pending_usage.clone(),
+            seen_post_ids: self.seen_post_ids.clone(),
+            seen_deliveries: self.seen_deliveries.clone(),
             // A cached layout is a rendering detail: a clone draws itself again
             // from the entries it carries.
             layout: TranscriptLayout::default(),
-            prefill: self.prefill.clone(),
             // A buffered event belongs to the view that was open when it
             // arrived; a clone rebuilds itself from the history it receives.
             pending: Vec::new(),
@@ -173,9 +210,10 @@ impl MemberView {
         )
     }
 
-    /// The address the composer prefill and the board use.
-    pub fn address(&self) -> String {
-        format!("@{} ", self.name)
+    /// The visible composer destination while this member's conversation is
+    /// shown. It is chrome, never editable draft text.
+    pub fn destination(&self) -> String {
+        format!("→ @{} ", self.name)
     }
 
     /// This member's transcript, as the shared renderer takes it.
@@ -208,6 +246,114 @@ impl MemberView {
                 .entries
                 .iter()
                 .any(|entry| matches!(entry, Entry::Tool { call_id: id, .. } if id == call_id))
+    }
+
+    /// Count one usage record, unless this view already counted that request.
+    ///
+    /// While the journal is being read, the record is held instead: the
+    /// snapshot replaces the totals it may already be part of, and the merge
+    /// happens once the snapshot is here.
+    fn record_usage(&mut self, record: UsageRecord) {
+        if self.loading {
+            self.pending_usage.push(record);
+
+            return;
+        }
+
+        self.apply_usage(record);
+    }
+
+    fn apply_usage(&mut self, record: UsageRecord) {
+        if !record.request_id.is_empty() && !self.counted_requests.insert(record.request_id.clone())
+        {
+            return;
+        }
+
+        self.usage.record(
+            record.usage.input_tokens,
+            record.usage.output_tokens,
+            record.usage.cache_read_tokens,
+            record.usage.cache_write_tokens,
+            record.usage.cost_usd.as_deref(),
+        );
+    }
+
+    /// Replace the totals with the journal's, then add the live records the
+    /// journal had not caught up with.
+    ///
+    /// Both sides are identified by request id: a record the snapshot holds and
+    /// a live event for that request are one request, and a repeated record or
+    /// event is still one. Input recorded before request ids existed counts on
+    /// its own.
+    fn apply_history_usage(&mut self, records: Vec<UsageRecord>) {
+        let mut seen = std::collections::HashSet::new();
+        let history: Vec<UsageRecord> = records
+            .into_iter()
+            .filter(|record| record.request_id.is_empty() || seen.insert(record.request_id.clone()))
+            .collect();
+
+        self.usage = UsageTotals::from_records(&history);
+        self.counted_requests = seen;
+
+        for record in std::mem::take(&mut self.pending_usage) {
+            self.apply_usage(record);
+        }
+    }
+
+    /// Draw one delivered input at the point it reached this conversation.
+    ///
+    /// A board notice becomes one block per post it carries, and a post this
+    /// view already shows is skipped: the history snapshot and a late event can
+    /// describe the same delivery. A delivered message is matched by its
+    /// delivery identity, so repeated identical text stays two deliveries; only
+    /// a record that predates identities falls back to counting text. A live
+    /// delivery after the snapshot passes an empty text map.
+    fn push_input(
+        &mut self,
+        text: String,
+        source: dx_core::event::UserMessageSource,
+        delivery_id: Option<&str>,
+        mode: dx_core::policy::Mode,
+        history_messages: &mut std::collections::HashMap<String, usize>,
+    ) {
+        if let Some(rows) = super::board_post_rows(&text) {
+            for (post_id, card) in rows {
+                if self.seen_post_ids.insert(post_id) {
+                    self.push(card);
+                }
+            }
+
+            return;
+        }
+
+        if source == dx_core::event::UserMessageSource::Delivered {
+            let already_drawn = match delivery_id {
+                Some(id) => !self.seen_deliveries.insert(id.to_owned()),
+                None => take_history_message(history_messages, &text),
+            };
+
+            if already_drawn {
+                return;
+            }
+
+            if !text.trim().is_empty() {
+                self.push(Entry::MemberCard {
+                    heading: "Message received".to_owned(),
+                    body: text,
+                    placement: super::CardPlacement::default(),
+                });
+            }
+
+            return;
+        }
+
+        // Input recorded without delivery provenance stays the user row it was
+        // journaled as.
+        if let Some(notice) = super::notice_entry(&text) {
+            self.push(notice);
+        } else if !text.trim().is_empty() {
+            self.push(Entry::User(text, mode));
+        }
     }
 
     /// Tell the layout cache that the member's conversation is a new one.
@@ -371,12 +517,69 @@ struct MemberCall {
     images: Vec<ImageInput>,
 }
 
+/// What a rebuilt history already holds, for merging a live event that arrived
+/// while the journal was being read.
+struct HistoryMarks {
+    /// Board post ids the snapshot carries.
+    posts: std::collections::HashSet<u64>,
+    /// Delivery identities the snapshot carries.
+    deliveries: std::collections::HashSet<String>,
+    /// Delivered messages written before identities existed, by text.
+    messages: std::collections::HashMap<String, usize>,
+}
+
+fn history_marks(entries: &[dx_core::event::HistoryEntry]) -> HistoryMarks {
+    let mut marks = HistoryMarks {
+        posts: std::collections::HashSet::new(),
+        deliveries: std::collections::HashSet::new(),
+        messages: std::collections::HashMap::new(),
+    };
+
+    for entry in entries {
+        match entry.role {
+            dx_core::event::HistoryRole::Info => {
+                if let Some(dx_core::notice::NoticeRow::Board(notice)) =
+                    dx_core::notice::parse_notice(&entry.text)
+                {
+                    marks
+                        .posts
+                        .extend(notice.posts.into_iter().map(|post| post.id));
+                }
+            }
+            dx_core::event::HistoryRole::Message => match &entry.delivery_id {
+                Some(id) => {
+                    marks.deliveries.insert(id.clone());
+                }
+                None => *marks.messages.entry(entry.text.clone()).or_insert(0) += 1,
+            },
+            _ => {}
+        }
+    }
+
+    marks
+}
+
+/// Whether the history still holds one message with this text.
+fn take_history_message(
+    messages: &mut std::collections::HashMap<String, usize>,
+    text: &str,
+) -> bool {
+    match messages.get_mut(text) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+
+            true
+        }
+        _ => false,
+    }
+}
+
 impl AppState {
     /// Show one member's conversation and ask the driver for its history.
     ///
     /// The drawers that list members all open a member this way, so the report
-    /// text, the prefill, and the request for the member's journal never drift
-    /// apart.
+    /// text, the visible destination, and the request for the member's journal
+    /// never drift apart.
     pub fn show_member(&mut self, agent: &str, commands: &mpsc::UnboundedSender<TuiCommand>) {
         let Some(view) = self
             .agents
@@ -402,10 +605,10 @@ impl AppState {
     /// [`crate::bridge::UiControl::MemberHistory`].
     pub fn open_member(&mut self, agent: &crate::bridge::AgentView) {
         let name = agent.name.clone().unwrap_or_else(|| agent.id.clone());
-        let prefill = format!("@{name} ");
 
         self.member = Some(MemberView {
             agent: agent.id.clone(),
+            session: self.header.session_id.clone(),
             name,
             status: Some(agent.status),
             elapsed_ms: agent.elapsed_ms,
@@ -415,11 +618,14 @@ impl AppState {
             transcript: Transcript::default(),
             tools: ToolRuns::default(),
             streams: Streams::default(),
+            usage: UsageTotals::default(),
+            counted_requests: std::collections::HashSet::new(),
+            pending_usage: Vec::new(),
+            seen_post_ids: std::collections::HashSet::new(),
+            seen_deliveries: std::collections::HashSet::new(),
             layout: TranscriptLayout::default(),
-            prefill: prefill.clone(),
             pending: Vec::new(),
         });
-        self.input.set_text(prefill);
         self.jump_to_latest();
         self.set_status(format!("viewing @{}", agent.id));
     }
@@ -427,16 +633,36 @@ impl AppState {
     /// The driver rebuilt the member's conversation from its journal.
     pub(super) fn apply_member_history(
         &mut self,
+        session_id: &str,
         agent: String,
         entries: Vec<dx_core::event::HistoryEntry>,
+        usage: Vec<UsageRecord>,
     ) {
         let mode = self.header.mode;
-        let Some(member) = self.member.as_mut().filter(|member| member.agent == agent) else {
+        let current_session = self.header.session_id.as_str();
+        // An answer with no session is a session that was never recorded; the
+        // view it is answering can still show its empty history. A non-empty
+        // answer must belong to both the view and the session on screen.
+        let same_session = session_id.is_empty()
+            || (session_id == current_session
+                && self
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| member.session == session_id));
+        let Some(member) = self
+            .member
+            .as_mut()
+            .filter(|member| member.agent == agent && same_session)
+        else {
             return;
         };
 
         let (running, answered): (Vec<_>, Vec<_>) =
             entries.into_iter().partition(|entry| entry.running);
+
+        // What the history already shows, so a buffered event that arrived while
+        // the read was in flight is added only for what the snapshot lacks.
+        let mut marks = history_marks(&answered);
 
         // A call the snapshot already answered is drawn from that answer. A
         // buffered event for the same call would draw it a second time, and the
@@ -447,7 +673,17 @@ impl AppState {
             .filter_map(|entry| entry.call_id.clone())
             .collect::<std::collections::HashSet<String>>();
 
-        member.transcript.entries = entries_from_history(answered, mode);
+        member.transcript.entries = super::member_entries_from_history(answered, mode);
+        // The snapshot's posts and deliveries are already on screen; a late
+        // event for one of them must not draw it a second time. A delivery that
+        // happened after the read is not in either set and still lands.
+        member.seen_post_ids = marks.posts;
+        member.seen_deliveries = marks.deliveries;
+
+        // The usage totals belong to the same journal read as those entries. A
+        // live record for a request the snapshot holds is applied after it
+        // instead of before, so it counts once.
+        member.apply_history_usage(usage);
 
         // A call the journal dispatched and never answered is a live card, not a
         // row: the output it streams while the member finishes it lands in the
@@ -471,16 +707,19 @@ impl AppState {
             );
         }
 
-        // Tool events applied while the read was in flight are applied again on
-        // top of the snapshot, which is the state the journal had not recorded
-        // yet. A call the snapshot already knows is left to the snapshot.
-        for call in std::mem::take(&mut member.pending) {
-            if answered_calls.contains(call.call_id()) {
+        // Events applied while the read was in flight are applied again on top
+        // of the snapshot, which is the state the journal had not recorded yet.
+        // A call or post the snapshot already knows is left to the snapshot.
+        for pending in std::mem::take(&mut member.pending) {
+            if pending
+                .call_id()
+                .is_some_and(|call_id| answered_calls.contains(call_id))
+            {
                 continue;
             }
 
-            match call {
-                PendingCall::Started {
+            match pending {
+                PendingEvent::Started {
                     call_id,
                     tool,
                     arguments,
@@ -489,12 +728,25 @@ impl AppState {
                         member.start_call(call_id, tool, arguments);
                     }
                 }
-                PendingCall::Progress {
+                PendingEvent::Progress {
                     call_id,
                     chunk,
                     truncated,
                 } => member.tools.record_progress(&call_id, &chunk, truncated),
-                PendingCall::Result(call) => member.complete_call(call),
+                PendingEvent::Result(call) => member.complete_call(call),
+                PendingEvent::Input {
+                    text,
+                    source,
+                    delivery_id,
+                } => {
+                    member.push_input(
+                        text,
+                        source,
+                        delivery_id.as_deref(),
+                        mode,
+                        &mut marks.messages,
+                    );
+                }
             }
         }
 
@@ -505,23 +757,9 @@ impl AppState {
 
     /// Return to the session's transcript, where it was left.
     pub fn close_member(&mut self) {
-        let Some(member) = self.member.take() else {
-            return;
-        };
-
-        if self.input() == member.prefill {
-            self.clear_input();
+        if self.member.take().is_some() {
+            self.set_status("back to the session".to_owned());
         }
-
-        self.set_status("back to the session".to_owned());
-    }
-
-    /// Whether the member view is showing the prefill and nothing else, so
-    /// `Esc` closes it instead of clearing the composer.
-    pub fn member_prefill_only(&self) -> bool {
-        self.member
-            .as_ref()
-            .is_some_and(|member| self.input() == member.prefill)
     }
 
     /// A member's state changed; the banner follows it.
@@ -552,12 +790,12 @@ impl AppState {
             return;
         };
 
-        // The history snapshot replaces what this view holds, so a tool event
-        // that arrives first is applied after it instead.
+        // The history snapshot replaces what this view holds, so an event that
+        // arrives first is applied after it instead.
         if member.loading
-            && let Some(call) = PendingCall::of(event)
+            && let Some(pending) = PendingEvent::of(event)
         {
-            member.pending.push(call);
+            member.pending.push(pending);
 
             return;
         }
@@ -592,15 +830,51 @@ impl AppState {
                 truncated: *truncated,
                 images: images.clone(),
             }),
-            AgentEvent::UserMessage { text, .. } => {
-                // Board posts steered into a working member are a notice, not
-                // something anyone typed.
-                if let Some(notice) = super::notice_entry(text) {
-                    member.push(notice);
-                } else if !text.trim().is_empty() {
-                    member.push(Entry::User(text.clone(), mode));
-                }
+            AgentEvent::UserMessage {
+                text,
+                source,
+                delivery_id,
+                ..
+            } => {
+                // A delivered board notice is the posts the member was handed,
+                // one block each, at the point they reached this transcript. A
+                // message is a received block; input without delivery
+                // provenance stays the user row it was journaled as.
+                member.push_input(
+                    text.clone(),
+                    *source,
+                    delivery_id.as_deref(),
+                    mode,
+                    &mut std::collections::HashMap::new(),
+                );
             }
+            AgentEvent::UsageRecorded {
+                request_id,
+                model,
+                agent: _,
+                kind,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                generation_id,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+            } => member.record_usage(UsageRecord {
+                request_id: request_id.clone(),
+                model: model.clone(),
+                agent: agent.to_owned(),
+                kind: kind.as_str().to_owned(),
+                usage: dx_core::usage::Usage {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    cache_read_tokens: *cache_read_tokens,
+                    cache_write_tokens: *cache_write_tokens,
+                    reasoning_tokens: *reasoning_tokens,
+                    cost_usd: cost_usd.clone(),
+                    generation_id: generation_id.clone().map(dx_core::GenerationId::new),
+                },
+            }),
             AgentEvent::Error { message } => member.push(Entry::Error(message.clone())),
             AgentEvent::TurnFinished { .. } => member.finish_turn(),
             _ => {}
@@ -644,7 +918,7 @@ mod tests {
             status,
             elapsed_ms: 4_000,
             steps: 2,
-            swarm: false,
+            swarm: None,
             worktree: None,
             branch: None,
             report: None,
@@ -662,6 +936,7 @@ mod tests {
             truncated: false,
             call_id: None,
             running: false,
+            delivery_id: None,
         }
     }
 
@@ -677,6 +952,7 @@ mod tests {
             truncated: false,
             call_id: Some(call_id.to_owned()),
             running: true,
+            delivery_id: None,
         }
     }
 
@@ -692,6 +968,7 @@ mod tests {
             truncated: false,
             call_id: Some(call_id.to_owned()),
             running: false,
+            delivery_id: None,
         }
     }
 
@@ -745,7 +1022,10 @@ mod tests {
         state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
 
         state.apply_event(nested(
@@ -821,6 +1101,7 @@ mod tests {
         ));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![HistoryEntry {
                 role: HistoryRole::Tool,
                 text: "posted #7, mentioning @coordinator.".to_owned(),
@@ -831,7 +1112,10 @@ mod tests {
                 truncated: false,
                 call_id: Some("call-1".to_owned()),
                 running: false,
+                delivery_id: None,
             }],
+
+            usage: Vec::new(),
         });
 
         let entries = &state
@@ -853,13 +1137,22 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_member_shows_a_banner_prefills_the_composer_and_loads_history() {
+    fn opening_a_member_shows_a_banner_and_leaves_the_draft_alone() {
         let mut state = state();
         state.push_info("the session's own transcript");
+        state.set_input("a root draft");
 
         state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
 
-        assert_eq!(state.input(), "@verifier ");
+        assert_eq!(
+            state.input(),
+            "a root draft",
+            "opening a member rewrote the draft"
+        );
+        assert_eq!(
+            state.member.as_ref().expect("a member view").destination(),
+            "→ @verifier "
+        );
         assert_eq!(
             state.member.as_ref().expect("a member view").banner(),
             "viewing @verifier · working · 4.0s · esc back"
@@ -868,10 +1161,13 @@ mod tests {
 
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![
                 history(HistoryRole::User, "check the parser"),
                 history(HistoryRole::Assistant, "on it"),
             ],
+
+            usage: Vec::new(),
         });
 
         let member = state.member.as_ref().expect("a member view");
@@ -885,10 +1181,9 @@ mod tests {
     }
 
     /// A member is woken, and steered, with board posts. A live run drew that
-    /// envelope as a user prompt full of `&quot;` entities; it is a notice and
-    /// draws as the decoded board card, whether it came from the member's
-    /// history or arrived live as steered input, in the member view and in the
-    /// session's own transcript alike.
+    /// envelope as a user prompt full of `&quot;` entities; the member view
+    /// draws the delivered posts as one block each, and the session's own
+    /// transcript draws the notice it received as the decoded board card.
     #[test]
     fn a_board_notice_draws_as_a_board_card_not_a_user_prompt() {
         const NOTICE: &str = "<board_notice swarm=\"calc\">\n<post id=\"7\" from=\"coordinator\" to=\"lexer\" at=\"1\">run &quot;tests&quot; -&gt; green</post>\nReply with board_post. Posts are shared with the whole swarm.\n</board_notice>";
@@ -897,20 +1192,27 @@ mod tests {
             text: NOTICE.to_owned(),
             source: dx_core::event::UserMessageSource::Steered,
             images: Vec::new(),
+            delivery_id: None,
         };
 
         let mut history_view = state();
         history_view.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
         history_view.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![history(HistoryRole::Info, NOTICE)],
+
+            usage: Vec::new(),
         });
 
         let mut live_view = state();
         live_view.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
         live_view.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
         live_view.apply_event(nested("a2", steered()));
 
@@ -921,19 +1223,35 @@ mod tests {
             (
                 "member history",
                 history_view.member.expect("a view").transcript.entries,
+                true,
             ),
             (
                 "member live",
                 live_view.member.expect("a view").transcript.entries,
+                true,
             ),
-            ("root live", root.transcript.entries),
+            ("root live", root.transcript.entries, false),
         ];
 
-        for (label, entries) in entries {
+        for (label, entries, member) in entries {
             assert!(
                 !entries.iter().any(|entry| matches!(entry, Entry::User(..))),
                 "{label}: drawn as a user prompt: {entries:?}"
             );
+
+            if member {
+                assert_eq!(
+                    entries,
+                    vec![Entry::MemberCard {
+                        heading: "Post #7 · @coordinator".to_owned(),
+                        body: "run \"tests\" -> green".to_owned(),
+                        placement: CardPlacement::default(),
+                    }],
+                    "{label}: the delivered post did not draw its own block"
+                );
+
+                continue;
+            }
 
             let card = entries
                 .iter()
@@ -958,7 +1276,10 @@ mod tests {
         state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
 
         state.apply_event(nested(
@@ -996,7 +1317,10 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
 
         state.apply_event(nested(
@@ -1074,7 +1398,10 @@ mod tests {
 
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![unanswered("call-1")],
+
+            usage: Vec::new(),
         });
 
         assert_eq!(
@@ -1118,7 +1445,10 @@ mod tests {
         state.apply_event(result("call-1", "12 passed"));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![unanswered("call-1")],
+
+            usage: Vec::new(),
         });
 
         assert_eq!(
@@ -1144,7 +1474,10 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
 
         state.apply_event(started("call-1"));
@@ -1169,10 +1502,13 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![
                 history(HistoryRole::User, "run the tests"),
                 unanswered("call-1"),
             ],
+
+            usage: Vec::new(),
         });
 
         let member = state.member.as_ref().expect("a member view");
@@ -1217,7 +1553,10 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: Vec::new(),
+
+            usage: Vec::new(),
         });
 
         state.apply_event(nested(
@@ -1252,15 +1591,18 @@ mod tests {
         state.open_member(&member("a2", Some("verifier"), ChildStatus::Sleeping));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![history(HistoryRole::Assistant, "member entry")],
+
+            usage: Vec::new(),
         });
 
-        assert!(state.member_prefill_only(), "the composer holds a draft");
+        assert_eq!(state.input(), "");
 
         state.close_member();
 
         assert!(state.member.is_none());
-        assert_eq!(state.input(), "", "the prefill stayed in the composer");
+        assert_eq!(state.input(), "", "closing the member invented a draft");
         let entries = &state.transcript.entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].body(), "root entry");
@@ -1368,11 +1710,14 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: vec![
                 history(HistoryRole::User, "check the parser"),
                 answered("call-1", "exit 0"),
                 history(HistoryRole::Assistant, "on it"),
             ],
+
+            usage: Vec::new(),
         });
 
         let mut layout = crate::transcript::TranscriptLayout::default();
@@ -1415,9 +1760,12 @@ mod tests {
         state.open_member(&member("a2", None, ChildStatus::Working));
         state.apply_event(UiControl::MemberHistory {
             agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
             entries: (0..40)
                 .map(|index| history(HistoryRole::Assistant, &format!("member entry {index}")))
                 .collect(),
+
+            usage: Vec::new(),
         });
 
         // Both views are scrolled up, as the user left them.
@@ -1461,7 +1809,197 @@ mod tests {
             state.member.is_none(),
             "a member of the old session stayed on screen"
         );
-        assert_eq!(state.input(), "", "the prefill survived the switch");
+        assert_eq!(state.input(), "", "the composer gained a prefill");
+    }
+
+    /// A history answer carries the session whose journal it read. A view opened
+    /// in another session must not apply it, even when the agent id matches.
+    #[test]
+    fn a_history_answer_from_another_session_is_ignored() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-2".to_owned(),
+            entries: vec![history(HistoryRole::Assistant, "the old session's answer")],
+            usage: vec![dx_core::journal::UsageRecord {
+                request_id: "old-1".to_owned(),
+                model: "vendor/model".to_owned(),
+                agent: "a2".to_owned(),
+                kind: "turn".to_owned(),
+                usage: dx_core::usage::Usage {
+                    cost_usd: Some("0.20".to_owned()),
+                    ..dx_core::usage::Usage::default()
+                },
+            }],
+        });
+
+        let member = state.member.as_ref().expect("a member view");
+
+        assert!(member.loading, "a stale answer cleared the loading row");
+        assert!(
+            member.transcript.entries.is_empty(),
+            "a stale session's transcript was applied: {:?}",
+            member.transcript.entries
+        );
+        assert_eq!(
+            member.usage,
+            crate::state::UsageTotals::default(),
+            "a stale session's spend was applied"
+        );
+
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![history(HistoryRole::Assistant, "this session's answer")],
+            usage: Vec::new(),
+        });
+
+        let member = state.member.as_ref().expect("a member view");
+
+        assert!(!member.loading);
+        assert_eq!(member.transcript.entries.len(), 1);
+        assert_eq!(
+            member.transcript.entries[0],
+            Entry::Assistant("this session's answer".to_owned())
+        );
+    }
+
+    /// A message that arrives while the journal is being read is held with the
+    /// tool events and merged onto the snapshot: a post the snapshot already
+    /// carries is not drawn twice, and a direct message the snapshot carries is
+    /// not repeated.
+    #[test]
+    fn an_input_delivered_while_history_loads_is_merged_once() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+
+        let notice = two_post_notice();
+        state.apply_event(input_event(
+            dx_core::event::UserMessageSource::Steered,
+            &notice,
+        ));
+        state.apply_event(input_event(
+            dx_core::event::UserMessageSource::Delivered,
+            "also check the lexer",
+        ));
+
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries
+                .is_empty(),
+            "an event drawn before the snapshot would be lost with it"
+        );
+
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![
+                history(HistoryRole::Info, &notice),
+                history(HistoryRole::Message, "also check the lexer"),
+            ],
+            usage: Vec::new(),
+        });
+
+        let cards = message_cards(&state);
+
+        assert_eq!(
+            cards,
+            vec![
+                (
+                    "Post #7 · @coordinator".to_owned(),
+                    "run \"tests\" -> green".to_owned()
+                ),
+                (
+                    "Post #8 · @verifier".to_owned(),
+                    "then the lexer".to_owned()
+                ),
+                (
+                    "Message received".to_owned(),
+                    "also check the lexer".to_owned()
+                ),
+            ],
+            "the buffered delivery was lost or doubled: {cards:?}"
+        );
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries
+                .len(),
+            3,
+            "the snapshot and the buffered event both drew the same delivery"
+        );
+    }
+
+    /// A delivery identity merges the same delivery in either event order and
+    /// keeps repeated identical text as two deliveries, which text matching
+    /// cannot do.
+    #[test]
+    fn a_delivery_is_merged_by_identity_not_by_its_text() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![delivered_history("same text", "d1")],
+            usage: Vec::new(),
+        });
+
+        assert_eq!(
+            message_cards(&state).len(),
+            1,
+            "the journaled delivery did not draw"
+        );
+
+        // Journal first, live event after the answer: it belongs to the block
+        // already on screen.
+        state.apply_event(delivered_event("same text", "d1"));
+        assert_eq!(
+            message_cards(&state).len(),
+            1,
+            "a live event for the snapshot's delivery drew it again"
+        );
+
+        // A genuinely new delivery with identical text has its own identity.
+        state.apply_event(delivered_event("same text", "d2"));
+        assert_eq!(
+            message_cards(&state).len(),
+            2,
+            "repeated text collapsed two deliveries"
+        );
+
+        // Event first, answer second: the pending replay consumes the identity
+        // already recorded by the snapshot.
+        state.close_member();
+        state.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        state.apply_event(delivered_event("same text", "d3"));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![delivered_history("same text", "d3")],
+            usage: Vec::new(),
+        });
+
+        assert_eq!(
+            message_cards(&state).len(),
+            1,
+            "the event and the snapshot each drew the delivery"
+        );
+
+        state.apply_event(delivered_event("same text", "d4"));
+        assert_eq!(
+            message_cards(&state).len(),
+            2,
+            "a later identical delivery was merged by text"
+        );
     }
 
     #[test]
@@ -1479,6 +2017,240 @@ mod tests {
         assert_eq!(
             state.member.as_ref().expect("a member view").banner(),
             "viewing @verifier · sleeping (queued) · 4.0s · esc back"
+        );
+    }
+
+    /// A notice the board rendered for one member: two posts, in the order the
+    /// member is handed them.
+    fn two_post_notice() -> String {
+        let first = dx_core::board::Post {
+            id: 7,
+            at_ms: 1_000,
+            from: "coordinator".to_owned(),
+            to: vec!["lexer".to_owned()],
+            text: "run \"tests\" -> green".to_owned(),
+            done: false,
+        };
+        let second = dx_core::board::Post {
+            id: 8,
+            at_ms: 2_000,
+            from: "verifier".to_owned(),
+            to: vec!["lexer".to_owned()],
+            text: "then the lexer".to_owned(),
+            done: false,
+        };
+
+        dx_core::board::render_notice("calc", &[&first, &second])
+    }
+
+    fn input_event(source: dx_core::event::UserMessageSource, text: &str) -> AgentEvent {
+        nested(
+            "a2",
+            AgentEvent::UserMessage {
+                text: text.to_owned(),
+                source,
+                images: Vec::new(),
+                delivery_id: None,
+            },
+        )
+    }
+
+    fn delivered_event(text: &str, delivery_id: &str) -> AgentEvent {
+        nested(
+            "a2",
+            AgentEvent::UserMessage {
+                text: text.to_owned(),
+                source: dx_core::event::UserMessageSource::Delivered,
+                images: Vec::new(),
+                delivery_id: Some(delivery_id.to_owned()),
+            },
+        )
+    }
+
+    fn delivered_history(text: &str, delivery_id: &str) -> HistoryEntry {
+        HistoryEntry {
+            delivery_id: Some(delivery_id.to_owned()),
+            ..history(HistoryRole::Message, text)
+        }
+    }
+
+    fn message_cards(state: &AppState) -> Vec<(String, String)> {
+        state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::MemberCard { heading, body, .. } => Some((heading.clone(), body.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A member's transcript shows messages when they are delivered to it, not
+    /// when the board publishes them. A delivered notice is one block per post,
+    /// carrying the post's id, sender and the delivered text; a new direct
+    /// message is a received block; input recorded before provenance existed
+    /// stays the user row it was journaled as.
+    #[test]
+    fn member_message_blocks_follow_delivery_not_board_publication() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![history(HistoryRole::Assistant, "on it")],
+            usage: Vec::new(),
+        });
+
+        // Publication alone is not delivery: a queued post stays on the board.
+        // A live swarm makes the publication path run its real guard and feed,
+        // rather than returning at its early "no swarm" check.
+        state.apply_event(AgentEvent::SwarmStarted {
+            name: "calc".to_owned(),
+            budget_usd: "5".to_owned(),
+        });
+        state.apply_event(AgentEvent::BoardPosted {
+            swarm: "calc".to_owned(),
+            id: 7,
+            at_ms: 1_000,
+            from: "coordinator".to_owned(),
+            to: vec!["lexer".to_owned()],
+            text: "run \"tests\" -> green".to_owned(),
+            done: false,
+        });
+        assert_eq!(
+            state.swarm.as_ref().map(|swarm| swarm.posts.len()),
+            Some(1),
+            "the live publication did not reach the board"
+        );
+        assert_eq!(
+            message_cards(&state),
+            Vec::new(),
+            "the board publication drew a transcript block"
+        );
+
+        // The notice reaches the working member, so its posts arrive at this
+        // point in the conversation: after the answer already on screen. A
+        // notice-only wake is steered input, the source the runtime uses.
+        state.apply_event(input_event(
+            dx_core::event::UserMessageSource::Steered,
+            &two_post_notice(),
+        ));
+
+        let delivered = message_cards(&state);
+
+        assert_eq!(
+            delivered,
+            vec![
+                (
+                    "Post #7 · @coordinator".to_owned(),
+                    "run \"tests\" -> green".to_owned()
+                ),
+                (
+                    "Post #8 · @verifier".to_owned(),
+                    "then the lexer".to_owned()
+                ),
+            ],
+            "the notice did not draw one block per delivered post: {delivered:?}"
+        );
+        let entries = &state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries;
+        assert_eq!(entries[0], Entry::Assistant("on it".to_owned()));
+        assert_eq!(
+            entries.len(),
+            3,
+            "the posts did not land at the delivery point: {entries:?}"
+        );
+
+        // A new direct message is a received block, not a phantom coordinator
+        // turn in the member's own transcript.
+        state.apply_event(input_event(
+            dx_core::event::UserMessageSource::Delivered,
+            "also check the lexer",
+        ));
+        assert_eq!(
+            message_cards(&state).last(),
+            Some(&(
+                "Message received".to_owned(),
+                "also check the lexer".to_owned()
+            ))
+        );
+
+        // Input journaled before delivery provenance existed stays exactly what
+        // it was recorded as.
+        state.apply_event(input_event(
+            dx_core::event::UserMessageSource::Steered,
+            "a legacy steer",
+        ));
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries
+                .last(),
+            Some(&Entry::User(
+                "a legacy steer".to_owned(),
+                dx_core::policy::Mode::Coding
+            ))
+        );
+
+        // Reopening rebuilds the same blocks from the journal, once each.
+        state.close_member();
+        state.open_member(&member("a2", Some("lexer"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![
+                history(HistoryRole::Assistant, "on it"),
+                history(HistoryRole::Info, &two_post_notice()),
+                history(HistoryRole::Message, "also check the lexer"),
+                history(HistoryRole::User, "a legacy steer"),
+            ],
+            usage: Vec::new(),
+        });
+
+        let rebuilt = message_cards(&state);
+
+        assert_eq!(
+            rebuilt,
+            vec![
+                (
+                    "Post #7 · @coordinator".to_owned(),
+                    "run \"tests\" -> green".to_owned()
+                ),
+                (
+                    "Post #8 · @verifier".to_owned(),
+                    "then the lexer".to_owned()
+                ),
+                (
+                    "Message received".to_owned(),
+                    "also check the lexer".to_owned()
+                ),
+            ],
+            "the rebuilt transcript repeated or lost a delivered block: {rebuilt:?}"
+        );
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .transcript
+                .entries
+                .last(),
+            Some(&Entry::User(
+                "a legacy steer".to_owned(),
+                dx_core::policy::Mode::Coding
+            )),
+            "legacy input was inferred into a delivered block"
         );
     }
 }

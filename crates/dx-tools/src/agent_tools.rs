@@ -77,8 +77,10 @@ pub trait AgentSpawner: Send + Sync {
     /// Allocate an id for the next child.
     ///
     /// A spawner backed by durable state overrides this so a new id cannot
-    /// collide with a transcript or worktree an earlier run left behind.
-    async fn allocate(&self) -> Result<AgentId, String> {
+    /// collide with a transcript or worktree an earlier run left behind. An
+    /// isolated allocation may prepare its worktree source first, so the branch
+    /// scan sees a repository discovered after the session started.
+    async fn allocate(&self, _isolation: Isolation) -> Result<AgentId, String> {
         Ok(self.registry().allocate())
     }
 
@@ -629,7 +631,7 @@ impl Tool for SpawnAgentsTool {
             expanded.iter().zip(prepared)
         {
             let spec = entry.spec;
-            let id = match self.spawner.allocate().await {
+            let id = match self.spawner.allocate(isolation).await {
                 Ok(id) => id,
                 Err(error) => {
                     failure = Some(format!("could not allocate an agent id: {error}"));

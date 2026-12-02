@@ -83,9 +83,10 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // plus the members that are working. Without one the old activity notice
     // stands.
     let status_rows = swarm_status_rows(state, row_width);
-    // A rejected command is the only feedback that command gives, so it gets a
-    // row of its own rather than being dropped while a swarm is on screen.
-    let notice = if status_command_error(state) {
+    // A rejected command or refused composer send is the only feedback it
+    // gives, so it gets a row of its own rather than being dropped while a swarm
+    // or member view owns the other status rows.
+    let notice = if status_keeps_its_row(state) {
         Some(state.status.clone())
     } else if status_rows.is_empty() {
         queue_notice(state, row_width)
@@ -93,7 +94,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         None
     };
     let follow_ups = follow_up_lines(state, row_width);
-    let attachments = attachment_tray_lines(state, row_width);
 
     // The member banner and the swarm rows are chrome under the transcript, not
     // its last line, so they keep one blank row between themselves and it. The
@@ -102,11 +102,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let status_spacing = u16::from(!status_rows.is_empty() || state.member.is_some());
     let gap = busy_spacing.max(status_spacing);
 
-    // Wrap the draft and locate the cursor once per frame.
+    // Wrap the draft and locate the cursor once per frame. A visible member
+    // target is chrome beside the text, so the draft wraps in the narrower
+    // column after it.
+    let available_width = composer_text_width(composer_bounds, 0).max(1);
+    let destination_width = composer_destination_width(state, available_width);
     let composer = composer_layout(
-        state.input(),
+        state.input_editor().as_str(),
         state.input_editor().cursor(),
-        composer_text_width(composer_bounds.width).max(1) as usize,
+        available_width.saturating_sub(destination_width).max(1) as usize,
     );
     let input_height = if menu_open { 0 } else { composer.height() + 4 };
     let footer_height = 1;
@@ -116,14 +120,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let notice_height = (status_rows.len() as u16).saturating_add(u16::from(notice.is_some()));
     let banner_height = u16::from(state.member.is_some());
     let follow_up_height = follow_ups.len() as u16;
-    let attachment_height = attachments.len() as u16;
     let reserved = 1_u16
         .saturating_add(gap)
         .saturating_add(banner_height)
         .saturating_add(jump_height)
         .saturating_add(notice_height)
         .saturating_add(follow_up_height)
-        .saturating_add(attachment_height)
         .saturating_add(footer_height)
         .saturating_add(bottom_padding);
     let panel_max = area
@@ -166,7 +168,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     };
     let panel_height = menu.as_ref().map(MenuPanel::height).unwrap_or(0);
     let drawer_height = drawer.as_ref().map(MenuPanel::height).unwrap_or(0);
-    let mut rows = [0; 11];
+    let mut rows = [0; 10];
     let mut remaining = area.height - bottom_padding;
     let mut allocate = |index, requested: u16| {
         let count = requested.min(remaining);
@@ -175,24 +177,23 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     };
 
     let active = if menu_open {
-        (6, panel_height)
+        (5, panel_height)
     } else {
-        (8, input_height)
+        (7, input_height)
     };
     allocate(active.0, 1);
-    allocate(10, footer_height);
+    allocate(9, footer_height);
     allocate(0, 1);
     allocate(1, banner_height);
     allocate(active.0, active.1.saturating_sub(1));
     allocate(2, jump_height);
-    allocate(6, if menu_open { 0 } else { panel_height });
-    allocate(7, completion_height);
+    allocate(5, if menu_open { 0 } else { panel_height });
+    allocate(6, completion_height);
     allocate(3, notice_height);
-    allocate(5, attachment_height);
     allocate(4, follow_up_height);
     // Last, so a short terminal clips the drawer before it clips the composer,
     // the footer, or a notice.
-    allocate(9, drawer_height);
+    allocate(8, drawer_height);
     rows[0] += remaining;
 
     // Keep the spinner as the last transcript row, with a blank page row
@@ -200,7 +201,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let gap = gap.min(rows[0].saturating_sub(1));
     rows[0] -= gap;
     let mut y = area.y;
-    let chunks = std::array::from_fn::<_, 11, _>(|index| {
+    let chunks = std::array::from_fn::<_, 10, _>(|index| {
         let height = rows[index];
         let section = Rect { y, height, ..area };
         y += height;
@@ -273,30 +274,29 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         render_follow_ups(frame, composer_row(chunks[4]), state, &follow_ups);
     }
 
-    if !attachments.is_empty() {
-        render_attachment_tray(frame, composer_row(chunks[5]), &attachments);
-    }
-
     if let Some(menu) = &menu {
-        render_menu_panel(frame, composer_row(chunks[6]), &state.theme, menu);
+        render_menu_panel(frame, composer_row(chunks[5]), &state.theme, menu);
     }
 
-    render_completions(frame, chunks[7], state);
-    render_composer(frame, composer_row(chunks[8]), state, &composer);
+    render_completions(frame, composer_row(chunks[6]), composer_bounds, state);
+    render_composer(frame, composer_row(chunks[7]), state, &composer);
 
     if let Some(drawer) = &drawer {
-        let area = composer_row(chunks[9]);
+        let area = composer_row(chunks[8]);
 
         // The keys follow what is drawn, so the frame records where the drawer
         // landed (empty when the layout clipped it away) for the key and mouse
         // handlers.
         state.board.area = Some(area);
+        state
+            .board
+            .size_reader(area.height.saturating_sub(2) as usize);
         render_menu_panel(frame, area, &state.theme, drawer);
     } else {
         state.board.area = None;
     }
 
-    render_footer(frame, composer_row(chunks[10]), state);
+    render_footer(frame, composer_row(chunks[9]), state);
 
     let area = screen;
     if !menu_open && let Some(selected) = state.catalog.picker {
@@ -362,7 +362,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         Line::default(),
         Line::styled("Context", heading),
     ];
-    if let Some(used) = state.usage.context_used {
+    if let Some(used) = state.active_usage().context_used {
         lines.push(Line::styled(
             format!("{} tokens", crate::state::grouped_tokens(used)),
             dim,
@@ -396,13 +396,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         .filter(|task| task.state == TaskState::Completed);
 
     for task in open.chain(completed).take(shown) {
-        let (icon, color) = task_icon(task, theme);
-
-        lines.push(Line::from(vec![
-            Span::styled(icon, Style::default().fg(color)),
-            Span::raw(" "),
-            Span::raw(elide(&task.title, width.saturating_sub(2))),
-        ]));
+        lines.push(task_row(task, theme, width));
     }
     if shown < state.agents.tasks.len() && budget > shown {
         lines.push(Line::styled(
@@ -412,6 +406,44 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One sidebar row: state glyph, task id, prerequisites, then the title.
+///
+/// The link comes before the title so the fixed-width column elides prose
+/// rather than what a blocked task waits on.
+fn task_row(task: &crate::bridge::TaskView, theme: &Theme, width: usize) -> Line<'static> {
+    let (icon, color) = task_icon(task, theme);
+    let link = task_link(task);
+    let link_width = Span::raw(&link).width();
+    let room = width.saturating_sub(2);
+
+    let label = if link_width >= room {
+        elide(&link, room)
+    } else {
+        let title = elide(&task.title, room - link_width - 1);
+
+        if title.is_empty() {
+            link
+        } else {
+            format!("{link} {title}")
+        }
+    };
+
+    Line::from(vec![
+        Span::styled(icon, Style::default().fg(color)),
+        Span::raw(" "),
+        Span::raw(label),
+    ])
+}
+
+/// The task id and the ids it waits on, as one compact link: `t4 ← t2,t3`.
+fn task_link(task: &crate::bridge::TaskView) -> String {
+    if task.deps.is_empty() {
+        task.id.clone()
+    } else {
+        format!("{} ← {}", task.id, task.deps.join(","))
+    }
 }
 
 /// The icon and colour a task leads with, wherever the interface lists tasks.
@@ -430,20 +462,28 @@ pub(crate) fn task_icon(task: &crate::bridge::TaskView, theme: &Theme) -> (&'sta
 }
 
 fn context_percent(state: &AppState) -> Option<f64> {
-    let used = state.usage.context_used?;
+    // A member runs on its own model and its own journal, and the catalog limit
+    // belongs to the session's selected model. Showing a percentage against it
+    // would invent a measurement the member never had.
+    if state.member.is_some() {
+        return None;
+    }
+
+    let used = state.active_usage().context_used?;
     let limit = state.catalog.context_limit.filter(|limit| *limit > 0)?;
+
     Some(used as f64 / limit as f64 * 100.0)
 }
 
 fn usage_cost(state: &AppState) -> Option<String> {
-    let cost = state
-        .usage
+    let usage = state.active_usage();
+    let cost = usage
         .cost_usd
         .value()
         .filter(|cost| *cost > Decimal::zero())?;
     // Keep sub-cent charges visible without printing a redundant trailing zero.
     let digits = if cost < Decimal::CENT { 3 } else { 2 };
-    let marker = partial_marker(state.usage.cost_usd.is_partial());
+    let marker = partial_marker(usage.cost_usd.is_partial());
 
     Some(format!("${}{marker}", cost.render_fixed(digits)))
 }
@@ -545,7 +585,6 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
 /// full.
 fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     let theme = &state.theme;
-    let board = &state.board;
     let width = width.saturating_sub(1).max(1) as usize;
     let max_rows = max_rows.max(3);
 
@@ -558,8 +597,6 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         .clipped(max_rows, theme);
     };
 
-    let roster = crate::board::Board::roster(state);
-    let posts = board.posts(swarm);
     let mut body = vec![Line::styled(
         elide(&swarm.header(), width),
         Style::default()
@@ -567,39 +604,73 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             .add_modifier(Modifier::BOLD),
     )];
 
-    // Roster, feed, and detail share what is left after the header, the two pane
-    // headings, the pending stop prompt, and the hint. Reserving them all is what
-    // keeps the detail pane the height `detail_rows` reports: a body even one row
-    // over would lose the detail's tail to the ellipsis, and a page key would
-    // then step past lines the pane never showed.
-    let available = max_rows.saturating_sub(4 + usize::from(board.confirm.is_some()));
-    // The roster keeps at most a third of that; the detail pane gives the
-    // selected post a few rows, and expands to half the drawer on `Enter`.
-    let detail_height = match (board.selected_post(&posts), available > 6) {
-        (Some(_), true) if board.detail => (available / 2).clamp(4, 12),
-        (Some(_), true) => (available / 3).clamp(2, 6),
-        _ => 0,
-    };
-    let roster_height = available
-        .saturating_sub(detail_height)
-        .min(roster.len())
-        .min((available / 3).max(2));
-    let feed_height = available.saturating_sub(roster_height + detail_height);
+    // The reader owns the drawer body ahead of the roster and feed. Its cached
+    // markdown is windowed to the rows the frame gives it, and the offset is
+    // clamped here so a shorter resize can never strand the reader past its last
+    // page.
+    if let Some(id) = state.board.reader {
+        let height = max_rows.saturating_sub(2);
+        let (lines, offset, total) = match swarm.posts.iter().find(|post| post.id == id) {
+            Some(post) => reader_lines(&mut state.board, post, height, width, theme),
+            None => (Vec::new(), 0, 0),
+        };
 
-    if board.confirm.is_some() {
-        let id = board.confirm.as_deref().unwrap_or_default();
+        state.board.reader_rows = height;
+        body.extend(lines);
+
+        let position = if total == 0 {
+            "0/0".to_owned()
+        } else {
+            format!("{}/{}", (offset + 1).min(total), total)
+        };
+        let hint = format!("reader · {position} · j/k row · pgup/pgdn page · enter/esc back");
+
+        return MenuPanel {
+            body,
+            hint: hint_line(theme, &hint),
+            cursor: None,
+        }
+        .clipped(max_rows, theme);
+    }
+
+    let roster = crate::board::Board::roster(state);
+    let processes = crate::board::Board::processes(state);
+    let posts = state.board.posts(swarm);
+    let confirm = state.board.confirm.clone();
+    let pane = state.board.pane;
+    let filter = state.board.filter.clone();
+    let filtering = state.board.filtering;
+    let has_processes = !processes.is_empty();
+
+    // Header, the two list headings, the hint, plus a third heading when the
+    // process section exists and a row for a pending stop prompt. Reserving them
+    // all is what keeps each pane's window the height its keys act on.
+    let fixed = 4 + usize::from(has_processes) + usize::from(confirm.is_some());
+    let available = max_rows.saturating_sub(fixed);
+    let process_height = if has_processes {
+        processes.len().min((available / 3).max(1)).min(available)
+    } else {
+        0
+    };
+    let roster_height = roster
+        .len()
+        .min(available.saturating_sub(process_height))
+        .min((available / 3).max(2));
+    let feed_height = available.saturating_sub(roster_height + process_height);
+
+    if let Some(id) = &confirm {
         body.push(Line::styled(
             elide(&format!("Stop {id}?"), width),
             Style::default().fg(theme.warning),
         ));
     }
 
-    let selected_row = board.roster_index(&roster);
+    let selected_row = state.board.roster_index(&roster);
     let first = selected_row.saturating_sub(roster_height.saturating_sub(1));
 
     body.push(pane_heading(
         "roster",
-        board.pane == crate::board::Pane::Roster,
+        pane == crate::board::Pane::Roster,
         theme,
         width,
     ));
@@ -612,16 +683,16 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     }
 
     body.push(pane_heading(
-        &if board.filter.is_empty() {
+        &if filter.is_empty() {
             "posts".to_owned()
         } else {
-            format!("posts · filter {}", board.filter)
+            format!("posts · filter {filter}")
         },
-        board.pane == crate::board::Pane::Feed,
+        pane == crate::board::Pane::Feed,
         theme,
         width,
     ));
-    let selected_post = board.post_index(&posts);
+    let selected_post = state.board.post_index(&posts);
     let first_post = selected_post.map_or(0, |index| {
         index.saturating_add(1).saturating_sub(feed_height)
     });
@@ -641,37 +712,46 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         ));
     }
 
-    let selected = board.selected_post(&posts);
-    let scroll = board.detail_scroll;
+    if has_processes {
+        let selected_process = state.board.process_index(&processes);
+        let first_process = selected_process.saturating_sub(process_height.saturating_sub(1));
 
-    let hint = if board.filtering {
-        format!("filter: {}▏ · enter keep · esc clear", board.filter)
-    } else if board.confirm.is_some() {
+        body.push(pane_heading(
+            "Processes",
+            pane == crate::board::Pane::Processes,
+            theme,
+            width,
+        ));
+        for (index, row) in processes
+            .iter()
+            .enumerate()
+            .skip(first_process)
+            .take(process_height)
+        {
+            body.push(Line::styled(
+                elide(&format!("{} {}", row.glyph(), row.line()), width),
+                row_style(theme, index == selected_process),
+            ));
+        }
+    }
+
+    let hint = if filtering {
+        format!("filter: {}▏ · enter keep · esc clear", state.board.filter)
+    } else if confirm.is_some() {
         "enter stop · esc cancel".to_owned()
+    } else if pane == crate::board::Pane::Processes {
+        "processes · j/k move · tab panes · s stop · esc close".to_owned()
     } else {
         format!(
-            "{} · j/k move · tab panes · enter open · f follow · p filter · esc close",
-            board.pane.label()
+            "{} · j/k move · tab panes · enter {} · f follow · p filter · esc close",
+            pane.label(),
+            if pane == crate::board::Pane::Feed {
+                "read"
+            } else {
+                "open"
+            }
         )
     };
-
-    // The pane's window is also the step one page key takes, so the height is kept
-    // for it; the reservation above is what makes it the rows actually drawn.
-    state.board.detail_rows = detail_height;
-
-    // Last, because the cache is the one part of the drawer that needs the board
-    // mutably. The height is the detail pane's share; the rows themselves are the
-    // cached rendering windowed to it.
-    if let Some(post) = selected {
-        body.extend(detail_lines(
-            &mut state.board,
-            post,
-            detail_height,
-            scroll,
-            width,
-            theme,
-        ));
-    }
 
     MenuPanel {
         body,
@@ -701,44 +781,53 @@ fn row_style(theme: &Theme, selected: bool) -> Style {
     }
 }
 
-/// The selected post in full, `height` rows of it, from `scroll` down.
+/// The reader's cached lines windowed to `height` rows, plus the first row
+/// shown and the post's total row count.
 ///
 /// The markdown is cached on the board by post, width, and theme: the drawer
 /// redraws at least once a second while members work, and re-parsing a post of a
 /// few kilobytes for the few rows that fit is the most expensive part of that
-/// frame. The height and the scroll only window the cached lines; the layout
-/// reserves every other row, so `height` is exactly what the pane shows.
-fn detail_lines(
+/// frame. The height and the offset only window the cached lines; the layout
+/// reserves every other row, so `height` is exactly what the reader shows. The
+/// offset is clamped here as well, so a resize cannot leave it past the last
+/// page.
+fn reader_lines(
     board: &mut crate::board::Board,
     post: &crate::state::PostView,
     height: usize,
-    scroll: usize,
     width: usize,
     theme: &Theme,
-) -> Vec<Line<'static>> {
-    if height == 0 {
-        return Vec::new();
-    }
-
-    if board.cached_detail(post.id, width, *theme).is_none() {
-        board.cache_detail(post.id, width, *theme, render_detail(post, width, theme));
+) -> (Vec<Line<'static>>, usize, usize) {
+    if board.cached_reader(post.id, width, *theme).is_none() {
+        board.cache_reader(post.id, width, *theme, render_reader(post, width, theme));
 
         #[cfg(test)]
         {
-            board.detail_renders += 1;
+            board.reader_renders += 1;
         }
     }
 
-    let lines = board
-        .cached_detail(post.id, width, *theme)
-        .expect("the detail was just cached");
-    let first = scroll.min(lines.len().saturating_sub(1));
+    let total = board
+        .cached_reader(post.id, width, *theme)
+        .map_or(0, |lines| lines.len());
+    let offset = board.reader_offset.min(total.saturating_sub(height.max(1)));
 
-    lines.iter().skip(first).take(height).cloned().collect()
+    board.reader_offset = offset;
+
+    let visible = board
+        .cached_reader(post.id, width, *theme)
+        .expect("the reader was just cached")
+        .iter()
+        .skip(offset)
+        .take(height)
+        .cloned()
+        .collect();
+
+    (visible, offset, total)
 }
 
-/// One post's header and markdown, as the detail pane draws it.
-fn render_detail(post: &crate::state::PostView, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// One post's header and markdown, as the reader draws it.
+fn render_reader(post: &crate::state::PostView, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(
         elide(&format!("#{} {}", post.id, post.sender()), width),
         Style::default().fg(theme.dim),
@@ -1808,12 +1897,18 @@ fn completion_popup_height(state: &AppState) -> u16 {
     (state.completions.items.len().min(COMPLETION_ROWS) + 1) as u16
 }
 
-fn render_completions(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_completions(frame: &mut Frame, area: Rect, composer_bounds: Rect, state: &AppState) {
     if area.height == 0 || area.width == 0 || !state.completion_visible() {
         return;
     }
 
     let theme = &state.theme;
+    let available_width = composer_text_width(composer_bounds, 0).max(1);
+    let text_column = composer_text_column(
+        composer_bounds,
+        composer_destination_width(state, available_width),
+    );
+    let inset = text_column.saturating_sub(area.x) as usize;
     let width = area.width.saturating_sub(2) as usize;
     let selected = state.completions.selected.unwrap_or(0);
     let capacity = (area.height.saturating_sub(1) as usize).clamp(1, COMPLETION_ROWS);
@@ -1833,10 +1928,17 @@ fn render_completions(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(theme.fg)
         };
         let description_style = Style::default().fg(theme.dim);
-        let prefix = if chosen { "> " } else { "  " };
+        // The selection marker and the gaps up to the composer's text column
+        // are one prefix, so every label starts where the draft does.
+        let marker = if chosen { '>' } else { ' ' };
+        let prefix = if inset == 0 {
+            String::new()
+        } else {
+            format!("{marker}{}", " ".repeat(inset.saturating_sub(1)))
+        };
         let hint_width = hint.chars().count() + usize::from(!hint.is_empty());
         let description_width = width
-            .saturating_sub(prefix.len())
+            .saturating_sub(prefix.chars().count())
             .saturating_sub(label.chars().count())
             .saturating_sub(hint_width)
             .saturating_sub(2);
@@ -1975,12 +2077,101 @@ fn render_input(frame: &mut Frame, area: Rect, composer: &ComposerLayout) {
     frame.set_cursor_position(Position::new(x, y));
 }
 
-fn composer_text_width(width: u16) -> u16 {
-    if width < 4 {
-        width.saturating_sub(u16::from(width > 1))
+/// Cells the visible member-target chrome occupies before the draft.
+///
+/// Task 3 integration call site: Task 3's composer-text renderer
+/// (`render_composer_text`) returns the visible destination chrome width here,
+/// and draws that chrome within the same width. Both `render_composer` and
+/// `render_completions` derive their origin and text width from
+/// [`composer_text_column`] and [`composer_text_width`], so implementing this
+/// one function is all that keeps suggestion labels aligned.
+fn composer_destination_width(state: &AppState, available_width: u16) -> u16 {
+    composer_destination(state, available_width)
+        .map(|line| (line.width() as u16).min(available_width.saturating_sub(1)))
+        .unwrap_or(0)
+}
+
+/// Column where the composer's editable text starts inside `bounds`.
+fn composer_text_column(bounds: Rect, destination_width: u16) -> u16 {
+    let inset = if bounds.height < 5 || bounds.width < 4 {
+        u16::from(bounds.width > 1)
     } else {
-        width - 3
+        2
+    };
+
+    bounds
+        .x
+        .saturating_add(inset)
+        .saturating_add(destination_width)
+}
+
+/// Width of the editable composer text inside `bounds`.
+fn composer_text_width(bounds: Rect, destination_width: u16) -> u16 {
+    if bounds.height < 5 || bounds.width < 4 {
+        bounds
+            .width
+            .saturating_sub(u16::from(bounds.width > 1))
+            .saturating_sub(destination_width)
+    } else {
+        bounds
+            .width
+            .saturating_sub(3)
+            .saturating_sub(destination_width)
     }
+}
+
+/// The member target the composer shows while that member's conversation is
+/// open.
+///
+/// It is chrome at the composer's text start, never editable draft text. It
+/// keeps one text cell to its right and is elided on a width too narrow for the
+/// whole name; the member banner above still names the view.
+fn composer_destination(state: &AppState, width: u16) -> Option<Line<'static>> {
+    let member = state.member.as_ref()?;
+    let width = width as usize;
+
+    if width < 2 {
+        return None;
+    }
+
+    Some(Line::styled(
+        elide(&member.destination(), width - 1),
+        Style::default().fg(state.theme.accent),
+    ))
+}
+
+/// Draw the draft after the visible destination, in the column the layout pass
+/// wrapped it for.
+fn render_composer_text(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    composer: &ComposerLayout,
+) {
+    let available_width = area.width.max(1);
+    let destination = composer_destination(state, available_width);
+    let destination_width = destination.as_ref().map_or(0, |line| line.width() as u16);
+
+    if let Some(destination) = destination {
+        frame.render_widget(
+            Paragraph::new(destination),
+            Rect {
+                width: destination_width.min(area.width),
+                height: area.height.min(1),
+                ..area
+            },
+        );
+    }
+
+    render_input(
+        frame,
+        Rect {
+            x: area.x.saturating_add(destination_width),
+            width: available_width.saturating_sub(destination_width).max(1),
+            ..area
+        },
+        composer,
+    );
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, composer: &ComposerLayout) {
@@ -2005,19 +2196,21 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, composer: &C
         }
     }
 
+    let text_column = composer_text_column(area, 0);
+    let text_width = composer_text_width(area, 0).max(1);
+
     if area.height < 5 || area.width < 4 {
-        let rail = u16::from(area.width > 1);
         let inner = Rect {
-            x: area.x + rail,
-            width: area.width - rail,
+            x: text_column,
+            width: text_width,
             ..area
         };
-        render_input(frame, inner, composer);
+        render_composer_text(frame, inner, state, composer);
         return;
     }
 
-    let inner = Rect::new(area.x + 2, area.y + 1, area.width - 3, area.height - 4);
-    render_input(frame, inner, composer);
+    let inner = Rect::new(text_column, area.y + 1, text_width, area.height - 4);
+    render_composer_text(frame, inner, state, composer);
     let identity = Rect::new(inner.x, edge - 1, inner.width, 1);
     frame.render_widget(
         Paragraph::new(composer_identity(state, inner.width as usize)),
@@ -2131,12 +2324,14 @@ fn render_notice(frame: &mut Frame, area: Rect, state: &AppState, notice: &str) 
     );
 }
 
-/// Whether the status line is a command rejection the user has to see.
+/// Whether the status line is a rejection the user has to see.
 ///
-/// These two prefixes are the only statuses that reach the screen, so they keep
-/// their row even when a swarm owns the others.
-fn status_command_error(state: &AppState) -> bool {
-    state.status.starts_with("unknown command") || state.status.starts_with("usage:")
+/// Command errors and refused composer sends are the only statuses that reach
+/// the screen, so they keep their row even when a swarm owns the others.
+fn status_keeps_its_row(state: &AppState) -> bool {
+    state.status.starts_with("unknown command")
+        || state.status.starts_with("usage:")
+        || state.status.starts_with("cannot send: ")
 }
 
 /// The process notice is its own line above the queued follow-ups.
@@ -2169,53 +2364,6 @@ fn queue_notice(state: &AppState, width: usize) -> Option<String> {
     }
 
     Some(elide(&parts.join(" · "), width.max(1)))
-}
-
-/// One compact line per pending image, wrapped to the terminal width.
-pub(crate) fn attachment_tray_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
-    if state.queue.attachments.is_empty() || width == 0 {
-        return Vec::new();
-    }
-
-    let dim = Style::default().fg(state.theme.dim);
-    let labels = state
-        .queue
-        .attachments
-        .iter()
-        .enumerate()
-        .map(|(index, image)| {
-            let name = image
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| image.path.display().to_string());
-
-            format!(
-                "{} {} {}x{} {} {name}",
-                index + 1,
-                crate::images::media_label(&image.media_type),
-                image.width,
-                image.height,
-                crate::images::human_bytes(image.bytes),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("  ·  ");
-    let text = format!(" attach: {labels}");
-    let width = width.max(1);
-
-    wrap_ranges(&text, width)
-        .into_iter()
-        .map(|(start, end)| Line::from(Span::styled(text[start..end].to_owned(), dim)))
-        .collect()
-}
-
-fn render_attachment_tray(frame: &mut Frame, area: Rect, lines: &[Line<'static>]) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    frame.render_widget(Paragraph::new(lines.to_vec()), area);
 }
 
 /// Keep pending follow-ups compact above the composer.
@@ -2424,6 +2572,13 @@ pub(crate) fn character_width(character: char) -> usize {
 }
 
 fn context_window(state: &AppState) -> String {
+    // The window belongs to the session's selected model. A member view has its
+    // own conversation, so it shows its own context tokens without borrowing a
+    // limit it does not have.
+    if state.member.is_some() {
+        return String::new();
+    }
+
     match state.catalog.context_limit.filter(|limit| *limit > 0) {
         Some(limit) => {
             let percent = context_percent(state)
@@ -2449,8 +2604,8 @@ fn usage_summary(state: &AppState, width: usize, compact: bool) -> String {
     }
 
     let tokens = [
-        ("↑", &state.usage.input_tokens),
-        ("↓", &state.usage.output_tokens),
+        ("↑", &state.active_usage().input_tokens),
+        ("↓", &state.active_usage().output_tokens),
     ]
     .into_iter()
     .filter_map(|(glyph, total)| {
@@ -2462,11 +2617,11 @@ fn usage_summary(state: &AppState, width: usize, compact: bool) -> String {
     .collect::<Vec<_>>()
     .join(" ");
     let cache = state
-        .usage
+        .active_usage()
         .cache_hit_rate
         .filter(|rate| *rate > 0.0)
         .map_or_else(String::new, |rate| format!("CH{:.1}%", rate * 100.0));
-    let used = match (state.usage.context_used, context_percent(state)) {
+    let used = match (state.active_usage().context_used, context_percent(state)) {
         (Some(used), Some(percent)) => format!("{} ({percent:.1}%)", format_context_tokens(used)),
         (Some(used), None) => format_tokens(Some(used)),
         _ => context,
@@ -2610,16 +2765,17 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
+    use dx_core::event::ProcessState;
     use dx_core::policy::Mode;
     use dx_core::subagent::ChildStatus;
     use dx_core::swarm::SwarmPhase;
     use ratatui::crossterm::event::KeyCode;
 
     use super::{
-        composer_layout, composer_lines, composer_rows, cursor_offset, cursor_offset_at,
-        swarm_status_rows,
+        composer_layout, composer_lines, composer_rows, composer_text_column, composer_text_width,
+        cursor_offset, cursor_offset_at, swarm_status_rows,
     };
-    use crate::bridge::AgentView;
+    use crate::bridge::{AgentView, ProcessView, TuiCommand};
     use crate::state::{AppState, Header, PostView, SwarmView};
     use crate::transcript::TranscriptLayout;
 
@@ -2713,10 +2869,25 @@ mod tests {
             status,
             elapsed_ms,
             steps: 2,
-            swarm: true,
+            swarm: Some("audit".to_owned()),
             worktree: None,
             branch: None,
             report: None,
+        }
+    }
+
+    fn process(id: &str, command: &str) -> ProcessView {
+        ProcessView {
+            id: id.to_owned(),
+            command: command.to_owned(),
+            state: ProcessState::Running,
+            exit_code: None,
+            signal: None,
+            elapsed_ms: 3_000,
+            total_bytes: 12,
+            truncated: false,
+            output_incomplete: false,
+            cleanup_error: None,
         }
     }
 
@@ -2852,11 +3023,12 @@ mod tests {
     }
 
     /// The drawer follows a live swarm, so it is drawn at least once a second:
-    /// the selected post's markdown is parsed once per post, width, and theme,
-    /// not once per frame.
+    /// the reader's post markdown is parsed once per post, width, and theme, not
+    /// once per frame.
     #[test]
-    fn the_board_detail_parses_the_selected_post_once_per_post_and_width() {
+    fn the_board_reader_parses_the_post_once_per_post_and_width() {
         let mut state = state();
+        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
 
         state.swarm.as_mut().expect("a swarm").posts = vec![
             post(1, "## first\n\nthe parser compiles"),
@@ -2866,18 +3038,18 @@ mod tests {
             ),
         ];
         crate::board::open_board(&mut state);
-        // `Enter`: the pane takes half the drawer, so its rows are on screen.
-        state.board.detail = true;
+        // `Enter`: the reader takes the drawer body, so its rows are on screen.
+        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
 
         let screen = draw_board(&mut state, 100, 40);
 
         assert!(
             screen.contains("line of detail"),
-            "the detail pane is empty: {screen}"
+            "the reader is empty: {screen}"
         );
         assert_eq!(
-            state.board.detail_renders, 1,
-            "the first frame renders the selected post's markdown"
+            state.board.reader_renders, 1,
+            "the first frame renders the reader's markdown"
         );
 
         for _ in 0..5 {
@@ -2885,29 +3057,34 @@ mod tests {
         }
 
         assert_eq!(
-            state.board.detail_renders, 1,
+            state.board.reader_renders, 1,
             "a following frame parsed the same post again"
         );
 
         draw_board(&mut state, 90, 40);
 
         assert_eq!(
-            state.board.detail_renders, 2,
+            state.board.reader_renders, 2,
             "a narrower drawer re-renders the post at its new width"
         );
 
+        // Leave the reader, select the next post, and open its reader: the
+        // previous post's cache must not serve it.
+        crate::board::Board::key(&mut state, KeyCode::Esc, &commands);
         state
             .swarm
             .as_mut()
             .expect("a swarm")
             .posts
             .push(post(3, "## third\n\nanother post"));
+        crate::board::Board::key(&mut state, KeyCode::Char('G'), &commands);
+        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
 
         let screen = draw_board(&mut state, 90, 40);
 
         assert_eq!(
-            state.board.detail_renders, 3,
-            "the newly selected post was served from the previous post's cache"
+            state.board.reader_renders, 3,
+            "the new post was served from the previous post's cache"
         );
         assert!(screen.contains("another post"), "{screen}");
     }
@@ -2937,7 +3114,7 @@ mod tests {
             .collect()
     }
 
-    /// A page key steps by the rows the detail pane showed, so a drawer whose body
+    /// A page key steps by the rows the reader showed, so a drawer whose body
     /// fills the frame never skips a line of a long post.
     #[test]
     fn a_page_key_shows_the_next_line_of_a_long_post() {
@@ -2945,7 +3122,7 @@ mod tests {
         let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
 
         // A full drawer: enough roster rows and posts to fill both panes, and a
-        // selected post far longer than the detail pane.
+        // selected post far longer than the reader.
         state.agents.views = vec![
             member("a1", "parser", ChildStatus::Sleeping, 1_000),
             member("a2", "verifier", ChildStatus::Working, 1_000),
@@ -2955,8 +3132,8 @@ mod tests {
             .chain(std::iter::once(post(7, &numbered_post(40))))
             .collect();
         crate::board::open_board(&mut state);
-        // `Enter` on the feed: the detail pane takes half the drawer.
-        state.board.detail = true;
+        // `Enter` on the feed: the newest post opens in the reader.
+        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
 
         let mut screen = draw_board(&mut state, 100, 40);
         let before = shown_lines(&screen);
@@ -3044,5 +3221,224 @@ mod tests {
 
         // Two model requests since the publish, so the snapshot's 1 is stale.
         assert!(rows[1].contains("· 0.0s · 3 steps · Bash"), "{}", rows[1]);
+    }
+
+    /// A reader is anchored to its post ID, takes the drawer body from the
+    /// roster and feed, and returns to the feed on that same post after a
+    /// resize and a live post.
+    #[test]
+    fn focused_post_reader_stays_on_its_post_when_the_board_moves() {
+        let mut state = state();
+        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+        let mut text = String::from("```\n");
+
+        for line in 1..=60 {
+            text.push_str(&format!("line {line:02}\n"));
+        }
+
+        text.push_str("FINAL-64\n```");
+
+        let mut posts: Vec<_> = (1..64u64)
+            .map(|id| post(id, &format!("post {id}")))
+            .collect();
+
+        posts.push(post(64, &text));
+        state.swarm.as_mut().expect("a swarm").posts = posts;
+        crate::board::open_board(&mut state);
+
+        // The newest post is selected; Enter gives it the reader.
+        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
+
+        // A post arrives while the reader is open; it must not replace #64.
+        state
+            .swarm
+            .as_mut()
+            .expect("a swarm")
+            .posts
+            .push(post(65, "newest 65"));
+
+        let screen = draw_board(&mut state, 100, 40);
+
+        assert!(
+            screen.contains("reader"),
+            "the reader took no focus: {screen}"
+        );
+        assert!(
+            screen.contains("line 01"),
+            "the reader is not showing #64: {screen}"
+        );
+        assert!(
+            !screen.contains("newest 65"),
+            "a newer post replaced the open reader: {screen}"
+        );
+        assert!(
+            !(screen.contains("▸ roster") || screen.contains("▸ posts")),
+            "the roster or feed still took the reader's body: {screen}"
+        );
+
+        // A shorter frame lays the same post out in fewer rows; paging still
+        // reaches its final line.
+        draw_board(&mut state, 100, 24);
+
+        for _ in 0..40 {
+            crate::board::Board::key(&mut state, KeyCode::PageDown, &commands);
+
+            if draw_board(&mut state, 100, 24).contains("FINAL-64") {
+                break;
+            }
+        }
+
+        let screen = draw_board(&mut state, 100, 24);
+
+        assert!(
+            screen.contains("FINAL-64"),
+            "the reader stopped short of the final line: {screen}"
+        );
+
+        // Escape closes the reader, not the drawer, and the feed returns to
+        // the post that was read rather than the newest one.
+        crate::board::Board::key(&mut state, KeyCode::Esc, &commands);
+
+        assert!(
+            state.board.open,
+            "escape closed the drawer instead of the reader"
+        );
+
+        let swarm = state.swarm.as_ref().expect("the swarm");
+        let posts = state.board.posts(swarm);
+
+        assert_eq!(
+            state.board.selected_post(&posts).map(|post| post.id),
+            Some(64)
+        );
+    }
+
+    /// Managed processes have their own labeled section and selection, reached
+    /// with Tab; stopping one still asks before it sends the command.
+    #[test]
+    fn board_processes_have_their_own_pane_and_confirm_stop() {
+        let mut state = state();
+        let (commands, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+        state.processes.views = vec![process("p1", "cargo test"), process("p2", "cargo build")];
+        state.swarm.as_mut().expect("a swarm").posts = vec![post(1, "own the parser")];
+        crate::board::open_board(&mut state);
+
+        assert!(
+            crate::board::Board::roster(&state)
+                .iter()
+                .all(|row| !row.process),
+            "a process is still listed among the people"
+        );
+
+        let screen = draw_board(&mut state, 100, 40);
+        let heading = screen
+            .lines()
+            .position(|line| line.contains("Processes"))
+            .unwrap_or_else(|| panic!("the process section has no label: {screen}"));
+        let process_row = screen
+            .lines()
+            .position(|line| line.contains("cargo test"))
+            .unwrap_or_else(|| panic!("the process row is missing: {screen}"));
+
+        assert!(
+            process_row > heading,
+            "the process row is outside the processes section: {screen}"
+        );
+
+        // Tab reaches the roster, then the process pane; `j` reaches p2.
+        for _ in 0..2 {
+            crate::board::Board::key(&mut state, KeyCode::Tab, &commands);
+        }
+
+        crate::board::Board::key(&mut state, KeyCode::Char('j'), &commands);
+        crate::board::Board::key(&mut state, KeyCode::Char('s'), &commands);
+
+        assert_eq!(state.board.confirm.as_deref(), Some("p2"));
+        assert!(
+            received.try_recv().is_err(),
+            "the stop was dispatched before confirmation"
+        );
+
+        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ProcessStop(id)) if id == "p2"
+        ));
+    }
+
+    #[test]
+    fn completion_labels_start_at_the_composer_text_column() {
+        // Full and narrow composers: the member target may be elided, but the
+        // label, the destination and the draft still share one measured origin.
+        for width in [120u16, 100, 40, 28] {
+            for member_view in [false, true] {
+                let mut state = state();
+                let sidebar = width >= 110;
+
+                state.sidebar_visible = sidebar;
+
+                if member_view {
+                    let planner = member("a2", "planner", ChildStatus::Sleeping, 1_000);
+
+                    state.agents.views = vec![planner.clone()];
+                    state.open_member(&planner);
+                }
+
+                state.set_input("/pl");
+                state.refresh_completions();
+
+                let screen = draw_board(&mut state, width, 30);
+                let rows = screen.lines().collect::<Vec<_>>();
+                let composer = rows
+                    .iter()
+                    .find(|row| row.contains("/pl") && !row.contains("/plan"))
+                    .unwrap_or_else(|| panic!("no composer row: {screen}"));
+                let label = rows
+                    .iter()
+                    .find(|row| row.contains("/plan"))
+                    .unwrap_or_else(|| panic!("no completion row: {screen}"));
+
+                let column = |row: &&str, needle: &str| {
+                    row.find(needle)
+                        .map(|byte| row[..byte].chars().count())
+                        .expect("the needle is on its row")
+                };
+
+                assert_eq!(
+                    column(label, "/plan"),
+                    column(composer, "/pl"),
+                    "width={width} member={member_view}: the label is not at the composer column\n{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_route_refusal_is_rendered() {
+        let mut state = state();
+
+        state.input.insert_attachment("/state/one.png");
+        assert!(state.refuse_attachment_route());
+
+        let screen = draw_board(&mut state, 100, 30);
+
+        assert!(
+            screen.contains("normal coordinator prompt"),
+            "the refusal never reached the screen: {screen}"
+        );
+    }
+
+    #[test]
+    fn the_composer_text_origin_includes_the_destination_width() {
+        let bounds = ratatui::layout::Rect::new(2, 10, 80, 12);
+
+        assert_eq!(composer_text_column(bounds, 0), 4);
+        assert_eq!(composer_text_width(bounds, 0), 77);
+        // Task 3's visible destination sits before the draft; both the input
+        // and the completion labels must consume this one origin.
+        assert_eq!(composer_text_column(bounds, 4), 8);
+        assert_eq!(composer_text_width(bounds, 4), 73);
     }
 }

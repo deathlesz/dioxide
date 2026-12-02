@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use dx_core::swarm::SwarmPhase;
+use dx_core::usage::Decimal;
 
 use super::{AppState, CardPlacement, Entry};
 
@@ -185,7 +186,10 @@ impl SwarmView {
         lines.join("\n")
     }
 
-    /// The header line: `swarm <name> · live · 3 posts · $0.42 / $5`.
+    /// The header line: `swarm <name> · live · 3 posts · $0.42 / $5.00`.
+    ///
+    /// The two money columns are display-only: they round the exact journaled
+    /// strings to cents, and the view keeps those strings untouched.
     pub fn header(&self) -> String {
         format!(
             "swarm {} · {} · {} post{} · ${} / ${}",
@@ -193,10 +197,16 @@ impl SwarmView {
             self.phase_label(),
             self.post_count(),
             if self.post_count() == 1 { "" } else { "s" },
-            self.spent_usd,
-            self.budget_usd
+            display_usd(&self.spent_usd),
+            display_usd(&self.budget_usd)
         )
     }
+}
+
+/// A money field rounded to cents for display, or as journaled when it is not
+/// a decimal the display can read.
+fn display_usd(value: &str) -> String {
+    Decimal::parse(value).map_or_else(|| value.to_owned(), |amount| amount.render_fixed(2))
 }
 
 impl AppState {
@@ -358,7 +368,10 @@ mod tests {
 
         let swarm = state.swarm.as_ref().expect("the swarm view");
         assert_eq!(swarm.phase, SwarmPhase::Live);
-        assert_eq!(swarm.header(), "swarm audit · live · 1 post · $0.25 / $5");
+        assert_eq!(
+            swarm.header(),
+            "swarm audit · live · 1 post · $0.25 / $5.00"
+        );
         assert_eq!(swarm.posts[0].sender(), "@coordinator");
 
         state.apply_event(dx_core::event::AgentEvent::SwarmDone {
@@ -382,6 +395,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn board_spend_and_budget_show_two_decimal_places() {
+        let mut state = state();
+
+        started(&mut state);
+        assert_eq!(
+            state.swarm.as_ref().expect("the swarm").header(),
+            "swarm audit · live · 0 posts · $0.00 / $5.00"
+        );
+
+        state.apply_event(dx_core::event::AgentEvent::SwarmBudget {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+            spent_usd: "1.20".to_owned(),
+            exhausted: false,
+        });
+
+        let swarm = state.swarm.as_ref().expect("the swarm");
+
+        assert_eq!(
+            swarm.header(),
+            "swarm audit · live · 0 posts · $1.20 / $5.00"
+        );
+        // The display rounds; the accounting it came from is untouched.
+        assert_eq!(swarm.spent_usd, "1.20");
+        assert_eq!(swarm.budget_usd, "5");
+    }
+
     /// The instructions `/swarm` submits are dx's, not the user's: the card
     /// carries them and the transcript gets no user line of twenty lines.
     #[test]
@@ -393,6 +434,7 @@ mod tests {
             text: instruction.to_owned(),
             source: dx_core::event::UserMessageSource::Swarm,
             images: Vec::new(),
+            delivery_id: None,
         });
 
         assert!(
@@ -438,7 +480,10 @@ mod tests {
         let swarm = state.swarm.as_ref().expect("the snapshot");
         assert_eq!(swarm.posts, posts);
         assert_eq!(swarm.phase, SwarmPhase::Done);
-        assert_eq!(swarm.header(), "swarm audit · done · 2 posts · $1.5 / $2");
+        assert_eq!(
+            swarm.header(),
+            "swarm audit · done · 2 posts · $1.50 / $2.00"
+        );
 
         state.apply_event(UiControl::SessionChanged {
             session_id: "session-2".to_owned(),

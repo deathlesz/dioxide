@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use dx_core::subagent::{AgentId, Worktree};
@@ -493,40 +492,206 @@ impl Worktrees for GitWorktrees {
 /// all name the session, so they move together; a stale prefix would name new
 /// children after a session that is gone and hide the current session's
 /// branches from allocation.
-#[derive(Debug)]
+///
+/// The inputs discovery needs are kept even while no repository is usable: the
+/// project can become a repository after the session starts, and an isolated
+/// spawn then probes again before it allocates an id.
 pub struct SessionWorktrees {
-    /// `None` when the project has no usable repository, so every isolated spawn
-    /// is refused.
-    source: Arc<std::sync::RwLock<Option<GitWorktrees>>>,
+    source: std::sync::RwLock<WorktreeSource>,
+    /// Test-only: pauses a probe so a test can rebind while it runs.
+    #[cfg(test)]
+    probe_hook: Option<ProbeHook>,
+}
+
+/// Where an unusable source looks again, and the names its result takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Discovery {
+    project: PathBuf,
+    state_root: PathBuf,
+    session: String,
+}
+
+/// The usable source and the inputs that can replace it.
+#[derive(Debug)]
+struct WorktreeSource {
+    /// `None` on a handle that never discovers another source.
+    discovery: Option<Discovery>,
+    /// `None` when the project has no usable repository, so every isolated
+    /// spawn is refused.
+    source: Option<GitWorktrees>,
+}
+
+#[cfg(test)]
+type ProbeHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+impl std::fmt::Debug for SessionWorktrees {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = self
+            .source
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        f.debug_struct("SessionWorktrees")
+            .field("usable", &source.source.is_some())
+            .field("discovering", &source.discovery.is_some())
+            .finish()
+    }
 }
 
 impl SessionWorktrees {
     /// A Git-backed source whose names already belong to one session.
+    #[cfg(test)]
     pub fn discovered(trees: GitWorktrees) -> Self {
         Self {
-            source: Arc::new(std::sync::RwLock::new(Some(trees))),
+            source: std::sync::RwLock::new(WorktreeSource {
+                discovery: None,
+                source: Some(trees),
+            }),
+            #[cfg(test)]
+            probe_hook: None,
         }
     }
 
     /// A source that refuses every isolated spawn.
+    #[cfg(test)]
     pub fn unavailable() -> Self {
         Self {
-            source: Arc::new(std::sync::RwLock::new(None)),
+            source: std::sync::RwLock::new(WorktreeSource {
+                discovery: None,
+                source: None,
+            }),
+            #[cfg(test)]
+            probe_hook: None,
+        }
+    }
+
+    /// A source that keeps where to look when a probe finds no repository yet.
+    pub(crate) fn discovering(project: &Path, state_root: &Path, session: &str) -> Self {
+        Self {
+            source: std::sync::RwLock::new(WorktreeSource {
+                discovery: Some(Discovery {
+                    project: project.to_path_buf(),
+                    state_root: state_root.to_path_buf(),
+                    session: session.to_owned(),
+                }),
+                source: None,
+            }),
+            #[cfg(test)]
+            probe_hook: None,
         }
     }
 
     /// Rebind these names to `session`.
     ///
     /// A source that was never usable stays unusable: rebinding changes names,
-    /// not whether there is a repository to create a worktree in.
+    /// not whether there is a repository to create a worktree in. A discovery
+    /// that has not run yet moves with the session too, so its result can never
+    /// be installed under the prefix it probed with.
     pub fn rebind(&self, session: &str) {
         let mut source = self
             .source
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
 
-        if let Some(trees) = source.as_mut() {
+        if let Some(discovery) = source.discovery.as_mut() {
+            discovery.session = session.to_owned();
+        }
+
+        if let Some(trees) = source.source.as_mut() {
             trees.rebind(session);
+        }
+    }
+
+    /// Probe again when no repository was found at startup.
+    ///
+    /// A session may initialize a repository after it starts. The probe runs on
+    /// the blocking pool because discovery executes `git`, and the inputs are
+    /// read under one lock so a `/resume` or `/new` cannot split the names that
+    /// are probed from the ones the result is installed with. A probe overtaken
+    /// by a switch is discarded and retried before the caller scans branches.
+    pub async fn refresh_if_unavailable(&self) {
+        loop {
+            let discovery = {
+                let source = self
+                    .source
+                    .read()
+                    .unwrap_or_else(|poison| poison.into_inner());
+
+                if source.source.is_some() {
+                    return;
+                }
+
+                match source.discovery.clone() {
+                    Some(discovery) => discovery,
+                    None => return,
+                }
+            };
+
+            let project = discovery.project.clone();
+            let state_root = discovery.state_root.clone();
+            let session = discovery.session.clone();
+
+            #[cfg(test)]
+            let probe_hook = self.probe_hook.clone();
+
+            let probed = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(probe_hook) = probe_hook {
+                    probe_hook(&session);
+                }
+
+                GitWorktrees::discover(&project, &state_root, &session)
+            })
+            .await;
+
+            let probed = match probed {
+                Ok(Ok(trees)) => trees,
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        target: "dx::agents",
+                        "worktree isolation is unavailable: {error}"
+                    );
+
+                    return;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "dx::agents",
+                        "worktree discovery task failed: {error}"
+                    );
+
+                    return;
+                }
+            };
+
+            let mut source = self
+                .source
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            // Another probe may have installed its source while this one ran.
+            if source.source.is_some() {
+                return;
+            }
+
+            match source.discovery.as_ref() {
+                Some(current)
+                    if current.session == discovery.session
+                        && current.project == discovery.project
+                        && current.state_root == discovery.state_root => {}
+                Some(_) => {
+                    // A switch during the probe makes its names stale: discard
+                    // it and look again with the session that is current now.
+                    drop(source);
+
+                    continue;
+                }
+                None => return,
+            }
+
+            source.source = Some(probed);
+
+            return;
         }
     }
 
@@ -535,6 +700,7 @@ impl SessionWorktrees {
         self.source
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
+            .source
             .clone()
     }
 }
@@ -1114,6 +1280,75 @@ pub(crate) mod tests {
             "a switch cannot give a session without a repository a worktree: {error:?}"
         );
         assert!(trees.existing().await.is_empty());
+    }
+
+    /// A probe that starts before a `/resume` finishes afterwards: its source
+    /// names the session it probed with, so it must be discarded and retried.
+    #[tokio::test]
+    async fn a_rebind_during_discovery_never_installs_the_stale_session_prefix() {
+        let repo = repository();
+        let state = tempfile::tempdir().expect("state");
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handle = tokio::runtime::Handle::current();
+        let probe_started = std::sync::Arc::clone(&started);
+        let probe_release = std::sync::Arc::clone(&release);
+        let probed_sessions = std::sync::Arc::clone(&probed);
+        let mut trees = SessionWorktrees::discovering(repo.path(), state.path(), "s1");
+
+        trees.probe_hook = Some(std::sync::Arc::new(move |session: &str| {
+            probed_sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(session.to_owned());
+
+            // Hold the first probe until the test has switched sessions.
+            if session == "s1" {
+                probe_started.notify_one();
+                handle.block_on(probe_release.notified());
+            }
+        }));
+
+        let trees = std::sync::Arc::new(trees);
+        let refreshing = {
+            let trees = std::sync::Arc::clone(&trees);
+
+            tokio::spawn(async move { trees.refresh_if_unavailable().await })
+        };
+
+        started.notified().await;
+        trees.rebind("s2");
+        release.notify_one();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), refreshing)
+            .await
+            .expect("the probe finishes")
+            .expect("the probe task succeeds");
+
+        let worktree = trees.create(&AgentId::new("a1")).await.expect("created");
+
+        assert_eq!(
+            worktree.branch.as_deref(),
+            Some("dx/s2/a1"),
+            "the installed source names the session current when it is used: {worktree:?}"
+        );
+        assert_eq!(
+            *probed.lock().unwrap_or_else(|poison| poison.into_inner()),
+            vec!["s1".to_owned(), "s2".to_owned()],
+            "the stale probe is discarded and the current session is probed"
+        );
+        assert!(
+            super::git_output(repo.path(), &["branch", "--list", "dx/s1/a1"])
+                .expect("branches")
+                .is_empty(),
+            "no branch is created under the session the probe started with"
+        );
+        assert!(
+            super::git_output(repo.path(), &["branch", "--list", "dx/s2/a1"])
+                .expect("branches")
+                .contains("dx/s2/a1")
+        );
     }
 
     #[tokio::test]

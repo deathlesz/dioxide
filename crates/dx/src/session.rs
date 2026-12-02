@@ -181,6 +181,11 @@ pub enum JournalRecord {
     Attachment {
         attachment: ImageInput,
     },
+    /// A pending image was removed from the draft before submission. It stays
+    /// on disk, but a resume must not present it as pending again.
+    AttachmentRemoved {
+        path: String,
+    },
     /// A task was added to the session graph.
     Task(TaskRecord),
     /// A member was added to the roster, exactly as it was asked to work.
@@ -877,6 +882,11 @@ impl SessionJournal {
 
     pub async fn record_attachment(&self, attachment: ImageInput) -> Result<(), SessionError> {
         self.append_durable(JournalRecord::Attachment { attachment })
+            .await
+    }
+
+    pub async fn record_attachment_removed(&self, path: String) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::AttachmentRemoved { path })
             .await
     }
 
@@ -2763,6 +2773,50 @@ mod extra_tests {
         let loaded = super::load::load_from_path(&path, Some(&project)).unwrap();
 
         assert_eq!(loaded.attachments, vec![pending]);
+    }
+
+    #[tokio::test]
+    async fn a_removed_attachment_is_not_restored_as_pending() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let kept = dx_core::content::ImageInput::new(
+            "image/png",
+            std::path::PathBuf::from("/tmp/kept.png"),
+            2,
+            2,
+            80,
+        );
+        let removed = dx_core::content::ImageInput::new(
+            "image/png",
+            std::path::PathBuf::from("/tmp/removed.png"),
+            4,
+            3,
+            100,
+        );
+
+        journal.record_attachment(kept.clone()).await.unwrap();
+        journal.record_attachment(removed.clone()).await.unwrap();
+        journal
+            .record_attachment_removed(removed.path.display().to_string())
+            .await
+            .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        drop(journal);
+
+        let loaded = super::load::load_from_path(&path, Some(&project)).unwrap();
+
+        assert_eq!(loaded.attachments, vec![kept]);
     }
 
     #[tokio::test]

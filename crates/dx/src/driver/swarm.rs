@@ -648,6 +648,78 @@ mod tests {
         );
     }
 
+    /// One dead member does not stop the others: the message is delivered to
+    /// the members that can take it, the card says it was sent, and the failure
+    /// is reported instead of silently dropping the recipient.
+    #[tokio::test]
+    async fn a_partial_wake_reports_the_failed_member_and_delivers_the_rest() {
+        let registry = AgentRegistry::new(Default::default());
+        let turns = Arc::new(Mutex::new(Vec::new()));
+
+        registry.set_launcher(Arc::new(RecordingMembers {
+            turns: Arc::clone(&turns),
+        }));
+
+        for (id, name) in [("a1", "parser"), ("a2", "verifier")] {
+            let mut member = request(id, Some(name));
+
+            member.group = Some("crew".to_owned());
+            registry.register(member).expect("a member");
+            registry.end_turn(report(id), &AgentId::root());
+        }
+
+        let mut failed = report("a1");
+
+        failed.status = dx_core::subagent::ChildStatus::Failed;
+        registry.end_turn(failed, &AgentId::root());
+
+        let (events, mut control, mut public) = events();
+
+        super::wake_members(&registry, "crew", "status", &events);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let delivered = turns
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .iter()
+                    .any(|turn| turn == "a2: status");
+
+                if delivered {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the live member took the message");
+
+        assert_eq!(
+            control.try_recv().map(|(_, control)| control),
+            Ok(UiControl::MemberMessage {
+                target: "crew".to_owned(),
+                text: "status".to_owned(),
+            }),
+            "the successful delivery did not draw its card"
+        );
+
+        let messages = public_messages(&mut public);
+
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("failed; it cannot be woken")),
+            "the failed member was not reported: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("@verifier is working on your message")),
+            "the successful recipient was not reported: {messages:?}"
+        );
+    }
+
     /// A registry whose members record the turns they are given and never run
     /// them, so a wake is observable without a model.
     struct RecordingMembers {

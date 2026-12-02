@@ -1001,7 +1001,7 @@ mod tests {
             status,
             elapsed_ms: 780_000,
             steps: 2,
-            swarm: true,
+            swarm: Some("audit".to_owned()),
             worktree: None,
             branch: None,
             report: None,

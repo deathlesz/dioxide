@@ -188,9 +188,10 @@ fn apply_plan_action(
     match action {
         crate::state::PlanAction::ImplementHere => {
             let _ = commands.send(TuiCommand::SetMode(dx_core::policy::Mode::Coding));
-            let _ = commands.send(TuiCommand::Submit(
-                "Implement the plan you presented.".to_owned(),
-            ));
+            let _ = commands.send(TuiCommand::Submit {
+                prompt: "Implement the plan you presented.".to_owned(),
+                attachments: Vec::new(),
+            });
             state.set_status("implementing the plan…".to_owned());
         }
         crate::state::PlanAction::ImplementInNewSession => {
@@ -411,7 +412,7 @@ mod tests {
         ));
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit(prompt)) if prompt == "Implement the plan you presented."
+            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "Implement the plan you presented." && attachments.is_empty()
         ));
 
         state.overlays.plan_choice = Some(crate::state::PlanChoice {

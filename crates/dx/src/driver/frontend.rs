@@ -383,7 +383,7 @@ fn provider_failure_message(route: &str, category: dx_core::error::ProviderFailu
     format!("{headline} · {route}\n{explanation} {next}")
 }
 
-/// One image the conversation now holds, as the tray adds it.
+/// One image the conversation now holds, as the composer adds it.
 pub(super) fn emit_attachment(events: &Events, attachment: &ImageInput) {
     events.control(UiControl::AttachmentAdded {
         path: attachment.path.display().to_string(),
@@ -449,6 +449,24 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: false,
                         call_id: None,
                         running: false,
+                        delivery_id: None,
+                    });
+                } else if message.source() == Some(dx_core::message::MessageSource::Delivered) {
+                    // A message another agent or the user delivered to this
+                    // member. The journal recorded the provenance, so a rebuilt
+                    // view draws a received block instead of a prompt the member
+                    // typed; input recorded before that stays a user row.
+                    entries.push(HistoryEntry {
+                        role: HistoryRole::Message,
+                        text,
+                        images: Vec::new(),
+                        tool: None,
+                        arguments: None,
+                        status: None,
+                        truncated: false,
+                        call_id: None,
+                        running: false,
+                        delivery_id: message.delivery_id().map(str::to_owned),
                     });
                 } else if let Some(name) = skill_name(&text) {
                     let name = name.to_owned();
@@ -463,6 +481,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: false,
                         call_id: None,
                         running: false,
+                        delivery_id: None,
                     });
                 } else if !text.is_empty() || !images.is_empty() {
                     entries.push(HistoryEntry {
@@ -475,6 +494,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: false,
                         call_id: None,
                         running: false,
+                        delivery_id: None,
                     });
                 }
             }
@@ -502,6 +522,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: false,
                         call_id: None,
                         running: false,
+                        delivery_id: None,
                     });
                 }
 
@@ -518,6 +539,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: false,
                         call_id: Some(call.id.as_str().to_owned()),
                         running: true,
+                        delivery_id: None,
                     });
                 }
             }
@@ -533,6 +555,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         truncated: result.truncated,
                         call_id: Some(result.call_id.as_str().to_owned()),
                         running: false,
+                        delivery_id: None,
                     });
                 }
             }
@@ -602,7 +625,7 @@ fn publish_agent_rows(
                 status: snapshot.status,
                 elapsed_ms: snapshot.elapsed.as_millis(),
                 steps: snapshot.steps,
-                swarm: snapshot.swarm.is_some(),
+                swarm: snapshot.swarm,
                 worktree: snapshot
                     .worktree
                     .as_ref()
