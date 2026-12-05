@@ -170,7 +170,7 @@ fn log_in(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, ar
             }
         }
     } else {
-        state.set_status("usage: /login <openrouter|opencode-go|chatgpt|google>".to_owned());
+        state.set_status("usage: /login <openrouter|opencode-go|chatgpt>".to_owned());
     }
 }
 
@@ -186,8 +186,7 @@ fn log_out(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, a
         }
     } else {
         state.set_status(
-            "usage: /logout chatgpt (or openrouter / opencode-go / google to remove a saved key)"
-                .to_owned(),
+            "usage: /logout chatgpt (or openrouter / opencode-go to remove a saved key)".to_owned(),
         );
     }
 }
@@ -852,24 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn google_logout_sends_its_own_route_and_an_unknown_provider_is_refused() {
-        let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
-
-        run_command(&mut state, &commands, "/logout google");
-
-        assert!(matches!(
-            received.try_recv(),
-            Ok(TuiCommand::Logout { provider }) if provider == "google"
-        ));
-
-        run_command(&mut state, &commands, "/logout gemini");
-
-        assert!(received.try_recv().is_err());
-        assert!(state.status.contains("google"), "{}", state.status);
-    }
-
-    #[test]
     fn login_and_logout_resolve_the_shared_route_aliases() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
@@ -889,12 +870,12 @@ mod tests {
             );
         }
 
-        for typed in ["gemini", "openai", "opencode go"] {
+        for typed in ["unknown", "openai", "opencode go"] {
             run_command(&mut state, &commands, &format!("/login {typed}"));
 
             assert!(state.login.modal.is_none(), "{typed:?}");
             assert_eq!(
-                state.status, "usage: /login <openrouter|opencode-go|chatgpt|google>",
+                state.status, "usage: /login <openrouter|opencode-go|chatgpt>",
                 "{typed:?}"
             );
             assert!(received.try_recv().is_err(), "{typed:?}");

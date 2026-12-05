@@ -28,8 +28,8 @@ pub struct ClientPolicy {
 impl ClientPolicy {
     /// A credential scoped to one origin: no redirects, no implicit resend.
     ///
-    /// The ChatGPT subscription and Gemini routes hold a token that is only
-    /// valid for their own host. Both use this policy, so a request reaches the
+    /// The ChatGPT subscription route holds a token that is only valid for
+    /// its own host. It uses this policy, so a request reaches the
     /// origin the adapter names or fails.
     pub const FIXED_ORIGIN: Self = Self {
         follow_redirects: false,

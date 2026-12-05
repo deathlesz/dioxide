@@ -279,10 +279,6 @@ const PROVIDERS: &[ValueSpec] = &[
         value: "chatgpt",
         description: "ChatGPT (subscription)",
     },
-    ValueSpec {
-        value: "google",
-        description: "Google Gemini API key",
-    },
 ];
 
 const SWARM_ACTIONS: &[ValueSpec] = &[
@@ -910,7 +906,7 @@ mod tests {
             labels("/login o"),
             vec!["/login openrouter", "/login opencode-go"]
         );
-        assert_eq!(labels("/login g"), vec!["/login google"]);
+        assert_eq!(labels("/login c"), vec!["/login chatgpt"]);
         assert_eq!(labels("/login x"), Vec::<String>::new());
     }
 

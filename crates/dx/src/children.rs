@@ -1184,7 +1184,6 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1".to_owned(),
             openrouter_api_key: Some("key".to_owned()),
             opencode_go_api_key: None,
-            google_api_key: None,
             chatgpt_auth_path: None,
             catalog_cache_root: None,
             mode: Mode::Coding,

@@ -3450,31 +3450,31 @@ mod tests {
     }
 
     #[test]
-    fn a_google_row_is_labelled_google_gemini_and_filters_by_its_provider() {
+    fn a_chatgpt_row_is_labelled_as_a_subscription_and_filters_by_its_provider() {
         let mut state = state();
 
         state.set_models(vec![
-            crate::bridge::ModelRow::new("gemini-3-flash", Some("google".to_owned())),
+            crate::bridge::ModelRow::new("gpt-5", Some("chatgpt".to_owned())),
             crate::bridge::ModelRow::new("kimi-k3", Some("opencode-go".to_owned())),
         ]);
 
         assert_eq!(
             state.catalog.models[0].label(),
-            "gemini-3-flash [Google Gemini]"
+            "gpt-5 [ChatGPT (subscription)]"
         );
 
         state.catalog.picker = Some(0);
         // The filter names the provider, which is not a substring of either id,
         // so only the provider field can match it.
-        type_filter(&mut state, "google");
+        type_filter(&mut state, "chatgpt");
 
         let rows = state.picker_rows();
 
         assert_eq!(rows.len(), 1);
-        assert_eq!(state.catalog.models[rows[0]].id, "gemini-3-flash");
+        assert_eq!(state.catalog.models[rows[0]].id, "gpt-5");
         assert_eq!(
             state.selected_model().map(|model| model.provider),
-            Some(Some("google".to_owned()))
+            Some(Some("chatgpt".to_owned()))
         );
 
         type_filter(&mut state, "kimi");
@@ -3483,19 +3483,6 @@ mod tests {
             state.picker_rows().is_empty(),
             "the filter is still applied"
         );
-    }
-
-    #[test]
-    fn the_google_credential_source_is_reported_separately() {
-        for provider in ["google", "Google"] {
-            let auth = crate::bridge::AuthSnapshot {
-                google: crate::bridge::AuthKind::Stored,
-                ..Default::default()
-            };
-
-            assert_eq!(auth.for_provider(provider), crate::bridge::AuthKind::Stored);
-            assert!(auth.any_connected());
-        }
     }
 
     /// A snapshot where one field holds `Stored` and every other field holds
@@ -3507,14 +3494,12 @@ mod tests {
             openrouter: AuthKind::Environment,
             opencode_go: AuthKind::Environment,
             chatgpt: AuthKind::Environment,
-            google: AuthKind::Environment,
         };
 
         match field {
             "openrouter" => auth.openrouter = AuthKind::Stored,
             "opencode-go" => auth.opencode_go = AuthKind::Stored,
             "chatgpt" => auth.chatgpt = AuthKind::Stored,
-            "google" => auth.google = AuthKind::Stored,
             other => unreachable!("no such field: {other}"),
         }
 
@@ -3530,7 +3515,6 @@ mod tests {
             ("opencode-go", "opencode_go"),
             ("opencode-go", " OpenCode_Go "),
             ("chatgpt", "ChatGPT"),
-            ("google", "google"),
         ] {
             assert_eq!(
                 only(field).for_provider(typed),
@@ -3541,7 +3525,7 @@ mod tests {
 
         // A name no route answers to keeps showing the default route's row.
         assert_eq!(
-            only("openrouter").for_provider("gemini"),
+            only("openrouter").for_provider("unknown"),
             crate::bridge::AuthKind::Stored
         );
     }

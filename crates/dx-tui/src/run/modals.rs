@@ -707,7 +707,7 @@ mod tests {
         let (commands, mut received) = mpsc::unbounded_channel();
         let secret = "test-key-not-for-logs";
 
-        for provider in ["openrouter", "opencode-go", "google"] {
+        for provider in ["openrouter", "opencode-go"] {
             run_command(&mut state, &commands, &format!("/login {provider}"));
             assert!(state.login.modal.is_some());
             assert!(received.try_recv().is_err());

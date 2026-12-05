@@ -712,15 +712,19 @@ mod tests {
         ctx.extra_env = vec![
             ("DX_TEST_SECRET".to_owned(), "leak".to_owned()),
             ("DX_TEST_ALLOWED".to_owned(), "ok".to_owned()),
-            ("GOOGLE_API_KEY".to_owned(), "google-leak".to_owned()),
-            ("GEMINI_API_KEY".to_owned(), "gemini-leak".to_owned()),
+            ("OPENROUTER_API_KEY".to_owned(), "router-leak".to_owned()),
+            ("OPENCODE_GO_API_KEY".to_owned(), "go-leak".to_owned()),
         ];
 
         let command = build(&ctx, "true", None).expect("built");
         let command = command.as_std();
         let env = command.get_envs().collect::<Vec<_>>();
 
-        for denied in ["DX_TEST_SECRET", "GOOGLE_API_KEY", "GEMINI_API_KEY"] {
+        for denied in [
+            "DX_TEST_SECRET",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_GO_API_KEY",
+        ] {
             assert!(
                 !env.iter().any(|(name, _)| *name == OsStr::new(denied)),
                 "the deny list must win over an extra: {denied}"

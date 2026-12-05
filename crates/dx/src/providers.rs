@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use dx_chatgpt::ChatGptClient;
 use dx_core::error::ProviderError;
 use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
-use dx_google::GoogleClient;
 use dx_opencode::OpenCodeGoClient;
 use dx_openrouter::OpenRouterClient;
 
@@ -17,31 +16,22 @@ use dx_openrouter::OpenRouterClient;
 pub const OPENROUTER: &str = dx_core::route::OPENROUTER;
 /// The provider id OpenCode Go models are tagged with.
 pub const OPENCODE_GO: &str = dx_core::route::OPENCODE_GO;
-/// The provider id Google Gemini models are tagged with.
-pub const GOOGLE: &str = dx_core::route::GOOGLE;
 /// Which client a request is sent to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Route {
     OpenRouter,
     OpencodeGo,
     ChatGpt,
-    Google,
 }
 
 impl Route {
-    pub const ALL: [Self; 4] = [
-        Self::OpenRouter,
-        Self::OpencodeGo,
-        Self::ChatGpt,
-        Self::Google,
-    ];
+    pub const ALL: [Self; 3] = [Self::OpenRouter, Self::OpencodeGo, Self::ChatGpt];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::OpenRouter => OPENROUTER,
             Self::OpencodeGo => OPENCODE_GO,
             Self::ChatGpt => dx_core::route::CHATGPT,
-            Self::Google => GOOGLE,
         }
     }
 
@@ -63,7 +53,6 @@ impl Route {
             Self::OpenRouter => "OpenRouter",
             Self::OpencodeGo => "OpenCode Go",
             Self::ChatGpt => "ChatGPT",
-            Self::Google => "Google Gemini",
         }
     }
 }
@@ -109,7 +98,6 @@ impl RoutingProvider {
         for (route, key) in [
             (Route::OpenRouter, settings.openrouter_api_key.as_deref()),
             (Route::OpencodeGo, settings.opencode_go_api_key.as_deref()),
-            (Route::Google, settings.google_api_key.as_deref()),
         ] {
             routing.set_credential(route, key)?;
         }
@@ -203,7 +191,6 @@ impl RoutingProvider {
                     &self.opencode_base_url,
                     key,
                 )?),
-                Route::Google => Arc::new(GoogleClient::new(key)?),
                 Route::ChatGpt => return Err(subscription_unavailable()),
             }),
             None => None,
@@ -213,7 +200,6 @@ impl RoutingProvider {
         let endpoint = match route {
             Route::OpenRouter => format!("{}/models", self.openrouter_base_url),
             Route::OpencodeGo => format!("{}/v1/models", self.opencode_base_url),
-            Route::Google => dx_google::CATALOG_ENDPOINT.to_owned(),
             Route::ChatGpt => return Err(subscription_unavailable()),
         };
         let scope = crate::catalog_cache::scope(self.cache_root.as_deref(), route, &endpoint, "");
@@ -395,11 +381,6 @@ impl RoutingProvider {
 fn unavailable(route: Route) -> ProviderError {
     match route {
         Route::ChatGpt => subscription_unavailable(),
-        Route::Google => ProviderError::Auth(
-            "no Google credential is configured; set GOOGLE_API_KEY or GEMINI_API_KEY, or run \
-             `dx login google`"
-                .into(),
-        ),
         Route::OpenRouter | Route::OpencodeGo => ProviderError::Auth(format!(
             "no {} credential is configured; run /login {} and try again",
             route.id(),
@@ -541,7 +522,7 @@ mod tests {
     use dx_core::error::ProviderError;
     use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
 
-    use super::{Catalog, GOOGLE, OPENCODE_GO, Route, RoutingProvider};
+    use super::{Catalog, OPENCODE_GO, Route, RoutingProvider};
 
     /// A provider that serves a fixed catalog and reports which model a stream
     /// was asked for.
@@ -782,11 +763,8 @@ mod tests {
         assert_eq!(Route::from_id("openrouter"), Some(Route::OpenRouter));
         assert_eq!(Route::from_id("opencode-go"), Some(Route::OpencodeGo));
         assert_eq!(Route::from_id("opencode"), None);
-        assert_eq!(Route::from_id("google"), Some(Route::Google));
-        assert_eq!(Route::from_id("gemini"), None);
         assert_eq!(Route::OpenRouter.id(), "openrouter");
         assert_eq!(Route::OpencodeGo.id(), "opencode-go");
-        assert_eq!(Route::Google.id(), "google");
     }
 
     #[test]
@@ -796,17 +774,16 @@ mod tests {
         // A catalog row is tagged by the provider crate that produced it and
         // filtered by `Route::id()`, so the two must spell the id the same way.
         assert_eq!(OPENCODE_GO, dx_opencode::PROVIDER_ID);
-        assert_eq!(GOOGLE, dx_google::PROVIDER_ID);
         assert_eq!(dx_core::route::CHATGPT, dx_chatgpt::PROVIDER_ID);
     }
 
     #[tokio::test]
-    async fn google_joins_the_catalog_after_chatgpt_without_merging_duplicate_ids() {
+    async fn all_routes_join_the_catalog_without_merging_duplicate_ids() {
         let routing = RoutingProvider::from_clients(Some(provider(&["shared"])), None);
         routing.replace(Route::ChatGpt, Some((provider(&["shared"]), None)));
         routing.replace(
-            Route::Google,
-            Some((provider(&["shared", "gemini-3-flash"]), None)),
+            Route::OpencodeGo,
+            Some((provider(&["shared", "go-model"]), None)),
         );
 
         let catalog = catalog(&routing).await;
@@ -820,18 +797,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 ("shared", Some("openrouter")),
+                ("shared", Some("opencode-go")),
+                ("go-model", Some("opencode-go")),
                 ("shared", Some("chatgpt")),
-                ("shared", Some("google")),
-                ("gemini-3-flash", Some("google")),
             ]
         );
     }
 
     #[tokio::test]
-    async fn a_failed_google_catalog_warns_without_touching_the_other_routes() {
+    async fn a_failed_opencode_go_catalog_warns_without_touching_the_other_routes() {
         let routing = RoutingProvider::from_clients(Some(provider(&["vendor/shared"])), None);
         routing.replace(
-            Route::Google,
+            Route::OpencodeGo,
             Some((
                 Arc::new(FakeProvider {
                     models: Vec::new(),
@@ -852,16 +829,15 @@ mod tests {
             ["vendor/shared"]
         );
         assert_eq!(catalog.warnings.len(), 1, "{catalog:?}");
-        assert!(catalog.warnings[0].contains("google"), "{catalog:?}");
+        assert!(catalog.warnings[0].contains("opencode-go"), "{catalog:?}");
     }
 
     #[tokio::test]
-    async fn a_missing_google_credential_never_falls_back_to_another_route() {
+    async fn a_missing_api_key_credential_never_falls_back_to_another_route() {
         use futures_util::StreamExt;
 
-        let routing = RoutingProvider::from_clients(Some(provider(&["vendor/shared"])), None);
         let request = ProviderRequest {
-            model: "gemini-3-flash".into(),
+            model: "shared".into(),
             system: String::new(),
             messages: vec![].into(),
             tools: vec![],
@@ -872,16 +848,27 @@ mod tests {
             cache_policy: dx_core::CachePolicy::Default,
         };
 
-        assert!(
-            matches!(routing.stream_with(Route::Google, request).next().await,
-            Some(Err(ProviderError::Auth(message)))
-                if message.contains("google") && message.contains("GOOGLE_API_KEY")),
-            "a missing Google key must name its own route instead of substituting another"
-        );
+        for (missing, routing) in [
+            (
+                Route::OpenRouter,
+                RoutingProvider::from_clients(None, Some(provider(&["shared"]))),
+            ),
+            (
+                Route::OpencodeGo,
+                RoutingProvider::from_clients(Some(provider(&["shared"])), None),
+            ),
+        ] {
+            assert!(
+                matches!(routing.stream_with(missing, request.clone()).next().await,
+                Some(Err(ProviderError::Auth(message)))
+                    if message.contains(&format!("/login {}", missing.id()))),
+                "a missing key must name its own route instead of substituting another: {missing:?}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn a_google_credential_registers_only_its_own_route() {
+    async fn an_opencode_go_credential_registers_only_its_own_route() {
         let root = tempfile::tempdir().unwrap();
         let routing = RoutingProvider::from_clients(Some(provider(&["vendor/shared"])), None);
         let routing = RoutingProvider {
@@ -890,33 +877,32 @@ mod tests {
         };
 
         routing
-            .set_credential(Route::Google, Some("fake-google-key"))
+            .set_credential(Route::OpencodeGo, Some("fake-go-key"))
             .expect("credential");
 
-        assert!(routing.provider_authenticated(Route::Google));
+        assert!(routing.provider_authenticated(Route::OpencodeGo));
         assert!(routing.provider_authenticated(Route::OpenRouter));
-        // Startup gates catalog discovery on any credential at all, including a
-        // Google-only configuration.
+        // Startup gates catalog discovery on any credential at all.
         assert!(routing.has_credentials());
         // A credential change only registers a client: nothing is fetched, so
         // no advisory snapshot exists yet.
         assert!(routing.cached_catalog().await.models.is_empty());
 
         routing
-            .set_credential(Route::Google, Some("   "))
+            .set_credential(Route::OpencodeGo, Some("   "))
             .expect("blank credential");
 
-        assert!(!routing.provider_authenticated(Route::Google));
+        assert!(!routing.provider_authenticated(Route::OpencodeGo));
         assert!(routing.provider_authenticated(Route::OpenRouter));
     }
 
     #[tokio::test]
-    async fn a_google_catalog_snapshot_is_route_scoped_and_carries_no_credential() {
+    async fn an_opencode_go_catalog_snapshot_is_route_scoped_and_carries_no_credential() {
         let root = tempfile::tempdir().unwrap();
         let path = crate::catalog_cache::scope(
             Some(root.path()),
-            Route::Google,
-            dx_google::CATALOG_ENDPOINT,
+            Route::OpencodeGo,
+            &format!("{}/v1/models", dx_opencode::DEFAULT_BASE_URL),
             "",
         )
         .expect("cache scope");
@@ -927,11 +913,11 @@ mod tests {
         };
 
         routing
-            .set_credential(Route::Google, Some("fake-google-key"))
+            .set_credential(Route::OpencodeGo, Some("fake-go-key"))
             .expect("credential");
         routing.replace(
-            Route::Google,
-            Some((provider(&["gemini-3-flash"]), Some(path.clone()))),
+            Route::OpencodeGo,
+            Some((provider(&["go-model"]), Some(path.clone()))),
         );
         let catalog = catalog(&routing).await;
 
@@ -941,18 +927,18 @@ mod tests {
                 .iter()
                 .map(|model| (model.id.as_str(), model.provider.as_deref()))
                 .collect::<Vec<_>>(),
-            [("gemini-3-flash", Some("google"))]
+            [("go-model", Some("opencode-go"))]
         );
         assert_eq!(
-            crate::catalog_cache::load(&path, Route::Google).map(|models| models.len()),
+            crate::catalog_cache::load(&path, Route::OpencodeGo).map(|models| models.len()),
             Some(1)
         );
         assert_eq!(crate::catalog_cache::load(&path, Route::OpenRouter), None);
 
         let file = std::fs::read_to_string(&path).expect("snapshot");
 
-        assert!(!file.contains("fake-google-key"), "{file}");
-        assert!(!path.to_string_lossy().contains("fake-google-key"));
-        assert!(!file.contains(dx_google::API_BASE), "{file}");
+        assert!(!file.contains("fake-go-key"), "{file}");
+        assert!(!path.to_string_lossy().contains("fake-go-key"));
+        assert!(!file.contains(dx_opencode::DEFAULT_BASE_URL), "{file}");
     }
 }

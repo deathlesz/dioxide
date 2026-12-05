@@ -16,11 +16,8 @@ pub const OPENCODE_GO: &str = "opencode-go";
 /// Provider id of the ChatGPT subscription route.
 pub const CHATGPT: &str = "chatgpt";
 
-/// Provider id of the Google Gemini route.
-pub const GOOGLE: &str = "google";
-
 /// Every route id.
-pub const ALL: [&str; 4] = [OPENROUTER, OPENCODE_GO, CHATGPT, GOOGLE];
+pub const ALL: [&str; 3] = [OPENROUTER, OPENCODE_GO, CHATGPT];
 
 /// Spellings a user may type for a route whose canonical id differs.
 ///
@@ -63,9 +60,6 @@ mod tests {
             ("OpenCode_Go", Some(OPENCODE_GO)),
             ("chatgpt", Some(CHATGPT)),
             ("ChatGPT", Some(CHATGPT)),
-            ("google", Some(GOOGLE)),
-            (" Google ", Some(GOOGLE)),
-            ("gemini", None),
             ("openai", None),
             ("opencode go", None),
             ("", None),

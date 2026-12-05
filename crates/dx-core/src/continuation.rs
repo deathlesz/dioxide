@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// leave it out.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Continuation {
-    /// The canonical route that produced this state, for example `google`.
+    /// The route id that produced this state.
     pub provider: String,
     /// The bare catalog model ID, without a route prefix.
     pub model: String,

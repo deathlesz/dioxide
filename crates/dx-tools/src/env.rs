@@ -73,8 +73,6 @@ mod tests {
 
         assert!(filter.denies(std::ffi::OsStr::new("OPENROUTER_API_KEY")));
         assert!(filter.denies(std::ffi::OsStr::new("OPENCODE_GO_API_KEY")));
-        assert!(filter.denies(std::ffi::OsStr::new("GOOGLE_API_KEY")));
-        assert!(filter.denies(std::ffi::OsStr::new("GEMINI_API_KEY")));
         assert!(!filter.denies(std::ffi::OsStr::new("PATH")));
     }
 
@@ -92,8 +90,6 @@ mod tests {
             vec![
                 "OPENROUTER_API_KEY".to_owned(),
                 "OPENCODE_GO_API_KEY".to_owned(),
-                "GOOGLE_API_KEY".to_owned(),
-                "GEMINI_API_KEY".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
                 "GITHUB_TOKEN".to_owned()
             ]
@@ -111,9 +107,5 @@ mod tests {
 
         assert!(!names.iter().any(|name| name == "OPENROUTER_API_KEY"));
         assert!(!names.iter().any(|name| name == "OPENCODE_GO_API_KEY"));
-        // Both Google spellings are withheld even when only one is set.
-        for name in ["GOOGLE_API_KEY", "GEMINI_API_KEY"] {
-            assert!(!names.iter().any(|inherited| inherited == name));
-        }
     }
 }

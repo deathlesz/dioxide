@@ -88,8 +88,8 @@ impl ModelPin {
     pub fn from_pair(provider: &str, model: &str) -> Result<Self, String> {
         let route = Route::from_id(provider).ok_or_else(|| {
             format!(
-                "unsupported billing route `{provider}`; use openrouter, opencode-go, chatgpt, or \
-                 google in route:model-id form"
+                "unsupported billing route `{provider}`; use openrouter, opencode-go, or \
+                 chatgpt in route:model-id form"
             )
         })?;
         if model.trim().is_empty() {
@@ -254,11 +254,8 @@ mod tests {
             ("opencode", Some(Route::OpencodeGo)),
             ("opencode_go", Some(Route::OpencodeGo)),
             ("OpenCode_Go", Some(Route::OpencodeGo)),
-            ("google", Some(Route::Google)),
-            ("Google ", Some(Route::Google)),
             ("chatgpt", Some(Route::ChatGpt)),
             ("ChatGPT", Some(Route::ChatGpt)),
-            ("gemini", None),
             ("openai", None),
             ("opencode go", None),
             ("", None),
@@ -273,10 +270,8 @@ mod tests {
         for (typed, expected) in [
             ("openrouter", Some(Route::OpenRouter)),
             ("opencode", Some(Route::OpencodeGo)),
-            (" google ", Some(Route::Google)),
             ("chatgpt", None),
             ("ChatGPT", None),
-            ("gemini", None),
         ] {
             assert_eq!(credential_route(typed), expected, "{typed:?}");
         }
@@ -292,20 +287,18 @@ mod tests {
             "other:model",
             "opencode:model",
             "opencode_go:model",
-            "gemini:model",
+            "unknown:model",
             " openrouter:model",
         ] {
             assert!(ModelPin::parse(invalid).is_err(), "{invalid}");
         }
 
-        let error = ModelPin::parse("gemini:model").expect_err("unknown route");
+        let error = ModelPin::parse("unknown:model").expect_err("unknown route");
 
-        assert!(error.contains("google"), "{error}");
-
-        let pin = ModelPin::parse("google:gemini-3-flash").expect("google pin");
-        assert_eq!(pin.route, Route::Google);
-        assert_eq!(pin.model, "gemini-3-flash");
-        assert_eq!(pin.to_string(), "google:gemini-3-flash");
+        assert!(
+            error.contains("openrouter, opencode-go, or chatgpt"),
+            "{error}"
+        );
 
         let pin = ModelPin::parse("openrouter:vendor/model:free").unwrap();
         assert_eq!(pin.model, "vendor/model:free");

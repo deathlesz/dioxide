@@ -594,9 +594,6 @@ pub struct Settings {
     pub openrouter_api_key: Option<String>,
     /// OpenCode Go credential, from `OPENCODE_GO_API_KEY` or `/login`.
     pub opencode_go_api_key: Option<String>,
-    /// Google Gemini credential: `GOOGLE_API_KEY`, then `GEMINI_API_KEY`, then
-    /// the saved key.
-    pub google_api_key: Option<String>,
     pub chatgpt_auth_path: Option<PathBuf>,
     /// Provider a bare, unresolvable model id defaults to.
     pub mode: Mode,
@@ -1717,8 +1714,6 @@ pub fn resolve(
         base_url,
         openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")),
         opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")),
-        google_api_key: non_empty(env.get("GOOGLE_API_KEY"))
-            .or_else(|| non_empty(env.get("GEMINI_API_KEY"))),
         chatgpt_auth_path: None,
         catalog_cache_root: env
             .xdg_home("XDG_CACHE_HOME", ".cache")
@@ -2197,49 +2192,6 @@ mod tests {
 
         assert_eq!(settings.opencode_go_api_key.as_deref(), Some("oc_sk_env"));
         assert_eq!(settings.openrouter_api_key, None);
-    }
-
-    #[test]
-    fn the_google_key_comes_from_google_then_gemini() {
-        let fixture = Fixture::new();
-        let base = BTreeMap::from([
-            ("HOME".to_owned(), fixture.dir.path().display().to_string()),
-            ("DX_MODEL".to_owned(), "openrouter:vendor/model".to_owned()),
-        ]);
-        let resolve_with_keys = |google: Option<&str>, gemini: Option<&str>| {
-            let mut values = base.clone();
-
-            if let Some(google) = google {
-                values.insert("GOOGLE_API_KEY".to_owned(), google.to_owned());
-            }
-
-            if let Some(gemini) = gemini {
-                values.insert("GEMINI_API_KEY".to_owned(), gemini.to_owned());
-            }
-
-            resolve_with(
-                &fixture,
-                CliOverrides::default(),
-                &EnvSource::Map(values),
-                true,
-            )
-            .expect("settings")
-            .google_api_key
-        };
-
-        assert_eq!(
-            resolve_with_keys(Some("google-key"), Some("gemini-key")).as_deref(),
-            Some("google-key")
-        );
-        assert_eq!(
-            resolve_with_keys(None, Some("gemini-key")).as_deref(),
-            Some("gemini-key")
-        );
-        assert_eq!(
-            resolve_with_keys(Some("   "), Some("gemini-key")).as_deref(),
-            Some("gemini-key")
-        );
-        assert_eq!(resolve_with_keys(None, None), None);
     }
 
     #[test]

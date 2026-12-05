@@ -5,13 +5,13 @@
 //! made no request. Set `DX_LIVE_TESTS=1` to run the routes whose credentials
 //! are in the environment, or `DX_LIVE_TESTS=required` to fail instead of
 //! skipping a route that has no key. Credentials come from the environment only
-//! (`OPENCODE_GO_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`, or its
-//! `GEMINI_API_KEY` fallback) and are never written to a file or printed.
+//! (`OPENCODE_GO_API_KEY` or `OPENROUTER_API_KEY`) and are never written to a
+//! file or printed.
 //!
 //! Requests are deliberately tiny (short prompts, small output caps), so a full
-//! run costs a few cents. `DX_LIVE_OPENCODE_MODEL`, `DX_LIVE_OPENROUTER_MODEL`,
-//! and `DX_LIVE_GOOGLE_MODEL` override a route's model; the defaults are the
-//! cheapest models these tests were written against.
+//! run costs a few cents. `DX_LIVE_OPENCODE_MODEL` and `DX_LIVE_OPENROUTER_MODEL`
+//! override a route's model; the defaults are the cheapest models these tests
+//! were written against.
 //!
 //! Two tests ask a real model to do something it may decline — call a tool,
 //! delegate to a child. Those return with a note when the model answered
@@ -26,7 +26,6 @@ use dx_core::message::{Conversation, Message};
 use dx_core::provider::{Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
 use dx_core::tool::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 use dx_core::usage::{Decimal, Usage};
-use dx_google::GoogleClient;
 use dx_opencode::OpenCodeGoClient;
 use dx_openrouter::OpenRouterClient;
 use futures_util::StreamExt;
@@ -60,17 +59,15 @@ fn live_mode() -> LiveMode {
 enum Route {
     OpenCodeGo,
     OpenRouter,
-    Google,
 }
 
 impl Route {
-    const ALL: [Self; 3] = [Self::OpenCodeGo, Self::OpenRouter, Self::Google];
+    const ALL: [Self; 2] = [Self::OpenCodeGo, Self::OpenRouter];
 
     fn label(self) -> &'static str {
         match self {
             Self::OpenCodeGo => "opencode-go",
             Self::OpenRouter => "openrouter",
-            Self::Google => "google",
         }
     }
 
@@ -80,7 +77,6 @@ impl Route {
         match self {
             Self::OpenCodeGo => &["OPENCODE_GO_API_KEY"],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
-            Self::Google => &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
         }
     }
 
@@ -88,7 +84,6 @@ impl Route {
         match self {
             Self::OpenCodeGo => "DX_LIVE_OPENCODE_MODEL",
             Self::OpenRouter => "DX_LIVE_OPENROUTER_MODEL",
-            Self::Google => "DX_LIVE_GOOGLE_MODEL",
         }
     }
 
@@ -97,7 +92,6 @@ impl Route {
         match self {
             Self::OpenCodeGo => "deepseek-v4.1-flash",
             Self::OpenRouter => "google/gemini-2.5-flash-lite",
-            Self::Google => "gemini-2.5-flash-lite",
         }
     }
 
@@ -133,16 +127,7 @@ impl Route {
             Self::OpenRouter => Box::new(
                 OpenRouterClient::new(key).expect("an OpenRouter client with the environment key"),
             ),
-            Self::Google => {
-                Box::new(GoogleClient::new(key).expect("a Google client with the environment key"))
-            }
         }
-    }
-
-    /// Whether the route reports the money a request spent. Google imputes no
-    /// API cost, and dx never invents one.
-    fn reports_a_charge(self) -> bool {
-        self != Self::Google
     }
 }
 
@@ -183,14 +168,6 @@ fn live_routes() -> Vec<(Route, String)> {
     }
 
     ready
-}
-
-/// The routes a test may run when it needs a real charge: everything but Google.
-fn charging_routes() -> Vec<(Route, String)> {
-    live_routes()
-        .into_iter()
-        .filter(|(route, _)| route.reports_a_charge())
-        .collect()
 }
 
 /// What one streamed response produced.
@@ -317,24 +294,17 @@ async fn a_live_stream_reports_text_tokens_and_spend() {
             "{route}: a request reports its completion tokens: {usage:?}"
         );
 
-        if route.reports_a_charge() {
-            let charged = spend(usage);
+        let charged = spend(usage);
 
-            assert!(
-                charged.is_some_and(|cost| !cost.is_zero()),
-                "{route}: a paid request reports a non-zero spend, not $0: {usage:?}"
-            );
+        assert!(
+            charged.is_some_and(|cost| !cost.is_zero()),
+            "{route}: a paid request reports a non-zero spend, not $0: {usage:?}"
+        );
 
-            eprintln!(
-                "{route}: one turn cost ${}",
-                charged.expect("a spend").render()
-            );
-        } else {
-            assert_eq!(
-                usage.cost_usd, None,
-                "{route}: no API cost is imputed where the provider reports none"
-            );
-        }
+        eprintln!(
+            "{route}: one turn cost ${}",
+            charged.expect("a spend").render()
+        );
     }
 }
 
@@ -570,17 +540,10 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
 
         let charged = total_spend(records.iter().copied());
 
-        if route.reports_a_charge() {
-            assert!(
-                !charged.is_zero(),
-                "{route}: the run records a non-zero spend: {records:?}"
-            );
-        } else {
-            assert!(
-                records.iter().all(|record| record["cost_usd"].is_null()),
-                "{route}: no API cost is imputed where the provider reports none: {records:?}"
-            );
-        }
+        assert!(
+            !charged.is_zero(),
+            "{route}: the run records a non-zero spend: {records:?}"
+        );
 
         // The ledger the footer and `dx usage` read keeps the same charge.
         let usage = project
@@ -600,11 +563,7 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
 
         assert_eq!(
             ledger_spend,
-            if route.reports_a_charge() {
-                Some(charged)
-            } else {
-                None
-            },
+            Some(charged),
             "{route}: the usage ledger holds the run's spend: {summary}"
         );
 
@@ -619,7 +578,7 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
 async fn a_live_spawned_child_records_the_spend_its_turn_made() {
     // Only the first route that has a key and reports a charge: a child inherits
     // the parent's route, so one run proves the path.
-    let Some((route, _key)) = charging_routes().into_iter().next() else {
+    let Some((route, _key)) = live_routes().into_iter().next() else {
         eprintln!(
             "no route to bill: a live child run needs OPENCODE_GO_API_KEY or OPENROUTER_API_KEY"
         );

@@ -860,8 +860,6 @@ mod tests {
         env.insert("OPENROUTER_API_KEY".to_owned(), "sk-or-secret".to_owned());
         env.insert("OPENAI_API_KEY".to_owned(), "sk-openai-secret".to_owned());
         env.insert("OPENCODE_GO_API_KEY".to_owned(), "oc_sk-secret".to_owned());
-        env.insert("GOOGLE_API_KEY".to_owned(), "google-secret".to_owned());
-        env.insert("GEMINI_API_KEY".to_owned(), "gemini-secret".to_owned());
 
         let values = sandbox_env(&env);
         let get = |name: &str| {
@@ -879,8 +877,6 @@ mod tests {
         assert_eq!(get("OPENROUTER_API_KEY"), None);
         assert_eq!(get("OPENCODE_GO_API_KEY"), None);
         assert_eq!(get("OPENAI_API_KEY"), None);
-        assert_eq!(get("GOOGLE_API_KEY"), None);
-        assert_eq!(get("GEMINI_API_KEY"), None);
     }
 
     /// A descriptor that reaches the wrapper's child without being named by the

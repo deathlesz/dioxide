@@ -1185,7 +1185,6 @@ pub(crate) mod tests {
             base_url: DEFAULT_BASE_URL.to_owned(),
             openrouter_api_key: Some("key".to_owned()),
             opencode_go_api_key: None,
-            google_api_key: None,
             chatgpt_auth_path: None,
             catalog_cache_root: None,
             mode: dx_core::policy::Mode::Coding,
@@ -1441,6 +1440,77 @@ pub(crate) mod tests {
                 .context_limit,
             fallback
         );
+    }
+
+    /// Lists another model but can read the pin by exact ID. The boolean
+    /// selects a failed read without changing the catalog's successful result.
+    struct ExactPinProvider {
+        read_fails: bool,
+    }
+
+    #[async_trait]
+    impl Provider for ExactPinProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![model_info_with_id("listed/model")])
+        }
+
+        async fn model_info(&self, id: &str) -> Result<Option<ModelInfo>, ProviderError> {
+            assert_eq!(id, "vendor/model", "only the exact pinned ID may be read");
+
+            if self.read_fails {
+                Err(ProviderError::Other("model read failed".into()))
+            } else {
+                Ok(Some(model_info_with_id(id)))
+            }
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_pin_reads_its_own_metadata_or_keeps_the_fallback() {
+        for read_fails in [false, true] {
+            let settings = settings();
+            let mut session = build_interactive(&settings).await;
+            let routing = Arc::new(RoutingProvider::from_clients(
+                Some(Arc::new(ExactPinProvider { read_fails })),
+                // The other route lists the exact same ID with different limits.
+                Some(Arc::new(StaticProvider(vec![ModelInfo {
+                    context_length: Some(2_048),
+                    ..model_info()
+                }]))),
+            ));
+            session.routing = Some(routing);
+
+            let result = super::start_catalog(
+                &session,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+            let warning = session
+                .finish_catalog(result)
+                .expect("the listing succeeds");
+            let config = session.agent.config();
+
+            assert_eq!(session.selected_route(), Route::OpenRouter);
+            assert_eq!(config.model, "vendor/model");
+            assert!(!session.catalog_pending());
+
+            if read_fails {
+                assert!(warning.is_some_and(|warning| warning.contains("was not found")));
+                assert_eq!(config.context_limit, Some(settings.context_limit_fallback));
+                assert_eq!(config.supports_images, None);
+                assert_eq!(config.supports_reasoning, None);
+            } else {
+                assert!(warning.is_none(), "{warning:?}");
+                assert_eq!(config.context_limit, Some(64_000));
+                assert_eq!(config.max_output_tokens, Some(4_096));
+                assert_eq!(config.supports_images, Some(true));
+                assert_eq!(config.supports_reasoning, Some(true));
+            }
+        }
     }
 
     #[tokio::test]

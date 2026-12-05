@@ -109,7 +109,7 @@ Write-capable roles should use `isolation = "worktree"`. A dirty working tree re
 
 ## Credentials
 
-The Nix store is world-readable: never put keys or tokens in `programs.dx.settings`, `home.sessionVariables`, or any Nix-managed file. Provide `OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, or `GOOGLE_API_KEY` at runtime, or save one with `dx login <route>` or `/login <route>`. For ChatGPT, run `dx login chatgpt` and set `provider.model = "chatgpt:<id>";`. All saved credentials go to local XDG state, outside Nix.
+The Nix store is world-readable: never put keys or tokens in `programs.dx.settings`, `home.sessionVariables`, or any Nix-managed file. Provide `OPENROUTER_API_KEY` or `OPENCODE_GO_API_KEY` at runtime, or save one with `dx login <route>` or `/login <route>`. For ChatGPT, run `dx login chatgpt` and set `provider.model = "chatgpt:<id>";`. All saved credentials go to local XDG state, outside Nix.
 
 ## Project trust
 

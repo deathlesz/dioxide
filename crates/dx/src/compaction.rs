@@ -757,8 +757,8 @@ mod tests {
             dx_core::Message::assistant(vec![
                 dx_core::Content::text("I read it"),
                 dx_core::Content::continuation(dx_core::Continuation::new(
-                    "google",
-                    "gemini-3-pro",
+                    "signed-provider",
+                    "signed-model",
                     serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
                 )),
             ]),
@@ -800,8 +800,8 @@ mod tests {
         // projection and must not turn a usable summary into a failure.
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             Ok(ProviderEvent::Continuation(dx_core::Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
             ))),
             Ok(ProviderEvent::TextDelta("a compact summary".to_owned())),

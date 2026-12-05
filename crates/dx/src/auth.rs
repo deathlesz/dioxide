@@ -16,7 +16,7 @@ use crate::state::StatePaths;
 pub const AUTH_FILE: &str = "auth.json";
 
 /// The provider ids `auth.json` keys its slots by, as routing defines them.
-pub use crate::providers::{GOOGLE, OPENCODE_GO, OPENROUTER};
+pub use crate::providers::{OPENCODE_GO, OPENROUTER};
 
 const AUTH_VERSION: u32 = 1;
 
@@ -59,8 +59,6 @@ struct AuthFile {
     openrouter: Option<ProviderAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opencode_go: Option<ProviderAuth>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    google: Option<ProviderAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chatgpt: Option<ChatGptRegistration>,
 }
@@ -211,7 +209,6 @@ impl AuthFile {
         match normalize(provider)? {
             OPENROUTER => Some(&mut self.openrouter),
             OPENCODE_GO => Some(&mut self.opencode_go),
-            GOOGLE => Some(&mut self.google),
             _ => None,
         }
     }
@@ -220,7 +217,6 @@ impl AuthFile {
         match normalize(provider)? {
             OPENROUTER => self.openrouter.as_ref(),
             OPENCODE_GO => self.opencode_go.as_ref(),
-            GOOGLE => self.google.as_ref(),
             _ => None,
         }
     }
@@ -237,14 +233,10 @@ pub fn normalize(provider: &str) -> Option<&'static str> {
 }
 
 /// The environment variables that override a stored key, in precedence order.
-///
-/// Google is reachable under two names because both spellings are in common
-/// use; the first one wins when both are set.
 pub fn environment_variables(provider: &str) -> Option<&'static [&'static str]> {
     match normalize(provider)? {
         OPENROUTER => Some(&["OPENROUTER_API_KEY"]),
         OPENCODE_GO => Some(&["OPENCODE_GO_API_KEY"]),
-        GOOGLE => Some(&["GOOGLE_API_KEY", "GEMINI_API_KEY"]),
         _ => None,
     }
 }
@@ -296,7 +288,7 @@ pub enum AuthError {
     #[error("ChatGPT sign-in was superseded by another login or logout")]
     Superseded,
 
-    #[error("unknown provider `{0}`; use openrouter, opencode-go, google, or chatgpt")]
+    #[error("unknown provider `{0}`; use openrouter, opencode-go, or chatgpt")]
     UnknownProvider(String),
 
     #[error("cannot read the API key from the terminal")]
@@ -659,8 +651,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        AuthError, AuthSource, GOOGLE, OPENCODE_GO, OPENROUTER, path, remove, resolve, save,
-        stored_key,
+        AuthError, AuthSource, OPENCODE_GO, OPENROUTER, path, remove, resolve, save, stored_key,
     };
     use crate::config::EnvSource;
     use crate::state::StatePaths;
@@ -889,61 +880,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_written_before_google_existed_still_reads_its_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths(&dir);
-        let file = path(&paths);
-
-        crate::state::ensure_private_dir(&paths.root).unwrap();
-        std::fs::write(
-        &file,
-        "{\n  \"version\": 1,\n  \"openrouter\": {\n    \"api_key\": \"sk-or-old\"\n  },\n  \"opencode_go\": {\n    \"api_key\": \"oc_sk-old\"\n  }\n}\n",
-    )
-    .unwrap();
-
-        assert_eq!(stored_key(&file, GOOGLE).expect("read"), None);
-
-        save(&file, GOOGLE, "fake-google-key").expect("save");
-
-        assert_eq!(
-            stored_key(&file, GOOGLE).expect("read").as_deref(),
-            Some("fake-google-key")
-        );
-        assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
-            Some("sk-or-old")
-        );
-        assert_eq!(
-            stored_key(&file, OPENCODE_GO).expect("read").as_deref(),
-            Some("oc_sk-old")
-        );
-
-        // Removing the Google key leaves a readable version-1 document that
-        // still holds the other two routes.
-        remove(&file, GOOGLE).expect("remove");
-
-        assert_eq!(stored_key(&file, GOOGLE).expect("read"), None);
-        assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
-            Some("sk-or-old")
-        );
-        assert_eq!(
-            stored_key(&file, OPENCODE_GO).expect("read").as_deref(),
-            Some("oc_sk-old")
-        );
-    }
-
-    #[test]
-    fn the_google_key_variables_are_reported_in_precedence_order() {
-        assert_eq!(
-            super::environment_variables(GOOGLE),
-            Some(&["GOOGLE_API_KEY", "GEMINI_API_KEY"][..])
-        );
-        assert_eq!(super::normalize("google"), Some(GOOGLE));
-        assert_eq!(super::normalize(" Gemini "), None);
-    }
-
-    #[test]
     fn only_key_routes_are_credential_targets() {
         for (typed, expected) in [
             ("openrouter", Some(OPENROUTER)),
@@ -951,9 +887,7 @@ mod tests {
             ("opencode", Some(OPENCODE_GO)),
             ("opencode_go", Some(OPENCODE_GO)),
             (" opencode-go ", Some(OPENCODE_GO)),
-            ("google", Some(GOOGLE)),
             ("chatgpt", None),
-            ("gemini", None),
             ("anthropic", None),
         ] {
             assert_eq!(super::normalize(typed), expected, "{typed:?}");
@@ -982,7 +916,6 @@ mod tests {
         for route in [
             crate::providers::Route::OpenRouter,
             crate::providers::Route::OpencodeGo,
-            crate::providers::Route::Google,
         ] {
             for variable in super::environment_variables(route.id()).expect("known route") {
                 assert!(

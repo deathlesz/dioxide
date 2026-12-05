@@ -136,9 +136,9 @@ mod tests {
 
     fn continuation() -> Continuation {
         Continuation::new(
-            "google",
-            "gemini-2.5-pro",
-            json!({ "thoughtSignature": "sig" }),
+            "signed-provider",
+            "signed-model",
+            json!({ "opaque_signature": "sig" }),
         )
     }
 

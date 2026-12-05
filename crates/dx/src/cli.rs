@@ -85,8 +85,6 @@ pub enum LoginProvider {
     Openrouter,
     /// Masked API-key entry for OpenCode Go.
     OpencodeGo,
-    /// Masked API-key entry for Google Gemini.
-    Google,
 }
 
 #[derive(Debug, Args)]
@@ -324,7 +322,6 @@ mod tests {
             ("chatgpt", LoginProvider::Chatgpt),
             ("openrouter", LoginProvider::Openrouter),
             ("opencode-go", LoginProvider::OpencodeGo),
-            ("google", LoginProvider::Google),
         ] {
             for subcommand in ["login", "logout"] {
                 let cli = Cli::try_parse_from(["dx", subcommand, argument]).expect("parses");

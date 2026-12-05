@@ -2496,7 +2496,6 @@ fn provider_name(provider: &str) -> &str {
     match provider {
         "openrouter" => "OpenRouter",
         "opencode-go" => "OpenCode Go",
-        "google" => "Google Gemini",
         other => other,
     }
 }

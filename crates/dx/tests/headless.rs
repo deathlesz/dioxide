@@ -97,8 +97,6 @@ impl Project {
             .env("OPENROUTER_API_KEY", "test-key")
             .env_remove("OPENCODE_GO_API_KEY")
             .env_remove("OPENAI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .env_remove("GEMINI_API_KEY")
             .env("DX_BASE_URL", &self.base_url)
             .env("DX_LOG", "off")
             .env_remove("DX_MODEL")
@@ -291,53 +289,6 @@ async fn an_invalid_state_root_fails_before_using_project_local_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_google_pin_is_accepted_and_a_missing_key_names_its_own_route() {
-    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
-    let project = Project::new(&server);
-
-    project.write(
-        ".dx/config.toml",
-        "[provider]\nmodel = \"google:gemini-3-flash\"\n",
-    );
-
-    for args in [
-        &["run", "hello"][..],
-        &["run", "hello", "--model", "google:gemini-3-flash"][..],
-    ] {
-        project
-            .command()
-            .env_remove("OPENROUTER_API_KEY")
-            .args(args)
-            .assert()
-            .failure()
-            .stderr(predicates::str::contains("GOOGLE_API_KEY"))
-            .stderr(predicates::str::contains("GEMINI_API_KEY"))
-            .stderr(predicates::str::contains("google"));
-    }
-
-    // A near-miss route is refused instead of quietly resolving to another
-    // provider's model.
-    project
-        .command()
-        .env_remove("OPENROUTER_API_KEY")
-        .args(["run", "hello", "--model", "gemini:gemini-3-flash"])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("unsupported billing route"));
-
-    // Discovery without the credential never contacts Google.
-    project
-        .command()
-        .env_remove("OPENROUTER_API_KEY")
-        .args(["models"])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("GOOGLE_API_KEY"));
-
-    assert!(server.requests().is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_the_saved_key() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -354,7 +305,7 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
     ] {
         project
             .command()
-            .args(["login", "google"])
+            .args(["login", "opencode-go"])
             .write_stdin(input)
             .assert()
             .failure()
@@ -368,7 +319,6 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
     let mut saved: Vec<&str> = Vec::new();
 
     for (route, key, label) in [
-        ("google", "fake-google-key", "Google Gemini"),
         ("openrouter", "sk-or-piped-key", "OpenRouter"),
         ("opencode-go", "opencode-go-piped-key", "OpenCode Go"),
     ] {
@@ -417,35 +367,36 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
         );
     }
 
-    // Logout clears only the saved Google key, and an environment key stays in
+    // Logout clears only the saved Go key, and an environment key stays in
     // force.
     project
         .command()
-        .env("GOOGLE_API_KEY", "google-env-key")
-        .args(["logout", "google"])
+        .env("OPENCODE_GO_API_KEY", "go-env-key")
+        .args(["logout", "opencode-go"])
         .assert()
         .success()
         .stdout(predicates::str::contains("stays connected"));
 
     let document = std::fs::read_to_string(&auth).unwrap();
 
-    assert!(!document.contains("fake-google-key"), "{document}");
-    assert!(!document.contains("google-env-key"), "{document}");
+    assert!(!document.contains("opencode-go-piped-key"), "{document}");
+    assert!(!document.contains("go-env-key"), "{document}");
     assert!(document.contains("sk-or-piped-key"), "{document}");
-    assert!(document.contains("opencode-go-piped-key"), "{document}");
 
     // Logout never substitutes another route for the missing credential.
     project
         .command()
-        .args(["logout", "google"])
+        .args(["logout", "opencode-go"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Forgot the saved google API key"));
+        .stdout(predicates::str::contains(
+            "Forgot the saved opencode-go API key",
+        ));
 
     let document = std::fs::read_to_string(&auth).unwrap();
 
     assert!(document.contains("sk-or-piped-key"), "{document}");
-    assert!(!document.contains("fake-google-key"), "{document}");
+    assert!(!document.contains("opencode-go-piped-key"), "{document}");
     assert!(server.requests().is_empty());
 }
 

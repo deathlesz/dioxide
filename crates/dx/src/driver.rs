@@ -3666,8 +3666,8 @@ mod tests {
         // an empty text part. Neither may show up as content.
         let state = || {
             dx_core::Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
             )
         };

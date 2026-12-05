@@ -13,8 +13,6 @@ use zeroize::ZeroizeOnDrop;
 pub const CREDENTIAL_VARIABLES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "OPENCODE_GO_API_KEY",
-    "GOOGLE_API_KEY",
-    "GEMINI_API_KEY",
     "OPENAI_API_KEY",
 ];
 

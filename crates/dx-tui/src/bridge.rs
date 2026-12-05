@@ -284,7 +284,7 @@ pub enum ReasoningSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelRow {
     pub id: String,
-    /// A canonical route id such as `openrouter`, `opencode-go`, `google`, or
+    /// A canonical route id such as `openrouter`, `opencode-go`, or
     /// `chatgpt`; `None` when the driver published no provenance (a test, or a
     /// catalog from a single-provider build).
     pub provider: Option<String>,
@@ -302,7 +302,6 @@ impl ModelRow {
     pub fn label(&self) -> String {
         match self.provider.as_deref() {
             Some(route::CHATGPT) => format!("{} [ChatGPT (subscription)]", self.id),
-            Some(route::GOOGLE) => format!("{} [Google Gemini]", self.id),
             Some(provider) if !provider.is_empty() => format!("{} [{}]", self.id, provider),
             _ => self.id.clone(),
         }
@@ -483,7 +482,6 @@ pub struct AuthSnapshot {
     pub openrouter: AuthKind,
     pub opencode_go: AuthKind,
     pub chatgpt: AuthKind,
-    pub google: AuthKind,
 }
 
 impl AuthSnapshot {
@@ -494,7 +492,6 @@ impl AuthSnapshot {
     pub fn for_provider(&self, provider: &str) -> AuthKind {
         match route::resolve(provider) {
             Some(route::CHATGPT) => self.chatgpt,
-            Some(route::GOOGLE) => self.google,
             Some(route::OPENCODE_GO) => self.opencode_go,
             _ => self.openrouter,
         }
@@ -502,7 +499,7 @@ impl AuthSnapshot {
 
     /// Whether any provider has a credential.
     pub fn any_connected(&self) -> bool {
-        [self.openrouter, self.opencode_go, self.chatgpt, self.google]
+        [self.openrouter, self.opencode_go, self.chatgpt]
             .into_iter()
             .any(|kind| kind != AuthKind::Missing)
     }

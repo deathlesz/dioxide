@@ -1335,21 +1335,21 @@ fn the_api_key_modal_names_the_provider_and_its_credential_source() {
     let mut app = state();
 
     app.set_auth(dx_tui::AuthSnapshot {
-        google: dx_tui::AuthKind::Environment,
+        opencode_go: dx_tui::AuthKind::Environment,
         ..Default::default()
     });
     app.login.modal = Some(dx_tui::state::LoginModal {
-        buffer: dx_core::Secret::new("typed-google-key"),
-        api_key_provider: Some("google"),
+        buffer: dx_core::Secret::new("typed-go-key"),
+        api_key_provider: Some("opencode-go"),
         ..Default::default()
     });
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("Sign in to Google Gemini"), "{screen}");
+    assert!(screen.contains("Sign in to OpenCode Go"), "{screen}");
     assert!(screen.contains("Credential: environment"), "{screen}");
     assert!(screen.contains("API key (hidden): •"), "{screen}");
-    assert!(!screen.contains("typed-google-key"), "{screen}");
+    assert!(!screen.contains("typed-go-key"), "{screen}");
 }
 
 #[test]

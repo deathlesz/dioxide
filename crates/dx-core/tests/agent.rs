@@ -3485,8 +3485,8 @@ const CONTINUATION_SENTINEL: &str = "CONTINUATION-SENTINEL";
 
 fn continuation() -> Continuation {
     Continuation::new(
-        "google",
-        "gemini-3-pro",
+        "signed-provider",
+        "signed-model",
         json!({ "opaque": CONTINUATION_SENTINEL }),
     )
 }
@@ -3632,8 +3632,8 @@ async fn a_second_continuation_in_one_response_is_rejected() {
             Ok(ProviderEvent::TextDelta("public answer".to_owned())),
             Ok(ProviderEvent::Continuation(continuation())),
             Ok(ProviderEvent::Continuation(Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 json!({ "opaque": "SECOND-STATE" }),
             ))),
             Ok(ProviderEvent::Finished(FinishReason::Stop)),
@@ -4706,8 +4706,8 @@ async fn warming_request_preserves_prefix_and_does_not_consume_mode_change() {
     harness.conversation.push(dx_core::Message::assistant(vec![
         Content::text("hi"),
         Content::Continuation(dx_core::Continuation::new(
-            "google",
-            "gemini-4",
+            "signed-provider",
+            "signed-model",
             serde_json::json!({"sig": "abc"}),
         )),
     ]));

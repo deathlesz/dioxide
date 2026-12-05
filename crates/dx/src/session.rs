@@ -1851,8 +1851,8 @@ mod tests {
         .unwrap();
         let id = journal.id().clone();
         let continuation = dx_core::Continuation::new(
-            "google",
-            "gemini-3-pro",
+            "signed-provider",
+            "signed-model",
             serde_json::json!({ "opaque": "CONTINUATION-SENTINEL" }),
         );
         let reply = dx_core::Message::assistant(vec![

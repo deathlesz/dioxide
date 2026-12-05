@@ -53,7 +53,6 @@ impl Auth {
         match route {
             Route::OpenRouter => self.sources.openrouter = source,
             Route::OpencodeGo => self.sources.opencode_go = source,
-            Route::Google => self.sources.google = source,
             Route::ChatGpt => self.sources.chatgpt = source,
         }
     }
@@ -155,7 +154,7 @@ pub(super) async fn logout_command(
         None => {
             events.send(AgentEvent::Error {
                 message: format!(
-                    "unknown provider `{provider}`; use `openrouter`, `opencode-go`, `google`, or `chatgpt`"
+                    "unknown provider `{provider}`; use `openrouter`, `opencode-go`, or `chatgpt`"
                 ),
             });
         }

@@ -7,15 +7,19 @@ use serde_json::json;
 const SENTINEL: &str = "CONTINUATION-SENTINEL";
 
 fn state() -> Continuation {
-    Continuation::new("google", "gemini-3-pro", json!({ "opaque": SENTINEL }))
+    Continuation::new(
+        "signed-provider",
+        "signed-model",
+        json!({ "opaque": SENTINEL }),
+    )
 }
 
 #[test]
 fn debug_redacts_the_payload() {
     let rendered = format!("{:?}", state());
 
-    assert!(rendered.contains("google"), "{rendered}");
-    assert!(rendered.contains("gemini-3-pro"), "{rendered}");
+    assert!(rendered.contains("signed-provider"), "{rendered}");
+    assert!(rendered.contains("signed-model"), "{rendered}");
     assert!(rendered.contains("redacted"), "{rendered}");
     assert!(!rendered.contains(SENTINEL), "{rendered}");
 }
@@ -24,12 +28,12 @@ fn debug_redacts_the_payload() {
 fn only_the_exact_origin_matches() {
     let state = state();
 
-    assert!(state.is_from("google", "gemini-3-pro"));
+    assert!(state.is_from("signed-provider", "signed-model"));
 
     for (provider, model) in [
-        ("google", "gemini-3-pro-preview"),
-        ("openrouter", "gemini-3-pro"),
-        ("google", ""),
+        ("signed-provider", "signed-model-preview"),
+        ("openrouter", "signed-model"),
+        ("signed-provider", ""),
     ] {
         assert!(!state.is_from(provider, model), "{provider}/{model}");
     }
@@ -44,8 +48,8 @@ fn the_journal_shape_is_one_tagged_content_kind() {
     let encoded = serde_json::to_value(&message).expect("encodes");
 
     assert_eq!(encoded["content"][1]["kind"], json!("continuation"));
-    assert_eq!(encoded["content"][1]["provider"], json!("google"));
-    assert_eq!(encoded["content"][1]["model"], json!("gemini-3-pro"));
+    assert_eq!(encoded["content"][1]["provider"], json!("signed-provider"));
+    assert_eq!(encoded["content"][1]["model"], json!("signed-model"));
     assert_eq!(encoded["content"][1]["payload"]["opaque"], json!(SENTINEL));
 
     let decoded: Message = serde_json::from_value(encoded).expect("decodes");

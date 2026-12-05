@@ -14,8 +14,8 @@ pub enum ProviderFailure {
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error(
-        "missing provider credentials: set OPENROUTER_API_KEY, OPENCODE_GO_API_KEY, or \
-         GOOGLE_API_KEY (or GEMINI_API_KEY), use /login, or run dx login chatgpt"
+        "missing provider credentials: set OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, \
+         use /login, or run dx login chatgpt"
     )]
     MissingCredentials,
 

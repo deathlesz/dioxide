@@ -65,8 +65,6 @@ impl TuiFixture {
         command.env_remove("OPENROUTER_API_KEY");
         command.env_remove("OPENCODE_GO_API_KEY");
         command.env_remove("OPENAI_API_KEY");
-        command.env_remove("GOOGLE_API_KEY");
-        command.env_remove("GEMINI_API_KEY");
 
         command
     }
@@ -108,8 +106,6 @@ impl TuiFixture {
             self.home.path().join("xdg").display().to_string(),
         );
         command.env("OPENROUTER_API_KEY", "test-key");
-        command.env_remove("GOOGLE_API_KEY");
-        command.env_remove("GEMINI_API_KEY");
         // A run over SSH or Mosh skips the native clipboard helpers, which
         // would copy to the wrong machine. A developer's own SSH session must
         // not decide which clipboard path a test takes.
@@ -3658,58 +3654,6 @@ async fn chatgpt_sign_in_masks_paste_and_cancel_does_not_start_a_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_login_google_saves_a_masked_key_and_keeps_the_other_slots() {
-    let server = FakeServer::start(vec![]).await;
-    let fixture = TuiFixture::new(&server);
-    let auth = fixture.home.path().join("state/dx/auth.json");
-
-    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-    std::fs::write(
-        &auth,
-        "{\n  \"version\": 1,\n  \"openrouter\": { \"api_key\": \"sk-or-stored\" }\n}\n",
-    )
-    .unwrap();
-
-    let mut command = fixture.command_without_key();
-    command.arg("login");
-    command.arg("google");
-
-    let mut session = Session::start_command(command);
-
-    assert!(
-        session.wait_for(
-            "API key for Google Gemini (hidden):",
-            Duration::from_secs(20)
-        ),
-        "{}",
-        session.text()
-    );
-
-    session.send(b"fake-google-key\r");
-
-    let status = session
-        .wait_for_exit(Duration::from_secs(20))
-        .expect("the login command exits");
-    session.drain();
-
-    assert!(status.success(), "{}", session.text());
-    assert!(!session.screen.contains("fake-google-key"));
-
-    let document = std::fs::read_to_string(&auth).expect("credentials file");
-
-    assert!(document.contains("fake-google-key"), "{document}");
-    assert!(document.contains("sk-or-stored"), "{document}");
-    // A subcommand never enters the alternate screen, so the raw log is the
-    // record of what the terminal received.
-    assert!(
-        session.screen.contains("Saved the Google Gemini API key"),
-        "{}",
-        session.screen
-    );
-    assert!(server.requests().is_empty(), "login contacts no provider");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3718,10 +3662,16 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
         let fixture = TuiFixture::new(&server);
         let auth = fixture.home.path().join("state/dx/auth.json");
 
+        let other_slot = if provider == "openrouter" {
+            "opencode_go"
+        } else {
+            "openrouter"
+        };
+
         std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
         std::fs::write(
             &auth,
-            "{\n  \"version\": 1,\n  \"google\": { \"api_key\": \"fake-google-key\" }\n}\n",
+            format!("{{\n  \"version\": 1,\n  \"{other_slot}\": {{ \"api_key\": \"other-route-key\" }}\n}}\n"),
         )
         .unwrap();
 
@@ -3757,7 +3707,7 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
 
         assert!(document.contains(&key), "{document}");
         assert!(
-            document.contains("fake-google-key"),
+            document.contains("other-route-key"),
             "saving one route's key leaves the others: {document}"
         );
         assert_eq!(
@@ -3781,29 +3731,26 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_login_google_rejects_a_multiline_pasted_key_without_saving_it() {
+async fn cli_login_opencode_go_rejects_a_multiline_pasted_key_without_saving_it() {
     let server = FakeServer::start(vec![]).await;
     let fixture = TuiFixture::new(&server);
     let auth = fixture.home.path().join("state/dx/auth.json");
 
     let mut command = fixture.command_without_key();
     command.arg("login");
-    command.arg("google");
+    command.arg("opencode-go");
 
     let mut session = Session::start_command(command);
 
     assert!(
-        session.wait_for(
-            "API key for Google Gemini (hidden):",
-            Duration::from_secs(20)
-        ),
+        session.wait_for("API key for OpenCode Go (hidden):", Duration::from_secs(20)),
         "{}",
         session.text()
     );
 
     // A bracketed paste can carry a newline. The dashboard refuses that at
     // entry, and the command line must reach the same verdict before saving.
-    session.send(b"\x1b[200~fake-google\nkey\x1b[201~\r");
+    session.send(b"\x1b[200~fake-go\nkey\x1b[201~\r");
 
     let status = session
         .wait_for_exit(Duration::from_secs(20))
@@ -3818,11 +3765,11 @@ async fn cli_login_google_rejects_a_multiline_pasted_key_without_saving_it() {
         "{}",
         session.screen
     );
-    assert!(!session.screen.contains("fake-google"));
+    assert!(!session.screen.contains("fake-go"));
     assert!(
         !std::fs::read_to_string(&auth)
             .unwrap_or_default()
-            .contains("fake-google")
+            .contains("fake-go")
     );
     assert!(server.requests().is_empty(), "login contacts no provider");
 }

@@ -390,14 +390,14 @@ mod tests {
             Message::assistant(vec![
                 Content::text("later"),
                 Content::continuation(dx_core::Continuation::new(
-                    "google",
-                    "gemini-3-pro",
+                    "signed-provider",
+                    "signed-model",
                     json!({ "opaque": "CONTINUATION-SENTINEL" }),
                 )),
             ]),
             Message::assistant(vec![Content::continuation(dx_core::Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 json!({ "opaque": "CONTINUATION-SENTINEL" }),
             ))]),
         ]

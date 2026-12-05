@@ -2,7 +2,7 @@
 
 Breathe out code. A fast, Linux-first coding agent for the terminal, with a full-screen TUI and a headless CLI.
 
-dx talks to [OpenRouter](https://openrouter.ai), OpenCode Go, Google Gemini, and ChatGPT subscriptions through one merged model catalog. Coding mode edits files and runs commands without asking; plan mode explores in a read-only [Bubblewrap](https://github.com/containers/bubblewrap) sandbox.
+dx talks to [OpenRouter](https://openrouter.ai), OpenCode Go, and ChatGPT subscriptions through one merged model catalog. Coding mode edits files and runs commands without asking; plan mode explores in a read-only [Bubblewrap](https://github.com/containers/bubblewrap) sandbox.
 
 ## Install
 
@@ -32,9 +32,8 @@ Set a key for at least one route, or sign in with a ChatGPT subscription:
 ```bash
 export OPENROUTER_API_KEY=...
 export OPENCODE_GO_API_KEY=...
-export GOOGLE_API_KEY=...        # GEMINI_API_KEY also works
 dx login chatgpt                 # browser sign-in (eligible ChatGPT plan)
-dx login openrouter              # or opencode-go / google: masked key entry, saved owner-only
+dx login openrouter              # or opencode-go: masked key entry, saved owner-only
 dx logout <route>                # forget the saved credential
 ```
 
@@ -51,7 +50,7 @@ dx run - < prompt.md                  # prompt from stdin
 dx sessions | dx usage | dx skills list | dx trust list
 ```
 
-Models are always pinned as `route:model-id` (`openrouter`, `opencode-go`, `chatgpt`, `google`). Set a default with `provider.model` in config or `DX_MODEL`; headless runs require one.
+Models are always pinned as `route:model-id` (`openrouter`, `opencode-go`, `chatgpt`). Set a default with `provider.model` in config or `DX_MODEL`; headless runs require one.
 
 In the TUI:
 

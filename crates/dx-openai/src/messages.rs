@@ -287,8 +287,8 @@ mod tests {
         let with_state = Message::assistant(vec![
             dx_core::Content::text("answer"),
             dx_core::Content::continuation(dx_core::Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 json!({ "opaque": "CONTINUATION-SENTINEL" }),
             )),
         ]);
@@ -310,8 +310,8 @@ mod tests {
     fn a_continuation_only_assistant_message_adds_no_wire_item() {
         let state_only = Message::assistant(vec![dx_core::Content::continuation(
             dx_core::Continuation::new(
-                "google",
-                "gemini-3-pro",
+                "signed-provider",
+                "signed-model",
                 json!({ "opaque": "CONTINUATION-SENTINEL" }),
             ),
         )]);

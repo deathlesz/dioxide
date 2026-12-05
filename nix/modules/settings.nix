@@ -119,8 +119,8 @@ in
         provider = {
           model = optional types.str ''
             Default model pin in `route:model-id` form, for the
-            `openrouter`, `opencode-go`, `chatgpt`, or `google` route, e.g.
-            `chatgpt:<id>` or `google:<id>`.
+            `openrouter`, `opencode-go`, or `chatgpt` route, e.g.
+            `chatgpt:<id>`.
             A model can also come from `--model` or `DX_MODEL`. When neither
             is set, the terminal interface starts on its built-in default model
             and a headless run refuses to start.
@@ -331,12 +331,11 @@ in
     description = ''
       Non-secret settings written to dx's `config.toml`. Unset options are not
       written at all, so lower-priority configuration layers keep their values.
-      Credentials are never written: set `OPENROUTER_API_KEY`,
-      `OPENCODE_GO_API_KEY`, or `GOOGLE_API_KEY` (`GEMINI_API_KEY` is accepted as
-      the older spelling) in the environment instead, save a Google key with
-      `dx login google`, sign in to ChatGPT with `dx login chatgpt`, or use
-      `/login openrouter` / `/login opencode-go` / `/login google` in the
-      dashboard.
+      Credentials are never written: set `OPENROUTER_API_KEY` or
+      `OPENCODE_GO_API_KEY` in the environment instead, save a key with
+      `dx login openrouter` / `dx login opencode-go`, sign in to ChatGPT with
+      `dx login chatgpt`, or use `/login openrouter` / `/login opencode-go`
+      in the dashboard.
     '';
   };
 }

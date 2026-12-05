@@ -20,7 +20,6 @@ dx-openrouter = { path = "crates/dx-openrouter" }
 dx-chatgpt = { path = "crates/dx-chatgpt" }
 dx-openai = { path = "crates/dx-openai" }
 dx-opencode = { path = "crates/dx-opencode" }
-dx-google = { path = "crates/dx-google" }
 dx-tools = { path = "crates/dx-tools" }
 dx-tui = { path = "crates/dx-tui" }
 dx-sandbox = { path = "crates/dx-sandbox" }
