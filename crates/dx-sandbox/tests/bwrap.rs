@@ -437,6 +437,141 @@ async fn the_read_only_root_cannot_be_remounted_writable() {
 }
 
 #[tokio::test]
+async fn host_submounts_stay_read_only() {
+    const FIXTURE_ENV: &str = "DX_TEST_BWRAP_SUBMOUNTS";
+
+    let Ok(root) = std::env::var(FIXTURE_ENV) else {
+        if backend_or_skip().await.is_none() {
+            return;
+        }
+
+        // Use a mount point outside the inner sandbox's scratch directories.
+        // Nix builders might not have /mnt, but their temp dir is under /build.
+        let temp;
+        let root = if std::path::Path::new("/mnt").is_dir() {
+            PathBuf::from("/mnt")
+        } else {
+            temp = TempDir::new().expect("fixture mount point");
+            temp.path().canonicalize().unwrap()
+        };
+        assert!(!root.starts_with("/tmp") && !root.starts_with("/var/tmp"));
+
+        // The nested writable mount must still be protected even though its
+        // parent already has per-mount `ro`. Both mounts are disposable.
+        let writable = root.join("rw");
+        let output = tokio::process::Command::new(find_program("bwrap").expect("bwrap on PATH"))
+            .args([
+                "--unshare-all",
+                "--unshare-user",
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--chdir",
+                "/",
+                "--tmpfs",
+            ])
+            .arg(&root)
+            .arg("--dir")
+            .arg(root.join("fixture"))
+            .arg("--tmpfs")
+            .arg(&writable)
+            .arg("--remount-ro")
+            .arg(&root)
+            .args(["--setenv", FIXTURE_ENV])
+            .arg(&root)
+            // The inner launcher writes its seccomp filter to a temp file.
+            .args(["--setenv", "TMPDIR"])
+            .arg(&writable)
+            .arg("--")
+            .arg(bash())
+            .args([
+                "-ec",
+                r#"
+                    echo fixture > "$TMPDIR/probe"
+                    exec "$1" --exact host_submounts_stay_read_only --nocapture
+                "#,
+                "submount-fixture",
+            ])
+            .arg(std::env::current_exe().expect("test executable"))
+            .output()
+            .await
+            .expect("start fixture namespace");
+
+        assert!(output.status.success(), "{}", combined(&output));
+        return;
+    };
+
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    for (path, expected) in [(root.clone(), "ro"), (format!("{root}/rw"), "rw")] {
+        assert!(
+            mountinfo.lines().any(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                fields.nth(4) == Some(path.as_str())
+                    && fields.next().and_then(|options| options.split(',').next()) == Some(expected)
+            }),
+            "fixture mount {path} must start {expected}"
+        );
+    }
+
+    let script = r#"
+            set -eu
+            export LC_ALL=C
+            test -d "$1/fixture"
+            test "$(cat "$1/rw/probe")" = fixture
+            for path in "$1" "$1/rw"; do
+                if error=$( ( : > "$path/new-file" ) 2>&1); then
+                    echo "unexpected writable mount: $path" >&2
+                    exit 1
+                fi
+                case "$error" in
+                    *'Read-only file system'*) ;;
+                    *) echo "$error" >&2; exit 1 ;;
+                esac
+            done
+
+            # Get mount capabilities, and test that remount works on a
+            # mount we own, so failure below cannot be due to a broken probe.
+            unshare --user --map-root-user --mount -- "$BASH" -ec '
+                mount -t tmpfs none /tmp
+                mount -o remount,bind,ro /tmp
+                mount -o remount,bind,rw /tmp
+                : > /tmp/control
+                if mount -o remount,bind,rw "$1"; then
+                    echo "read-only host submount could be remounted" >&2
+                    exit 1
+                fi
+            ' remount-probe "$1"
+        "#;
+    let command = SandboxedCommand {
+        program: bash().display().to_string(),
+        args: vec![
+            "-c".to_owned(),
+            script.to_owned(),
+            "submount-probe".to_owned(),
+            root,
+        ],
+        cwd: PathBuf::from("/"),
+        env: BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").expect("PATH"))]),
+        // Do not let an explicit read-only scope bind cover the tested mounts.
+        read_only_paths: Vec::new(),
+    };
+
+    let process = Bubblewrap::discover()
+        .expect("Bubblewrap inside fixture")
+        .spawn(command)
+        .await
+        .expect("sandbox starts inside fixture");
+    let output = process.child.wait_with_output().await.unwrap();
+
+    assert!(output.status.success(), "{}", combined(&output));
+}
+
+#[tokio::test]
 async fn a_project_under_tmp_stays_readable_after_the_scratch_tmpfs() {
     // `TempDir` already places the project under /tmp; the read-only rebind has
     // to happen after the scratch tmpfs masks the host scratch directory.

@@ -205,7 +205,7 @@ Plan mode is for exploration, questions, and presenting a plan. File tools, shel
 
 ## D09 — Sandbox backend
 
-`bwrap` is the sole backend in `dx-sandbox`: unprivileged, `--unshare-all` (user, mount, PID, IPC, UTS, network), seccomp socket denial, `--ro-bind-fd` for `/` and each submount (descriptor pinning removes path-swap TOCTOU), disposable tmpfs `/tmp` and `/var/tmp`, and the reduced environment via `execve`. The Nix package bundles it; `Bubblewrap::discover()` resolves `bwrap` on `PATH` and nothing else. `nsjail` is a possible future backend, not a parallel implementation. A missing or failing `bwrap` fails plan mode closed.
+`bwrap` is the sole backend in `dx-sandbox`: unprivileged, `--unshare-all` with explicit `--unshare-user` (user, mount, PID, IPC, UTS, network), seccomp socket denial, `--ro-bind-fd` for `/` and potentially writable submounts (descriptor pinning removes path-swap TOCTOU), disposable tmpfs `/tmp` and `/var/tmp`, and the reduced environment via `execve`. The Nix package bundles it; `Bubblewrap::discover()` resolves `bwrap` on `PATH` and nothing else. `nsjail` is a possible future backend, not a parallel implementation. Already read-only submounts (per-mount `ro` in `/proc/self/mountinfo`) come through the recursive root bind with the kernel's read-only mount lock. A missing or failing `bwrap` fails plan mode closed.
 
 ---
 

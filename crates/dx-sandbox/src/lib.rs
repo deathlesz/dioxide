@@ -1,12 +1,13 @@
 //! Linux planning sandbox.
 //!
 //! The selected backend is Bubblewrap. Planning commands see the whole host as
-//! a read-only tree: the root and every submount are bound read-only, so reads
-//! behave exactly like the host and every write fails with `EROFS`, except in a
-//! private `/tmp` and `/var/tmp` that are discarded when the command ends (a
-//! scratch directory the host lacks is left out, since the read-only root
-//! already keeps anything from being created there). The
-//! project and read-scope roots are re-bound after the scratch tmpfs so a
+//! a read-only tree: the root and potentially writable submounts are bound
+//! read-only. Already read-only submounts stay read-only in the new user
+//! namespace. Host writes fail with `EROFS`, except in private `/tmp` and
+//! `/var/tmp` directories that are discarded when the command ends. A scratch
+//! directory the host lacks is left out, since the read-only root already keeps
+//! anything from being created there. The project and read-scope roots are
+//! re-bound after the scratch tmpfs so a
 //! project living under `/tmp` stays readable. Network and host sockets are
 //! unusable: `--unshare-all` removes the interfaces and the seccomp filter
 //! denies `socket`, `connect`, and `io_uring_setup`. There is no unsandboxed
@@ -252,13 +253,11 @@ fn open_mounts(mounts: &[PathBuf]) -> Result<Vec<File>, SandboxError> {
         .collect()
 }
 
-/// Every mount point on the host, excluding the root itself.
+/// Host submounts that need an explicit read-only bind.
 ///
-/// A recursive bind of `/` does not make the filesystems mounted below it
-/// read-only, so each one is bound separately. A mount point the dx process
-/// cannot open is skipped: the sandboxed command runs as the same user, so it
-/// cannot open that mount either, and the read-only parent bind still blocks
-/// creating files through it.
+/// The recursive root bind carries already read-only submounts with it;
+/// Linux locks their `MNT_READONLY` flag when copying mounts into the new
+/// user namespace. Keep separate binds for mounts not already read-only.
 fn host_mounts() -> Result<Vec<PathBuf>, SandboxError> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
         SandboxError::Unavailable(format!(
@@ -269,19 +268,28 @@ fn host_mounts() -> Result<Vec<PathBuf>, SandboxError> {
     Ok(parse_mountinfo(&text))
 }
 
-/// Parse the fifth field of `/proc/self/mountinfo` lines.
+/// Parse the mount point (field 5) and per-mount options (field 6).
 ///
-/// The field is octal-escaped: `\040` is a space, `\011` a tab, `\012` a
-/// newline, and `\134` a backslash. Paths are returned in binding order, which
-/// is path order so parents are bound before their children.
+/// Mount points are octal-escaped. Return parents before children, even when
+/// a writable child has a read-only parent that doesn't need a separate bind.
 fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
     let mut mounts = BTreeSet::new();
 
     for line in text.lines() {
-        let Some(field) = line.split_whitespace().nth(4) else {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(mount_point) = fields.nth(4) else {
             continue;
         };
-        let path = PathBuf::from(unescape_mount_field(field));
+
+        // The superblock options after `-` don't establish MNT_READONLY.
+        if fields
+            .next()
+            .is_some_and(|options| options.split(',').any(|flag| flag == "ro"))
+        {
+            continue;
+        }
+
+        let path = PathBuf::from(unescape_mount_field(mount_point));
 
         if path != Path::new("/") {
             mounts.insert(path);
@@ -380,9 +388,9 @@ fn existing_scratch_dirs(root: &Path) -> Vec<&'static Path> {
 
 /// The descriptors one launch binds into the sandbox.
 ///
-/// The host root, its submounts, and the read-only roots are pinned open before
-/// the fork so the child can bind them by descriptor, and the seccomp filter is
-/// pinned the same way.
+/// The host root, potentially writable submounts, and read-only roots are pinned
+/// before the fork so the child can bind them by descriptor. The seccomp filter
+/// is pinned the same way.
 struct LaunchScope<'a> {
     root_fd: i32,
     host_mounts: &'a [(i32, &'a Path)],
@@ -394,9 +402,9 @@ struct LaunchScope<'a> {
 /// The bubblewrap argument vector for the planning profile.
 ///
 /// Kept pure so the shape can be asserted without starting a sandbox: the host
-/// root is bound read-only first, then each submount, then fresh `/proc` and
-/// `/dev`, then the writable scratch tmpfs, and only then the fd-pinned
-/// read-only roots (so a project under `/tmp` stays visible).
+/// root is bound read-only first, then potentially writable submounts, then
+/// fresh `/proc` and `/dev`, then writable scratch tmpfs, and only then the
+/// fd-pinned read-only roots (so a project under `/tmp` stays visible).
 /// The environment is deliberately not part of the argument vector: bubblewrap
 /// inherits it from the wrapper process, so a secret is never published in
 /// `/proc/<pid>/cmdline`.
@@ -416,6 +424,9 @@ fn profile_args(
     let mut profile: Vec<OsString> = vec![
         "--die-with-parent".into(),
         "--unshare-all".into(),
+        // `--unshare-all` only tries a user namespace. Require it for the
+        // mount flag locks on read-only submounts we don't bind explicitly.
+        "--unshare-user".into(),
         "--ro-bind-fd".into(),
         root_fd.to_string().into(),
         "/".into(),
@@ -748,10 +759,11 @@ mod tests {
     }
 
     #[test]
-    fn mountinfo_paths_are_unescaped_and_ordered_parents_first() {
-        let text = "36 25 8:3 / /run/user/1000 rw,nosuid - tmpfs tmpfs rw\n\
-                    31 25 0:28 / /nix/store rw - ext4 /dev/nvme0n1p2 rw\n\
-                    28 25 0:27 / /tmp/a\\040b rw - ext4 /dev/nvme0n1p2 rw\n\
+    fn mountinfo_keeps_rebinds_in_parent_order_and_skips_read_only_mounts() {
+        let text = "36 32 8:3 / /run/user/1000 rw,nosuid - tmpfs tmpfs rw\n\
+                    32 25 8:3 / /run/user ro,nosuid - tmpfs tmpfs rw\n\
+                    31 25 0:28 / /nix/store rw - ext4 /dev/nvme0n1p2 ro\n\
+                    28 25 0:27 / /tmp/a\\040b rw,errors=remount-ro - ext4 /dev/nvme0n1p2 rw\n\
                     25 1 0:26 / / rw - ext4 /dev/nvme0n1p2 rw\n";
         let mounts = parse_mountinfo(text);
 
@@ -795,7 +807,7 @@ mod tests {
         assert!(args.contains(&"--unshare-all".to_owned()));
         assert!(!args.contains(&"--clearenv".to_owned()), "{args:?}");
         assert!(!args.contains(&"--setenv".to_owned()), "{args:?}");
-        assert_eq!(position("--ro-bind-fd"), 2);
+        assert!(position("--unshare-user") < position("--ro-bind-fd"));
         assert_eq!(args[position("--ro-bind-fd") + 1], "3");
         assert_eq!(args[position("--ro-bind-fd") + 2], "/");
         assert!(position("/nix/store") < position("--tmpfs"), "{args:?}");

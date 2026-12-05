@@ -159,7 +159,10 @@ in
         # Report every failing test, not just the first.
         cargoNextestExtraArgs = "--no-fail-fast";
 
-        nativeBuildInputs = runtimeTools ++ [ pkgs.python3 ];
+        nativeBuildInputs = runtimeTools ++ [
+          pkgs.python3
+          pkgs.util-linux
+        ];
       }
     );
 
