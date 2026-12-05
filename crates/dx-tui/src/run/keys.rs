@@ -59,7 +59,7 @@ pub(super) fn handle_key(
         return;
     }
 
-    if state.activity.open {
+    if state.activity.shown() {
         crate::activity::Activity::key(state, key.code, commands);
         return;
     }
@@ -740,6 +740,40 @@ mod tests {
 
             assert_eq!(drawer(&state), expected, "{label}");
         }
+    }
+
+    #[test]
+    fn activity_defaults_to_processes_when_no_agents_exist() {
+        let mut state = state();
+        let (commands, _) = mpsc::unbounded_channel();
+        state.processes.views.push(crate::bridge::ProcessView {
+            id: "process-1".to_owned(),
+            command: "watch".to_owned(),
+            state: dx_core::event::ProcessState::Running,
+            exit_code: None,
+            signal: None,
+            elapsed_ms: 0,
+            total_bytes: 0,
+            truncated: false,
+            output_incomplete: false,
+            cleanup_error: None,
+        });
+
+        press(&mut state, &commands, KeyCode::Down);
+        let screen = draw_screen(&mut state, 48, 14);
+        assert!(
+            screen.contains("[Processes]") && screen.contains("process-1"),
+            "{screen}"
+        );
+
+        press(&mut state, &commands, KeyCode::Left);
+        press(&mut state, &commands, KeyCode::Esc);
+        press(&mut state, &commands, KeyCode::Down);
+        let screen = draw_screen(&mut state, 48, 14);
+        assert!(
+            screen.contains("[Subagents]") && !screen.contains("process-1"),
+            "{screen}"
+        );
     }
 
     #[test]

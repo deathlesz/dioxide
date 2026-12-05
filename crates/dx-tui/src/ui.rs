@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use dx_core::question::Question;
 use dx_core::task::TaskState;
@@ -82,7 +82,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // A live swarm owns the row under the composer: its name and its post count,
     // plus the members that are working. Without one the old activity notice
     // stands.
-    let status_rows = swarm_status_rows(state, row_width);
+    let compact_drawer =
+        area.height <= 16 && (state.board.open || state.activity.open) && !menu_open;
+    let mut status_rows = swarm_status_rows(state, row_width);
+    if compact_drawer && state.board.open {
+        status_rows.truncate(1);
+    }
     // A rejected command or refused composer send is the only feedback it
     // gives, so it gets a row of its own rather than being dropped while a swarm
     // or member view owns the other status rows.
@@ -116,7 +121,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let footer_height = 1;
     // Skip the cosmetic margin when it would displace the minimum composer,
     // transcript, or footer on very short terminals.
-    let bottom_padding = u16::from(area.height >= 8);
+    let bottom_padding = u16::from(area.height >= 8 && !compact_drawer);
     let notice_height = (status_rows.len() as u16).saturating_add(u16::from(notice.is_some()));
     let banner_height = u16::from(state.member.is_some());
     let follow_up_height = follow_ups.len() as u16;
@@ -132,8 +137,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         .height
         .saturating_sub(reserved)
         .saturating_sub(input_height)
-        .saturating_sub(completion_height)
-        .max(1) as usize;
+        .saturating_sub(completion_height) as usize;
     // The panel slot above the composer shares the composer's horizontal
     // bounds, so the whole column reads as one inset block.
     let panel_width = composer_bounds.width;
@@ -142,11 +146,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // slot above the composer. A third of the screen is its share: the
     // transcript is where the swarm's work is read.
     let drawer_max = panel_max.min((area.height as usize / 3).max(4));
-    let drawer =
-        (state.board.open && !menu_open).then(|| board_panel(state, panel_width, drawer_max));
+    let drawer = (state.board.open && !menu_open && drawer_max >= 3)
+        .then(|| board_panel(state, panel_width, drawer_max));
+    let activity = state.activity.open && !menu_open && !state.board.open && panel_max >= 3;
     let menu = if drawer.is_some() {
         None
-    } else if state.activity.open && !menu_open {
+    } else if activity {
         Some(activity_panel(state, panel_width, panel_max.min(14)))
     } else if let Some(progress) = &state.overlays.question {
         Some(question_panel(
@@ -211,6 +216,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         section
     });
 
+    // Only the transcript knows whether its last visible row is a raised band.
+    // Ask it to leave a separator if other dashboard rows don't already do so.
+    let separate_tail = gap == 0
+        && rows[1..5].iter().all(|height| *height == 0)
+        && rows[5..8].iter().any(|height| *height != 0);
+
     // One renderer for both views: a member's conversation is a transcript of its
     // own, with its own layout cache, so switching views never rebuilds the
     // session's transcript.
@@ -223,13 +234,19 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
             let spinner_phase = state.turn.spinner_phase;
             let mut view = member.view(theme, show_reasoning, session_id, spinner_phase);
 
-            render_transcript(frame, chunks[0], &mut view, &mut member_layout);
+            render_transcript(
+                frame,
+                chunks[0],
+                &mut view,
+                &mut member_layout,
+                separate_tail,
+            );
             member.layout = member_layout;
         }
         None => {
             let mut view = state.view();
 
-            render_transcript(frame, chunks[0], &mut view, layout);
+            render_transcript(frame, chunks[0], &mut view, layout, separate_tail);
         }
     }
 
@@ -278,22 +295,30 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         render_menu_panel(frame, composer_row(chunks[5]), &state.theme, menu);
     }
 
+    state.board.area = state.board.open.then_some(if drawer.is_some() {
+        composer_row(chunks[8])
+    } else {
+        Rect::default()
+    });
+    state.activity.area = state.activity.open.then_some(if activity {
+        composer_row(chunks[5])
+    } else {
+        Rect::default()
+    });
+
     render_completions(frame, composer_row(chunks[6]), composer_bounds, state);
     render_composer(frame, composer_row(chunks[7]), state, &composer);
 
     if let Some(drawer) = &drawer {
         let area = composer_row(chunks[8]);
 
-        // The keys follow what is drawn, so the frame records where the drawer
-        // landed (empty when the layout clipped it away) for the key and mouse
-        // handlers.
-        state.board.area = Some(area);
-        state
-            .board
-            .size_reader(area.height.saturating_sub(2) as usize);
+        state.board.size_reader(
+            state
+                .board
+                .reader_rows
+                .min(area.height.saturating_sub(1) as usize),
+        );
         render_menu_panel(frame, area, &state.theme, drawer);
-    } else {
-        state.board.area = None;
     }
 
     render_footer(frame, composer_row(chunks[9]), state);
@@ -337,10 +362,13 @@ fn session_title(state: &AppState) -> &str {
                     Entry::User(text, _) => {
                         text.lines().map(str::trim).find(|line| !line.is_empty())
                     }
+                    Entry::MemberCard { heading, body, .. } if heading.starts_with("▸ swarm ") => {
+                        body.lines().map(str::trim).find(|line| !line.is_empty())
+                    }
                     _ => None,
                 })
         })
-        .unwrap_or(&state.header.session_id)
+        .unwrap_or("New session")
 }
 
 fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -357,12 +385,17 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         vertical: 1,
     });
     let width = inner.width as usize;
-    let mut lines = vec![
-        Line::styled(elide(session_title(state), width), heading),
-        Line::default(),
-        Line::styled("Context", heading),
-    ];
-    if let Some(used) = state.active_usage().context_used {
+    let mut lines = vec![Line::styled(elide(session_title(state), width), heading)];
+    let used = state.active_usage().context_used;
+    let limit = state
+        .catalog
+        .context_limit
+        .filter(|limit| *limit != 0 && state.member.is_none());
+    let cost = usage_cost(state);
+    if used.is_some() || limit.is_some() || cost.is_some() {
+        lines.extend([Line::default(), Line::styled("Context", heading)]);
+    }
+    if let Some(used) = used {
         lines.push(Line::styled(
             format!("{} tokens", crate::state::grouped_tokens(used)),
             dim,
@@ -370,8 +403,13 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         if let Some(percent) = context_percent(state) {
             lines.push(Line::styled(format!("{percent:.0}% used"), dim));
         }
+    } else if let Some(limit) = limit {
+        lines.push(Line::styled(
+            format!("{} limit", format_tokens(Some(limit))),
+            dim,
+        ));
     }
-    if let Some(cost) = usage_cost(state) {
+    if let Some(cost) = cost {
         lines.push(Line::styled(format!("{cost} spent"), dim));
     }
     lines.extend([
@@ -515,11 +553,20 @@ fn swarm_status_rows(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     let theme = &state.theme;
     let width = width.max(1);
-    let row = format!(
-        "swarm {} · {} posts · ↓ board",
-        swarm.name,
-        swarm.post_count()
-    );
+    let suffix = format!(" · {} posts · ↓ board", swarm.post_count());
+    let prefix = format!("swarm {}", swarm.name);
+    let short_suffix = " · ↓ board";
+    let suffix = if width.saturating_sub(Span::raw(&suffix).width()) < 8 {
+        short_suffix
+    } else {
+        &suffix
+    };
+    let room = width.saturating_sub(Span::raw(suffix).width());
+    let row = if room >= 8 {
+        format!("{}{suffix}", elide(&prefix, room))
+    } else {
+        "↓ board".to_owned()
+    };
 
     let mut rows = vec![Line::styled(
         elide(&row, width),
@@ -570,9 +617,23 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
         .member_elapsed(&member.agent)
         .map_or(member.elapsed_ms, |elapsed| elapsed.as_millis());
 
+    let width = area.width as usize;
+    let banner = member.banner_at(elapsed);
+    let banner = if Span::raw(&banner).width() <= width {
+        banner
+    } else {
+        let suffix = " · esc back";
+        let target = banner.split(" · ").next().unwrap_or(&banner);
+
+        format!(
+            "{}{suffix}",
+            elide(target, width.saturating_sub(Span::raw(suffix).width()))
+        )
+    };
+
     frame.render_widget(
         Paragraph::new(Line::styled(
-            elide(&member.banner_at(elapsed), area.width as usize),
+            banner,
             Style::default()
                 .fg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -609,7 +670,11 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     // clamped here so a shorter resize can never strand the reader past its last
     // page.
     if let Some(id) = state.board.reader {
-        let height = max_rows.saturating_sub(2);
+        let compact = max_rows <= 4;
+        if compact {
+            body.clear();
+        }
+        let height = max_rows.saturating_sub(if compact { 1 } else { 2 });
         let (lines, offset, total) = match swarm.posts.iter().find(|post| post.id == id) {
             Some(post) => reader_lines(&mut state.board, post, height, width, theme),
             None => (Vec::new(), 0, 0),
@@ -623,11 +688,13 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         } else {
             format!("{}/{}", (offset + 1).min(total), total)
         };
-        let hint = format!("reader · {position} · j/k row · pgup/pgdn page · enter/esc back");
+        let full = format!("reader · {position} · j/k row · pgup/pgdn page · enter/esc back");
+        let compact = format!("#{id} · {position} · Esc back");
+        let hint = fitted_hint(width, &full, &compact);
 
         return MenuPanel {
             body,
-            hint: hint_line(theme, &hint),
+            hint: hint_line(theme, hint),
             cursor: None,
         }
         .clipped(max_rows, theme);
@@ -647,6 +714,82 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     // all is what keeps each pane's window the height its keys act on.
     let fixed = 4 + usize::from(has_processes) + usize::from(confirm.is_some());
     let available = max_rows.saturating_sub(fixed);
+    if available < 2 + usize::from(has_processes) {
+        use crate::board::Pane;
+
+        let heading = if filtering {
+            format!("posts · filter {filter}▏")
+        } else if let Some(id) = &confirm {
+            format!("Stop {id}?")
+        } else {
+            pane.label().to_owned()
+        };
+        let mut body = vec![pane_heading(&heading, true, theme, width)];
+        let limit = max_rows.saturating_sub(2);
+
+        match pane {
+            Pane::Roster | Pane::Processes => {
+                let (rows, selected) = if pane == Pane::Roster {
+                    (&roster, state.board.roster_index(&roster))
+                } else {
+                    (&processes, state.board.process_index(&processes))
+                };
+
+                if rows.is_empty() {
+                    body.push(hint_line(theme, "No processes"));
+                }
+                for index in picker_window(rows.len(), selected, limit) {
+                    let row = &rows[index];
+                    body.push(Line::styled(
+                        elide(&format!("{} {}", row.glyph(), row.line()), width),
+                        row_style(theme, index == selected),
+                    ));
+                }
+            }
+            Pane::Feed => {
+                let selected = state.board.post_index(&posts);
+                if posts.is_empty() {
+                    body.push(hint_line(
+                        theme,
+                        if filter.is_empty() {
+                            "No posts yet"
+                        } else {
+                            "No matching posts"
+                        },
+                    ));
+                }
+                for index in picker_window(posts.len(), selected.unwrap_or(0), limit) {
+                    let post = posts[index];
+                    body.push(Line::styled(
+                        elide(
+                            &format!("#{} {} · {}", post.id, post.sender(), post.summary()),
+                            width,
+                        ),
+                        row_style(theme, Some(index) == selected),
+                    ));
+                }
+            }
+        }
+
+        let hint = if filtering {
+            "Enter keep · Esc clear"
+        } else if confirm.is_some() {
+            "Enter stop · Esc cancel"
+        } else {
+            match pane {
+                Pane::Feed => "Esc close · Tab panes · Enter read",
+                Pane::Roster => "Esc close · Tab panes · Enter open",
+                Pane::Processes => "Esc close · Tab panes · s stop",
+            }
+        };
+
+        return MenuPanel {
+            body,
+            hint: hint_line(theme, hint),
+            cursor: None,
+        };
+    }
+
     let process_height = if has_processes {
         processes.len().min((available / 3).max(1)).min(available)
     } else {
@@ -753,9 +896,21 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         )
     };
 
+    let hint = fitted_hint(
+        width,
+        &hint,
+        if filtering {
+            "Enter keep · Esc clear"
+        } else if confirm.is_some() {
+            "Enter stop · Esc cancel"
+        } else {
+            "Esc close · Tab panes · ↑↓ Move"
+        },
+    );
+
     MenuPanel {
         body,
-        hint: hint_line(theme, &hint),
+        hint: hint_line(theme, hint),
         cursor: None,
     }
     .clipped(max_rows, theme)
@@ -916,327 +1071,398 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
     };
     MenuPanel {
         body,
-        hint: hint_line(theme, hint),
+        hint: hint_line(
+            theme,
+            fitted_hint(
+                width,
+                hint,
+                if drawer.detail.is_some() || drawer.output.is_some() || drawer.confirm.is_some() {
+                    hint
+                } else if drawer.processes {
+                    "Esc close · ←→ Tabs · s stop"
+                } else {
+                    "Esc close · ←→ Tabs · Enter open"
+                },
+            ),
+        ),
         cursor: None,
     }
     .clipped(max_rows, theme)
 }
 
-fn render_help(frame: &mut Frame, area: Rect, state: &AppState) {
-    let theme = &state.theme;
-    let width = area.width.saturating_sub(6).clamp(20, 78).min(area.width);
-    let height = area.height.min(24);
-    let popup = Rect::new(
+/// Window a result list around its selected item without changing result indices.
+fn picker_window(total: usize, selected: usize, capacity: usize) -> std::ops::Range<usize> {
+    let count = capacity.min(total);
+    let first = selected
+        .min(total.saturating_sub(1))
+        .saturating_sub(count / 2)
+        .min(total - count);
+
+    first..first + count
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+
+    Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
         width,
         height,
-    );
+    )
+}
 
+struct Picker<'a> {
+    title: &'a str,
+    filter: Option<String>,
+    hint: &'a str,
+    total: usize,
+    selected: usize,
+}
+
+fn render_picker_panel(
+    frame: &mut Frame,
+    theme: &Theme,
+    popup: Rect,
+    picker: Picker<'_>,
+    rows: impl FnOnce(std::ops::Range<usize>, usize, usize) -> Vec<Line<'static>>,
+) {
     frame.render_widget(ratatui::widgets::Clear, popup);
-    let inner = panel_frame(frame, popup, theme, theme.raised).inner(ratatui::layout::Margin {
-        horizontal: 1,
-        vertical: 0,
-    });
+    let inner = panel_frame(frame, popup, theme, theme.raised);
+    let margin = ratatui::layout::Margin {
+        horizontal: u16::from(inner.width >= 4),
+        vertical: u16::from(inner.height >= 8),
+    };
+    let inner = inner.inner(margin);
     let width = inner.width as usize;
+    let height = inner.height as usize;
     let dim = Style::default().fg(theme.dim);
-    let mut lines = vec![
-        Line::styled("Command palette", Style::default().fg(theme.title).bold()),
-        Line::from(elide(&format!("Search: {}▏", state.palette_filter), width)),
-        Line::styled("↑↓ choose · Enter activate · Esc close", dim),
-    ];
-    let rows: Vec<_> = crate::commands::palette_rows(&state.palette_filter).collect();
-    let capacity = (inner.height as usize).saturating_sub(lines.len());
-    let first = state
-        .palette_index
-        .saturating_sub(capacity.saturating_sub(1) / 2);
+    let filter = picker.filter.filter(|_| height >= 4);
+    let header = usize::from(height >= 3);
+    let capacity = height.saturating_sub(header + usize::from(filter.is_some()) + 1);
+    let mut lines = Vec::new();
 
-    if rows.is_empty() {
-        lines.push(Line::styled("No matching commands", dim));
+    if header != 0 {
+        lines.push(Line::styled(
+            elide(picker.title, width),
+            Style::default().fg(theme.title).bold(),
+        ));
     }
-    for (index, spec) in rows.iter().enumerate().skip(first).take(capacity) {
-        let selected = index == state.palette_index;
-        let marker = if selected { '›' } else { ' ' };
-        let shortcut = spec.shortcut();
-        let line = if shortcut.is_empty() {
-            format!(
-                "{marker} {}  {} — {}",
-                spec.name,
-                spec.group(),
-                spec.description
-            )
-        } else {
-            format!(
-                "{marker} {}  [{shortcut}]  {} — {}",
-                spec.name,
-                spec.group(),
-                spec.description
-            )
-        };
-        let style = if selected {
-            Style::default().fg(theme.fg).bg(theme.element).bold()
-        } else {
-            Style::default().fg(theme.fg)
-        };
-        lines.push(Line::styled(elide(&line, width), style));
+    if let Some(filter) = filter {
+        lines.push(Line::styled(elide(&filter, width), dim));
     }
 
+    let window = picker_window(picker.total, picker.selected, capacity);
+    lines.extend(rows(window, width, capacity).into_iter().take(capacity));
+    lines.push(Line::styled(elide(picker.hint, width), dim));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_help(frame: &mut Frame, area: Rect, state: &AppState) {
+    let theme = &state.theme;
+    let results: Vec<_> = crate::commands::palette_rows(&state.palette_filter).collect();
+    let popup = centered(area, area.width.saturating_sub(4).clamp(20, 78), 24);
+
+    render_picker_panel(
+        frame,
+        theme,
+        popup,
+        Picker {
+            title: "Command palette",
+            filter: Some(format!("Search: {}▏", state.palette_filter)),
+            hint: "Esc close · Enter activate · ↑↓ choose",
+            total: results.len(),
+            selected: state.palette_index,
+        },
+        |window, width, capacity| {
+            if results.is_empty() {
+                return vec![hint_line(theme, "No matching commands")];
+            }
+
+            // Budget headings before drawing. Compact panes show the active group
+            // once rather than sacrificing the selected command to group chrome.
+            let mut window = window;
+            let mut grouped = false;
+            if capacity >= 7 {
+                let headings = results[window.clone()]
+                    .chunk_by(|a, b| a.group() == b.group())
+                    .count();
+                if headings < capacity {
+                    window = picker_window(results.len(), state.palette_index, capacity - headings);
+                    grouped = window.len()
+                        + results[window.clone()]
+                            .chunk_by(|a, b| a.group() == b.group())
+                            .count()
+                        <= capacity;
+                }
+            }
+            let mut lines = Vec::new();
+            if !grouped && capacity >= 2 {
+                if let Some(spec) = results.get(state.palette_index) {
+                    lines.push(hint_line(
+                        theme,
+                        &format!("Selected group: {}", spec.group()),
+                    ));
+                }
+                window = picker_window(results.len(), state.palette_index, capacity - lines.len());
+            }
+
+            let mut previous = None;
+            for index in window {
+                let spec = results[index];
+                if grouped && previous != Some(spec.group()) {
+                    lines.push(hint_line(theme, spec.group()));
+                    previous = Some(spec.group());
+                }
+
+                let selected = index == state.palette_index;
+                let marker = if selected { '›' } else { ' ' };
+                let shortcut = spec.shortcut();
+                let shortcut = if shortcut.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{shortcut}]")
+                };
+                let row = format!("{marker} {}{shortcut} — {}", spec.name, spec.description);
+
+                lines.push(Line::styled(elide(&row, width), row_style(theme, selected)));
+            }
+
+            lines
+        },
+    );
+}
+
+fn picker_popup(area: Rect, rows: usize, chrome: usize) -> Rect {
+    let width = area.width.saturating_sub(4).clamp(28, 64);
+    let height = (rows.max(1).saturating_add(chrome)).min(u16::MAX as usize) as u16;
+    let available = if area.height >= 8 {
+        area.height - 2
+    } else {
+        area.height
+    };
+
+    centered(area, width, height.min(available))
+}
+
+fn picker_row_style(theme: &Theme, chosen: bool) -> Style {
+    if chosen {
+        Style::default().fg(theme.accent).bold()
+    } else {
+        Style::default().fg(theme.fg)
+    }
 }
 
 fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
     let theme = &state.theme;
     let rows = state.picker_rows();
-    let body = rows.len().max(1) as u16;
-    let width = area.width.saturating_sub(8).clamp(24, 60);
-    let height = (body + 7).min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let popup = Rect::new(x, y, width, height);
-    let inner = Rect {
-        x: popup.x + 2,
-        y: popup.y + 1,
-        width: popup.width.saturating_sub(4),
-        height: popup.height.saturating_sub(2),
-    };
     let filter = state.picker_filter();
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "model picker",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            if filter.is_empty() {
+    let popup = picker_popup(area, rows.len(), 5);
+    let hint = if popup.width >= 63 {
+        "type to filter · Enter apply next turn · Esc close"
+    } else {
+        "Esc close · Enter apply · ↑↓ choose"
+    };
+
+    render_picker_panel(
+        frame,
+        theme,
+        popup,
+        Picker {
+            title: "model picker",
+            filter: Some(if filter.is_empty() {
                 "filter: all models".to_owned()
             } else {
                 format!("filter: {filter}")
-            },
-            Style::default().fg(theme.dim),
-        )),
-        Line::from(""),
-    ];
+            }),
+            hint,
+            total: rows.len(),
+            selected,
+        },
+        |window, width, _| {
+            if rows.is_empty() {
+                let placeholder = if state.catalog.models.is_empty() && state.catalog_pending() {
+                    "loading models…"
+                } else if state.catalog.models.is_empty() {
+                    "no models discovered"
+                } else {
+                    "no matching models"
+                };
 
-    if rows.is_empty() {
-        let placeholder = if state.catalog.models.is_empty() && state.catalog_pending() {
-            "loading models…"
-        } else if state.catalog.models.is_empty() {
-            "no models discovered"
-        } else {
-            "no matching models"
-        };
+                return vec![hint_line(theme, placeholder)];
+            }
 
-        lines.push(Line::from(Span::styled(
-            placeholder,
-            Style::default().fg(theme.dim),
-        )));
+            window
+                .map(|position| {
+                    let model = &state.catalog.models[rows[position]];
+                    let chosen = position == selected;
+                    let marker = if chosen { "> " } else { "  " };
+                    let style = picker_row_style(theme, chosen);
+                    let source = model
+                        .provider
+                        .as_deref()
+                        .filter(|source| !source.is_empty());
+                    let suffix = source.map_or_else(String::new, |source| format!(" [{source}]"));
+                    let suffix = elide(&suffix, width.saturating_sub(3));
+                    let room = width.saturating_sub(2 + Span::raw(&suffix).width());
+
+                    Line::from(vec![
+                        Span::styled(marker, style),
+                        Span::styled(elide_model_id(&model.id, room), style),
+                        Span::styled(suffix, Style::default().fg(theme.dim)),
+                    ])
+                })
+                .collect()
+        },
+    );
+}
+
+/// Model families often differ only at the end of the ID. Keep that part
+/// legible alongside the route, rather than producing identical prefixes.
+fn elide_model_id(id: &str, width: usize) -> String {
+    if width < 8 || Span::raw(id).width() <= width {
+        return elide(id, width);
     }
 
-    for (position, index) in rows.iter().enumerate() {
-        let model = &state.catalog.models[*index];
-        let chosen = position == selected;
-        let marker = if chosen { "> " } else { "  " };
-        let style = if chosen {
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.fg)
+    let mut room = width / 3;
+    let mut suffix = id.len();
+    for (index, ch) in id.char_indices().rev() {
+        let Some(left) = room.checked_sub(character_width(ch)) else {
+            break;
         };
-        // The provider is what tells two identical ids apart, so it is always
-        // shown; dim so it never competes with the id itself.
-        let source = model.provider.as_deref().unwrap_or_default();
-        let suffix = if source.is_empty() {
-            Span::raw("")
-        } else {
-            Span::styled(format!(" [{source}]"), Style::default().fg(theme.dim))
-        };
-
-        lines.push(Line::from(vec![
-            Span::styled(marker, style),
-            Span::styled(model.id.clone(), style),
-            suffix,
-        ]));
+        suffix = index;
+        room = left;
     }
+    let suffix = &id[suffix..];
+    let prefix = elide(id, width.saturating_sub(Span::raw(suffix).width()));
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "type to filter · ↑↓ choose · Enter apply at the next turn boundary · Esc close",
-        Style::default().fg(theme.dim),
-    )));
-
-    frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(Block::default().style(panel_style(theme)), popup);
-    frame.render_widget(Paragraph::new(lines), inner);
+    format!("{prefix}{suffix}")
 }
 
 fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
     let theme = &state.theme;
     let rows = state.session_picker_rows();
-    let body = rows.len().max(1) as u16;
-    let width = area.width.saturating_sub(8).clamp(24, 60);
-    let height = (body + 7).min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let popup = Rect::new(x, y, width, height);
-    let inner = Rect {
-        x: popup.x + 2,
-        y: popup.y + 1,
-        width: popup.width.saturating_sub(4),
-        height: popup.height.saturating_sub(2),
-    };
     let filter = state.session_picker_filter();
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "resume session",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            if filter.is_empty() {
+    let popup = picker_popup(area, rows.len(), 5);
+
+    render_picker_panel(
+        frame,
+        theme,
+        popup,
+        Picker {
+            title: "resume session",
+            filter: Some(if filter.is_empty() {
                 "filter: all sessions".to_owned()
             } else {
                 format!("filter: {filter}")
+            }),
+            hint: if popup.width >= 56 {
+                "type to filter · ↑↓ choose · Enter resume · Esc close"
+            } else {
+                "Esc close · Enter resume · ↑↓ choose"
             },
-            Style::default().fg(theme.dim),
-        )),
-        Line::from(""),
-    ];
+            total: rows.len(),
+            selected,
+        },
+        |window, width, _| {
+            if rows.is_empty() {
+                let placeholder = if !state.sessions_loaded() {
+                    "loading sessions…"
+                } else if state.resumable_sessions().next().is_none() {
+                    "no saved sessions"
+                } else {
+                    "no matching sessions"
+                };
 
-    if rows.is_empty() {
-        let placeholder = if !state.sessions_loaded() {
-            "loading sessions…"
-        } else if state.resumable_sessions().next().is_none() {
-            "no saved sessions"
-        } else {
-            "no matching sessions"
-        };
+                return vec![hint_line(theme, placeholder)];
+            }
 
-        lines.push(Line::from(Span::styled(
-            placeholder,
-            Style::default().fg(theme.dim),
-        )));
-    }
+            let now = crate::state::now_seconds();
+            let ages: Vec<_> = rows[window.clone()]
+                .iter()
+                .map(|session| crate::state::format_age(session.last_message_at, now))
+                .collect();
+            let age_width = ages.iter().map(String::len).max().unwrap_or_default();
+            let title_width = width.saturating_sub(4 + age_width);
 
-    // Every row ends with the age of its newest message, right aligned and all
-    // in the same column, so the list can be read down the side.
-    let now = crate::state::now_seconds();
-    let ages = rows
-        .iter()
-        .map(|session| crate::state::format_age(session.last_message_at, now))
-        .collect::<Vec<_>>();
-    let age_width = ages
-        .iter()
-        .map(|age| age.chars().count())
-        .max()
-        .unwrap_or_default();
+            window
+                .zip(ages)
+                .map(|(position, age)| {
+                    let session = &rows[position];
+                    let title = session.title.trim();
+                    let chosen = position == selected;
+                    let marker = if chosen { "> " } else { "  " };
+                    let title = if title.is_empty() {
+                        elide(&session.id, title_width)
+                    } else if Span::raw(title).width() + 2 + Span::raw(&session.id).width()
+                        <= title_width
+                    {
+                        format!("{title}  {}", session.id)
+                    } else {
+                        elide(title, title_width)
+                    };
+                    let padding = title_width.saturating_sub(Span::raw(&title).width()) + 2;
 
-    for (position, (session, age)) in rows.iter().zip(ages.iter()).enumerate() {
-        let chosen = position == selected;
-        let marker = if chosen { "> " } else { "  " };
-        let id_style = if chosen {
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.fg)
-        };
-        let title_width = (inner.width as usize)
-            .saturating_sub(2)
-            .saturating_sub(session.id.chars().count())
-            .saturating_sub(2)
-            .saturating_sub(age_width + 2);
-
-        lines.push(Line::from(vec![
-            Span::styled(marker, Style::default().fg(theme.dim)),
-            Span::styled(session.id.clone(), id_style),
-            Span::raw("  "),
-            Span::styled(
-                elide(&session.title, title_width),
-                Style::default().fg(theme.dim),
-            ),
-            Span::raw("  "),
-            Span::styled(format!("{age:>age_width$}"), Style::default().fg(theme.dim)),
-        ]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "type to filter · ↑↓ choose · Enter resume · Esc close",
-        Style::default().fg(theme.dim),
-    )));
-
-    frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(Block::default().style(panel_style(theme)), popup);
-    frame.render_widget(Paragraph::new(lines), inner);
+                    Line::from(vec![
+                        Span::styled(marker, picker_row_style(theme, chosen)),
+                        Span::styled(title, picker_row_style(theme, chosen)),
+                        Span::styled(
+                            format!("{:padding$}{age:>age_width$}", ""),
+                            Style::default().fg(theme.dim),
+                        ),
+                    ])
+                })
+                .collect()
+        },
+    );
 }
 
 fn render_reasoning_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
     let theme = &state.theme;
-    let width = area.width.saturating_sub(8).clamp(20, 58).min(area.width);
-    let height = area.height.saturating_sub(4).clamp(8, 20).min(area.height);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let popup = Rect::new(x, y, width, height);
-    let inner = Rect {
-        x: popup.x + 2,
-        y: popup.y + 1,
-        width: popup.width.saturating_sub(4),
-        height: popup.height.saturating_sub(2),
-    };
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "reasoning level",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
+    let levels = state.reasoning_options();
+    let unsupported = levels.len() <= 2 && state.reasoning.supports == Some(false);
+    let popup = picker_popup(area, levels.len(), 4 + usize::from(unsupported));
 
-    // Only the levels this model offers, so the picker never advertises a
-    // choice the provider would reject.
-    for (index, effort) in state.reasoning_options().iter().enumerate() {
-        let chosen = index == selected;
-        let marker = if chosen { "> " } else { "  " };
-        let style = if chosen {
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.fg)
-        };
-        let note = if effort == &state.reasoning.effort {
-            "  · current"
-        } else {
-            ""
-        };
+    render_picker_panel(
+        frame,
+        theme,
+        popup,
+        Picker {
+            title: "reasoning level",
+            filter: None,
+            hint: "Esc close · Enter apply · ↑↓ choose",
+            total: levels.len(),
+            selected,
+        },
+        |window, width, capacity| {
+            let mut rows: Vec<_> = window
+                .map(|index| {
+                    let effort = levels[index];
+                    let chosen = index == selected;
+                    let marker = if chosen { "> " } else { "  " };
+                    let note = if effort == state.reasoning.effort {
+                        "  · current"
+                    } else {
+                        ""
+                    };
 
-        lines.push(Line::from(Span::styled(
-            format!("{marker}{}{note}", effort.label()),
-            style,
-        )));
-    }
+                    Line::styled(
+                        elide(&format!("{marker}{}{note}", effort.label()), width),
+                        picker_row_style(theme, chosen),
+                    )
+                })
+                .collect();
+            if unsupported && rows.len() < capacity {
+                rows.push(Line::styled(
+                    elide("this model does not advertise reasoning", width),
+                    Style::default().fg(theme.warning),
+                ));
+            }
 
-    if state.reasoning_options().len() <= 2 && state.reasoning.supports == Some(false) {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "this model does not advertise reasoning",
-            Style::default().fg(theme.warning),
-        )));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑↓ choose · Enter apply · Esc close",
-        Style::default().fg(theme.dim),
-    )));
-
-    frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(Block::default().style(panel_style(theme)), popup);
-    frame.render_widget(Paragraph::new(lines), inner);
+            rows
+        },
+    );
 }
 
 /// A panel drawn in the composer slot. The question form and the plan hand-off
@@ -1321,7 +1547,7 @@ struct OptionRow<'a> {
     /// `Some(checked)` renders a multi-select box.
     checked: Option<bool>,
     label: &'a str,
-    description: &'a str,
+    description: Option<&'a str>,
     selected: bool,
 }
 
@@ -1365,7 +1591,12 @@ fn push_option(body: &mut Vec<Line<'static>>, theme: &Theme, row: OptionRow<'_>,
     }
 
     let label_width = width.saturating_sub(prefix_width).max(1);
-    let label_lines = wrap_words(row.label, label_width);
+    let label_lines = if row.description.is_some() {
+        wrap_words(row.label, label_width)
+    } else {
+        vec![elide(row.label, label_width)]
+    };
+    let description = row.description.unwrap_or_default();
     let mut first = Line::from(spans);
 
     first.spans.push(Span::styled(
@@ -1375,13 +1606,13 @@ fn push_option(body: &mut Vec<Line<'static>>, theme: &Theme, row: OptionRow<'_>,
 
     let single_label = label_lines.len() == 1 && (row.number.is_none() || row.inline_description);
 
-    if single_label && !row.description.is_empty() {
+    if single_label && !description.is_empty() {
         let used = prefix_width + label_lines[0].chars().count();
         let separator = "  – ";
         let available = width.saturating_sub(used);
 
         if available > separator.chars().count() + 8 {
-            let mut chunks = wrap_words(row.description, available - separator.chars().count());
+            let mut chunks = wrap_words(description, available - separator.chars().count());
             let head = chunks.remove(0);
 
             first.spans.push(Span::styled(separator.to_owned(), dim));
@@ -1405,8 +1636,8 @@ fn push_option(body: &mut Vec<Line<'static>>, theme: &Theme, row: OptionRow<'_>,
         ]));
     }
 
-    if !row.description.is_empty() {
-        for chunk in wrap_words(row.description, width.saturating_sub(prefix_width).max(1)) {
+    if !description.is_empty() {
+        for chunk in wrap_words(description, width.saturating_sub(prefix_width).max(1)) {
             body.push(desc_line(theme, prefix_width, chunk));
         }
     }
@@ -1520,6 +1751,8 @@ fn options_body(
     question: &Question,
     theme: &Theme,
     width: usize,
+    descriptions: bool,
+    offer_custom: bool,
 ) -> Vec<Line<'static>> {
     let mut body = Vec::new();
 
@@ -1534,30 +1767,32 @@ fn options_body(
                     .multi_select
                     .then(|| progress.checked.contains(&index)),
                 label: &option.label,
-                description: &option.description,
+                description: descriptions.then_some(option.description.as_str()),
                 selected: progress.highlight == index,
             },
             width,
         );
     }
 
-    let draft = progress.custom_draft.as_deref().unwrap_or("");
+    if offer_custom {
+        let draft = progress.custom_draft.as_deref().unwrap_or("");
 
-    push_option(
-        &mut body,
-        theme,
-        OptionRow {
-            number: None,
-            inline_description: false,
-            checked: question
-                .multi_select
-                .then(|| progress.custom_draft.is_some()),
-            label: "Type something.",
-            description: draft,
-            selected: progress.on_custom_row(),
-        },
-        width,
-    );
+        push_option(
+            &mut body,
+            theme,
+            OptionRow {
+                number: None,
+                inline_description: false,
+                checked: question
+                    .multi_select
+                    .then(|| progress.custom_draft.is_some()),
+                label: "Type something.",
+                description: descriptions.then_some(draft),
+                selected: progress.on_custom_row(),
+            },
+            width,
+        );
+    }
 
     if question.multi_select {
         let dim = Style::default().fg(theme.dim);
@@ -1651,6 +1886,14 @@ fn split_preview(
     body
 }
 
+fn fitted_hint<'a>(width: usize, full: &'a str, compact: &'a str) -> &'a str {
+    if Span::raw(full).width() <= width {
+        full
+    } else {
+        compact
+    }
+}
+
 fn question_panel(
     progress: &QuestionProgress,
     theme: &Theme,
@@ -1658,22 +1901,18 @@ fn question_panel(
     max_rows: usize,
 ) -> MenuPanel {
     let inner_width = width.saturating_sub(1).max(1) as usize;
+    let budget = max_rows.saturating_sub(1);
     let mut body = Vec::new();
     let mut cursor = None;
     let hint;
 
     if progress.review() {
-        if progress.request.questions.len() > 1 {
-            body.push(tab_line(progress, theme));
-        }
-
         for (index, question) in progress.request.questions.iter().enumerate() {
             let Some(answer) = progress.answers.get(index) else {
-                body.push(Line::from(Span::styled(
+                body.push(Line::styled(
                     format!("{}: unanswered", question.header),
                     Style::default().fg(theme.warning),
-                )));
-
+                ));
                 continue;
             };
 
@@ -1685,86 +1924,197 @@ fn question_panel(
                 Span::styled(answer.text(question), Style::default().fg(theme.fg)),
             ]));
         }
+        if body.len() < budget {
+            body.insert(0, tab_line(progress, theme));
+        }
 
-        hint = hint_line(theme, "enter submit · ←→ questions · esc back");
+        hint = fitted_hint(
+            inner_width,
+            "enter submit · ←→ questions · esc back",
+            "Enter submit · Esc back",
+        );
     } else if let Some(question) = progress.current() {
         if progress.request.questions.len() > 1 {
             body.push(tab_line(progress, theme));
         }
-
         push_prompt(&mut body, theme, question, inner_width);
 
         if progress.is_custom() {
-            body.extend(options_body(progress, question, theme, inner_width));
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "Your answer:",
-                Style::default().fg(theme.dim),
-            )));
-
-            let start = body.len();
-
-            for line in composer_lines(progress.custom.as_str(), inner_width) {
-                body.push(Line::from(Span::styled(
-                    line,
-                    Style::default().fg(theme.fg),
-                )));
-            }
-
-            let (row, column) = cursor_offset_at(
+            let input = composer_layout(
                 progress.custom.as_str(),
                 progress.custom.cursor(),
                 inner_width,
             );
-
-            cursor = Some((start + row, column));
-            hint = hint_line(theme, "Enter submit · Shift+Enter newline · Esc back");
-        } else {
-            match preview_for(progress, question) {
-                Some(preview) if inner_width >= 100 => {
-                    let left_width = inner_width.div_ceil(2).max(40);
-                    let right_width = inner_width.saturating_sub(left_width + 1).max(1);
-                    let left = options_body(progress, question, theme, left_width);
-
-                    body.extend(split_preview(left, preview, left_width, right_width, theme));
-                }
-                _ => body.extend(options_body(progress, question, theme, inner_width)),
+            let input_height = (input.row + 1).max(input.lines.len());
+            if body.len() + input_height + 1 > budget {
+                body.truncate(usize::from(budget > 2));
             }
 
-            hint = hint_line(
-                theme,
-                if question.multi_select {
-                    "↑↓ navigate · enter or space toggle · 1-4 toggle · t custom · ←→ questions · esc back"
-                } else {
-                    "↑↓ navigate · enter select · 1-4 select · t custom · ←→ questions · esc back"
-                },
+            if body.len() + 1 < budget {
+                body.push(hint_line(theme, "Your answer:"));
+            }
+            let room = budget.saturating_sub(body.len());
+            if room != 0 {
+                let first = input.row.saturating_sub(room - 1);
+                cursor = Some((body.len() + input.row - first, input.column));
+                for index in first..(first + room).min(input_height) {
+                    body.push(Line::from(
+                        input.lines.get(index).cloned().unwrap_or_default(),
+                    ));
+                }
+            }
+
+            hint = fitted_hint(
+                inner_width,
+                "Enter submit · Shift+Enter newline · Esc back",
+                "Enter submit · Esc back",
             );
+        } else {
+            let preview = preview_for(progress, question).filter(|_| inner_width >= 100);
+            let left_width = if preview.is_some() {
+                inner_width.div_ceil(2).max(40)
+            } else {
+                inner_width
+            };
+            let full_options = options_body(progress, question, theme, left_width, true, true);
+            let options = if body.len() + full_options.len() <= budget {
+                full_options
+            } else {
+                let options = options_body(progress, question, theme, left_width, false, true);
+                // Reserve the selected row before optional headers or prompt detail.
+                let prompt = elide(
+                    &question
+                        .question
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    inner_width,
+                );
+                body.clear();
+                let room = budget.saturating_sub(usize::from(budget > 1));
+                if budget > 1 {
+                    body.push(Line::styled(
+                        prompt,
+                        Style::default().fg(theme.accent).bold(),
+                    ));
+                }
+                if progress.request.questions.len() > 1 && options.len() < room {
+                    body.insert(0, tab_line(progress, theme));
+                }
+                let window = picker_window(
+                    options.len(),
+                    progress.highlight,
+                    budget.saturating_sub(body.len()),
+                );
+
+                options[window].to_vec()
+            };
+            let room = budget.saturating_sub(body.len());
+
+            if let Some(preview) = preview {
+                let right_width = inner_width.saturating_sub(left_width + 1).max(1);
+                body.extend(
+                    split_preview(options, preview, left_width, right_width, theme)
+                        .into_iter()
+                        .take(room),
+                );
+            } else {
+                body.extend(options);
+            }
+
+            hint = if progress.on_done_row() {
+                "Enter Done · ↑↓ Move · Esc back"
+            } else if question.multi_select {
+                fitted_hint(
+                    inner_width,
+                    "↑↓ navigate · enter or space toggle · 1-4 toggle · t custom · ←→ questions · esc back",
+                    "Space toggle · ↑↓ Move · Esc back",
+                )
+            } else {
+                fitted_hint(
+                    inner_width,
+                    "↑↓ navigate · enter select · 1-4 select · t custom · ←→ questions · esc back",
+                    "Enter select · ↑↓ Move · Esc back",
+                )
+            };
         }
     } else {
-        hint = hint_line(theme, "enter select · esc cancel");
+        hint = "Enter select · Esc cancel";
     }
 
-    let selected = cursor.map(|(row, _)| row).or_else(|| {
-        body.iter().position(|line| {
-            line.spans
-                .first()
-                .is_some_and(|span| span.content.starts_with('→'))
-        })
-    });
-    let budget = max_rows.saturating_sub(1);
-    if let Some(row) = selected
-        && row >= budget
-        && budget > 0
-    {
-        let first = row.saturating_sub(budget.saturating_sub(1));
-        body.drain(..first);
-        cursor = cursor.map(|(row, column)| (row - first, column));
+    MenuPanel {
+        body,
+        hint: hint_line(theme, hint),
+        cursor,
     }
-    if selected.is_some() && body.len() > budget && budget > 0 {
-        body.truncate(budget);
+    .clipped(max_rows, theme)
+}
+
+/// Startup has no session transcript, composer or footer to compete with the
+/// decision. Keep the requested settings and the actions on the same screen.
+pub(crate) fn render_startup_question(
+    frame: &mut Frame,
+    progress: &QuestionProgress,
+    theme: &Theme,
+    cancel_hint: &str,
+) {
+    let Some(question) = progress.current() else {
+        return;
+    };
+    let screen = frame.area();
+    let width = screen.width.saturating_sub(4).min(100);
+    let inner_width = width.saturating_sub(1).max(1) as usize;
+    let rows = screen.height.saturating_sub(2).max(1) as usize;
+
+    if let Some(bg) = theme.bg {
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), screen);
     }
 
-    MenuPanel { body, hint, cursor }.clipped(max_rows, theme)
+    let panel = if progress.is_custom() {
+        question_panel(progress, theme, width, rows)
+    } else {
+        let prompt: Vec<_> = question
+            .question
+            .lines()
+            .flat_map(|line| wrap_words(line, inner_width))
+            .map(|line| Line::styled(line, Style::default().fg(theme.accent).bold()))
+            .collect();
+        let offer_custom = progress.on_custom_row();
+        let detailed = options_body(progress, question, theme, inner_width, true, offer_custom);
+        let budget = rows.saturating_sub(1);
+        let (mut body, options) = if prompt.len() + detailed.len() <= budget {
+            (prompt, detailed)
+        } else {
+            let options = options_body(progress, question, theme, inner_width, false, offer_custom);
+            let option_count = options.len();
+            let minimum_actions = option_count.min(budget);
+            let detail_rows = budget.saturating_sub(minimum_actions);
+            let body = if prompt.len() > detail_rows && detail_rows >= 2 {
+                let mut detail = prompt[..detail_rows - 1].to_vec();
+                detail.push(hint_line(theme, "… more details on a taller terminal"));
+                detail
+            } else {
+                prompt.into_iter().take(detail_rows).collect()
+            };
+
+            let window = picker_window(
+                option_count,
+                progress.highlight,
+                budget.saturating_sub(body.len()),
+            );
+            (body, options[window].to_vec())
+        };
+        body.extend(options);
+
+        MenuPanel {
+            body,
+            hint: hint_line(theme, &format!("{cancel_hint} · ↑↓ Choose · Enter select")),
+            cursor: None,
+        }
+    };
+
+    let area = centered(screen, width, panel.height());
+    render_menu_panel(frame, area, theme, &panel);
 }
 
 fn plan_panel(choice: &PlanChoice, theme: &Theme, width: u16, max_rows: usize) -> MenuPanel {
@@ -1781,6 +2131,7 @@ fn plan_panel(choice: &PlanChoice, theme: &Theme, width: u16, max_rows: usize) -
             .add_modifier(Modifier::BOLD),
     ))];
 
+    let compact = inner_width < 65 || max_rows < 7;
     for (index, (label, description)) in rows.iter().enumerate() {
         push_option(
             &mut body,
@@ -1790,18 +2141,27 @@ fn plan_panel(choice: &PlanChoice, theme: &Theme, width: u16, max_rows: usize) -
                 inline_description: true,
                 checked: None,
                 label,
-                description,
+                description: (!compact).then_some(description),
                 selected: index == choice.highlight,
             },
             inner_width,
         );
     }
 
+    if body.len() >= max_rows {
+        let window = picker_window(rows.len(), choice.highlight, max_rows.saturating_sub(1));
+        body = body[window.start + 1..window.end + 1].to_vec();
+    }
+
     MenuPanel {
         body,
         hint: hint_line(
             theme,
-            "↑↓ navigate · enter select · 1-3 select · esc stay in plan mode",
+            fitted_hint(
+                inner_width,
+                "↑↓ navigate · enter select · 1-3 select · esc stay in plan mode",
+                "Esc stay · Enter select · ↑↓ Move",
+            ),
         ),
         cursor: None,
     }
@@ -2054,27 +2414,104 @@ pub fn composer_lines(input: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn render_input(frame: &mut Frame, area: Rect, composer: &ComposerLayout) {
+fn render_input(
+    frame: &mut Frame,
+    area: Rect,
+    composer: &ComposerLayout,
+    state: &AppState,
+    show_cursor: bool,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
-    let lines = &composer.lines;
     let (row, column) = (composer.row, composer.column);
     let height = area.height as usize;
     // Keep the cursor row inside the visible window as the composer grows.
     let first = row.saturating_sub(height.saturating_sub(1));
-    let visible = lines[first.min(lines.len())..]
-        .iter()
-        .map(|line| Line::from(line.as_str()))
-        .collect::<Vec<_>>();
+    let visible = draft_spans(composer, state, first, height);
 
     frame.render_widget(Paragraph::new(visible), area);
 
     let y = area.y + (row.saturating_sub(first)).min(area.height.saturating_sub(1) as usize) as u16;
     let x = area.x + (column as u16).min(area.width.saturating_sub(1));
 
-    frame.set_cursor_position(Position::new(x, y));
+    if show_cursor {
+        frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+/// Map the editor's character ranges to spans after wrapping, without treating
+/// typed lookalikes as attachments or shifting a cell of the draft.
+fn draft_spans<'a>(
+    composer: &'a ComposerLayout,
+    state: &AppState,
+    first: usize,
+    height: usize,
+) -> Vec<Line<'a>> {
+    let editor = state.input_editor();
+    if editor.attachments().is_empty() {
+        return composer
+            .lines
+            .iter()
+            .skip(first)
+            .take(height)
+            .map(|line| Line::from(line.as_str()))
+            .collect();
+    }
+
+    let mut remaining = editor.as_str().chars().peekable();
+    let mut ranges = editor
+        .attachments()
+        .iter()
+        .map(crate::edit::DraftAttachment::char_range)
+        .peekable();
+    let mut offset = 0;
+    let token_style = Style::default()
+        .fg(state.theme.accent)
+        .bg(state.theme.element);
+    let mut visible = Vec::new();
+
+    for (row, line) in composer.lines.iter().take(first + height).enumerate() {
+        let mut spans = Vec::new();
+        let mut start = 0;
+        let mut attached = false;
+        for (byte, _) in line.char_indices() {
+            while ranges.peek().is_some_and(|range| range.end <= offset) {
+                ranges.next();
+            }
+            let inside = ranges.peek().is_some_and(|range| range.contains(&offset));
+            if inside != attached {
+                if row >= first && start < byte {
+                    let style = if attached {
+                        token_style
+                    } else {
+                        Style::default()
+                    };
+                    spans.push(Span::styled(&line[start..byte], style));
+                }
+                start = byte;
+                attached = inside;
+            }
+            remaining.next();
+            offset += 1;
+        }
+        if remaining.next_if_eq(&'\n').is_some() {
+            offset += 1;
+        }
+
+        if row >= first {
+            let style = if attached {
+                token_style
+            } else {
+                Style::default()
+            };
+            spans.push(Span::styled(&line[start..], style));
+            visible.push(Line::from(spans));
+        }
+    }
+
+    visible
 }
 
 /// Cells the visible member-target chrome occupies before the draft.
@@ -2171,6 +2608,14 @@ fn render_composer_text(
             ..area
         },
         composer,
+        state,
+        state.login.modal.is_none()
+            && !state.help
+            && state.catalog.picker.is_none()
+            && state.sessions.picker.is_none()
+            && state.reasoning.picker.is_none()
+            && !state.board.shown()
+            && !state.activity.shown(),
     );
 }
 
@@ -2434,61 +2879,70 @@ fn render_follow_ups(frame: &mut Frame, area: Rect, state: &AppState, lines: &[(
 
 fn render_login(frame: &mut Frame, area: Rect, state: &AppState, login: &crate::state::LoginModal) {
     let theme = &state.theme;
-    let width = area.width.saturating_sub(8).clamp(30, 72).min(area.width);
-    let height = 22.min(area.height);
-    let popup = Rect::new(
-        area.x + (area.width.saturating_sub(width)) / 2,
-        area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    );
-    let inner = popup.inner(ratatui::layout::Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
-    let title = Style::default()
-        .fg(theme.title)
-        .add_modifier(Modifier::BOLD);
+    let width = area.width.saturating_sub(6).clamp(30, 72).min(area.width);
+    let margin = ratatui::layout::Margin {
+        horizontal: u16::from(width >= 4),
+        vertical: u16::from(area.height >= 8),
+    };
+    let inner_width = width.saturating_sub(1 + 2 * margin.horizontal).max(1) as usize;
+    let hidden_field = |label: &str| {
+        let room = inner_width.saturating_sub(Span::raw(label).width() + 1);
+        let mask: String = login.masked().chars().take(room).collect();
+
+        Line::from(format!("{label}{mask}▏"))
+    };
+    let title = Style::default().fg(theme.title).bold();
+    let mut lines;
     if let Some(provider) = login.api_key_provider {
-        let lines = [
-            Line::from(Span::styled(
-                format!("Sign in to {}", provider_name(provider)),
-                title,
-            )),
-            Line::from(format!("API key (hidden): {}▏", login.masked())),
+        lines = vec![
+            Line::styled(format!("Sign in to {}", provider_name(provider)), title),
             Line::from("Enter: save · Esc: cancel"),
-            Line::from(format!(
+            hidden_field("API key (hidden): "),
+        ];
+        for detail in [
+            format!(
                 "Credential: {}",
                 state.login.auth.for_provider(provider).label()
-            )),
-            Line::from("An environment key, if set, takes precedence."),
+            ),
+            "An environment key, if set, takes precedence.".to_owned(),
+        ] {
+            lines.extend(wrap_words(&detail, inner_width).into_iter().map(Line::from));
+        }
+    } else {
+        lines = vec![
+            Line::styled("Continue with ChatGPT", title),
+            Line::from("Ctrl+O: open browser · Esc: cancel"),
+            Line::from("Enter: submit callback"),
+            hidden_field("Callback (hidden): "),
         ];
-        frame.render_widget(ratatui::widgets::Clear, popup);
-        frame.render_widget(Block::default().style(panel_style(theme)), popup);
-        frame.render_widget(
-            Paragraph::new(lines.to_vec()).wrap(Wrap { trim: true }),
-            inner,
-        );
-        return;
+        if let Some(url) = &login.authorization_url {
+            let help = wrap_words(
+                "SSH: open the link locally, then paste the full callback URL.",
+                inner_width,
+            );
+            let url = composer_lines(url.expose(), inner_width);
+            let room =
+                (area.height as usize).saturating_sub(2 * margin.vertical as usize + lines.len());
+            if help.len() + url.len() <= room {
+                lines.extend(help.into_iter().chain(url).map(Line::from));
+            } else if room != 0 {
+                lines.push(hint_line(theme, "Resize to see the full sign-in link"));
+                lines.extend(url.into_iter().take(room - 1).map(Line::from));
+            }
+        } else {
+            lines.push(Line::from("Preparing a sign-in link…"));
+        }
     }
 
-    let url = login
-        .authorization_url
-        .as_ref()
-        .map_or("Preparing a sign-in link…", dx_core::Secret::expose);
-    let lines = vec![
-        Line::from(Span::styled("Continue with ChatGPT", title)),
-        Line::from("Ctrl+O: open browser · Esc: cancel"),
-        Line::from(""),
-        Line::from(url),
-        Line::from(""),
-        Line::from("SSH: open the link locally, then paste the full callback URL below."),
-        Line::from(format!("Callback (hidden): {}▏", login.masked())),
-        Line::from("Enter: submit callback"),
-    ];
+    let popup = centered(
+        area,
+        width,
+        (lines.len() as u16).saturating_add(2 * margin.vertical),
+    );
     frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(Block::default().style(panel_style(theme)), popup);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    let inner = panel_frame(frame, popup, theme, theme.raised);
+    let inner = inner.inner(margin);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The provider name an API-key prompt shows.
@@ -2957,7 +3411,276 @@ mod tests {
         }
     }
 
+    #[test]
+    fn modal_keeps_selected_row_and_actions_visible() {
+        use crate::bridge::{ModelRow, SessionSummary};
+        use dx_core::provider::ReasoningEffort::*;
+
+        let mut state = state();
+        state.set_models(
+            (0..16)
+                .map(|i| {
+                    ModelRow::new(
+                        format!(
+                            "vendor/{i:02}-測試-with-a-model-name-too-long-for-the-popup-{i:02}"
+                        ),
+                        Some("openrouter".to_owned()),
+                    )
+                })
+                .collect(),
+        );
+        state.catalog.picker = Some(15);
+        state.sessions.items = (0..16)
+            .map(|i| SessionSummary {
+                id: format!("long-id-for-a-saved-session-{i:02}"),
+                title: format!("Task {i:02}: explain the dashboard regression"),
+                last_message_at: 1 + (15 - i),
+                project: "project".to_owned(),
+                resumable: true,
+            })
+            .collect();
+        state.reasoning.levels = vec![Default, Off, Minimal, Low, Medium, High, XHigh, Max];
+
+        for (width, height) in [(128, 35), (48, 14)] {
+            state.catalog.picker = Some(15);
+            let screen = draw_board(&mut state, width, height);
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.contains("> vendor/15-") && row.contains("-15 [openrouter]")),
+                "{screen}"
+            );
+            assert!(screen.contains("Esc close"), "{screen}");
+            state.catalog.picker = None;
+
+            state.sessions.picker = Some(15);
+            let screen = draw_board(&mut state, width, height);
+            assert!(
+                screen.lines().any(|row| row.contains("> Task 15:")
+                    && row.contains(&crate::state::format_age(1, crate::state::now_seconds()))),
+                "{screen}"
+            );
+            assert!(screen.contains("Esc close"), "{screen}");
+            state.sessions.picker = None;
+
+            state.reasoning.picker = Some(7);
+            let screen = draw_board(&mut state, width, height);
+            assert!(
+                screen.contains("> max") && screen.contains("Esc close"),
+                "{screen}"
+            );
+            state.reasoning.picker = None;
+        }
+    }
+
+    #[test]
+    fn modal_hides_composer_caret() {
+        let mut state = state();
+        let mut layout = TranscriptLayout::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(48, 14)).unwrap();
+
+        for modal in 0..4 {
+            state.help = modal == 0;
+            state.catalog.picker = (modal == 1).then_some(0);
+            state.login.modal = (modal == 2).then(crate::state::LoginModal::default);
+            terminal
+                .draw(|frame| super::render(frame, &mut state, &mut layout))
+                .unwrap();
+            assert_eq!(
+                terminal.backend().cursor_visible(),
+                modal == 3,
+                "modal {modal}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_panel_keeps_question_and_plan_actions() {
+        use super::{PlanChoice, QuestionProgress};
+        use dx_core::question::{Question, QuestionOption, QuestionRequest};
+
+        let mut state = state();
+        let question = Question {
+            header: "Scope".to_owned(),
+            question: "Which scope should we use?".to_owned(),
+            options: (1..=4)
+                .map(|i| QuestionOption {
+                    label: format!("Scope {i}"),
+                    description:
+                        "A long explanation of this option that wraps on short terminals. "
+                            .repeat(4),
+                    preview: None,
+                })
+                .collect(),
+            multi_select: true,
+        };
+        let mut progress = QuestionProgress::begin(QuestionRequest {
+            questions: vec![question.clone(), question],
+        });
+        progress.highlight = 5;
+        progress.checked.push(0);
+        state.overlays.question = Some(progress);
+        let screen = draw_board(&mut state, 48, 14);
+        assert!(
+            screen.contains("Which scope")
+                && screen.contains("→ Done")
+                && screen.contains("Enter Done"),
+            "{screen}"
+        );
+
+        let progress = state.overlays.question.as_mut().unwrap();
+        progress.custom_mode = true;
+        progress
+            .custom
+            .set_text(format!("{}answer-tail", "long answer ".repeat(48)));
+        let terminal = draw_dashboard(&mut state, 48, 14);
+        let screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            screen.contains("answer-tail") && terminal.backend().cursor_visible(),
+            "{screen}"
+        );
+
+        state.overlays.question = None;
+        state.overlays.plan_choice = Some(PlanChoice {
+            plan: "Plan body".to_owned(),
+            highlight: 1,
+        });
+        let screen = draw_board(&mut state, 48, 14);
+        for label in [
+            "Plan ready",
+            "Implement here",
+            "Implement in a new session",
+            "Stay in plan mode",
+            "Esc stay",
+        ] {
+            assert!(screen.contains(label), "missing {label}: {screen}");
+        }
+    }
+
+    #[test]
+    fn compact_board_renders_the_focused_pane() {
+        use crate::board::Pane;
+
+        let mut state = state();
+        state.agents.views = vec![member("a1", "reviewer", ChildStatus::Working, 0)];
+        state.processes.views = vec![process("process-1", "watch")];
+        state.swarm.as_mut().unwrap().posts = vec![post(1, "Review the layout")];
+        crate::board::open_board(&mut state);
+
+        for (pane, item) in [
+            (Pane::Roster, "coordinator"),
+            (Pane::Feed, "#1 @parser"),
+            (Pane::Processes, "process-1"),
+        ] {
+            state.board.pane = pane;
+            let screen = draw_board(&mut state, 48, 14);
+            let area = state.board.area.unwrap();
+            let drawer = screen
+                .lines()
+                .skip(area.y as usize)
+                .take(area.height as usize)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                drawer.contains(item) && drawer.contains("Esc close"),
+                "{screen}"
+            );
+        }
+
+        state.board.reader = Some(1);
+        let screen = draw_board(&mut state, 48, 14);
+        assert!(
+            screen.contains("#1 @parser")
+                && screen.contains("Review the layout")
+                && screen.contains("Esc back"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn raised_transcript_stays_separate_from_composer() {
+        let mut state = state();
+        state.swarm = None;
+        state.transcript.entries.push(crate::state::Entry::Plan {
+            body: (0..20).map(|i| format!("Plan body row {i}\n\n")).collect(),
+            mode: Mode::Plan,
+            placement: Default::default(),
+        });
+        state.input.set_text("draft evidence");
+
+        for height in [14, 4] {
+            let terminal = draw_dashboard(&mut state, 48, height);
+            let screen = buffer_text(terminal.backend().buffer());
+            let rows: Vec<_> = screen.lines().collect();
+            let input = rows
+                .iter()
+                .position(|row| row.contains("draft evidence"))
+                .unwrap();
+            let history = rows[..input]
+                .iter()
+                .rposition(|row| row.contains("Plan body") || row.contains("proposal"))
+                .expect(&screen);
+            if height == 14 {
+                assert!(
+                    rows[history + 1..input]
+                        .iter()
+                        .any(|row| row.trim().is_empty()),
+                    "{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_uses_readable_empty_state() {
+        let mut state = state();
+        state.swarm = None;
+        let screen = draw_board(&mut state, 128, 35);
+        assert!(
+            screen.contains("New session") && !screen.contains("Context"),
+            "{screen}"
+        );
+
+        state.catalog.context_limit = Some(128_000);
+        let screen = draw_board(&mut state, 128, 35);
+        assert!(
+            screen.contains("Context") && screen.contains("128k limit"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn composer_styles_attachment_not_typed_lookalike() {
+        let mut state = state();
+        state.swarm = None;
+        state
+            .input
+            .set_text(format!("[image #1]{}", "a".repeat(30)));
+        let position = state.input.as_str().chars().count();
+        state.input.insert_attachment("/fixture/image.png");
+        let terminal = draw_dashboard(&mut state, 48, 14);
+        let buffer = terminal.backend().buffer();
+        let screen = buffer_text(buffer);
+        let y = screen
+            .lines()
+            .position(|line| line.contains("[image #1]aaaa"))
+            .unwrap() as u16;
+        let x = (0..48).find(|x| buffer[(*x, y)].symbol() == "[").unwrap();
+        let typed = buffer[(x, y)].bg;
+        assert_ne!(buffer[(x + position as u16, y)].bg, typed, "{screen}");
+        assert_ne!(buffer[(x, y + 1)].bg, typed, "{screen}");
+    }
+
     fn draw_board(state: &mut AppState, width: u16, height: u16) -> String {
+        buffer_text(draw_dashboard(state, width, height).backend().buffer())
+    }
+
+    fn draw_dashboard(
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
         let mut layout = TranscriptLayout::default();
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
@@ -2966,7 +3689,10 @@ mod tests {
             .draw(|frame| super::render(frame, state, &mut layout))
             .expect("draw succeeds");
 
-        let buffer = terminal.backend().buffer();
+        terminal
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
         let mut screen = String::new();
 
         for y in 0..buffer.area.height {

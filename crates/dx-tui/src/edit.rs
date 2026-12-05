@@ -79,6 +79,12 @@ pub struct DraftAttachment {
     end: usize,
 }
 
+impl DraftAttachment {
+    pub(crate) fn char_range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+
 /// A text buffer with a character cursor and one kill ring entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Editor {

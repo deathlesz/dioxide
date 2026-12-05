@@ -362,7 +362,7 @@ fn sidebar_has_grouped_usage_and_footer_sheds_secondary_details() {
     app.usage.cost_usd = Total::from(Decimal::parse("0.28").expect("decimal"));
     let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 110, 24);
     for (row, expected) in [
-        (1, "session-1"),
+        (1, "New session"),
         (3, "Context"),
         (4, "37,040 tokens"),
         (5, "4% used"),
@@ -963,9 +963,18 @@ fn a_failed_bash_result_shows_the_error_glyph_and_every_line() {
         images: Vec::new(),
     });
 
-    let screen = draw(&mut app, 100, 40);
+    let screen = draw(&mut app, 100, 41);
 
     assert!(screen.contains("✗ Bash"), "{screen}");
+    for line in 1..=30 {
+        let expected = format!("error line {line}");
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.trim_end().ends_with(&expected)),
+            "{screen}"
+        );
+    }
     assert!(!screen.contains("earlier lines"), "{screen}");
 }
 
@@ -1025,7 +1034,7 @@ fn a_denied_tool_result_renders_in_full_and_is_not_collapsed() {
 
     let screen = draw(&mut app, 100, 40);
 
-    assert!(screen.contains("✗ Edited"), "{screen}");
+    assert!(screen.contains("✗ Edit failed"), "{screen}");
     assert!(!screen.contains("earlier lines"), "{screen}");
 }
 
@@ -1906,7 +1915,10 @@ fn the_model_picker_filters_and_reports_an_empty_result() {
     assert!(screen.contains("vendor/large"), "{screen}");
     assert!(!screen.contains("vendor/small"), "{screen}");
     assert!(screen.contains("type to filter"), "{screen}");
-    assert!(screen.contains("Enter apply at the next tur"), "{screen}");
+    assert!(
+        screen.contains("Enter apply next turn") && screen.contains("Esc close"),
+        "{screen}"
+    );
 
     let mut empty = state();
 
@@ -3109,8 +3121,12 @@ fn a_narrow_status_row_is_elided() {
 
     let screen = draw(&mut app, 24, 24);
 
-    assert!(screen.contains("swarm audit"), "{screen}");
-    assert!(screen.contains('…'), "the row was not elided: {screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|row| row.contains("swarm aud… · ↓ board")),
+        "the status row must retain both the swarm label and the board key: {screen}"
+    );
 }
 
 /// The transcript's last line is the conversation; the sorted rows under it are

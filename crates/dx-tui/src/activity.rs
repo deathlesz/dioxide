@@ -10,6 +10,8 @@ use tokio::sync::mpsc;
 pub(crate) struct Activity {
     pub open: bool,
     pub processes: bool,
+    opened: bool,
+    pub area: Option<ratatui::layout::Rect>,
     selected: [Option<String>; 2],
     pub detail: Option<(u64, String)>,
     pub output: Option<String>,
@@ -30,6 +32,22 @@ pub(crate) struct Row<'a> {
 }
 
 impl Activity {
+    pub fn open(state: &mut AppState) {
+        let drawer = &mut state.activity;
+        if !drawer.opened {
+            drawer.processes = state.agents.views.is_empty() && !state.processes.views.is_empty();
+            drawer.opened = true;
+        }
+
+        drawer.open = true;
+        drawer.area = None;
+        Self::remember_selection(state);
+    }
+
+    pub fn shown(&self) -> bool {
+        self.open && self.area.is_none_or(|area| !area.is_empty())
+    }
+
     pub fn reset(&mut self) {
         *self = Self {
             sequence: self.sequence,

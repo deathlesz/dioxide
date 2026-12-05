@@ -708,12 +708,13 @@ pub enum AskOutcome {
 ///
 /// Startup decisions (trusting a project) must be made before settings are
 /// resolved, which is before the main loop exists. Rather than duplicate the
-/// question grammar, this drives the same [`QuestionProgress`] state and the
-/// same renderer for exactly one question, then returns the row the user
-/// picked. `Esc` cancels; it never picks an option on the user's behalf.
+/// question grammar, this drives the same [`QuestionProgress`] state in a
+/// standalone panel and returns the row the user picked. `Esc` cancels; the
+/// caller supplies the hint describing what it does on cancellation.
 pub async fn ask(
     endpoints: &crate::bridge::TuiEndpoints,
     request: dx_core::question::QuestionRequest,
+    cancel_hint: &str,
 ) -> AskOutcome {
     let count = request
         .questions
@@ -738,7 +739,6 @@ pub async fn ask(
         version: String::new(),
         branch: None,
     });
-    let mut layout = TranscriptLayout::default();
     let mut progress = QuestionProgress::begin(request);
     // The question is answered locally: no `PendingQuestion` channel is
     // involved, because nothing is waiting on a router for this decision.
@@ -746,11 +746,12 @@ pub async fn ask(
     let mut input = EventReader::spawn();
     let _ = &endpoints;
 
-    state.overlays.question = Some(QuestionProgress::begin(progress.request.clone()));
     let outcome = loop {
         if terminal
             .terminal()
-            .draw(|frame| render(frame, &mut state, &mut layout))
+            .draw(|frame| {
+                crate::ui::render_startup_question(frame, &progress, &state.theme, cancel_hint)
+            })
             .is_err()
         {
             break AskOutcome::Unavailable;
@@ -762,40 +763,15 @@ pub async fn ask(
             continue;
         };
 
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                let answered = crate::question::handle_progress_key(
-                    &mut state,
-                    &mut progress,
-                    key,
-                    &mut pending,
-                );
-
-                if answered {
-                    break match progress.answers.first() {
-                        Some(answer) => match answer.selected.first() {
-                            Some(index) => AskOutcome::Chosen(*index),
-                            None => AskOutcome::Cancelled,
-                        },
-                        None => AskOutcome::Cancelled,
-                    };
-                }
-
-                // Mirror the answered progress into the renderer's copy so the
-                // highlight follows the keys.
-                state.overlays.question = Some(QuestionProgress {
-                    request: progress.request.clone(),
-                    index: progress.index,
-                    answers: progress.answers.clone(),
-                    custom_mode: progress.custom_mode,
-                    custom: progress.custom.clone(),
-                    custom_draft: progress.custom_draft.clone(),
-                    checked: progress.checked.clone(),
-                    highlight: progress.highlight,
-                });
-            }
-            Event::Resize(_, _) => layout = TranscriptLayout::default(),
-            _ => {}
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+            && crate::question::handle_progress_key(&mut state, &mut progress, key, &mut pending)
+        {
+            break progress
+                .answers
+                .first()
+                .and_then(|answer| answer.selected.first().copied())
+                .map_or(AskOutcome::Cancelled, AskOutcome::Chosen);
         }
     };
 

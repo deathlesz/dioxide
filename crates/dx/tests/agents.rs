@@ -838,9 +838,9 @@ async fn the_concurrency_limit_queues_a_second_batch() {
         .spawn()
         .expect("run dx");
 
-    // Wait for the parent's request after the second spawn: that is proof the
-    // second spawn was decided while the gated child still held the slot. A
-    // sleep here made the test race the scheduler.
+    // Keep the first child gated until the parent has observed the queue in
+    // agent_status. The third parent request only asks for that tool call;
+    // the fourth carries its result.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 
     while server
@@ -853,11 +853,11 @@ async fn the_concurrency_limit_queues_a_second_batch() {
                 .contains("<subagent")
         })
         .count()
-        < 3
+        < 4
     {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the parent never reached the second spawn: {} requests",
+            "the parent never observed the queue: {} requests",
             server.requests().len()
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;

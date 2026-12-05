@@ -26,13 +26,13 @@ pub(crate) fn render_transcript(
     area: Rect,
     view: &mut TranscriptView<'_>,
     layout: &mut TranscriptLayout,
+    separate_tail: bool,
 ) {
     view.transcript.area = area;
     if area.height == 0 || area.width == 0 {
         return;
     }
 
-    let height = area.height as usize;
     let previous = layout.previous_total();
     let previous_height = view.transcript.height;
     // Capture the block under the top row before the layout changes, so a
@@ -54,6 +54,18 @@ pub(crate) fn render_transcript(
     view.transcript.dirty_entries.clear();
 
     let total = layout.total_lines();
+    let mut area = area;
+    if separate_tail
+        && !view.transcript.detached()
+        && area.height > 1
+        && total >= area.height as usize
+        && layout.tail_has_band()
+    {
+        area.height -= 1;
+        view.transcript.area = area;
+    }
+
+    let height = area.height as usize;
     let max_scroll = total.saturating_sub(height);
 
     view.transcript.height = height;
@@ -87,7 +99,20 @@ pub(crate) fn render_transcript(
 
     layout.record_total(total);
 
-    let end = total - view.transcript.scroll;
+    let mut end = total - view.transcript.scroll;
+    // A one-row viewport should show the card, not only its bottom padding.
+    if height == 1
+        && end > 1
+        && !view.transcript.detached()
+        && layout.tail_has_band()
+        && layout.line_text(end - 1).is_some_and(|text| {
+            text.trim_matches(|ch: char| ch.is_whitespace() || ch == '┃')
+                .is_empty()
+        })
+    {
+        end -= 1;
+    }
+
     let start = end.saturating_sub(height);
     let visible = layout.visible_lines(start, end);
 
@@ -1289,6 +1314,23 @@ impl TranscriptLayout {
         self.previous_total = total;
     }
 
+    fn tail_has_band(&self) -> bool {
+        let Some(last) = self.total_lines().checked_sub(1) else {
+            return false;
+        };
+
+        match self.resolve(last) {
+            Some(ResolvedLine::Entry { index, offset }) => {
+                self.entries[index].bands[offset].is_some()
+            }
+            Some(ResolvedLine::Live { index, offset }) => self
+                .live_cache
+                .get(&self.live_spans[index].key)
+                .is_some_and(|block| block.bands[offset].is_some()),
+            _ => false,
+        }
+    }
+
     /// Build only the requested slice of rendered lines, each with an optional
     /// inset band color.
     pub fn visible_lines(&self, start: usize, end: usize) -> Vec<(Line<'static>, Option<Color>)> {
@@ -1818,6 +1860,7 @@ fn plan_entry(body: &str, mode: Mode, width: usize, theme: &Theme) -> EntryLayou
             .map(|row| Line::from(row.spans)),
     );
     let footer = match mode {
+        Mode::Plan if width < 47 => "proposal · reply or Tab to switch",
         Mode::Plan => "proposal · reply with changes, or tab to switch",
         Mode::Coding => "proposal · reply to act on it",
     };
@@ -1996,9 +2039,9 @@ fn tool_entry(layout: ToolLayout<'_>, truncated: bool, spinner: &str) -> EntryLa
     let running = status == "running";
     let shell = matches!(name, "bash" | "process_output" | "process_stop");
     let mutation = match name {
-        "write_file" => Some(("#", "Wrote")),
-        "edit_file" => Some(("←", "Edited")),
-        "apply_patch" => Some(("◐", "Patched")),
+        "write_file" => Some(("#", "Wrote", "Writing", "Write failed")),
+        "edit_file" => Some(("←", "Edited", "Editing", "Edit failed")),
+        "apply_patch" => Some(("◐", "Patched", "Patching", "Patch failed")),
         _ => None,
     };
     let block = shell || mutation.is_some();
@@ -2015,7 +2058,15 @@ fn tool_entry(layout: ToolLayout<'_>, truncated: bool, spinner: &str) -> EntryLa
                     .to_owned()
             },
         )
-    } else if let Some((symbol, verb)) = mutation {
+    } else if let Some((symbol, success, in_progress, failure)) = mutation {
+        let verb = if failed {
+            failure
+        } else if running {
+            in_progress
+        } else {
+            success
+        };
+
         (symbol, format!("{verb} {title}"))
     } else {
         (
@@ -3695,7 +3746,9 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
 
         terminal
-            .draw(|frame| super::render_transcript(frame, frame.area(), &mut state.view(), layout))
+            .draw(|frame| {
+                super::render_transcript(frame, frame.area(), &mut state.view(), layout, false)
+            })
             .expect("draw succeeds");
     }
 
@@ -4092,6 +4145,34 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let expanded = plain(&layout).join("\n");
 
         assert!(expanded.contains("Title: llvm"), "{expanded}");
+    }
+
+    #[test]
+    fn mutation_cards_distinguish_failed_and_successful_edits() {
+        for (name, success, failure) in [
+            ("write_file", "Wrote", "Write failed"),
+            ("edit_file", "Edited", "Edit failed"),
+            ("apply_patch", "Patched", "Patch failed"),
+        ] {
+            for (status, verb) in [("ok", success), ("error", failure)] {
+                let mut entry = tool("details", status);
+                if let Entry::Tool { name: field, .. } = &mut entry {
+                    *field = name.to_owned();
+                }
+                let mut state = state(vec![entry]);
+                let mut layout = TranscriptLayout::default();
+                layout.sync_root(&mut state, 80);
+                let lines = plain(&layout);
+                let heading = lines
+                    .iter()
+                    .find(|line| line.contains("src/lib.rs"))
+                    .unwrap();
+                assert!(
+                    heading.contains(verb) && (status == "ok" || !heading.contains(success)),
+                    "{name} {status}: {lines:?}"
+                );
+            }
+        }
     }
 
     #[test]

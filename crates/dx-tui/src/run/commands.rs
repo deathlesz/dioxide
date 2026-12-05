@@ -204,10 +204,7 @@ pub(super) fn open_down_view(
         DownView::Board => crate::board::open_board(state),
         // An explicit command opens the drawer even when it is empty: the empty
         // tab says why nothing is listed, which a status flash cannot.
-        DownView::Activity => {
-            state.activity.open = true;
-            crate::activity::Activity::remember_selection(state);
-        }
+        DownView::Activity => crate::activity::Activity::open(state),
     }
 
     let _ = commands.send(TuiCommand::ProcessList);

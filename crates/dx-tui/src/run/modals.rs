@@ -639,7 +639,6 @@ mod tests {
             .collect();
         run_command(&mut state, &commands, "/activity");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
-        press(&mut state, &commands, KeyCode::Right);
         press(&mut state, &commands, KeyCode::Down);
         state.processes.views.reverse();
         press(&mut state, &commands, KeyCode::Enter);

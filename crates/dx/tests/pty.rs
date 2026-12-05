@@ -1582,7 +1582,7 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
     // The wide layout must be on screen, not merely in the byte history: the
     // assertions below are about what the narrow layout replaces.
     assert!(
-        session.wait_for_visible("Context", timeout),
+        session.wait_for_visible("Tasks (0)", timeout),
         "the wide layout never rendered: {}",
         session.text()
     );
@@ -1600,7 +1600,7 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
     );
     session.resize(68, 16);
     assert!(
-        session.wait_for_gone("Context", timeout),
+        session.wait_for_gone("Tasks (0)", timeout),
         "the narrow layout never replaced the wide one: {}",
         session.text()
     );
@@ -4012,10 +4012,7 @@ async fn reasoning_picker_opens_from_the_command_and_alt_e() {
     session.send(b"/reasoning\r");
 
     assert!(
-        session.wait_for(
-            "↑↓ choose · Enter apply · Esc close",
-            Duration::from_secs(20)
-        ),
+        session.wait_for_visible("reasoning level", Duration::from_secs(20)),
         "the reasoning picker never opened: {:?}",
         session.screen
     );
@@ -4032,10 +4029,7 @@ async fn reasoning_picker_opens_from_the_command_and_alt_e() {
     session.send(b"\x1be");
 
     assert!(
-        session.wait_for(
-            "↑↓ choose · Enter apply · Esc close",
-            Duration::from_secs(20)
-        ),
+        session.wait_for_visible("reasoning level", Duration::from_secs(20)),
         "alt+e did not open the reasoning picker: {:?}",
         session.screen
     );
@@ -5201,7 +5195,7 @@ async fn a_stalled_helper_keeps_the_tui_usable_and_falls_back() {
     // long before the copy deadline expires.
     session.send(b"?");
     assert!(
-        session.wait_for("help", Duration::from_millis(1_500)),
+        session.wait_for_visible("Command palette", Duration::from_millis(1_500)),
         "the UI was blocked by a stalled helper: {:?}",
         session.screen
     );
@@ -6573,6 +6567,47 @@ async fn the_trust_prompt_lists_what_the_project_wants() {
         !trust_path(&fixture).exists(),
         "exiting must not record a decision"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_startup_trust_shows_safe_actions() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unused"))]).await;
+    let mut config = untrusted_project_config().to_owned();
+    for i in 0..10 {
+        config.push_str(&format!(
+            "\n[mcp.servers.local_{i}]\ncommand = [\"true\"]\n"
+        ));
+    }
+
+    let fixture = TuiFixture::with_config(&server, &config).untrusted();
+    let mut session = Session::start(&fixture);
+    session.resize(48, 14);
+
+    assert!(
+        session.wait_for_visible("more details on a taller terminal", Duration::from_secs(8)),
+        "{:?}",
+        session.text()
+    );
+    let screen = session.text();
+    for label in [
+        "provider.base_url",
+        "1. Trust this project",
+        "2. Continue without project",
+        "3. Exit",
+        "Esc restricted",
+    ] {
+        assert!(screen.contains(label), "missing {label}: {screen:?}");
+    }
+    assert!(!screen.contains("mcp.servers.local_9"), "{screen}");
+
+    session.resize(100, 30);
+    assert!(session.wait_for_visible("mcp.servers.local_9", Duration::from_secs(8)));
+    assert!(!session.text().contains("more details on a taller terminal"));
+
+    session.send(b"\x1b");
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+    assert!(!trust_path(&fixture).exists());
+    assert!(session.quit().0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1920,7 +1920,7 @@ async fn trust_gate(
     }
 
     let request = trust_request(startup, &wanted, recorded);
-    let outcome = dx_tui::ask(endpoints, request).await;
+    let outcome = dx_tui::ask(endpoints, request, "Esc restricted").await;
 
     // Row order matches `trust_request`: trust, continue, exit. A dismissed
     // prompt or an unusable terminal continues restricted, which is the safe
