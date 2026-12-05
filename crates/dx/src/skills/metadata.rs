@@ -4,6 +4,8 @@
 //! instruction body. Only `name` and `description` are interpreted; unknown
 //! keys stay untouched so license and tool hints in existing skills work.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -49,8 +51,31 @@ pub fn read(path: &Path) -> Result<SkillMetadata, String> {
         ));
     }
 
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let file =
+        File::open(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    read_opened(file, path)
+}
+
+pub(super) fn read_opened(file: File, path: &Path) -> Result<SkillMetadata, String> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+
+    let mut bytes = Vec::new();
+    file.take((MAX_SKILL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+
+    if bytes.len() > MAX_SKILL_BYTES {
+        return Err(format!(
+            "{} is larger than the {MAX_SKILL_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+
     let text =
         String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
 

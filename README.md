@@ -100,12 +100,12 @@ bearer_token_env = "LINEAR_TOKEN"   # env var name, never the token
 plan = "read-only"                  # allow in plan mode
 ```
 
-The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). A root `AGENTS.md` is loaded as project context.
+The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
 
 ## Skills, MCP, and subagents
 
-- **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`.
-- **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`.
+- **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`. dx also discovers contained skills in `<project>/.agents/skills`, but does not manage installs there.
+- **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`. Servers still start at launch, but dx sends tool schemas on demand after the model calls `tool_search`. For eager schemas, set `lazy_mcp = false` under `[tools]` in user config or `--config`. `/mcp` still lists discovered tools.
 - **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. A child keeps the mode it was started in, so switching modes later never changes what a running or sleeping child may do. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
 
 ## Swarms

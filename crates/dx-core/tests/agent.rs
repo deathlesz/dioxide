@@ -33,6 +33,9 @@ use tokio_util::sync::CancellationToken;
 
 type Step = Vec<Result<ProviderEvent, ProviderError>>;
 
+#[path = "support/tool_search.rs"]
+mod tool_search;
+
 #[derive(Default)]
 struct ScriptedProvider {
     steps: std::sync::Mutex<VecDeque<Step>>,

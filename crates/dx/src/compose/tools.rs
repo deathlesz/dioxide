@@ -36,6 +36,7 @@ pub(super) struct ToolSet {
 /// What the builtin registry is built from.
 pub(super) struct ToolInputs<'a> {
     pub(super) settings: &'a Settings,
+    pub(super) skills: Option<Arc<SkillCatalog>>,
     pub(super) journal: Option<&'a Arc<SessionJournal>>,
     pub(super) recall: Option<&'a Arc<dyn SessionRecall>>,
     pub(super) agent_env: Option<&'a AgentEnv>,
@@ -46,13 +47,15 @@ impl ToolSet {
     pub(super) fn new(inputs: ToolInputs<'_>) -> Self {
         let ToolInputs {
             settings,
+            skills,
             journal,
             recall,
             agent_env,
         } = inputs;
 
         let processes = Arc::new(ManagedProcesses::new(settings.max_output_bytes));
-        let skills = Arc::new(SkillCatalog::discover(&settings.skill_roots));
+        let skills =
+            skills.unwrap_or_else(|| Arc::new(SkillCatalog::discover(&settings.skill_roots)));
         let skill_library: Arc<dyn dx_tools::skill::SkillLibrary> = skills.clone();
 
         // Tool-returned images land in the live session's attachment directory. The
@@ -87,6 +90,7 @@ impl ToolSet {
             ));
         }
 
+        registry.set_lazy_mcp(settings.lazy_mcp);
         super::withhold_tools(&mut registry, settings);
 
         Self {

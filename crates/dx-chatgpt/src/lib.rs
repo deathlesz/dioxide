@@ -379,6 +379,85 @@ mod tests {
         assert!(!body.to_string().contains("Thinking"));
     }
 
+    #[tokio::test]
+    async fn a_search_activates_only_the_selected_schema_in_the_responses_namespace() {
+        #[derive(Clone, Copy)]
+        struct Deferred(&'static str);
+
+        #[async_trait::async_trait]
+        impl dx_core::Tool for Deferred {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.0.to_owned(),
+                    description: "Fixture".to_owned(),
+                    parameters: json!({"type": "object", "required": ["id"]}),
+                }
+            }
+
+            fn schema_deferred(&self) -> bool {
+                true
+            }
+
+            async fn execute(
+                &self,
+                _: &ToolCall,
+                _: &dx_core::ToolContext,
+            ) -> Result<dx_core::ToolOutput, dx_core::ToolError> {
+                panic!("a search must not dispatch the remote tool")
+            }
+        }
+
+        let item = json!({
+            "type": "function_call", "id": "fc_1", "call_id": "call_search",
+            "namespace": "dx", "name": "tool_search", "arguments": "{\"query\":\"lookup\"}"
+        });
+        let server = FakeServer::start(vec![
+            sse(&[
+                json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
+            ]),
+            sse(&[
+                json!({"type":"response.output_text.delta","delta":"done"}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+            ]),
+        ]).await;
+        let mut tools = dx_core::ToolRegistry::new();
+        tools.register(dx_core::tool_search::ToolSearch);
+        tools.register(Deferred("mcp__test__lookup"));
+        tools.register(Deferred("mcp__test__other"));
+        let agent = dx_core::Agent::new(
+            std::sync::Arc::new(client(&server)),
+            std::sync::Arc::new(tools),
+            dx_core::Policy::new(dx_core::Mode::Coding),
+            dx_core::AgentConfig::new("gpt-5-mini", "system"),
+            dx_core::ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        let mut conversation = dx_core::Conversation::new();
+        conversation.push_user_text("go");
+        let (events, _) = dx_core::EventEmitter::channel();
+        agent
+            .run(&mut conversation, &events, &Default::default())
+            .await
+            .unwrap();
+
+        let requests = server.requests();
+        let tools = |index: usize| {
+            requests[index].body["tools"][0]["tools"]
+                .as_array()
+                .unwrap()
+        };
+        assert_eq!(tools(0).len(), 1);
+        assert_eq!(tools(0)[0]["name"], "tool_search");
+        assert_eq!(tools(1).len(), 2);
+        let selected = tools(1)
+            .iter()
+            .find(|tool| tool["name"] == "mcp__test__lookup")
+            .unwrap();
+        assert_eq!(selected["parameters"]["required"], json!(["id"]));
+        assert!(!requests[1].body.to_string().contains("mcp__test__other"));
+    }
+
     #[test]
     fn continuation_state_never_reaches_the_responses_wire() {
         // The Responses dialect spells local history as easy-input items, so opaque

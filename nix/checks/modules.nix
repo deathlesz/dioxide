@@ -56,6 +56,7 @@ let
   homeSettings = {
     provider.model = "openrouter:test/model";
     agent.reasoning_effort = "high";
+    tools.lazy_mcp = false;
     agents.roles = {
       empty = {
         instructions = "Hold no tools.";
@@ -218,6 +219,10 @@ let
     {
       failed = !systemRejects { mcp.servers.demo.command = [ "demo" ]; };
       message = "NixOS: mcp.servers is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { tools.lazy_mcp = false; };
+      message = "NixOS: tools.lazy_mcp is accepted in the system scope";
     }
     {
       failed = !systemRejects { warming.enabled = true; };

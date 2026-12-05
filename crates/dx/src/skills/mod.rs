@@ -3,6 +3,7 @@
 //! Skills are instructions, not code: dx reads `SKILL.md` and lists supporting
 //! files, but never runs anything from a skill repository on its own.
 
+mod conventional;
 pub mod discover;
 pub mod install;
 pub mod metadata;
@@ -83,8 +84,14 @@ impl SkillCatalog {
         let skill = self
             .get(name)
             .ok_or_else(|| unknown_skill_message(name, &self.skills))?;
-        let metadata = metadata::read(&skill.directory.join("SKILL.md"))?;
-        let (files, truncated) = discover::supporting_files(&skill.directory);
+        let (metadata, files, truncated) = if skill.source == SkillSource::ConventionalProject {
+            conventional::load(&skill.directory)?
+        } else {
+            let metadata = metadata::read(&skill.directory.join("SKILL.md"))?;
+            let (files, truncated) = discover::supporting_files(&skill.directory);
+
+            (metadata, files, truncated)
+        };
 
         Ok(SkillDocument {
             name: skill.name.clone(),

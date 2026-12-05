@@ -7,7 +7,7 @@ use dx_core::subagent::AgentId;
 use dx_core::tool::{Availability, ToolRegistry};
 
 use crate::config::Settings;
-use crate::instructions::Instructions;
+use crate::instructions::{InstructionFile, Instructions};
 use crate::skills::SkillCatalog;
 
 const BASE_PREAMBLE: &str = "\
@@ -108,6 +108,10 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
         "recall",
         "Search earlier sessions of this project for prompts and replies that match a query",
     ),
+    (
+        dx_core::tool_search::NAME,
+        "Find MCP tools by keywords or exact qualified name and load their schemas for the next request",
+    ),
 ];
 
 const BASE_RULES: &str = "<rules>
@@ -190,8 +194,16 @@ pub fn system_prompt(
         sections.push(skills);
     }
 
-    if !instructions.is_empty() {
-        sections.push(project_context_section(instructions));
+    if let Some(user) = &instructions.user {
+        sections.push(format!(
+            "<user_instructions path=\"{}\">\nUser-wide instructions take precedence over conflicting project guidance.\n\n{}\n</user_instructions>",
+            instruction_path(user),
+            instruction_text(user),
+        ));
+    }
+
+    if let Some(project) = &instructions.project {
+        sections.push(project_context_section(project));
     }
 
     sections.push(format!("<cwd>\n{}\n</cwd>", settings.launch_dir.display()));
@@ -229,14 +241,16 @@ fn tools_section(tools: &ToolRegistry) -> String {
 
     let mut mcp = String::new();
 
-    for spec in tools.specs() {
-        if !dx_mcp::is_mcp_name(&spec.name) {
-            continue;
+    if !tools.lazy_mcp() {
+        for spec in tools.specs() {
+            if !dx_mcp::is_mcp_name(&spec.name) {
+                continue;
+            }
+
+            let summary = spec.description.lines().next().unwrap_or_default().trim();
+
+            mcp.push_str(&format!("\n- {}: {summary}", spec.name));
         }
-
-        let summary = spec.description.lines().next().unwrap_or_default().trim();
-
-        mcp.push_str(&format!("\n- {}: {summary}", spec.name));
     }
 
     if !mcp.is_empty() {
@@ -341,29 +355,30 @@ access and cannot modify the project."
     )
 }
 
-fn project_context_section(instructions: &Instructions) -> String {
-    let path = instructions
-        .path
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    let mut section = format!(
-        "<project_context>\nProject-specific instructions and guidelines:\n\n\
-         <project_instructions path=\"{path}\">\n{}",
-        instructions.text.trim_end()
-    );
+fn instruction_path(file: &InstructionFile) -> String {
+    file.path
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
 
-    section.push_str("\n</project_instructions>");
-
-    if instructions.truncated {
-        section.push_str(
-            "\n(note: the project instructions were truncated to fit the configured limit)",
-        );
+fn instruction_text(file: &InstructionFile) -> String {
+    let mut text = file.text.trim_end().to_owned();
+    if file.truncated {
+        text.push_str("\n(note: these instructions were truncated to fit the configured limit)");
     }
+    text
+}
 
-    section.push_str("\n</project_context>");
-
-    section
+fn project_context_section(file: &InstructionFile) -> String {
+    format!(
+        "<project_context>\nProject-specific instructions and guidelines:\n\n\
+         <project_instructions path=\"{}\">\n{}\n</project_instructions>\n</project_context>",
+        instruction_path(file),
+        instruction_text(file),
+    )
 }
 
 #[cfg(test)]
@@ -393,10 +408,12 @@ mod tests {
 
     fn instructions(text: &str, truncated: bool) -> Instructions {
         Instructions {
-            path: Some(PathBuf::from("/work/project/AGENTS.md")),
-            text: text.to_owned(),
-            truncated,
-            warning: None,
+            project: Some(InstructionFile {
+                path: PathBuf::from("/work/project/AGENTS.md"),
+                text: text.to_owned(),
+                truncated,
+            }),
+            ..Instructions::default()
         }
     }
 

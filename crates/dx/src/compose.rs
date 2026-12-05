@@ -490,8 +490,11 @@ pub struct SessionInputs<'a> {
 }
 
 /// Build a session for headless use, where a missing credential is fatal.
-pub async fn build(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
-    build_with(inputs, false).await
+pub async fn build(
+    inputs: SessionInputs<'_>,
+    skills: Option<Arc<SkillCatalog>>,
+) -> Result<Session, BuildError> {
+    build_with(inputs, false, skills).await
 }
 
 /// Build a session for the terminal interface.
@@ -499,7 +502,7 @@ pub async fn build(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
 /// Without a credential the session still starts, unauthenticated, so the user
 /// can run `/login`; no request is made until then.
 pub async fn build_interactive(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
-    build_with(inputs, true).await
+    build_with(inputs, true, None).await
 }
 
 /// Build a session from the inputs and the MCP startup timing the entry picked.
@@ -509,7 +512,11 @@ pub async fn build_interactive(inputs: SessionInputs<'_>) -> Result<Session, Bui
 /// agent's configuration, the child runtime, and finally the agent and session
 /// that own them. Each step takes what the earlier ones produced, so the
 /// startup order is visible here and nowhere else.
-async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Session, BuildError> {
+async fn build_with(
+    inputs: SessionInputs<'_>,
+    defer_mcp: bool,
+    skills: Option<Arc<SkillCatalog>>,
+) -> Result<Session, BuildError> {
     let SessionInputs {
         settings,
         instructions,
@@ -542,6 +549,7 @@ async fn build_with(inputs: SessionInputs<'_>, defer_mcp: bool) -> Result<Sessio
 
     let mut tools = tools::ToolSet::new(tools::ToolInputs {
         settings,
+        skills,
         journal: journal.as_ref(),
         recall: recall.as_ref(),
         agent_env: agents_env.as_ref(),
@@ -776,6 +784,7 @@ fn tool_context(
         questions,
         max_image_encoded_bytes: settings.max_image_encoded_bytes,
         progress: None,
+        search_scope: None,
     }
 }
 
@@ -1050,7 +1059,13 @@ fn read_roots(settings: &Settings) -> Vec<std::path::PathBuf> {
         roots.push(std::path::PathBuf::from(candidate));
     }
 
-    roots.extend(settings.skill_roots.iter().map(|root| root.path.clone()));
+    roots.extend(
+        settings
+            .skill_roots
+            .iter()
+            .filter(|root| root.source != crate::config::SkillSource::ConventionalProject)
+            .map(|root| root.path.clone()),
+    );
 
     roots
 }
@@ -1128,18 +1143,21 @@ pub(crate) mod tests {
     }
 
     async fn built_session_for(settings: &Settings, model: &str) -> Session {
-        build(super::SessionInputs {
-            settings,
-            instructions: &Instructions::default(),
-            questions: None,
-            model: Some(format!("openrouter:{model}")),
-            mode: Mode::Coding,
-            conversation: Conversation::new(),
-            projection: None,
-            journal: None,
-            recall: Some(Arc::new(dx_tools::NoRecall)),
-            agents: None,
-        })
+        build(
+            super::SessionInputs {
+                settings,
+                instructions: &Instructions::default(),
+                questions: None,
+                model: Some(format!("openrouter:{model}")),
+                mode: Mode::Coding,
+                conversation: Conversation::new(),
+                projection: None,
+                journal: None,
+                recall: Some(Arc::new(dx_tools::NoRecall)),
+                agents: None,
+            },
+            None,
+        )
         .await
         .expect("session")
     }
@@ -1206,6 +1224,7 @@ pub(crate) mod tests {
             max_output_bytes: 1024,
             deny_env: Vec::new(),
             tool_disabled: std::collections::BTreeSet::new(),
+            lazy_mcp: true,
             skill_roots: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,
@@ -1270,6 +1289,27 @@ pub(crate) mod tests {
         assert!(session.tasks.is_none());
         assert!(session.child_view.is_none());
         assert!(names.contains(&"read_file"));
+    }
+
+    #[test]
+    fn conventional_skills_do_not_add_a_read_mount() {
+        let mut settings = settings();
+        let conventional = settings.root.path.join(".agents/skills");
+        let project_skills = settings.root.path.join(".dx/skills");
+        settings.skill_roots = vec![
+            SkillRoot {
+                path: project_skills.clone(),
+                source: SkillSource::Project,
+            },
+            SkillRoot {
+                path: conventional.clone(),
+                source: SkillSource::ConventionalProject,
+            },
+        ];
+
+        let roots = super::read_roots(&settings);
+        assert!(roots.contains(&settings.root.path) && roots.contains(&project_skills));
+        assert!(!roots.contains(&conventional));
     }
 
     #[tokio::test]
@@ -1953,8 +1993,13 @@ pub(crate) mod tests {
 
         let system = session.agent.config().system.clone();
 
-        assert!(system.contains("mcp__fake__echo"), "{system}");
+        assert!(!system.contains("mcp__fake__echo"), "{system}");
         assert!(!system.contains("mcp__fake__fail"), "{system}");
+        let next = session
+            .agent
+            .warming_request(&session.conversation, "test the next request");
+        assert!(next.tools.iter().any(|tool| tool.name == "tool_search"));
+        assert!(!next.tools.iter().any(|tool| tool.name.starts_with("mcp__")));
 
         let installed = names.len();
 

@@ -342,6 +342,8 @@ pub struct ToolContext {
     /// Set by the agent loop so long-running tools can stream display-only
     /// output while they work.
     pub progress: Option<ProgressReporter>,
+    /// A caller-scoped catalog provided only to the built-in `tool_search`.
+    pub search_scope: Option<crate::tool_search::SearchScope>,
 }
 
 impl ToolContext {
@@ -361,6 +363,7 @@ impl ToolContext {
             questions: None,
             max_image_encoded_bytes: crate::DEFAULT_MAX_IMAGE_ENCODED_BYTES,
             progress: None,
+            search_scope: None,
         }
     }
 
@@ -512,6 +515,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Additional tool-level plan-mode denial, independent of call arguments.
+    fn plan_tool_denial(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this schema is initially hidden when lazy discovery is enabled.
+    fn schema_deferred(&self) -> bool {
+        false
+    }
+
     /// Why plan mode refuses this particular call, judged from its arguments.
     ///
     /// The policy gate asks this only in plan mode and only for calls whose
@@ -529,9 +542,19 @@ pub trait Tool: Send + Sync {
 }
 
 /// Name-keyed collection of available tools.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    lazy_mcp: bool,
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            lazy_mcp: true,
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -555,16 +578,18 @@ impl ToolRegistry {
         self.tools.values().map(|tool| tool.spec()).collect()
     }
 
-    /// The specs offered to `caller` right now, in registry order.
-    ///
-    /// The registry keeps its tools sorted by name, so the order is stable
-    /// across requests even as the set shrinks or grows.
-    pub fn offered_specs(&self, caller: &AgentId) -> Vec<ToolSpec> {
+    pub fn set_lazy_mcp(&mut self, lazy: bool) {
+        self.lazy_mcp = lazy;
+    }
+
+    pub fn lazy_mcp(&self) -> bool {
+        self.lazy_mcp
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &dyn Tool)> {
         self.tools
-            .values()
-            .filter(|tool| !matches!(tool.availability(caller), Availability::Unavailable(_)))
-            .map(|tool| tool.spec())
-            .collect()
+            .iter()
+            .map(|(name, tool)| (name.as_str(), tool.as_ref()))
     }
 
     pub fn names(&self) -> Vec<&str> {
@@ -574,7 +599,7 @@ impl ToolRegistry {
     /// Remove the named tools and report how many were present.
     ///
     /// Withholding happens at registration rather than at dispatch: the model
-    /// receives `offered_specs()`, so a disabled tool is never offered and no
+    /// receives specs from this registry, so a disabled tool is never offered and no
     /// call can arrive for it.
     pub fn without(&mut self, disabled: &BTreeSet<String>) -> usize {
         let mut removed = 0;

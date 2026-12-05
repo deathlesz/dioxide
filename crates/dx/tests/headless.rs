@@ -1149,6 +1149,44 @@ async fn system_prompt_is_sent_with_the_builtin_and_project_instructions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_launch_sends_nearest_instructions_and_separate_user_layer() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
+    let project = Project::new(&server);
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(project.path(""))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    std::fs::create_dir_all(project.path("sub/launch")).unwrap();
+    project.write("AGENTS.md", "ROOT-ONLY-SENTINEL");
+    project.write("sub/CLAUDE.md", "NEAREST-SENTINEL");
+    let home_config = project.home.path().join(".config/dx");
+    std::fs::create_dir_all(&home_config).unwrap();
+    std::fs::write(home_config.join("AGENTS.md"), "USER-SENTINEL").unwrap();
+
+    project
+        .command()
+        .current_dir(project.path("sub/launch"))
+        .env("XDG_CONFIG_HOME", "relative-invalid")
+        .args(["run", "hello", "--format", "json"])
+        .assert()
+        .success();
+
+    let requests = server.requests();
+    let prompt = requests[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(!prompt.contains("ROOT-ONLY-SENTINEL"), "{prompt}");
+    let user = prompt.split_once("<user_instructions ").unwrap().1;
+    let (user, following) = user.split_once("</user_instructions>").unwrap();
+    assert!(user.contains("/.config/dx/AGENTS.md") && user.contains("USER-SENTINEL"));
+    let project = following.split_once("<project_context>").unwrap().1;
+    assert!(project.contains("/sub/CLAUDE.md") && project.contains("NEAREST-SENTINEL"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_startup_mode_carries_no_mode_change_notice() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
     let project = Project::new(&server);
@@ -2864,7 +2902,7 @@ async fn the_trust_flag_applies_a_project_layer_without_recording_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_mcp_tool_is_offered_and_called_end_to_end() {
+async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
     let server = FakeServer::start(vec![
         Reply::body(tool_stream(
             "call-mcp",
@@ -2906,6 +2944,150 @@ async fn an_mcp_tool_is_offered_and_called_end_to_end() {
 
     assert_eq!(result["event"]["status"], json!("ok"));
     assert_eq!(result["event"]["content"], json!("echoed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_tool_search_controls_wire_visibility_without_remote_dispatch() {
+    for eager in [false, true] {
+        let server = FakeServer::start(if eager {
+            vec![Reply::body(text_stream("done"))]
+        } else {
+            vec![
+                Reply::body(tool_stream(
+                    "search",
+                    "tool_search",
+                    &json!({"query": "echo"}),
+                )),
+                Reply::body(text_stream("done")),
+            ]
+        })
+        .await;
+        let project = Project::new(&server);
+        let setting = if eager {
+            "[tools]\nlazy_mcp = false\n"
+        } else {
+            ""
+        };
+        project.write_user_config(&format!(
+            "{setting}[mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\npass_env = [\"DX_FAKE_METHOD_LOG\"]\n",
+            bash_on_path(), mcp_server_script().display(),
+        ));
+
+        project
+            .command()
+            .env("DX_FAKE_METHOD_LOG", project.path("methods"))
+            .args(["run", "find the echo tool", "--format", "json"])
+            .assert()
+            .success();
+
+        let methods = project.read("methods");
+        assert!(
+            methods.lines().any(|line| line == "tools/list"),
+            "{methods}"
+        );
+        assert!(
+            !methods.lines().any(|line| line == "tools/call"),
+            "{methods}"
+        );
+
+        let requests = server.requests();
+        let names = |index: usize| {
+            requests[index].body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(0).contains(&"tool_search"), !eager);
+        assert_eq!(names(0).contains(&"mcp__fake__echo"), eager);
+        let first = requests[0].body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(first.contains("mcp__fake__echo"), eager);
+
+        if !eager {
+            assert!(names(1).contains(&"mcp__fake__echo"));
+            assert!(!names(1).contains(&"mcp__fake__env"));
+            let tools = requests[1].body["tools"].as_array().unwrap();
+            let echo = tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "mcp__fake__echo")
+                .unwrap();
+            assert_eq!(echo["function"]["parameters"]["required"], json!(["text"]));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_search_uses_its_own_selection_without_inheriting_parent_activation() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "parent-search",
+            "tool_search",
+            &json!({"query": "echo"}),
+        ))
+        .for_parent(),
+        Reply::body(tool_stream(
+            "spawn",
+            "spawn_agents",
+            &json!({"agents": [{
+                "prompt": "Search for your tool", "tools": ["tool_search", "mcp__fake__env"]
+            }]}),
+        ))
+        .for_parent(),
+        Reply::body(tool_stream(
+            "wait",
+            "agent_wait",
+            &json!({"timeout_ms": 10_000}),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("parent done")).for_parent(),
+        Reply::body(tool_stream(
+            "child-search",
+            "tool_search",
+            &json!({"query": "fake"}),
+        ))
+        .for_child_agent(),
+        Reply::body(text_stream("child done")).for_child_agent(),
+    ])
+    .await;
+    let project = Project::new(&server);
+    project.write_user_config(&format!(
+        "[mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
+        bash_on_path(),
+        mcp_server_script().display(),
+    ));
+    project
+        .command()
+        .args(["run", "search then delegate", "--format", "json"])
+        .assert()
+        .success();
+
+    let requests = server.requests();
+    let (children, parents): (Vec<_>, Vec<_>) = requests.iter().partition(|request| {
+        request.body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<subagent")
+    });
+    let names = |request: &support::RequestRecord| -> Vec<String> {
+        request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let remote = |request| {
+        names(request)
+            .into_iter()
+            .filter(|name| name.starts_with("mcp__"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(children.len(), 2);
+    assert!(remote(children[0]).is_empty());
+    assert_eq!(remote(children[1]), ["mcp__fake__env"]);
+    assert_eq!(remote(parents[1]), ["mcp__fake__echo"]);
+    assert_eq!(remote(parents.last().unwrap()), ["mcp__fake__echo"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

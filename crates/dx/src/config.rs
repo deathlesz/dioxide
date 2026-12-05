@@ -186,6 +186,8 @@ pub struct ShellSection {
 pub struct ToolsSection {
     /// Tool names withheld from the model. Unknown names are a startup error.
     pub disabled: Vec<String>,
+    /// User presentation preference: defer schemas until search (default).
+    pub lazy_mcp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -348,6 +350,7 @@ impl FileConfig {
         } else {
             append_new_names(&mut self.tools.disabled, higher.tools.disabled);
         }
+        self.tools.lazy_mcp = higher.tools.lazy_mcp.or(self.tools.lazy_mcp);
         self.mcp.startup_timeout_ms = higher
             .mcp
             .startup_timeout_ms
@@ -553,6 +556,7 @@ impl LayerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
     Project,
+    ConventionalProject,
     User,
     System,
     Extra,
@@ -562,6 +566,7 @@ impl SkillSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Project => "project",
+            Self::ConventionalProject => "project (.agents)",
             Self::User => "user",
             Self::System => "system",
             Self::Extra => "extra",
@@ -626,6 +631,7 @@ pub struct Settings {
     pub deny_env: Vec<String>,
     /// Tools withheld from the model for this run.
     pub tool_disabled: BTreeSet<String>,
+    pub lazy_mcp: bool,
     /// Skill roots in precedence order: project, user, system, extras.
     pub skill_roots: Vec<SkillRoot>,
     /// Configured MCP servers, resolved and credential-free.
@@ -1144,6 +1150,16 @@ fn load(
         };
 
         let may_grant_authority = kind.may_grant_authority(project);
+
+        if matches!(kind, LayerKind::System | LayerKind::Project)
+            && parsed.tools.lazy_mcp.take().is_some()
+        {
+            warnings.push(format!(
+                "ignoring `tools.lazy_mcp` from {} configuration {}: select it in user configuration or --config",
+                kind.description(),
+                path.display(),
+            ));
+        }
 
         if !may_grant_authority {
             restrict_untrusted_layer(&mut parsed, &merged, kind, &path, &mut warnings);
@@ -1679,6 +1695,7 @@ pub fn resolve(
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
     let swarm = resolve_swarm(merged.swarm)?;
     let warming = resolve_warming(merged.warming, &mut warnings);
+    let lazy_mcp = merged.tools.lazy_mcp.unwrap_or(true);
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;
@@ -1742,6 +1759,7 @@ pub fn resolve(
         max_output_bytes,
         deny_env,
         tool_disabled,
+        lazy_mcp,
         skill_roots,
         mcp_servers,
         mcp_startup_timeout,
@@ -1773,6 +1791,10 @@ fn skill_roots(paths: &ConfigPaths, project: &Path, extras: &[PathBuf]) -> Vec<S
         SkillRoot {
             path: project.join(".dx/skills"),
             source: SkillSource::Project,
+        },
+        SkillRoot {
+            path: project.join(".agents/skills"),
+            source: SkillSource::ConventionalProject,
         },
         SkillRoot {
             path: user,
@@ -3262,6 +3284,50 @@ mod tests {
     }
 
     #[test]
+    fn only_user_or_explicit_config_can_set_mcp_schema_visibility() {
+        let fixture = Fixture::new();
+        let mut paths = fixture.paths();
+        fixture.write(&paths.system[0], "[tools]\nlazy_mcp = false\n");
+        fixture.write(&paths.project, "[tools]\nlazy_mcp = false\n");
+        let snapshot = super::ProjectConfigSnapshot::load(&paths.project).unwrap();
+        let resolved = |paths: &ConfigPaths| {
+            resolve(
+                fixture.root(),
+                fixture.dir.path().join("project"),
+                paths,
+                &CliOverrides::default(),
+                &fixture.env(),
+                false,
+                (&snapshot, super::ProjectTrust::Trusted),
+            )
+            .unwrap()
+        };
+        let settings = resolved(&paths);
+        assert!(settings.lazy_mcp);
+        assert_eq!(
+            settings
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("tools.lazy_mcp"))
+                .count(),
+            2
+        );
+
+        fixture.write(
+            &paths.user,
+            "[tools]\nlazy_mcp = false\ndisabled = ['tool_search']\n",
+        );
+        let settings = resolved(&paths);
+        assert!(!settings.lazy_mcp);
+        assert!(settings.tool_disabled.contains("tool_search"));
+
+        let explicit = fixture.dir.path().join("explicit.toml");
+        fixture.write(&explicit, "[tools]\nlazy_mcp = true\n");
+        paths.explicit = Some(explicit);
+        assert!(resolved(&paths).lazy_mcp);
+    }
+
+    #[test]
     fn an_mcp_name_in_tools_disabled_is_accepted_without_static_validation() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
@@ -3501,6 +3567,10 @@ mod tests {
                     source: super::SkillSource::Project,
                 },
                 super::SkillRoot {
+                    path: project.join(".agents/skills"),
+                    source: super::SkillSource::ConventionalProject,
+                },
+                super::SkillRoot {
                     path: fixture.dir.path().join("user/dx/skills"),
                     source: super::SkillSource::User,
                 },
@@ -3517,6 +3587,82 @@ mod tests {
                     source: super::SkillSource::Extra,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn conventional_project_skills_are_discovered_but_contained_on_every_load() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.dir.path().join("project");
+        let conventional = project.join(".agents/skills");
+        let common = project.join(".dx/skills/common");
+        let outside = fixture.dir.path().join("outside");
+        let local = conventional.join("local");
+        let user = paths.user.parent().unwrap().join("skills/local");
+        for path in [
+            &local,
+            &user,
+            &common,
+            &conventional.join("common"),
+            &outside,
+        ] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\ndescription: test skill\n---\n{}", path.display()),
+            )
+            .unwrap();
+        }
+        symlink(&outside, conventional.join("escape")).unwrap();
+        symlink(&outside, local.join("escape-support")).unwrap();
+        fs::write(local.join("help.txt"), "help").unwrap();
+
+        let settings =
+            resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false).unwrap();
+        let catalog = crate::skills::SkillCatalog::discover(&settings.skill_roots);
+        assert_eq!(catalog.get("local").unwrap().directory, local);
+        assert_eq!(catalog.get("common").unwrap().directory, common);
+        assert!(catalog.get("escape").is_none());
+        assert!(
+            catalog
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("shadowed"))
+        );
+        let document = catalog.load("local").unwrap();
+        assert_eq!(document.body, local.display().to_string());
+        assert_eq!(document.files, vec![PathBuf::from("help.txt")]);
+        assert_eq!(
+            crate::skills::install::destination_root(&settings.skill_roots, true).unwrap(),
+            project.join(".dx/skills")
+        );
+
+        let md = local.join("SKILL.md");
+        fs::remove_file(&md).unwrap();
+        symlink(outside.join("SKILL.md"), &md).unwrap();
+        assert!(catalog.load("local").is_err());
+        assert_eq!(
+            crate::skills::SkillCatalog::discover(&settings.skill_roots)
+                .get("local")
+                .unwrap()
+                .directory,
+            user
+        );
+
+        fs::rename(&local, conventional.join("old-local")).unwrap();
+        symlink(&outside, &local).unwrap();
+        assert!(catalog.load("local").is_err());
+
+        fs::rename(&conventional, project.join("old-root")).unwrap();
+        symlink(&outside, &conventional).unwrap();
+        assert!(catalog.load("local").is_err());
+        assert!(
+            crate::skills::SkillCatalog::discover(&settings.skill_roots)
+                .get("old-local")
+                .is_none()
         );
     }
 
@@ -3545,7 +3691,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(settings.skill_roots[1].source, super::SkillSource::User);
+        assert_eq!(settings.skill_roots[2].source, super::SkillSource::User);
     }
 
     #[test]
@@ -3565,6 +3711,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 PathBuf::from("/project/.dx/skills"),
+                PathBuf::from("/project/.agents/skills"),
                 PathBuf::from("/xdg/home/dx/skills"),
                 PathBuf::from("/first/dx/skills"),
             ]

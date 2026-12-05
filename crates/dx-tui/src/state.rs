@@ -174,6 +174,7 @@ pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
         "present_plan" => Cow::Borrowed("Plan"),
         "skill" => Cow::Borrowed("Skill"),
         "recall" => Cow::Borrowed("Recall"),
+        dx_core::tool_search::NAME => Cow::Borrowed("Search tools"),
         // The delegation, board, and task tools say what they act on in their
         // title, so the label only has to say which call it is.
         "spawn_agents" => Cow::Borrowed("Spawn agents"),

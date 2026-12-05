@@ -1033,16 +1033,18 @@ async fn warm_catalog_does_not_bypass_the_mcp_startup_gate() {
 
     assert_eq!(requests.len(), 1, "{requests:?}");
 
-    // The first request must already carry the settled registry and the
-    // prompt rebuilt from it: a tool that appeared mid-turn would change what
-    // the model was told it could do.
+    // The first request can already search the settled registry, but no
+    // remote schema is sent until the model selects it.
     let tools = requests[0].body["tools"].as_array().expect("tools");
-
     assert!(
         tools
             .iter()
-            .any(|tool| tool["function"]["name"] == serde_json::json!("mcp__fake__echo")),
-        "the first request did not offer the MCP tool: {tools:?}"
+            .any(|tool| tool["function"]["name"] == "tool_search")
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "mcp__fake__echo")
     );
 
     let system = requests[0].body["messages"][0]["content"]
@@ -1050,8 +1052,8 @@ async fn warm_catalog_does_not_bypass_the_mcp_startup_gate() {
         .expect("system content");
 
     assert!(
-        system.contains("mcp__fake__echo"),
-        "the rebuilt system prompt did not name the MCP tool: {system}"
+        system.contains("tool_search") && !system.contains("mcp__fake__echo"),
+        "the first prompt did not advertise search without naming the MCP tool: {system}"
     );
 
     let (success, screen) = session.quit();
@@ -1084,7 +1086,7 @@ async fn a_prompt_waits_for_mcp_discovery_after_a_mode_switch() {
     assert!(
         tools
             .iter()
-            .any(|tool| tool["function"]["name"] == "mcp__fake__echo")
+            .any(|tool| tool["function"]["name"] == "tool_search")
     );
     assert!(session.quit().0);
 }
@@ -1092,6 +1094,11 @@ async fn a_prompt_waits_for_mcp_discovery_after_a_mode_switch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_session_reports_mcp_servers_stopped_and_withdraws_their_tools() {
     let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "search-echo",
+            "tool_search",
+            &serde_json::json!({"query": "mcp__fake__echo"}),
+        )),
         Reply::body(text_stream("original session")),
         Reply::body(text_stream("fresh session")),
     ])
@@ -1137,25 +1144,28 @@ async fn a_new_session_reports_mcp_servers_stopped_and_withdraws_their_tools() {
     assert!(!session.text().contains("mcp__fake__echo"));
 
     let requests = server.requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests.len(), 3, "{requests:?}");
     assert!(
         requests[0].body["tools"]
             .to_string()
+            .contains("tool_search")
+    );
+    assert!(
+        requests[1].body["tools"]
+            .to_string()
             .contains("mcp__fake__echo")
     );
-    let tools = requests[1].body["tools"].as_array().expect("tools");
+    let tools = requests[2].body["tools"].as_array().expect("tools");
 
     assert!(
         !tools.iter().any(|tool| {
-            tool["function"]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("mcp__")
+            let name = tool["function"]["name"].as_str().unwrap_or_default();
+            name == "tool_search" || name.starts_with("mcp__")
         }),
         "the new session kept the previous session's MCP tools: {tools:?}"
     );
 
-    let system = requests[1].body["messages"][0]["content"]
+    let system = requests[2].body["messages"][0]["content"]
         .as_str()
         .expect("system content");
 
@@ -3234,6 +3244,9 @@ async fn resume_restores_only_the_pending_image_and_only_a_normal_submission_sen
         wait_for_journal(&fixture, "IMAGE_FIRST_ANSWER").await;
         first.send(format!("/attach {}\r", pending.display()).as_bytes());
         wait_for_journal_count(&fixture, "\"kind\":\"attachment\"", 2).await;
+        // The journal can contain the answer and attachment before the UI
+        // sees turn completion. Ctrl-C cancels rather than quits while busy.
+        assert!(first.wait_for_idle(Duration::from_secs(20)));
         assert!(first.quit_with_draft().0);
 
         let id = single_session_id(&fixture);

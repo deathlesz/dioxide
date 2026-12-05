@@ -52,6 +52,7 @@ mod instructions;
 mod landing;
 mod model_select;
 mod private_state;
+mod project_fs;
 mod providers;
 mod recall;
 mod root;
@@ -397,6 +398,26 @@ fn settings_for(
     startup.resolve(overrides, require_model, project)
 }
 
+fn startup_instructions(settings: &Settings) -> Result<instructions::Instructions, i32> {
+    let snapshot = instructions::load(
+        &settings.root.path,
+        &settings.launch_dir,
+        &EnvSource::Process,
+    )
+    .map_err(|error| {
+        eprintln!("dx: {error}");
+
+        exit::FAILURE
+    })?;
+
+    for warning in &snapshot.warnings {
+        tracing::warn!(target: "dx::instructions", "{warning}");
+        eprintln!("dx: warning: {warning}");
+    }
+
+    Ok(snapshot)
+}
+
 /// The trust decision recorded for this project, if it is still current.
 ///
 /// A malformed trust file is a startup error rather than a silent "untrusted":
@@ -634,18 +655,10 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         settings.model = Some(config::DEFAULT_MODEL.to_owned());
     }
 
-    let instructions = match instructions::load(&settings.root.path) {
+    let instructions = match startup_instructions(&settings) {
         Ok(instructions) => instructions,
-        Err(error) => {
-            eprintln!("dx: {error}");
-
-            return exit::FAILURE;
-        }
+        Err(code) => return code,
     };
-
-    if let Some(warning) = &instructions.warning {
-        eprintln!("dx: warning: {warning}");
-    }
 
     let recall = recall(paths);
     let auth_sources = match apply_auth(&mut settings, paths) {
@@ -817,6 +830,7 @@ struct HeadlessInputs {
     instructions: crate::instructions::Instructions,
     ledger: Arc<UsageLedger>,
     skill_messages: Vec<Message>,
+    skills: Arc<skills::SkillCatalog>,
 }
 
 /// A headless run between its built session and its turns.
@@ -900,15 +914,7 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
     };
     let mut settings = settings_for(cli, overrides, false, paths)?;
 
-    let instructions = instructions::load(&settings.root.path).map_err(|error| {
-        eprintln!("dx: {error}");
-
-        exit::FAILURE
-    })?;
-
-    if let Some(warning) = &instructions.warning {
-        eprintln!("dx: warning: {warning}");
-    }
+    let instructions = startup_instructions(&settings)?;
 
     apply_auth(&mut settings, paths)?;
 
@@ -925,7 +931,7 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
     // Resolve every requested skill before creating a journal or contacting the
     // provider, so a typo leaves no partial session behind.
     let mut skill_messages = Vec::new();
-    let catalog = skills::SkillCatalog::discover(&settings.skill_roots);
+    let catalog = Arc::new(skills::SkillCatalog::discover(&settings.skill_roots));
 
     for warning in catalog.warnings() {
         eprintln!("dx: warning: {warning}");
@@ -957,6 +963,7 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
         instructions,
         ledger,
         skill_messages,
+        skills: catalog,
     })
 }
 
@@ -974,6 +981,7 @@ async fn headless_session(
         instructions,
         ledger,
         skill_messages,
+        skills,
     } = inputs;
 
     // A headless run has nobody typing, so a board post that addresses the
@@ -1036,18 +1044,21 @@ async fn headless_session(
         swarm: loaded.as_ref().and_then(|loaded| loaded.swarm.clone()),
     };
 
-    let mut session: Session = compose::build(compose::SessionInputs {
-        settings: &settings,
-        instructions: &instructions,
-        questions: None,
-        model: settings.model.clone(),
-        mode,
-        conversation,
-        projection,
-        journal: Some(journal.clone()),
-        recall: Some(recall),
-        agents: Some(agent_env),
-    })
+    let mut session: Session = compose::build(
+        compose::SessionInputs {
+            settings: &settings,
+            instructions: &instructions,
+            questions: None,
+            model: settings.model.clone(),
+            mode,
+            conversation,
+            projection,
+            journal: Some(journal.clone()),
+            recall: Some(recall),
+            agents: Some(agent_env),
+        },
+        Some(skills),
+    )
     .await
     .map_err(|error| {
         eprintln!("dx: {error}");

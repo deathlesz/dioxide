@@ -5,10 +5,12 @@
 //! naming both paths instead of disappearing silently.
 
 use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::config::{SkillRoot, SkillSource};
 
+use super::conventional::ConventionalRoot;
 use super::metadata::{self, SkillMetadata};
 use super::{DiscoveredSkill, ManagedSkill, is_valid_name};
 
@@ -19,7 +21,7 @@ pub const MANAGED_MARKER: &str = ".dx-skill.toml";
 pub const MAX_LISTING_ENTRIES: usize = 200;
 
 /// Deepest directory nesting followed while listing supporting files.
-const MAX_LISTING_DEPTH: usize = 8;
+pub(super) const MAX_LISTING_DEPTH: usize = 8;
 
 /// Discover every usable skill under `roots`.
 pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
@@ -28,7 +30,21 @@ pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
     let mut seen: BTreeMap<String, (PathBuf, SkillSource)> = BTreeMap::new();
 
     for root in roots {
-        let entries = match std::fs::read_dir(&root.path) {
+        let read_root = || -> io::Result<_> {
+            if root.source == SkillSource::ConventionalProject {
+                let mut contained = ConventionalRoot::open(&root.path)?;
+                let entries = contained.entries().collect::<Vec<_>>();
+
+                Ok((entries, Some(contained)))
+            } else {
+                let entries = std::fs::read_dir(&root.path)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect();
+
+                Ok((entries, None))
+            }
+        };
+        let (entries, contained) = match read_root() {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -56,8 +72,7 @@ pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
                 }
             };
 
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
+            let Some(name) = entry.to_str() else {
                 warnings.push(format!(
                     "skill root {} contains a non-UTF-8 entry; skipping it",
                     root.path.display()
@@ -70,49 +85,39 @@ pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
                 continue;
             }
 
-            let path = entry.path();
-            let metadata = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    warnings.push(format!("cannot inspect skill {}: {error}", path.display()));
-
-                    continue;
+            let path = root.path.join(&entry);
+            let directory = if let Some(contained) = &contained {
+                match contained.directory(&path) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.kind() == ErrorKind::NotADirectory => Ok(false),
+                    Err(error) => Err(error),
                 }
+            } else {
+                // Nix-managed symlinks outside the project still work in
+                // the existing roots.
+                std::fs::metadata(&path).map(|metadata| metadata.is_dir())
             };
 
-            // `metadata` follows symlinks, so a Nix-managed link to a store
-            // directory is discovered while plain files are ignored.
-            if !metadata.is_dir() {
-                continue;
+            match directory {
+                Ok(true) => candidates.push((name.to_owned(), path)),
+                Ok(false) => {}
+                Err(error) => {
+                    warnings.push(format!("cannot inspect skill {}: {error}", path.display()))
+                }
             }
-
-            candidates.push((name.to_owned(), path));
         }
 
         candidates.sort_by(|left, right| left.0.cmp(&right.0));
 
         for (name, directory) in candidates {
             let skill_md = directory.join("SKILL.md");
-            match std::fs::metadata(&skill_md) {
-                Ok(metadata) if metadata.is_file() => {}
-                Ok(_) => {
-                    warnings.push(format!(
-                        "skipping skill {name} at {}: SKILL.md is not a regular file",
-                        directory.display()
-                    ));
-
-                    continue;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    warnings.push(format!("cannot inspect {}: {error}", skill_md.display()));
-
-                    continue;
-                }
-            }
-
-            let metadata = match metadata::read(&skill_md) {
-                Ok(metadata) => metadata,
+            let metadata = match &contained {
+                Some(contained) => contained.metadata(&skill_md),
+                None => ordinary_metadata(&skill_md),
+            };
+            let metadata = match metadata {
+                Ok(Some(metadata)) => metadata,
+                Ok(None) => continue,
                 Err(error) => {
                     warnings.push(format!(
                         "skipping skill {name} at {}: {error}",
@@ -136,7 +141,11 @@ pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
                 continue;
             }
 
-            let managed = read_managed(&directory, &mut warnings);
+            let managed = if contained.is_none() {
+                read_managed(&directory, &mut warnings)
+            } else {
+                None
+            };
 
             seen.insert(name.clone(), (directory.clone(), root.source));
             skills.push(DiscoveredSkill {
@@ -176,6 +185,14 @@ fn warn_about_declared_name(
              using the directory name",
             directory.display()
         ));
+    }
+}
+
+fn ordinary_metadata(path: &Path) -> Result<Option<SkillMetadata>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => metadata::read(path).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
     }
 }
 

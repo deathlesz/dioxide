@@ -147,10 +147,17 @@ pub fn update(
     name: &str,
     revision: Option<&str>,
 ) -> Result<UpdateOutcome, InstallError> {
-    let catalog = SkillCatalog::discover(roots);
+    // Discovery-only skills do not become update targets or obscure a
+    // previously managed skill of the same name.
+    let managed_roots = roots
+        .iter()
+        .filter(|root| root.source != SkillSource::ConventionalProject)
+        .cloned()
+        .collect::<Vec<_>>();
+    let catalog = SkillCatalog::discover(&managed_roots);
     let skill = catalog.get(name).ok_or_else(|| {
         InstallError::Usage(format!(
-            "unknown skill `{name}`; use `dx skills list` to see the installed skills"
+            "unknown skill `{name}` in managed roots; use `dx skills list` to see the installed skills"
         ))
     })?;
     let path = &skill.directory;

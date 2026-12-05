@@ -219,7 +219,9 @@ async fn a_plan_generation_server_tool_is_allowed_in_plan_mode() {
     );
 
     assert!(
-        tool.plan_mode_denial(&call).is_none(),
+        dx_core::Policy::new(Mode::Plan)
+            .mode_denial(tool.as_ref())
+            .is_none(),
         "a plan-generation server is the one plan mode may use"
     );
 

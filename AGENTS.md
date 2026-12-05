@@ -51,7 +51,7 @@ Rust edition 2024, resolver 3.
 **Runtime paths:**
 - State lives under `$XDG_STATE_HOME/dx`: `sessions/<id>/journal.jsonl` (created on first record, not at startup), `usage/`, `logs/dx.log` (created on first record), `trust.json`, and `auth.json`.
 - Config merges in order (highest precedence first): CLI flags, environment, `--config`, project `.dx/config.toml`, user `$XDG_CONFIG_HOME/dx/config.toml`, system `/etc/xdg/dx/config.toml`, defaults.
-- Skills in [.agents/skills/](.agents/skills/) are for the Pi/Claude development agents. dx never reads that directory: it discovers skills under `<project-root>/.dx/skills`, the user and system skill roots, and any configured `skills.paths`.
+- dx discovers skills under `<project-root>/.dx/skills`, then contained skills in `<project-root>/.agents/skills`, then the user and system roots and configured `skills.paths`. `.agents/skills` is discovery-only for dx; it is not an install/update target and adds no plan sandbox mount.
 
 ## Development environment
 

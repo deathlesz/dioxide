@@ -32,6 +32,7 @@ pub mod subagent;
 pub mod swarm;
 pub mod task;
 pub mod tool;
+pub mod tool_search;
 pub mod usage;
 pub mod worktree;
 

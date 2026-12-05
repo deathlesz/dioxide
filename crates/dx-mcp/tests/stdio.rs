@@ -219,9 +219,16 @@ async fn a_plan_agent_cannot_use_a_local_server_started_for_coding() {
 
     assert_eq!(tool.effect(), ToolEffect::ReadOnly);
 
-    let reason = tool
-        .plan_mode_denial(&call)
+    let gate = dx_core::Policy::new(Mode::Plan);
+    let reason = gate
+        .mode_denial(tool.as_ref())
         .expect("a coding-generation local tool is refused in plan mode");
+    assert_eq!(
+        gate.evaluate(tool.as_ref(), &call, &dx_core::subagent::AgentId::root()),
+        dx_core::policy::Decision::Deny {
+            reason: reason.clone()
+        }
+    );
 
     assert!(reason.contains("started for coding mode"), "{reason}");
     assert!(reason.contains("planning sandbox"), "{reason}");

@@ -14,6 +14,7 @@ use crate::compaction::{
 use crate::content::Content;
 use crate::context::{
     ContextBudget, Projection, estimate_messages, estimate_projected, estimate_tokens,
+    estimate_tools,
 };
 use crate::continuation::Continuation;
 use crate::error::{AgentError, ProviderError};
@@ -30,6 +31,7 @@ use crate::subagent::AgentId;
 use crate::tool::{
     Availability, ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolSpec, ToolStatus,
 };
+use crate::tool_search::{self, Activation, SearchScope};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -180,6 +182,7 @@ struct UsageBaseline {
     /// Number of raw conversation messages covered by the measured request.
     message_index: usize,
     tokens: u64,
+    prefix_tokens: u64,
 }
 
 /// One model step: what its stream produced and how it ended.
@@ -334,6 +337,7 @@ impl<'a> CompactionAccounting for JournalCompactionAccounting<'a> {
 pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
+    activation: Mutex<Activation>,
     policy: Policy,
     config: AgentConfig,
     context: ToolContext,
@@ -637,6 +641,7 @@ impl Agent {
         Self {
             provider,
             tools,
+            activation: Mutex::default(),
             policy,
             config,
             context,
@@ -780,7 +785,7 @@ impl Agent {
             base_system.push_str(&section);
         }
 
-        let conditional = self.conditional_tools_section(&caller);
+        let (tools, conditional) = self.offered_tools(&caller);
         let system = with_summary(format!("{base_system}{conditional}"), projection.as_ref());
         let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
 
@@ -788,7 +793,7 @@ impl Agent {
             model: self.config.model.clone(),
             system,
             messages: Arc::new(messages),
-            tools: self.tools.offered_specs(&caller),
+            tools,
             max_output_tokens: self.config.max_output_tokens,
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
@@ -819,6 +824,11 @@ impl Agent {
     /// already in flight.
     pub fn set_tools(&mut self, tools: Arc<ToolRegistry>) {
         self.tools = tools;
+        self.reset_discovery();
+    }
+
+    fn reset_discovery(&mut self) {
+        self.activation = Mutex::default();
     }
 
     pub fn policy(&self) -> Policy {
@@ -908,6 +918,8 @@ impl Agent {
     /// from every request, so a session switch must update it here.
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         self.config.session_id = session_id.into();
+        self.reset_discovery();
+        self.clear_usage_baseline();
     }
 
     pub fn supports_reasoning(&self) -> Option<bool> {
@@ -963,6 +975,9 @@ impl Agent {
     /// gate and the prompt but does not announce the change, because the
     /// conversation has no earlier mode to correct.
     pub fn set_mode(&mut self, mode: Mode) {
+        if self.policy.mode() != mode {
+            self.reset_discovery();
+        }
         self.policy.set_mode(mode);
         self.context.mode = mode;
 
@@ -1031,44 +1046,91 @@ impl Agent {
             .take()
     }
 
-    /// The `<conditional_tools>` section for the next request, or an empty
-    /// string when no conditional tool is offered.
-    ///
-    /// The base prompt lists only static tools, so a conditional tool has to be
-    /// described where it is actually offered. Nothing is appended when the set
-    /// is empty, which keeps the prompt byte-identical to a run without
-    /// conditional tools and friendly to the provider's prompt cache.
-    fn conditional_tools_section(&self, caller: &AgentId) -> String {
+    /// Take one request-boundary snapshot for the schemas, tool guidance, and
+    /// context estimate. Visibility has no effect on known-name dispatch.
+    fn offered_tools(&self, caller: &AgentId) -> (Vec<ToolSpec>, String) {
+        let lazy = self.tools.lazy_mcp();
+        let active = self
+            .activation
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut specs = Vec::new();
         let mut lines = String::new();
+        let mut searchable = false;
+        let mut search = None;
 
-        for name in self.tools.names() {
-            let Some(tool) = self.tools.get(name) else {
-                continue;
-            };
-
-            if !matches!(tool.availability(caller), Availability::Offered) {
+        for (name, tool) in self.tools.iter() {
+            let availability = tool.availability(caller);
+            if matches!(availability, Availability::Unavailable(_)) {
                 continue;
             }
 
+            if name == tool_search::NAME {
+                if lazy && self.policy.mode_denial(tool).is_none() {
+                    search = Some((specs.len(), tool.spec()));
+                }
+                continue;
+            }
+
+            let deferred = lazy && tool.schema_deferred();
+            if deferred {
+                if self.policy.mode_denial(tool).is_some() {
+                    continue;
+                }
+
+                searchable = true;
+                if !active.contains(name) {
+                    continue;
+                }
+            }
+
             let spec = tool.spec();
-            let guidance = self
-                .config
-                .conditional_guidance
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| first_sentence(&spec.description));
+            if !deferred && availability == Availability::Offered {
+                self.add_tool_guidance(&spec, &mut lines);
+            }
 
-            lines.push_str(&format!("\n- `{name}`: {guidance}"));
+            specs.push(spec);
         }
 
-        if lines.is_empty() {
-            return String::new();
+        if searchable && let Some((index, spec)) = search {
+            self.add_tool_guidance(&spec, &mut lines);
+            specs.insert(index, spec);
         }
 
-        format!(
-            "\n\n<conditional_tools>\nThese tools are available right now:{lines}\n\
-             </conditional_tools>"
-        )
+        let conditional = if lines.is_empty() {
+            lines
+        } else {
+            format!(
+                "\n\n<conditional_tools>\nThese tools are available right now:{lines}\n\
+                 </conditional_tools>"
+            )
+        };
+
+        (specs, conditional)
+    }
+
+    fn add_tool_guidance(&self, spec: &ToolSpec, lines: &mut String) {
+        let guidance = self
+            .config
+            .conditional_guidance
+            .get(&spec.name)
+            .cloned()
+            .unwrap_or_else(|| first_sentence(&spec.description));
+        lines.push_str(&format!("\n- `{}`: {guidance}", spec.name));
+    }
+
+    fn search_scope(&self, caller: &AgentId) -> Option<SearchScope> {
+        if !self.tools.lazy_mcp() {
+            return None;
+        }
+
+        let eligible = self.tools.iter().filter(|&(_, tool)| {
+            tool.schema_deferred()
+                && !matches!(tool.availability(caller), Availability::Unavailable(_))
+                && self.policy.mode_denial(tool).is_none()
+        });
+
+        SearchScope::new(eligible.map(|(_, tool)| tool.spec()))
     }
 
     /// The system prompt for the next request, with a pending switch notice.
@@ -1291,8 +1353,7 @@ impl Agent {
             // The offered set and its prompt section are decided at each request
             // boundary: a tool whose condition became true during the previous
             // step joins this request instead of the next turn.
-            let tool_specs = self.tools.offered_specs(&caller);
-            let conditional = self.conditional_tools_section(&caller);
+            let (tool_specs, conditional) = self.offered_tools(&caller);
             let system_for_estimate = format!("{}{}", self.config.system, conditional);
 
             if self.should_compact(conversation, &tool_specs, &system_for_estimate) {
@@ -1410,7 +1471,9 @@ impl Agent {
             }
 
             if let Some(tokens) = context_tokens {
-                self.set_usage_baseline(conversation.len(), tokens);
+                let prefix_tokens = estimate_tools(&tool_specs)
+                    .saturating_add(estimate_tokens(&system_for_estimate));
+                self.set_usage_baseline(conversation.len(), tokens, prefix_tokens);
             }
 
             if calls.is_empty() {
@@ -1517,7 +1580,18 @@ impl Agent {
                 continue;
             };
 
-            if let Decision::Deny { reason } = self.policy.evaluate(tool.as_ref(), call, &caller) {
+            let mut search_scope = None;
+            let denial = match self.policy.evaluate(tool.as_ref(), call, &caller) {
+                Decision::Deny { reason } => Some(reason),
+                Decision::Allow if call.name == tool_search::NAME => {
+                    search_scope = self.search_scope(&caller);
+                    search_scope
+                        .is_none()
+                        .then(|| "no eligible deferred tools are available for search".to_owned())
+                }
+                Decision::Allow => None,
+            };
+            if let Some(reason) = denial {
                 let result = ToolResult::denied(call, reason);
 
                 if let Err(error) = self
@@ -1550,7 +1624,8 @@ impl Agent {
                 break;
             }
 
-            let context = self.tool_context_for(call, events);
+            let mut context = self.tool_context_for(call, events);
+            context.search_scope = search_scope;
             let dispatched = tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -1558,6 +1633,7 @@ impl Agent {
             };
 
             let mut process_id = None;
+            let mut selected = None;
             let result = match dispatched {
                 None => ToolResult::new(
                     call,
@@ -1572,6 +1648,10 @@ impl Agent {
                         .and_then(|metadata| metadata.get("process_id"))
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
+
+                    if context.search_scope.is_some() {
+                        selected = output.metadata;
+                    }
 
                     ToolResult::new(call, ToolStatus::Ok, output.content, output.truncated)
                         .with_images(output.images)
@@ -1613,6 +1693,14 @@ impl Agent {
                 outcome = outcome.escalate(BatchOutcome::Journal(error));
 
                 break;
+            }
+
+            if let (Some(scope), Some(selected)) = (context.search_scope, selected) {
+                let mut activation = self
+                    .activation
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                scope.apply(&mut activation, &selected);
             }
 
             if cancelled {
@@ -2032,13 +2120,14 @@ impl Agent {
         failure
     }
 
-    fn set_usage_baseline(&self, message_index: usize, tokens: u64) {
+    fn set_usage_baseline(&self, message_index: usize, tokens: u64, prefix_tokens: u64) {
         *self
             .usage_baseline
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(UsageBaseline {
             message_index,
             tokens,
+            prefix_tokens,
         });
     }
 
@@ -2071,8 +2160,12 @@ impl Agent {
             let messages = conversation.messages();
 
             if baseline.message_index >= covered && baseline.message_index <= messages.len() {
+                let prefix = estimate_tools(tools).saturating_add(estimate_tokens(system));
+
                 return baseline
                     .tokens
+                    .saturating_add(prefix.saturating_sub(baseline.prefix_tokens))
+                    .saturating_sub(baseline.prefix_tokens.saturating_sub(prefix))
                     .saturating_add(estimate_messages(&messages[baseline.message_index..]));
             }
         }

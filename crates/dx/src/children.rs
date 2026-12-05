@@ -230,6 +230,8 @@ impl SessionChildFactory {
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
 
+        registry.set_lazy_mcp(root.tools.lazy_mcp());
+
         for name in allowed {
             if let Some(tool) = root.tools.get(&name) {
                 registry.register_arc(tool);
@@ -1205,6 +1207,7 @@ pub(crate) mod tests {
             max_output_bytes: 1024,
             deny_env: Vec::new(),
             tool_disabled: std::collections::BTreeSet::new(),
+            lazy_mcp: true,
             skill_roots: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,

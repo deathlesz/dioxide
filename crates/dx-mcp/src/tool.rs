@@ -1,7 +1,10 @@
 //! The core [`Tool`] adapter around one MCP server tool.
 
 use async_trait::async_trait;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use dx_core::subagent::AgentId;
+use dx_core::tool::{
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+};
 use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool as McpToolDef};
 use serde_json::{Map, Value};
 
@@ -119,6 +122,22 @@ impl Tool for McpTool {
         self.spec.clone()
     }
 
+    fn schema_deferred(&self) -> bool {
+        true
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        if self
+            .client
+            .current()
+            .is_some_and(|peer| !peer.is_transport_closed())
+        {
+            Availability::Always
+        } else {
+            Availability::Unavailable(format!("MCP server `{}` is not running", self.server))
+        }
+    }
+
     fn effect(&self) -> ToolEffect {
         if self.plan.is_read_only() {
             ToolEffect::ReadOnly
@@ -135,7 +154,7 @@ impl Tool for McpTool {
         Some(crate::hub::untrusted_message(&self.server))
     }
 
-    fn plan_mode_denial(&self, _call: &ToolCall) -> Option<String> {
+    fn plan_tool_denial(&self) -> Option<String> {
         coding_generation_denial(&self.server, self.local, self.spawn)
     }
 

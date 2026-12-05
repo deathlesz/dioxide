@@ -282,6 +282,13 @@ in
               inherited tool set.
             '';
           };
+        }
+        // optionalAttrs (!isSystem) {
+          lazy_mcp = optional types.bool ''
+            Defer MCP tool schemas until the model discovers them with
+            `tool_search` (the default). Set false to send every MCP schema
+            eagerly. This does not change server startup or authorization.
+          '';
         };
 
         mcp = scopedMcp;

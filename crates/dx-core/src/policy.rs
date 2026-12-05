@@ -171,26 +171,33 @@ impl Policy {
             };
         }
 
-        if self.mode != Mode::Plan {
-            return Decision::Allow;
-        }
-
-        if tool.effect() == ToolEffect::Mutating {
-            // A tool whose generic message would mislead may say why it is
-            // refused at all, so the gate owns that fallback rather than every
-            // caller repeating it.
-            return Decision::Deny {
-                reason: tool
-                    .denial_reason()
-                    .unwrap_or_else(|| GENERIC_MUTATION_DENIAL.to_owned()),
-            };
-        }
-
-        if let Some(reason) = tool.plan_mode_denial(call) {
+        if let Some(reason) = self.mode_denial(tool).or_else(|| {
+            if self.mode == Mode::Plan {
+                tool.plan_mode_denial(call)
+            } else {
+                None
+            }
+        }) {
             return Decision::Deny { reason };
         }
 
         Decision::Allow
+    }
+
+    /// The part of the mode gate that can be used without call arguments.
+    pub fn mode_denial(&self, tool: &dyn Tool) -> Option<String> {
+        if self.mode != Mode::Plan {
+            return None;
+        }
+
+        if tool.effect() == ToolEffect::Mutating {
+            return Some(
+                tool.denial_reason()
+                    .unwrap_or_else(|| GENERIC_MUTATION_DENIAL.to_owned()),
+            );
+        }
+
+        tool.plan_tool_denial()
     }
 }
 
