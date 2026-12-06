@@ -108,6 +108,37 @@ The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). S
 - **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`. Servers still start at launch, but dx sends tool schemas on demand after the model calls `tool_search`. For eager schemas, set `lazy_mcp = false` under `[tools]` in user config or `--config`. `/mcp` still lists discovered tools.
 - **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. A child keeps the mode it was started in, so switching modes later never changes what a running or sleeping child may do. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
 
+### Compose tool calls with codemode
+
+The model can use `codemode` to combine native file tools and eligible MCP tools in one model call. It supplies `{"code":"..."}`, an async JavaScript function body. `tools.search(query)` finds up to three matches without activating MCP schemas; `tools.schema(name)` returns a tool's exact schema or `null`; `tools.call(name, args)` returns `{status, content, truncated, images}`. Image entries only describe MIME types; use direct `read_file` to see an image.
+
+Read files concurrently and return a small excerpt from each:
+
+```js
+const files = await Promise.all(
+    ["README.md", "Cargo.toml"].map(path => tools.call("read_file", {path}))
+);
+return files.map(({status, content}) => ({status, excerpt: content.slice(0, 500)}));
+```
+
+In Coding mode, read before attempting an exact edit:
+
+```js
+const path = "settings.toml";
+const read = await tools.call("read_file", {path});
+if (read.status !== "ok") return {status: read.status};
+if (!read.content.includes("enabled = false")) return "No edit needed";
+const edit = await tools.call("edit_file", {
+    path,
+    edits: [{old_text: "enabled = false", new_text: "enabled = true"}],
+});
+return {status: edit.status, detail: edit.content.slice(0, 1000)};
+```
+
+Each call has 60 seconds, 32 nested call attempts, and a 32 KiB explicit-return limit. Source and per-call JSON arguments are capped at 64 KiB; schemas and each nested text result are capped at 32 KiB. At most eight consecutive reads overlap; writes and MCP calls are exclusive and ordered. Await all requests. Scripts have no shell, host I/O, imports, or persistent state. Plan mode only permits native reads and existing Plan-trusted MCP calls.
+
+`codemode` is available by default when there is an eligible target, independently of `lazy_mcp`. Children can only use their own allowed tools and can explicitly exclude codemode with `-codemode`. To turn it off, set `disabled = ["codemode"]` under `[tools]`. If Bubblewrap or the worker cannot start, use direct tools; dx never runs the script unsandboxed. Direct tool calls and `tool_search` are unchanged. Nested calls are journaled under the outer call and expandable with **Ctrl-O**; JSONL v1 start/result events carry the optional `parent_call_id`. Text output shows nested names and statuses, not their payloads.
+
 ## Swarms
 
 `/swarm <task>` makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board. A live swarm locks the mode: `/swarm finish` first, then switch.

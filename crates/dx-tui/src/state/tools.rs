@@ -1,6 +1,8 @@
 use std::time::Instant;
 
-use dx_core::tool::ToolStatus;
+use dx_core::codemode::AuditCall;
+use dx_core::event::AgentEvent;
+use dx_core::tool::{ToolStatus, truncate_output};
 
 use super::{
     AppState, CardPlacement, Entry, TOOL_PROGRESS_CAP, ToolPreview, ToolRun, ToolRunResult,
@@ -12,6 +14,7 @@ use super::{
 pub struct ToolRuns {
     pub runs: Vec<ToolRun>,
     pub(crate) index: std::collections::HashMap<String, usize>,
+    nested: std::collections::HashMap<String, Vec<NestedRow>>,
     /// Dispatch counter behind [`CardPlacement::seq`].
     pub(crate) next_card_seq: u64,
 }
@@ -97,6 +100,7 @@ impl ToolRuns {
 
     pub(crate) fn remove_at(&mut self, index: usize) -> ToolRun {
         let run = self.runs.remove(index);
+        self.nested.remove(&run.call_id);
 
         // Removing shifts every later index; rebuild the lookup.
         self.reindex();
@@ -108,12 +112,77 @@ impl ToolRuns {
     /// card live; its exit is not tied to the turn that started it.
     pub(crate) fn retain_processes(&mut self) {
         self.runs.retain(|run| run.process_id.is_some());
+        self.nested.clear();
         self.reindex();
     }
 
     pub(crate) fn clear(&mut self) {
         self.runs.clear();
         self.index.clear();
+        self.nested.clear();
+    }
+
+    pub(crate) fn apply_nested(&mut self, event: &AgentEvent) -> bool {
+        let (parent, id, tool, args, result) = match event {
+            AgentEvent::ToolCallStarted {
+                parent_call_id: Some(parent),
+                call_id,
+                tool,
+                arguments,
+            } => (parent, call_id, tool, Some(arguments), None),
+            AgentEvent::ToolResult {
+                parent_call_id: Some(parent),
+                call_id,
+                tool,
+                nested_arguments,
+                status,
+                content,
+                truncated,
+                ..
+            } => (
+                parent,
+                call_id,
+                tool,
+                nested_arguments.as_ref(),
+                Some((*status, content.as_str(), *truncated)),
+            ),
+            _ => return false,
+        };
+        let Some(&index) = self.index.get(parent) else {
+            return true;
+        };
+        let calls = self.nested.entry(parent.clone()).or_default();
+        let row = if let Some(position) = calls.iter().position(|row| row.id == *id) {
+            &mut calls[position]
+        } else {
+            calls.push(NestedRow {
+                id: id.clone(),
+                tool: tool.clone(),
+                args: None,
+                outcome: None,
+            });
+            calls.last_mut().expect("inserted nested row")
+        };
+        if let Some(args) = args {
+            row.args = Some(args.to_string());
+        }
+        if let Some((status, content, truncated)) = result {
+            row.outcome = Some((status, content.to_owned(), truncated));
+        }
+        let run = &mut self.runs[index];
+        run.preview = audit_preview(calls);
+        run.generation = run.generation.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn seed_nested(&mut self, parent: &str, audit: Vec<AuditCall>) {
+        if !audit.is_empty()
+            && let Some(&index) = self.index.get(parent)
+        {
+            let calls = audit.iter().map(NestedRow::from).collect::<Vec<_>>();
+            self.runs[index].preview = audit_preview(&calls);
+            self.nested.insert(parent.to_owned(), calls);
+        }
     }
 
     fn reindex(&mut self) {
@@ -122,6 +191,81 @@ impl ToolRuns {
         for (position, run) in self.runs.iter().enumerate() {
             self.index.insert(run.call_id.clone(), position);
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NestedRow {
+    id: String,
+    tool: String,
+    args: Option<String>,
+    outcome: Option<(ToolStatus, String, bool)>,
+}
+
+impl From<&AuditCall> for NestedRow {
+    fn from(audit: &AuditCall) -> Self {
+        Self {
+            id: audit.call.id.as_str().to_owned(),
+            tool: audit.call.name.clone(),
+            args: Some(audit.call.arguments.to_string()),
+            outcome: (!audit.pending).then(|| {
+                (
+                    audit.result.status,
+                    audit.result.content.clone(),
+                    audit.result.truncated,
+                )
+            }),
+        }
+    }
+}
+
+pub(super) fn restored_audit_preview(audit: &[AuditCall]) -> ToolPreview {
+    audit_preview(&audit.iter().map(NestedRow::from).collect::<Vec<_>>())
+}
+
+fn audit_preview(calls: &[NestedRow]) -> ToolPreview {
+    use std::fmt::Write as _;
+
+    let mut text = String::new();
+    for child in calls {
+        let status = child.outcome.as_ref().map_or_else(
+            || "pending".to_owned(),
+            |(status, ..)| status_label(*status),
+        );
+        let safe = |text: &str| {
+            text.chars()
+                .map(|ch| {
+                    if ch.is_control() && ch != '\n' {
+                        '�'
+                    } else {
+                        ch
+                    }
+                })
+                .collect::<String>()
+        };
+        let _ = writeln!(text, "  · {}: {status}", safe(&child.tool));
+        if let Some(args) = &child.args {
+            let (args, _) = truncate_output(safe(args), dx_core::codemode::ARGUMENT_LIMIT);
+            let _ = writeln!(text, "    args: {args}");
+        }
+        if let Some((_, content, truncated)) = &child.outcome {
+            let (content, clipped) =
+                truncate_output(safe(content), dx_core::codemode::OUTPUT_LIMIT);
+            let _ = writeln!(
+                text,
+                "    result{}: {content}",
+                if *truncated || clipped {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    ToolPreview {
+        text,
+        kind: super::PreviewKind::Audit,
+        language: None,
     }
 }
 

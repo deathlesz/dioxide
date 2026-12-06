@@ -409,11 +409,14 @@ mod tests {
 
                         for event in [
                             AgentEvent::ToolCallStarted {
+                                parent_call_id: None,
                                 call_id: "call-1".to_owned(),
                                 tool: "present_plan".to_owned(),
                                 arguments: serde_json::json!({ "plan": "# Plan" }),
                             },
                             AgentEvent::ToolResult {
+                                nested_arguments: None,
+                                parent_call_id: None,
                                 call_id: "call-1".to_owned(),
                                 tool: "present_plan".to_owned(),
                                 status: dx_core::tool::ToolStatus::Ok,
@@ -510,6 +513,7 @@ mod tests {
         tx.send(UiEvent::from(AgentEvent::AgentEvent {
             agent: "a2".to_owned(),
             event: Box::new(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "bash".to_owned(),
                 arguments: serde_json::json!({ "command": "cargo test" }),
@@ -544,6 +548,7 @@ mod tests {
         let mut state = state();
 
         tx.send(UiEvent::from(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({}),

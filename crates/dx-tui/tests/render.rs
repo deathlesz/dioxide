@@ -120,11 +120,14 @@ fn tool_cards_composer_footer_and_jump_share_horizontal_bounds() {
         app.sidebar_visible = sidebar_visible;
         app.set_input("draft text");
         app.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".into(),
             tool: "bash".into(),
             arguments: json!({ "command": "printf sample" }),
         });
         app.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".into(),
             tool: "bash".into(),
             status: ToolStatus::Ok,
@@ -657,6 +660,7 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
 
     resumed.apply_event(UiControl::HistoryRestored {
         entries: vec![dx_core::event::HistoryEntry {
+            nested_audit: Vec::new(),
             arguments: None,
             role: dx_core::event::HistoryRole::User,
             images: Vec::new(),
@@ -846,11 +850,14 @@ fn renders_tool_headers_with_status_titles_and_output() {
     app.transcript.expanded = true;
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         arguments: json!({ "path": "src/lib.rs" }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         status: ToolStatus::Ok,
@@ -875,11 +882,14 @@ fn a_recall_card_shows_the_query_and_no_model_wrapper() {
                   «steering» «recall» path.\n\nResume one with `dx --resume <id>`.\n</recall>";
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "recall".to_owned(),
         arguments: json!({ "query": "steering recall" }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "recall".to_owned(),
         status: ToolStatus::Ok,
@@ -914,6 +924,8 @@ fn long_tool_output_collapses_and_ctrl_o_expands_it() {
         .join("\n");
 
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         status: ToolStatus::Ok,
@@ -954,6 +966,8 @@ fn a_failed_bash_result_shows_the_error_glyph_and_every_line() {
         .join("\n");
 
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         status: ToolStatus::Ok,
@@ -984,6 +998,7 @@ fn a_long_bash_command_wraps_in_the_card_header() {
     app.transcript.expanded = true;
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         arguments: json!({
@@ -991,6 +1006,8 @@ fn a_long_bash_command_wraps_in_the_card_header() {
         }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         status: ToolStatus::Ok,
@@ -1021,6 +1038,8 @@ fn a_denied_tool_result_renders_in_full_and_is_not_collapsed() {
         .join("\n");
 
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "edit_file".to_owned(),
         status: ToolStatus::Denied,
@@ -1069,6 +1088,8 @@ fn a_long_tool_result_fits_a_narrow_terminal_viewport() {
         .join("\n");
 
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         status: ToolStatus::Ok,
@@ -2275,6 +2296,7 @@ fn an_agent_tool_card_shows_the_prompt_it_was_given() {
     app.transcript.expanded = true;
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "spawn_agents".to_owned(),
         arguments: json!({
@@ -2282,6 +2304,8 @@ fn an_agent_tool_card_shows_the_prompt_it_was_given() {
         }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "spawn_agents".to_owned(),
         status: ToolStatus::Ok,
@@ -2375,11 +2399,14 @@ fn a_tool_card_that_returned_an_image_shows_its_caption_under_the_body() {
     app.transcript.expanded = true;
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         arguments: json!({ "path": "shot.png" }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         status: ToolStatus::Ok,
@@ -2445,11 +2472,14 @@ fn expanding_a_card_with_an_image_keeps_the_preview_attached() {
     let mut app = state();
 
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         arguments: json!({ "path": "shot.png" }),
     });
     app.apply_event(AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "read_file".to_owned(),
         status: ToolStatus::Ok,
@@ -2628,6 +2658,7 @@ fn the_picker_shows_each_rows_provider_in_brackets() {
 /// A journal-restored notice, as the resume path sees it.
 fn resumed_notice() -> dx_core::event::HistoryEntry {
     dx_core::event::HistoryEntry {
+        nested_audit: Vec::new(),
         role: dx_core::event::HistoryRole::Info,
         text: dx_core::notice::ProcessNotice {
             process_id: "process-1".to_owned(),
@@ -2678,6 +2709,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
     app.apply_event(UiControl::HistoryRestored {
         entries: vec![
             dx_core::event::HistoryEntry {
+                nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: "before\n".to_owned(),
                 images: Vec::new(),
@@ -2691,6 +2723,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
             },
             resumed_notice(),
             dx_core::event::HistoryEntry {
+                nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: "after\n".to_owned(),
                 images: Vec::new(),
@@ -2966,6 +2999,7 @@ fn a_cached_index_draws_the_same_frames_as_a_fresh_one() {
         Entry::Assistant("a first answer\non two lines".to_owned()),
     ];
     app.apply_event(AgentEvent::ToolCallStarted {
+        parent_call_id: None,
         call_id: "call-1".to_owned(),
         tool: "bash".to_owned(),
         arguments: json!({ "command": "cargo test" }),
@@ -3058,6 +3092,7 @@ fn working_member(app: &mut AppState) {
     app.apply_event(AgentEvent::AgentEvent {
         agent: "a1".to_owned(),
         event: Box::new(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: json!({ "command": "cargo test" }),
@@ -3185,6 +3220,7 @@ fn one_blank_row_separates_the_transcript_from_the_member_banner() {
         session_id: "session-1".to_owned(),
         entries: (0..30)
             .map(|i| dx_core::event::HistoryEntry {
+                nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Assistant,
                 text: format!("member answer {i}"),
                 images: Vec::new(),
@@ -3321,6 +3357,7 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
         agent: "a1".to_owned(),
         session_id: "session-1".to_owned(),
         entries: vec![dx_core::event::HistoryEntry {
+            nested_audit: Vec::new(),
             role: dx_core::event::HistoryRole::Assistant,
             text: "the member's own answer".to_owned(),
             images: Vec::new(),

@@ -2947,6 +2947,167 @@ async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_nested_messages() {
+    let code = r#"
+        const specs = await tools.search('mcp__fake__echo');
+        const schema = await tools.schema(specs[0].name);
+        if (schema.parameters.required[0] !== 'text') throw new Error('schema missing');
+        const [left, right] = await Promise.all([
+            tools.call('read_file', {path: 'left.txt'}),
+            tools.call('read_file', {path: 'right.txt'}),
+        ]);
+        if (left.status !== 'ok' || right.status !== 'ok') throw new Error('read failed');
+        const edit = await tools.call('edit_file', {path: 'left.txt', edits: [{old_text:'old', new_text:'new'}]});
+        const echo = await tools.call(schema.name, {text: right.content});
+        return [edit.status, echo.status];
+    "#;
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream("outer", "codemode", &json!({"code": code}))),
+        Reply::body(text_stream("done")),
+        Reply::body(text_stream("resumed")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    project.write("left.txt", "old\n");
+    project.write("right.txt", "only visible to the nested audit\n");
+    project.write_user_config(&format!(
+        "[mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\npass_env = [\"DX_FAKE_METHOD_LOG\"]\n",
+        bash_on_path(), mcp_server_script().display(),
+    ));
+    let output = project
+        .command()
+        .env("DX_FAKE_METHOD_LOG", project.path("methods"))
+        .args(["run", "compose file work", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = json_lines(&output.stdout);
+    let results: Vec<_> = events
+        .iter()
+        .map(|event| &event["event"])
+        .filter(|event| event["type"] == "tool_result")
+        .collect();
+    let outer = results
+        .iter()
+        .find(|event| event["tool"] == "codemode")
+        .unwrap();
+    if std::env::var("DX_SANDBOX_TESTS").as_deref() != Ok("required")
+        && outer["content"] == "codemode isolation or worker startup failed; use direct tool calls"
+    {
+        return;
+    }
+    assert_eq!(outer["content"], r#"["ok","ok"]"#, "{events:?}");
+    assert!(outer.get("parent_call_id").is_none());
+    assert_eq!(project.read("left.txt"), "new\n");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|event| event["parent_call_id"] == "outer")
+            .count(),
+        4
+    );
+    assert!(
+        project
+            .read("methods")
+            .lines()
+            .any(|line| line == "tools/call")
+    );
+
+    let id = session_id(&project);
+    let journal = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let nested: Vec<_> = journal_records(&journal, "tool_result")
+        .into_iter()
+        .filter(|line| line["parent_call_id"] == "outer")
+        .collect();
+    assert_eq!(nested.len(), 4);
+    assert!(nested.iter().all(|line| line["arguments"].is_object()));
+
+    project
+        .command()
+        .env("DX_FAKE_METHOD_LOG", project.path("resume-methods"))
+        .args(["--resume", &id, "run", "continue"])
+        .assert()
+        .success();
+    let requests = server.requests();
+    for (index, request) in requests.iter().enumerate() {
+        let names = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["function"]["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            names.contains(&"codemode")
+                && names.contains(&"read_file")
+                && names.contains(&"tool_search"),
+            "request {index}: {names:?}"
+        );
+        assert!(!names.contains(&"mcp__fake__echo"));
+        let transcript = request.body["messages"].to_string();
+        assert!(!transcript.contains("only visible to the nested audit"));
+        assert!(
+            nested
+                .iter()
+                .all(|line| !transcript.contains(line["result"]["call_id"].as_str().unwrap()))
+        );
+    }
+    assert_eq!(project.read("left.txt"), "new\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_refuses_without_isolation_or_when_disabled_and_keeps_direct_schemas() {
+    for disabled in [false, true] {
+        let server = FakeServer::start(vec![
+            Reply::body(tool_stream("outer", "codemode", &json!({"code":"return tools.call('write_file',{path:'untouched', content:'bad'})"}))),
+            Reply::body(text_stream("done")),
+        ]).await;
+        let project = Project::new(&server);
+        project.write_user_config(if disabled {
+            "[tools]\nlazy_mcp = false\ndisabled = [\"codemode\"]\n"
+        } else {
+            "[tools]\nlazy_mcp = false\n"
+        });
+        let output = project
+            .command()
+            .env("DX_SANDBOX", "disabled")
+            .args(["run", "compose", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let events = json_lines(&output.stdout);
+        let result = events
+            .iter()
+            .map(|event| &event["event"])
+            .find(|event| event["type"] == "tool_result")
+            .unwrap();
+        assert_eq!(result["status"], if disabled { "denied" } else { "error" });
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"].get("parent_call_id").is_none())
+        );
+        assert!(!project.path("untouched").exists());
+        let requests = server.requests();
+        let names = requests[0].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["function"]["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names.contains(&"codemode"), !disabled);
+        assert!(names.contains(&"read_file") && names.contains(&"write_file"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_tool_search_controls_wire_visibility_without_remote_dispatch() {
     for eager in [false, true] {
         let server = FakeServer::start(if eager {

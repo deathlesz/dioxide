@@ -92,6 +92,7 @@ pub enum PreviewKind {
     None,
     Diff,
     Code,
+    Audit,
 }
 
 /// Display-only preview derived from a tool call and its result.
@@ -175,6 +176,7 @@ pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
         "skill" => Cow::Borrowed("Skill"),
         "recall" => Cow::Borrowed("Recall"),
         dx_core::tool_search::NAME => Cow::Borrowed("Search tools"),
+        dx_core::codemode::NAME => Cow::Borrowed("Run JavaScript"),
         // The delegation, board, and task tools say what they act on in their
         // title, so the label only has to say which call it is.
         "spawn_agents" => Cow::Borrowed("Spawn agents"),
@@ -672,6 +674,9 @@ impl AppState {
     /// Apply one agent event. Text deltas are coalesced into `streaming` until
     /// the model reports the completed message.
     fn apply_agent_event(&mut self, event: AgentEvent) {
+        if self.tools.apply_nested(&event) {
+            return;
+        }
         match event {
             AgentEvent::TurnStarted { turn } => {
                 self.overlays.pending_plan = None;
@@ -693,6 +698,7 @@ impl AppState {
                 call_id,
                 tool,
                 arguments,
+                ..
             } => {
                 self.start_tool_call(call_id, tool, arguments);
             }
@@ -719,6 +725,7 @@ impl AppState {
                 truncated,
                 process_id,
                 images,
+                ..
             } => {
                 self.tool_result(ToolOutcome {
                     call_id,
@@ -1499,13 +1506,17 @@ fn entries_from_history(
                         .status
                         .map(status_label)
                         .unwrap_or_else(|| "ok".to_owned());
-                    let preview = entry
-                        .arguments
-                        .as_ref()
-                        .map(|arguments| {
-                            preview_from_restored(&name, arguments, entry.status, &entry.text)
-                        })
-                        .unwrap_or_default();
+                    let preview = if !entry.nested_audit.is_empty() {
+                        tools::restored_audit_preview(&entry.nested_audit)
+                    } else {
+                        entry
+                            .arguments
+                            .as_ref()
+                            .map(|args| {
+                                preview_from_restored(&name, args, entry.status, &entry.text)
+                            })
+                            .unwrap_or_default()
+                    };
                     let title = entry
                         .arguments
                         .as_ref()
@@ -1821,6 +1832,10 @@ fn preview_from_result(
     status: ToolStatus,
     content: &str,
 ) -> ToolPreview {
+    if fallback.kind == PreviewKind::Audit {
+        return fallback.clone();
+    }
+
     if matches!(
         status,
         ToolStatus::Denied | ToolStatus::NotExecuted | ToolStatus::Indeterminate
@@ -2340,11 +2355,14 @@ mod tests {
             let mut state = state();
 
             state.apply_event(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: case.tool.to_owned(),
                 arguments: case.arguments.clone(),
             });
             state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: case.tool.to_owned(),
                 status: case.status,
@@ -2372,6 +2390,7 @@ mod tests {
 
             let restored = entries_from_history(
                 vec![HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: case.content.to_owned(),
                     images: Vec::new(),
@@ -2443,6 +2462,7 @@ mod tests {
         ] {
             let restored = entries_from_history(
                 vec![HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
                     images: Vec::new(),
@@ -2472,6 +2492,7 @@ mod tests {
         assert!(
             entries_from_history(
                 vec![HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
                     images: Vec::new(),
@@ -2525,6 +2546,7 @@ mod tests {
 
         for (call_id, text) in [("call-1", "first"), ("call-2", "second")] {
             state.apply_event(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "board_post".to_owned(),
                 arguments: serde_json::json!({ "text": text }),
@@ -2533,6 +2555,8 @@ mod tests {
 
         for (call_id, id) in [("call-2", 8), ("call-1", 7)] {
             state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "board_post".to_owned(),
                 status: ToolStatus::Ok,
@@ -2777,6 +2801,7 @@ mod tests {
         });
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 arguments: None,
                 role: HistoryRole::User,
                 images: Vec::new(),
@@ -2804,6 +2829,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "sleep 10" }),
@@ -2865,6 +2891,7 @@ mod tests {
             text: "first".to_owned(),
         });
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             arguments: serde_json::json!({ "path": "src/lib.rs" }),
@@ -2928,6 +2955,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Info,
                 text: envelope,
                 images: Vec::new(),
@@ -2990,6 +3018,7 @@ mod tests {
 
             state.apply_event(UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Info,
                     text: envelope,
                     images: Vec::new(),
@@ -3042,6 +3071,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Info,
                 text: envelope,
                 images: Vec::new(),
@@ -3074,6 +3104,7 @@ mod tests {
 
             state.apply_event(UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Info,
                     text: text.clone(),
                     images: Vec::new(),
@@ -3101,6 +3132,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Assistant,
                 text: "\n\n".to_owned(),
                 images: Vec::new(),
@@ -3362,6 +3394,7 @@ mod tests {
         });
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 arguments: None,
                 role: HistoryRole::User,
                 images: Vec::new(),
@@ -3581,6 +3614,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "make", "background": true }),
@@ -3596,6 +3630,8 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
 
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -3648,6 +3684,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "true", "background": true }),
@@ -3669,6 +3706,8 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
 
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -3693,11 +3732,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "make", "background": true }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -3726,11 +3768,14 @@ mod tests {
             ("call-stop", "process_stop"),
         ] {
             state.apply_event(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: tool.to_owned(),
                 arguments: serde_json::json!({ "process_id": "process-1" }),
             });
             state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: tool.to_owned(),
                 status: ToolStatus::Ok,
@@ -3768,6 +3813,7 @@ mod tests {
             delivery_id: None,
         });
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             arguments: serde_json::json!({ "path": "src/lib.rs" }),
@@ -3777,6 +3823,8 @@ mod tests {
             message: "slow provider".to_owned(),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             status: ToolStatus::Ok,
@@ -3809,11 +3857,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "make", "background": true }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -3855,6 +3906,7 @@ mod tests {
 
         for call_id in ["call-1", "call-2"] {
             state.apply_event(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "read_file".to_owned(),
                 arguments: serde_json::json!({ "path": "src/lib.rs" }),
@@ -3863,6 +3915,8 @@ mod tests {
 
         for call_id in ["call-2", "call-1"] {
             state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "read_file".to_owned(),
                 status: ToolStatus::Ok,
@@ -3902,11 +3956,14 @@ mod tests {
             session_id: "another-session".to_owned(),
         });
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "make", "background": true }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -3985,6 +4042,7 @@ mod tests {
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![
                 HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: dx_core::event::HistoryRole::User,
                     text: String::new(),
                     images: vec![image.clone()],
@@ -3997,6 +4055,7 @@ mod tests {
                     delivery_id: None,
                 },
                 HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: dx_core::event::HistoryRole::Assistant,
                     text: "described".to_owned(),
                     images: Vec::new(),
@@ -4026,6 +4085,8 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Denied,
@@ -4147,6 +4208,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 images: Vec::new(),
                 text: "<skill name=\"review\">body</skill>".to_owned(),
@@ -4182,6 +4244,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cargo test" }),
@@ -4207,6 +4270,8 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
 
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -4229,6 +4294,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "yes" }),
@@ -4347,11 +4413,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             arguments: serde_json::json!({ "path": "src/lib.rs" }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             status: ToolStatus::Ok,
@@ -4535,11 +4604,14 @@ mod tests {
         let plan = "# Ship it";
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             arguments: serde_json::json!({ "plan": plan }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             status: ToolStatus::Ok,
@@ -4578,11 +4650,14 @@ mod tests {
             state.header.mode = dx_core::policy::Mode::Plan;
             state.apply_event(AgentEvent::TurnStarted { turn: 1 });
             state.apply_event(AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "present_plan".to_owned(),
                 arguments: serde_json::json!({ "plan": plan }),
             });
             state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "present_plan".to_owned(),
                 status: ToolStatus::Ok,
@@ -4630,11 +4705,14 @@ mod tests {
         let mut coding = state();
 
         coding.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             arguments: serde_json::json!({ "plan": "# Ship it" }),
         });
         coding.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             status: ToolStatus::Ok,
@@ -4655,6 +4733,7 @@ mod tests {
         restored.header.mode = dx_core::policy::Mode::Plan;
         restored.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 images: Vec::new(),
                 text: "the plan was stored for review".to_owned(),
@@ -4676,11 +4755,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             arguments: serde_json::json!({ "plan": "not reached" }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "present_plan".to_owned(),
             status: ToolStatus::Error,
@@ -4729,6 +4811,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 images: Vec::new(),
                 text: "the plan was stored for review".to_owned(),
@@ -4758,11 +4841,14 @@ mod tests {
         let patch = "@@ -1 +1 @@\n-old\n+new";
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "apply_patch".to_owned(),
             arguments: serde_json::json!({ "patch": patch }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "apply_patch".to_owned(),
             status: ToolStatus::Ok,
@@ -4789,11 +4875,14 @@ mod tests {
                       with `dx --resume <id>`.\n</recall>";
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "recall".to_owned(),
             arguments: serde_json::json!({ "query": "steering recall", "scope": "all" }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "recall".to_owned(),
             status: ToolStatus::Ok,
@@ -4824,11 +4913,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             arguments: serde_json::json!({ "path": "src/lib.rs" }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "read_file".to_owned(),
             status: ToolStatus::Ok,
@@ -4852,11 +4944,14 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "git diff" }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: ToolStatus::Ok,
@@ -4879,6 +4974,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             arguments: serde_json::json!({
@@ -4887,6 +4983,8 @@ mod tests {
             }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             status: ToolStatus::Denied,
@@ -4908,6 +5006,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             arguments: serde_json::json!({
@@ -4916,6 +5015,8 @@ mod tests {
             }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             status: ToolStatus::Ok,
@@ -4940,6 +5041,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             arguments: serde_json::json!({
@@ -4951,6 +5053,8 @@ mod tests {
             }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             status: ToolStatus::Ok,
@@ -4973,6 +5077,7 @@ mod tests {
         let mut state = state();
 
         state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             arguments: serde_json::json!({
@@ -4982,6 +5087,8 @@ mod tests {
             }),
         });
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "edit_file".to_owned(),
             status: ToolStatus::Ok,
@@ -5292,6 +5399,7 @@ mod tests {
         let entries = entries_from_history(
             vec![
                 HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
                     images: Vec::new(),
@@ -5304,6 +5412,7 @@ mod tests {
                     delivery_id: None,
                 },
                 HistoryEntry {
+                    nested_audit: Vec::new(),
                     role: HistoryRole::Assistant,
                     text: "still working".to_owned(),
                     images: Vec::new(),
@@ -5325,6 +5434,7 @@ mod tests {
 
     fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
+            nested_audit: Vec::new(),
             role,
             text: text.to_owned(),
             images: Vec::new(),

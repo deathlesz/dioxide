@@ -24,6 +24,10 @@ dx-tools = { path = "crates/dx-tools" }
 dx-tui = { path = "crates/dx-tui" }
 dx-sandbox = { path = "crates/dx-sandbox" }
 dx-mcp = { path = "crates/dx-mcp" }
+dx-codemode = { path = "crates/dx-codemode" }
+
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
+goblin = { version = "0.10.7", default-features = false, features = ["elf32", "elf64", "endian_fd"] }
 
 async-trait = "0.1.92"
 futures-core = "0.3.34"

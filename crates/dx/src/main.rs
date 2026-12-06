@@ -39,6 +39,7 @@ mod chatgpt_auth;
 mod child_journal;
 mod children;
 mod cli;
+mod codemode;
 mod compaction;
 mod compose;
 mod config;
@@ -69,6 +70,17 @@ mod usage;
 mod worktrees;
 
 fn main() -> std::process::ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(dx_codemode::WORKER_ARG.as_ref()) {
+        let limited = dx_sandbox::limit_codemode_worker().is_ok();
+        let ok = limited
+            && dx_codemode::worker(std::io::stdin().lock(), std::io::stdout().lock()).is_ok();
+        return if ok {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
+
     let cli = Cli::parse();
 
     let paths = match StatePaths::discover(&EnvSource::Process) {
@@ -709,7 +721,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         swarm: loaded.as_ref().and_then(|loaded| loaded.swarm.clone()),
     };
 
-    let session = match compose::build_interactive(compose::SessionInputs {
+    let mut session = match compose::build_interactive(compose::SessionInputs {
         settings: &settings,
         instructions: &instructions,
         questions: Some(bridge.question_router.clone()),
@@ -774,6 +786,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         .unwrap_or_default();
     let _ = endpoints.auth_tx.send(auth_sources.snapshot());
 
+    session.nested_audit = loaded.map(|loaded| loaded.nested_audit).unwrap_or_default();
     let driver = tokio::spawn(driver::drive(session, endpoints, init));
 
     // The interface waits on the driver's end as well as its events: a driver
@@ -1258,17 +1271,15 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
         }
     };
 
-    // Cancellation is watched from its own task: the loop waits inside the
-    // output queue when stdout is stalled, and the token is what releases both.
+    // The token releases the loop even if it is waiting on a stalled output
+    // queue. Only the shutdown path pauses members: aborting this task must
+    // never interrupt the journal write after a member was marked paused.
     let interrupts = {
         let cancel = cancel.clone();
-        let agents = session.agents.clone();
-        let emitter = emitter.clone();
 
         tokio::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
                 cancel.cancel();
-                pause_headless_children(&agents, &emitter).await;
             }
         })
     };

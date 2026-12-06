@@ -348,7 +348,9 @@ async fn read_request(
         let read = stream.read(&mut chunk).await?;
 
         if read == 0 {
-            return Ok((String::new(), String::new(), Vec::new(), String::new()));
+            // A connection closed before sending headers is not a request and
+            // must not take a reply from the fixture's queue.
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
 
         buffer.extend_from_slice(&chunk[..read]);

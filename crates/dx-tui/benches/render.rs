@@ -635,6 +635,7 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
                 let agent = MEMBERS[index % MEMBERS.len()].0.to_owned();
                 let event = match index % 10 {
                     7 => AgentEvent::ToolCallStarted {
+                        parent_call_id: None,
                         call_id: format!("call-{index}"),
                         tool: "bash".to_owned(),
                         arguments: serde_json::json!({"command": "cargo test"}),
@@ -645,6 +646,8 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
                         truncated: false,
                     },
                     9 => AgentEvent::ToolResult {
+                        nested_arguments: None,
+                        parent_call_id: None,
                         call_id: format!("call-{}", index - 2),
                         tool: "bash".to_owned(),
                         status: ToolStatus::Ok,
@@ -701,6 +704,7 @@ fn swarm_member_view_burst_frame(bencher: Bencher) {
                         agent: view.id.clone(),
                         event: Box::new(match index % 10 {
                             7 => AgentEvent::ToolCallStarted {
+                                parent_call_id: None,
                                 call_id: format!("call-{index}"),
                                 tool: "bash".to_owned(),
                                 arguments: serde_json::json!({ "command": "cargo test" }),
@@ -711,6 +715,8 @@ fn swarm_member_view_burst_frame(bencher: Bencher) {
                                 truncated: false,
                             },
                             9 => AgentEvent::ToolResult {
+                                nested_arguments: None,
+                                parent_call_id: None,
                                 call_id: format!("call-{}", index - 2),
                                 tool: "bash".to_owned(),
                                 status: ToolStatus::Ok,

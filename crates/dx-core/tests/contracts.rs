@@ -27,6 +27,7 @@ fn event_schema_is_stable() {
         ),
         (
             AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "read_file".to_owned(),
                 arguments: json!({ "path": "a.txt" }),
@@ -40,6 +41,8 @@ fn event_schema_is_stable() {
         ),
         (
             AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "read_file".to_owned(),
                 status: ToolStatus::Denied,

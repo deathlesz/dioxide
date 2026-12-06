@@ -58,6 +58,7 @@ pub(crate) struct PromptInputs {
 pub struct Session {
     pub agent: Agent,
     pub conversation: Conversation,
+    pub nested_audit: Vec<dx_core::codemode::AuditCall>,
     pub processes: Arc<ManagedProcesses>,
     /// Skills discovered from the configured roots for this process.
     pub skills: Arc<SkillCatalog>,
@@ -622,6 +623,7 @@ async fn build_with(
     let mut session = Session {
         agent,
         conversation,
+        nested_audit: Vec::new(),
         processes: tools.processes,
         skills: tools.skills,
         mcp: dx_mcp::McpHub::new(),
@@ -852,6 +854,7 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
 
     let mut agent = Agent::new(provider, tools, Policy::new(mode), config, context);
 
+    agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
     agent.set_projection(projection);
     agent.set_reasoning_effort(settings.reasoning_effort);
     // Configuration alone can narrow the levels before any catalog arrives, so

@@ -28,7 +28,7 @@ use tokio::sync::watch;
 
 use super::Runtime;
 use super::events::Events;
-use super::frontend::{history_entries, usage_event};
+use super::frontend::{history_entries_with_audit, usage_event};
 use crate::compose::Session;
 use crate::session::{QueuedInput, SessionJournal};
 use crate::state::StatePaths;
@@ -120,6 +120,7 @@ pub(super) struct Adoption {
     pub journal: Arc<SessionJournal>,
     pub projection: Option<dx_core::context::Projection>,
     pub conversation: dx_core::message::Conversation,
+    pub nested_audit: Vec<dx_core::codemode::AuditCall>,
     pub tasks: Vec<dx_core::task::TaskRecord>,
     pub queued: Vec<QueuedInput>,
     pub queue_paused: bool,
@@ -184,6 +185,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
         journal,
         projection,
         conversation,
+        nested_audit,
         tasks,
         queued,
         queue_paused,
@@ -218,7 +220,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
 
     Publication {
         id,
-        transcript: history_entries(&session.conversation),
+        transcript: history_entries_with_audit(&session.conversation, nested_audit),
         usage,
         attachments,
         reasoning,

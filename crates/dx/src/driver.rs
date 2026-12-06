@@ -300,12 +300,16 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
     // The session this run opens with is published through the same block every
     // transition uses, so the first frame and a resumed session agree.
+    let transcript = frontend::history_entries_with_audit(
+        &session.conversation,
+        std::mem::take(&mut session.nested_audit),
+    );
     lifecycle::publish(
         &mut runtime,
         &session,
         lifecycle::Publication {
             id: session_id,
-            transcript: frontend::history_entries(&session.conversation),
+            transcript,
             usage: Vec::new(),
             attachments,
             reasoning: false,
@@ -984,7 +988,10 @@ fn member_history(
     )
     .map_err(|error| error.to_string())?;
 
-    Ok((frontend::history_entries(&view.conversation), view.usage))
+    Ok((
+        frontend::history_entries_with_audit(&view.conversation, view.nested_audit),
+        view.usage,
+    ))
 }
 
 #[cfg(test)]
@@ -2473,6 +2480,7 @@ mod tests {
         let (emitter, _rx) = dx_core::EventEmitter::channel();
         let (events, mut control) = test_events_with_control(&emitter);
         let entries = vec![dx_core::event::HistoryEntry {
+            nested_audit: Vec::new(),
             role: dx_core::event::HistoryRole::Assistant,
             text: "the parser is clean".to_owned(),
             images: Vec::new(),

@@ -70,6 +70,7 @@ pub fn builtin_registry(
     registry.register(PresentPlanTool);
     registry.register(SkillTool::new(skills));
     registry.register(dx_core::tool_search::ToolSearch);
+    registry.register(dx_core::codemode::Codemode);
     registry.register(BashTool::new(Arc::clone(&processes)));
     registry.register(ProcessOutputTool::new(Arc::clone(&processes)));
     registry.register(ProcessStatusTool::new(Arc::clone(&processes)));
@@ -90,6 +91,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "present_plan",
     "skill",
     dx_core::tool_search::NAME,
+    dx_core::codemode::NAME,
     "bash",
     "process_output",
     "process_status",

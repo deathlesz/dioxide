@@ -16,7 +16,7 @@ const GUIDANCE: &str = "Find and load MCP tool schemas for the next request. Sea
 const SCHEMA_BYTES: usize = 32 * 1024;
 const ACTIVE_NAMES: usize = 8;
 const MAX_RESULTS: usize = 3;
-const MAX_QUERY_BYTES: usize = 256;
+pub(crate) const MAX_QUERY_BYTES: usize = 256;
 const MAX_DESCRIPTION_BYTES: usize = 160;
 
 #[derive(Clone)]
@@ -53,7 +53,7 @@ impl SearchScope {
         (!candidates.is_empty()).then(|| Self(candidates.into()))
     }
 
-    fn find(&self, query: &str) -> ToolOutput {
+    fn ranked(&self, query: &str) -> (bool, Vec<(usize, &Candidate)>) {
         let folded = query.to_lowercase();
         let exact = crate::mcp_name::split_model_name(&folded).is_some()
             && folded
@@ -95,6 +95,18 @@ impl SearchScope {
                 .then_with(|| left.schema.name.cmp(&right.schema.name))
         });
 
+        (exact, matches)
+    }
+
+    pub(crate) fn discover(&self, query: &str) -> Value {
+        let (_, matches) = self.ranked(query);
+        Value::Array(matches.into_iter().take(MAX_RESULTS).map(|(_, candidate)| {
+            json!({"name": candidate.schema.name, "description": short_description(candidate)})
+        }).collect())
+    }
+
+    fn find(&self, query: &str) -> ToolOutput {
+        let (exact, matches) = self.ranked(query);
         let mut used = 0_usize;
         let mut oversized = false;
         let mut names = Vec::new();
@@ -111,19 +123,9 @@ impl SearchScope {
                 used += candidate.schema.bytes;
             }
 
-            let description = candidate
-                .description
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim();
-            let mut end = description.len().min(MAX_DESCRIPTION_BYTES);
-            while !description.is_char_boundary(end) {
-                end -= 1;
-            }
             let name = &candidate.schema.name;
             names.push(name);
-            lines.push(format!("{name}: {}", &description[..end]));
+            lines.push(format!("{name}: {}", short_description(candidate)));
             if names.len() == MAX_RESULTS || exact {
                 break;
             }
@@ -161,6 +163,20 @@ impl SearchScope {
             activation.activate(candidate.schema.clone());
         }
     }
+}
+
+fn short_description(candidate: &Candidate) -> &str {
+    let description = candidate
+        .description
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let mut end = description.len().min(MAX_DESCRIPTION_BYTES);
+    while !description.is_char_boundary(end) {
+        end -= 1;
+    }
+    &description[..end]
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {

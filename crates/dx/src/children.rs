@@ -206,10 +206,25 @@ impl SessionChildFactory {
             Some(role) => role.resolve(&eligible, &eligible),
         };
 
-        match selection {
+        let mut allowed = match selection {
             None => role_tools,
             Some(selection) => selection.resolve(&role_tools, &eligible),
+        };
+        let codemode = dx_core::codemode::NAME;
+        allowed.retain(|name| name != codemode);
+        if eligible.iter().any(|name| name == codemode)
+            && allowed
+                .iter()
+                .any(|name| dx_core::codemode::target_name(name))
+            && !role
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.removes(codemode))
+            && !selection.is_some_and(|tools| tools.removes(codemode))
+        {
+            allowed.push(codemode.to_owned());
         }
+        allowed
     }
 
     /// The tools a role may use, checked against what the parent has now.
@@ -471,6 +486,7 @@ impl ChildFactory for SessionChildFactory {
             context,
         );
 
+        agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
         agent.set_reasoning_effort(request.profile.reasoning_effort);
         agent.set_reasoning_profile(request.profile.reasoning_profile.clone());
         // One conversation per child invocation. The parent's id alone would
@@ -1291,6 +1307,46 @@ pub(crate) mod tests {
             tools.get("web_search").is_none(),
             "a role cannot name a tool the parent lacks"
         );
+    }
+
+    #[test]
+    fn codemode_follows_the_children_target_ceiling_and_respects_explicit_removals() {
+        let factory = factory(runtime(registry(&[
+            "read_file",
+            "write_file",
+            "bash",
+            "codemode",
+        ])));
+        for (role_tools, spawn_tools, want) in [
+            (
+                selection(&["read_file"]),
+                None,
+                vec!["codemode", "read_file"],
+            ),
+            (
+                None,
+                selection(&["read_file"]),
+                vec!["codemode", "read_file"],
+            ),
+            (None, selection(&[]), vec![]),
+            (None, selection(&["bash", "codemode"]), vec!["bash"]),
+            (
+                selection(&["-codemode"]),
+                selection(&["read_file", "codemode"]),
+                vec!["read_file"],
+            ),
+            (
+                selection(&["read_file"]),
+                selection(&["-codemode"]),
+                vec!["read_file"],
+            ),
+        ] {
+            let role = RoleProfile {
+                tools: role_tools,
+                ..RoleProfile::default()
+            };
+            assert_eq!(factory.tools_for(&role, spawn_tools.as_ref()).names(), want);
+        }
     }
 
     #[test]

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+mod codemode_broker;
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -355,6 +357,8 @@ pub struct Agent {
     usage_baseline: Mutex<Option<UsageBaseline>>,
     steering: Steering,
     requested_mode: AtomicU8,
+    mode_requested: tokio::sync::Notify,
+    codemode_runner: Option<Arc<dyn crate::codemode::Runner>>,
     /// A real switch waiting to be announced in the next request built.
     mode_change: Mutex<Option<(Mode, Mode)>>,
     warned_unknown_images: AtomicBool,
@@ -654,6 +658,8 @@ impl Agent {
             usage_baseline: Mutex::new(None),
             steering: Steering::default(),
             requested_mode: AtomicU8::new(0),
+            mode_requested: tokio::sync::Notify::new(),
+            codemode_runner: None,
             mode_change: Mutex::new(None),
             warned_unknown_images: AtomicBool::new(false),
             reasoning_effort: Mutex::new(ReasoningEffort::Default),
@@ -1065,6 +1071,10 @@ impl Agent {
                 continue;
             }
 
+            if name == crate::codemode::NAME && !self.codemode_available(caller) {
+                continue;
+            }
+
             if name == tool_search::NAME {
                 if lazy && self.policy.mode_denial(tool).is_none() {
                     search = Some((specs.len(), tool.spec()));
@@ -1156,6 +1166,11 @@ impl Agent {
             },
             Ordering::SeqCst,
         );
+        self.mode_requested.notify_one();
+    }
+
+    pub fn set_codemode_runner(&mut self, runner: Arc<dyn crate::codemode::Runner>) {
+        self.codemode_runner = Some(runner);
     }
 
     pub fn has_pending_mode_request(&self) -> bool {
@@ -1563,108 +1578,86 @@ impl Agent {
                 call_id: call.id.as_str().to_owned(),
                 tool: call.name.clone(),
                 arguments: call.arguments.clone(),
+                parent_call_id: None,
             });
 
-            let Some(tool) = self.tools.get(&call.name) else {
-                let result = ToolResult::denied(call, format!("unknown tool `{}`", call.name));
-
-                if let Err(error) = self
-                    .journal_result(result, None, &calls[index + 1..], &mut results, events)
-                    .await
-                {
-                    outcome = outcome.escalate(BatchOutcome::Journal(error));
-
-                    break;
-                }
-
-                continue;
-            };
-
             let mut search_scope = None;
-            let denial = match self.policy.evaluate(tool.as_ref(), call, &caller) {
-                Decision::Deny { reason } => Some(reason),
-                Decision::Allow if call.name == tool_search::NAME => {
+            let authorized = self.authorize_tool(call, &caller).and_then(|tool| {
+                if call.name == tool_search::NAME {
                     search_scope = self.search_scope(&caller);
-                    search_scope
-                        .is_none()
-                        .then(|| "no eligible deferred tools are available for search".to_owned())
-                }
-                Decision::Allow => None,
-            };
-            if let Some(reason) = denial {
-                let result = ToolResult::denied(call, reason);
-
-                if let Err(error) = self
-                    .journal_result(result, None, &calls[index + 1..], &mut results, events)
-                    .await
-                {
-                    outcome = outcome.escalate(BatchOutcome::Journal(error));
-
-                    break;
-                }
-
-                continue;
-            }
-
-            if let Err(error) = self.journal.record_dispatch(call).await {
-                // This call never started and neither did the rest of the
-                // batch, so answer all of them before the error ends the turn.
-                answer_unreached(&calls[index..], &mut results, journal_failed());
-                outcome = outcome.escalate(BatchOutcome::Journal(AgentError::Journal(error.0)));
-
-                break;
-            }
-
-            // The intent has to survive a crash before the call can have a side
-            // effect, so this is a barrier of its own and not the step's.
-            if let Err(error) = self.journal.sync().await {
-                answer_unreached(&calls[index..], &mut results, journal_failed());
-                outcome = outcome.escalate(BatchOutcome::Journal(AgentError::Journal(error.0)));
-
-                break;
-            }
-
-            let mut context = self.tool_context_for(call, events);
-            context.search_scope = search_scope;
-            let dispatched = tokio::select! {
-                biased;
-                () = cancel.cancelled() => None,
-                outcome = tool.execute(call, &context) => Some(outcome),
-            };
-
-            let mut process_id = None;
-            let mut selected = None;
-            let result = match dispatched {
-                None => ToolResult::new(
-                    call,
-                    ToolStatus::Indeterminate,
-                    "cancelled while running; the outcome is unknown and the call will not be replayed",
-                    false,
-                ),
-                Some(Ok(output)) => {
-                    process_id = output
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("process_id"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-
-                    if context.search_scope.is_some() {
-                        selected = output.metadata;
+                    if search_scope.is_none() {
+                        return Err(
+                            "no eligible deferred tools are available for search".to_owned()
+                        );
                     }
-
-                    ToolResult::new(call, ToolStatus::Ok, output.content, output.truncated)
-                        .with_images(output.images)
                 }
-                Some(Err(ToolError::InputRequired(message))) => {
-                    outcome = outcome.escalate(BatchOutcome::InputRequired);
-
-                    ToolResult::new(call, ToolStatus::InputRequired, message, false)
+                if call.name == crate::codemode::NAME && !self.codemode_available(&caller) {
+                    return Err(
+                        "no eligible codemode tools are available; use direct tool calls"
+                            .to_owned(),
+                    );
                 }
-                Some(Err(error)) => {
-                    ToolResult::new(call, ToolStatus::Error, error.to_string(), false)
+                Ok(tool)
+            });
+            let tool = match authorized {
+                Ok(tool) => tool,
+                Err(reason) => {
+                    let result = ToolResult::denied(call, reason);
+                    if let Err(error) = self
+                        .journal_result(result, None, &calls[index + 1..], &mut results, events)
+                        .await
+                    {
+                        outcome = outcome.escalate(BatchOutcome::Journal(error));
+                        break;
+                    }
+                    continue;
                 }
             };
+
+            if let Err(error) = self.sync_intent(call, None).await {
+                // Neither this call nor the rest of the batch started.
+                answer_unreached(&calls[index..], &mut results, journal_failed());
+                outcome = outcome.escalate(BatchOutcome::Journal(error));
+                break;
+            }
+
+            let invocation = if call.name == crate::codemode::NAME {
+                // The broker itself observes cancellation and mode changes.
+                // Selecting cancellation outside it would drop its audit cleanup.
+                match self.run_codemode(call, events, cancel).await {
+                    Ok(result) => Invocation::plain(result),
+                    Err(error) => {
+                        results.push(ToolResult::new(
+                            call,
+                            ToolStatus::Error,
+                            journal_failed(),
+                            false,
+                        ));
+                        answer_unreached(&calls[index + 1..], &mut results, journal_failed());
+                        outcome = outcome.escalate(BatchOutcome::Journal(error));
+                        break;
+                    }
+                }
+            } else {
+                let mut context = self.tool_context_for(call, events);
+                context.search_scope = search_scope.clone();
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Invocation::plain(ToolResult::new(
+                        call, ToolStatus::Indeterminate,
+                        "cancelled while running; the outcome is unknown and the call will not be replayed", false,
+                    )),
+                    invocation = invoke_tool(tool.as_ref(), call, &context) => invocation,
+                }
+            };
+            let Invocation {
+                result,
+                process_id,
+                metadata: selected,
+            } = invocation;
+            if result.status == ToolStatus::InputRequired {
+                outcome = outcome.escalate(BatchOutcome::InputRequired);
+            }
 
             // Only a call cancelled while running is indeterminate, so its
             // status is how the batch learns that the turn was cancelled.
@@ -1695,7 +1688,7 @@ impl Agent {
                 break;
             }
 
-            if let (Some(scope), Some(selected)) = (context.search_scope, selected) {
+            if let (Some(scope), Some(selected)) = (search_scope, selected) {
                 let mut activation = self
                     .activation
                     .lock()
@@ -1740,6 +1733,40 @@ impl Agent {
         }
 
         BatchDispatch { results, outcome }
+    }
+
+    fn authorize_tool(
+        &self,
+        call: &ToolCall,
+        caller: &AgentId,
+    ) -> Result<Arc<dyn crate::tool::Tool>, String> {
+        let tool = self
+            .tools
+            .get(&call.name)
+            .ok_or_else(|| format!("unknown tool `{}`", call.name))?;
+        match self.policy.evaluate(tool.as_ref(), call, caller) {
+            Decision::Allow => Ok(tool),
+            Decision::Deny { reason } => Err(reason),
+        }
+    }
+
+    async fn sync_intent(
+        &self,
+        call: &ToolCall,
+        parent: Option<&crate::CallId>,
+    ) -> Result<(), AgentError> {
+        match parent {
+            Some(parent) => self.journal.record_nested_dispatch(parent, call).await,
+            None => self.journal.record_dispatch(call).await,
+        }
+        .map_err(|error| AgentError::Journal(error.0))?;
+
+        // The intent must survive a crash before any side effect can start.
+        match parent {
+            Some(_) => self.journal.sync_nested().await,
+            None => self.journal.sync().await,
+        }
+        .map_err(|error| AgentError::Journal(error.0))
     }
 
     /// Stop the batch at a boundary and answer every call it never reached.
@@ -2613,9 +2640,62 @@ fn presented_plan(calls: &[ToolCall]) -> Option<String> {
         .map(str::to_owned)
 }
 
+struct Invocation {
+    result: ToolResult,
+    process_id: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
+impl Invocation {
+    fn plain(result: ToolResult) -> Self {
+        Self {
+            result,
+            process_id: None,
+            metadata: None,
+        }
+    }
+}
+
+async fn invoke_tool(
+    tool: &dyn crate::tool::Tool,
+    call: &ToolCall,
+    context: &ToolContext,
+) -> Invocation {
+    match tool.execute(call, context).await {
+        Ok(output) => {
+            let process_id = output
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("process_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Invocation {
+                process_id,
+                metadata: output.metadata,
+                result: ToolResult::new(call, ToolStatus::Ok, output.content, output.truncated)
+                    .with_images(output.images),
+            }
+        }
+        Err(ToolError::InputRequired(message)) => Invocation::plain(ToolResult::new(
+            call,
+            ToolStatus::InputRequired,
+            message,
+            false,
+        )),
+        Err(error) => Invocation::plain(ToolResult::new(
+            call,
+            ToolStatus::Error,
+            error.to_string(),
+            false,
+        )),
+    }
+}
+
 fn tool_result_event(result: &ToolResult, process_id: Option<String>) -> AgentEvent {
     AgentEvent::ToolResult {
+        nested_arguments: None,
         call_id: result.call_id.as_str().to_owned(),
+        parent_call_id: None,
         tool: result.name.clone(),
         status: result.status,
         content: result.content.clone(),

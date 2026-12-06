@@ -74,6 +74,7 @@ pub(super) fn load_from_bytes(
             mode: scan.mode,
         },
         conversation: replayed.conversation,
+        nested_audit: scan.audit.stopped(),
         projection: scan.projection,
         model: scan.model,
         mode: scan.mode,
@@ -193,6 +194,7 @@ struct JournalScan {
     tasks: Vec<TaskRecord>,
     /// The roster the journal rebuilt, keyed by id so the order is stable.
     members: BTreeMap<AgentId, MemberReplay>,
+    audit: NestedReplay,
     swarm: Option<Swarm>,
     records: u64,
 }
@@ -235,6 +237,7 @@ impl JournalScan {
             },
             messages: Vec::new(),
             original_ids: HashSet::new(),
+            audit: NestedReplay::default(),
             projection: None,
             model,
             mode,
@@ -303,7 +306,14 @@ impl JournalScan {
                 self.queue.paused = false;
             }
             JournalRecord::QueuePaused { paused } => self.queue.paused = paused,
-            JournalRecord::Dispatch { call } => {
+            JournalRecord::Dispatch {
+                call,
+                parent_call_id: Some(parent),
+            } => self.audit.dispatched(parent, call),
+            JournalRecord::Dispatch {
+                call,
+                parent_call_id: None,
+            } => {
                 self.original_ids.insert(call.id.clone());
 
                 if let Some(batch) = self
@@ -319,7 +329,16 @@ impl JournalScan {
                         .push(call);
                 }
             }
-            JournalRecord::ToolResult { result } => {
+            JournalRecord::ToolResult {
+                result,
+                parent_call_id: Some(parent),
+                arguments,
+            } => self.audit.answered(parent, result, arguments),
+            JournalRecord::ToolResult {
+                result,
+                parent_call_id: None,
+                ..
+            } => {
                 self.original_ids.insert(result.call_id.clone());
 
                 if let Some(batch) = self
@@ -558,9 +577,9 @@ fn journaled_usd(value: &str) -> Decimal {
 /// earlier record that does not decode is corruption and fails the load rather
 /// than handing the member a conversation with a hole in it.
 pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String> {
-    let (messages, mut original_ids) = child_messages(bytes)?;
+    let mut scan = child_messages(bytes)?;
 
-    Ok(replay_messages(messages, &mut original_ids).conversation)
+    Ok(replay_messages(scan.messages, &mut scan.original_ids).conversation)
 }
 
 /// Rebuild a member's conversation for its transcript view.
@@ -575,19 +594,32 @@ pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String>
 pub(crate) fn replay_child_journal_for_view(
     bytes: &[u8],
     working: bool,
-) -> Result<Conversation, String> {
-    let (messages, mut original_ids) = child_messages(bytes)?;
-
-    Ok(
-        replay_with(messages, &mut original_ids, |evidence, call, repeated| {
-            evidence.recover_for_view(call, repeated, working)
-        })
-        .conversation,
+) -> Result<(Conversation, Vec<dx_core::codemode::AuditCall>), String> {
+    let mut scan = child_messages(bytes)?;
+    let conversation = replay_with(
+        scan.messages,
+        &mut scan.original_ids,
+        |evidence, call, repeated| evidence.recover_for_view(call, repeated, working),
     )
+    .conversation;
+
+    if !working {
+        for call in &mut scan.audit.calls {
+            call.pending = false;
+        }
+    }
+    Ok((conversation, scan.audit.calls))
 }
 
-/// Decode a child journal into the messages it recorded and the call ids it used.
-fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>), String> {
+#[derive(Default)]
+struct ChildScan {
+    messages: Vec<RecordedMessage>,
+    original_ids: HashSet<CallId>,
+    audit: NestedReplay,
+}
+
+/// Decode a child journal into independent conversation and audit projections.
+fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     let accepted = match journal_read::unterminated_record(bytes) {
         Some((start, tail)) if child_line(tail).is_err() => &bytes[..start],
         _ => bytes,
@@ -595,6 +627,7 @@ fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>
 
     let mut messages: Vec<RecordedMessage> = Vec::new();
     let mut original_ids: HashSet<CallId> = HashSet::new();
+    let mut audit = NestedReplay::default();
 
     for (number, raw) in journal_read::records(accepted) {
         let line = child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
@@ -609,7 +642,8 @@ fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>
                     evidence: BTreeMap::new(),
                 });
             }
-            ChildLine::Dispatch(call) => {
+            ChildLine::Dispatch(call, Some(parent)) => audit.dispatched(parent, call),
+            ChildLine::Dispatch(call, None) => {
                 original_ids.insert(call.id.clone());
 
                 if let Some(batch) = messages
@@ -624,7 +658,10 @@ fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>
                         .push(call);
                 }
             }
-            ChildLine::ToolResult(result) => {
+            ChildLine::ToolResult(result, Some(parent), arguments) => {
+                audit.answered(parent, result, arguments)
+            }
+            ChildLine::ToolResult(result, None, _) => {
                 original_ids.insert(result.call_id.clone());
 
                 if let Some(batch) = messages
@@ -645,14 +682,81 @@ fn child_messages(bytes: &[u8]) -> Result<(Vec<RecordedMessage>, HashSet<CallId>
         }
     }
 
-    Ok((messages, original_ids))
+    Ok(ChildScan {
+        messages,
+        original_ids,
+        audit,
+    })
 }
 
-/// One record of a child journal, as far as resuming its conversation needs it.
+#[derive(Default)]
+struct NestedReplay {
+    calls: Vec<dx_core::codemode::AuditCall>,
+    index: std::collections::HashMap<(CallId, CallId), usize>,
+}
+
+impl NestedReplay {
+    fn stopped(mut self) -> Vec<dx_core::codemode::AuditCall> {
+        for call in &mut self.calls {
+            call.pending = false;
+        }
+        self.calls
+    }
+
+    fn dispatched(&mut self, parent: CallId, call: ToolCall) {
+        let result = ToolResult::new(
+            &call,
+            ToolStatus::Indeterminate,
+            "no durable nested result; the outcome is unknown and will not be replayed",
+            false,
+        );
+        self.index
+            .entry((parent.clone(), call.id.clone()))
+            .or_insert_with(|| {
+                let index = self.calls.len();
+                self.calls.push(dx_core::codemode::AuditCall {
+                    parent_call_id: parent,
+                    pending: true,
+                    call,
+                    result,
+                });
+                index
+            });
+    }
+
+    fn answered(
+        &mut self,
+        parent: CallId,
+        mut result: ToolResult,
+        arguments: Option<serde_json::Value>,
+    ) {
+        result.images.clear();
+        let key = (parent.clone(), result.call_id.clone());
+        if let Some(&index) = self.index.get(&key) {
+            self.calls[index].result = result;
+            self.calls[index].pending = false;
+        } else {
+            let call = ToolCall::new(
+                result.call_id.clone(),
+                result.name.clone(),
+                arguments.unwrap_or_default(),
+            );
+            self.index.insert(key, self.calls.len());
+            self.calls.push(dx_core::codemode::AuditCall {
+                parent_call_id: parent,
+                pending: false,
+                call,
+                result,
+            });
+        }
+    }
+}
+
+/// One record of a child journal, as far as resuming its conversation and audit needs it.
 enum ChildLine {
     Message(Message),
-    Dispatch(ToolCall),
-    ToolResult(ToolResult),
+    Dispatch(ToolCall, Option<CallId>),
+    ToolResult(ToolResult, Option<CallId>, Option<serde_json::Value>),
     Other,
 }
 
@@ -674,20 +778,24 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
     #[derive(Deserialize)]
     struct DispatchRecord {
         call: ToolCall,
+        parent_call_id: Option<CallId>,
     }
 
     #[derive(Deserialize)]
     struct ResultRecord {
         result: ToolResult,
+        parent_call_id: Option<CallId>,
+        arguments: Option<serde_json::Value>,
     }
 
     let decoded = match envelope.kind.as_str() {
         "message" => serde_json::from_value::<MessageRecord>(envelope.record)
             .map(|record| ChildLine::Message(record.message)),
         "dispatch" => serde_json::from_value::<DispatchRecord>(envelope.record)
-            .map(|record| ChildLine::Dispatch(record.call)),
-        "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record)
-            .map(|record| ChildLine::ToolResult(record.result)),
+            .map(|record| ChildLine::Dispatch(record.call, record.parent_call_id)),
+        "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record).map(|record| {
+            ChildLine::ToolResult(record.result, record.parent_call_id, record.arguments)
+        }),
         _ => return Ok(ChildLine::Other),
     };
 
@@ -1060,6 +1168,67 @@ mod tests {
         format!(r#"{{"v":1,"at":2,"kind":"{kind}","record":{record}}}"#)
     }
 
+    #[test]
+    fn codemode_nested_audit_replays_separately_for_root_and_child() {
+        use dx_core::tool::ToolStatus;
+
+        const ASSISTANT: &str = r#"{"message":{"role":"assistant","content":[{"kind":"tool_call","id":"outer","name":"codemode","arguments":{"code":"return 1"}}]}}"#;
+        const OUTER: &str =
+            r#"{"call":{"id":"outer","name":"codemode","arguments":{"code":"return 1"}}}"#;
+        const UNANSWERED: &str = r#"{"parent_call_id":"outer","call":{"id":"edit","name":"edit_file","arguments":{"path":"try.txt"}}}"#;
+        const NESTED: &str = r#"{"parent_call_id":"outer","arguments":{"path":"nested.txt"},"result":{"call_id":"read","name":"read_file","status":"denied","content":"nested only","truncated":false}}"#;
+        let records = [
+            ("message", ASSISTANT),
+            ("dispatch", OUTER),
+            ("dispatch", UNANSWERED),
+            ("tool_result", NESTED),
+        ];
+
+        let mut root = vec![HEADER.to_owned(), USER.to_owned()];
+        let mut child = Vec::new();
+        for (kind, record) in records {
+            root.push(format!(
+                r#"{{"v":1,"at":2,"kind":"{kind}",{}}}"#,
+                &record[1..record.len() - 1]
+            ));
+            child.push(child_record(kind, record));
+        }
+        let root = super::load_from_bytes(root.join("\n").as_bytes(), None).unwrap();
+        let child = child.join("\n");
+        let (child_view, child_audit) =
+            super::replay_child_journal_for_view(child.as_bytes(), false).unwrap();
+        let (_, live_audit) = super::replay_child_journal_for_view(child.as_bytes(), true).unwrap();
+        assert!(live_audit[0].pending);
+        assert!(!live_audit[1].pending);
+        let conversations = [
+            (root.conversation, Some(root.nested_audit)),
+            (child_view, Some(child_audit)),
+            (super::replay_child_journal(child.as_bytes()).unwrap(), None),
+        ];
+        for (conversation, audit) in conversations {
+            let results = conversation
+                .messages()
+                .iter()
+                .flat_map(dx_core::Message::results)
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].call_id.as_str(), "outer");
+            assert_eq!(results[0].status, ToolStatus::Indeterminate);
+            if let Some(audit) = audit {
+                assert_eq!(audit.len(), 2);
+                assert!(
+                    audit
+                        .iter()
+                        .all(|call| call.parent_call_id.as_str() == "outer")
+                );
+                assert!(audit.iter().all(|call| !call.pending));
+                assert_eq!(audit[0].result.status, ToolStatus::Indeterminate);
+                assert_eq!(audit[1].call.arguments["path"], "nested.txt");
+                assert_eq!(audit[1].result.content, "nested only");
+            }
+        }
+    }
+
     /// Opening a member replays its whole journal, so the cost of that replay is
     /// measured here on a journal of the size a long member run leaves behind
     /// (80 calls, roughly half a megabyte). The timing is printed, never
@@ -1096,7 +1265,8 @@ mod tests {
 
         let bytes = lines.join("\n");
         let started = std::time::Instant::now();
-        let conversation = super::replay_child_journal_for_view(bytes.as_bytes(), true).unwrap();
+        let (conversation, _) =
+            super::replay_child_journal_for_view(bytes.as_bytes(), true).unwrap();
         let elapsed = started.elapsed();
         let results = conversation
             .messages()
@@ -1153,14 +1323,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let working = super::replay_child_journal_for_view(unanswered.as_bytes(), true).unwrap();
+        let (working, _) =
+            super::replay_child_journal_for_view(unanswered.as_bytes(), true).unwrap();
         assert!(
             calls(&working).is_empty(),
             "a working member's unanswered call is running, not an outcome: {:?}",
             calls(&working)
         );
 
-        let stopped = super::replay_child_journal_for_view(unanswered.as_bytes(), false).unwrap();
+        let (stopped, _) =
+            super::replay_child_journal_for_view(unanswered.as_bytes(), false).unwrap();
         let results = calls(&stopped);
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].status, ToolStatus::Indeterminate);
@@ -1172,7 +1344,7 @@ mod tests {
 
         // An answered call keeps its result in a view.
         let answered = [assistant, dispatch, result].join("\n");
-        let view = super::replay_child_journal_for_view(answered.as_bytes(), true).unwrap();
+        let (view, _) = super::replay_child_journal_for_view(answered.as_bytes(), true).unwrap();
         let results = calls(&view);
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].status, ToolStatus::Ok);

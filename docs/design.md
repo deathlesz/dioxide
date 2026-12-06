@@ -54,7 +54,8 @@ D01–D03 scope and architecture · D04–D07 interfaces, providers, tools, auto
 | `dx-openrouter` / `dx-opencode` | Catalog, headers, and reasoning request shape per route. |
 | `dx-tools` | File, edit, patch, shell, process, recall, task, subagent, board, and landing tools. |
 | `dx-mcp` | MCP lifecycle over `rmcp`, transports, plan-mode trust. `mcp__server__tool` naming lives in `dx-core`. |
-| `dx-sandbox` | Bubblewrap planning sandbox. |
+| `dx-sandbox` | Bubblewrap planning and isolated codemode-worker profiles. |
+| `dx-codemode` | Bounded QuickJS worker and private versioned stdio protocol; no tool registry or provider access. |
 | `dx-tui` | Dashboard, renderer, board drawer, editor, clipboard, terminal lifecycle. |
 | `dx` | CLI, config/trust, skills, sessions/usage, swarm hub, headless renderer, composition. |
 
@@ -166,6 +167,7 @@ A prompt that is `/swarm [--budget <usd>] <task>` (or its `start` alias) opens a
 | `swarm_land` | D14. Commits the caller's worktree, rebases it onto the swarm's integration branch, fast-forwards that branch, and posts the landing, with the caller's optional `report`, to the board for `@coordinator`. |
 | `recall` | Read-only search across prior sessions (D11). |
 | `tool_search` | Local discovery and activation of deferred MCP schemas for the caller (D10). |
+| `codemode` | Compose eligible native file and MCP calls in one isolated JavaScript invocation. |
 
 There is no file-search or web tool; use `rg` via `bash`, or MCP.
 
@@ -175,6 +177,14 @@ There is no file-search or web tool; use `rg` via `bash`, or MCP.
 - **`process_wait`** blocks for whole seconds (default 120; `0` none; max 1 day) and returns state plus the last 2 KiB. An exit seen by a wait consumes its notice; a timed-out wait claims nothing.
 - `process_stop`, `/process stop`, and shutdown produce no notice. On exit dx terminates and reaps managed process groups; `setsid` descendants can survive, and coding mode makes no PID-namespace or cgroup claim.
 - **Disabling.** `[tools] disabled` removes tools from the registry, prompt, and child registries. Names are validated at startup (typos are errors; conditional names are accepted); `mcp__*` names match dynamically (an unmatched one warns). A role naming a disabled tool warns.
+
+### Codemode
+
+- **Authority.** The broker lives in core and owns discovery, dispatch and journaling. Per caller, only registered `read_file`, `write_file`, `edit_file`, `apply_patch`, and MCP tools are eligible. In Plan, only native reads and MCP tools allowed by current Plan trust and generation are eligible. Discovery and dispatch use live availability; dispatch goes through the same policy gate as direct tools. Coding and Plan offer `codemode` only with an eligible target, regardless of `lazy_mcp` and without probing isolation. `[tools] disabled = ["codemode"]` disables it. A child uses its own filtered targets; the sole implicit addition to an exact selection is codemode itself, when the parent enables it, an eligible target remains, and neither role nor selection explicitly removes it. No recursion, shell, processes, or control tools.
+- **Program.** The argument is exactly `{"code": string}`, a nonblank async function body up to 64 KiB. The frozen `tools` object provides promise-returning `search(query)` (same 256-byte local ranking as direct search, up to three eligible names/descriptions; no schema activation), `schema(name)` (exact schema or null, rejecting values over 32 KiB), and `call(name, args)` (JSON object up to 64 KiB). Invalid bridge inputs reject without dispatch; tool errors and denials resolve as `{status, content, truncated, images}`. Nested content clips at a UTF-8 boundary to 32 KiB; images are MIME metadata only. The result is only the explicit string or compact JSON return, or empty content for no value. Unsupported, cyclic and oversized (over 32 KiB) returns fail rather than coercing or clipping JSON. See [parallel reads and ordered read/edit examples](../README.md#compose-tool-calls-with-codemode).
+- **Worker.** A fresh instance of the same executable starts before CLI or application setup, in an empty Bubblewrap root. Only the fd-pinned executable and its verified, loaded ELF interpreter and transitive shared libraries are mounted. The worker has no host project, state, home, proc, inherited environment or non-stdio descriptors, no sockets or process creation, and no JS host I/O or persistence. Setup failure refuses the invocation and advises direct tools. IPC is strict versioned length-prefixed UTF-8 JSON with correlated IDs, 128 KiB frames and 4 MiB total traffic. QuickJS is limited to a 64 MiB heap and 1 MiB JS stack, inside a 256 MiB worker address space. Four process-wide slots; the 60-second hard wall budget includes slot waiting, setup, JS and tool waits.
+- **Scheduling and durability.** Up to 32 nested call attempts are accepted. At most eight consecutive native reads run concurrently; every write and MCP call is an exclusive barrier, in submission order. Nested calls use host-generated IDs with the outer call as parent. Sync the intent before executing, then sync the outcome before replying to JS. Journal errors end the turn. On cancel, deadline, IPC or worker failure, or a return with pending calls, stop admission, reap the worker, and finalize the audit. Unstarted calls are NotExecuted, denials have no intent, and a started call with unknown outcome is Indeterminate. A mode request immediately stops new dispatches and lets already-started work finish within the original deadline. Failures summarize effects without payloads; nothing rolls back or replays.
+- **Presentation and replay.** Headless JSONL v1 start/result events and dispatch/result journal records add optional `parent_call_id` for nested calls. Nested arguments and bounded results appear under the parent card for root and member views (Ctrl-O for details); headless text only prints their names and statuses. The journal loaders restore a separate audit projection and report unresolved intents as indeterminate. Providers and compaction see only the outer call/result; nested fields are excluded from recall. Unlinked journals need no migration.
 
 ---
 

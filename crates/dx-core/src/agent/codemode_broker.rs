@@ -1,0 +1,512 @@
+//! Agent-owned dispatch broker for one codemode invocation.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::ready;
+use std::time::Duration;
+
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::{Instant, sleep_until};
+
+use super::*;
+use crate::CallId;
+use crate::codemode::{
+    self, ARGUMENT_LIMIT, AuditCall, ImageMetadata, OUTPUT_LIMIT, Reply, Request, Worker,
+    WorkerEvent,
+};
+use crate::tool::{Tool, truncate_output};
+use crate::tool_search::MAX_QUERY_BYTES;
+
+const MAX_CALLS: usize = 32;
+const PARALLEL_READS: usize = 8;
+const DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    code: String,
+}
+
+impl Agent {
+    fn codemode_eligible(&self, name: &str, tool: &dyn Tool, caller: &AgentId) -> bool {
+        codemode::target_name(name)
+            && (self.policy.mode() != Mode::Plan
+                || !matches!(name, "write_file" | "edit_file" | "apply_patch"))
+            && !matches!(tool.availability(caller), Availability::Unavailable(_))
+            && self.policy.mode_denial(tool).is_none()
+    }
+
+    pub(super) fn codemode_available(&self, caller: &AgentId) -> bool {
+        self.codemode_runner.is_some()
+            && self
+                .tools
+                .iter()
+                .any(|(name, tool)| self.codemode_eligible(name, tool, caller))
+    }
+
+    async fn wait_mode_request(&self) {
+        while !self.has_pending_mode_request() {
+            self.mode_requested.notified().await;
+        }
+    }
+
+    pub(super) async fn run_codemode(
+        &self,
+        parent: &ToolCall,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult, AgentError> {
+        let deadline = Instant::now() + DEADLINE;
+        let Some(runner) = self.codemode_runner.as_ref() else {
+            return Ok(ToolResult::denied(
+                parent,
+                "codemode has no worker runner; use direct tool calls",
+            ));
+        };
+        let Ok(Arguments { code }) = serde_json::from_value(parent.arguments.clone()) else {
+            return Ok(ToolResult::new(
+                parent,
+                ToolStatus::Error,
+                "codemode takes only a `code` string",
+                false,
+            ));
+        };
+        if code.trim().is_empty() || code.len() > ARGUMENT_LIMIT {
+            return Ok(ToolResult::new(
+                parent,
+                ToolStatus::Error,
+                "codemode source must be nonblank and at most 64 KiB",
+                false,
+            ));
+        }
+
+        let mut broker = Broker {
+            agent: self,
+            parent: &parent.id,
+            events,
+            cancel,
+            deadline,
+            caller: AgentId::new(self.config.agent_id.clone()),
+            expected_id: 1,
+            attempts: 0,
+            queued: VecDeque::new(),
+            running: FuturesUnordered::new(),
+            active: BTreeMap::new(),
+            effects: Vec::new(),
+        };
+        let started = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Stop::Cancelled),
+            () = self.wait_mode_request() => Err(Stop::Mode),
+            () = sleep_until(deadline) => Err(Stop::Timeout),
+            worker = runner.start(deadline) => worker.map_err(|_| Stop::Failed("codemode isolation or worker startup failed; use direct tool calls")),
+        };
+        let stop = match started {
+            Err(stop) => Ok(stop),
+            Ok(mut worker) => {
+                let handshake = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err(Stop::Cancelled),
+                    () = self.wait_mode_request() => Err(Stop::Mode),
+                    () = sleep_until(deadline) => Err(Stop::Timeout),
+                    ready = worker.handshake(code) => ready.map_err(|_| Stop::Failed("codemode isolation or worker startup failed; use direct tool calls")),
+                };
+                let driven = match handshake {
+                    Ok(()) => broker.drive(worker.as_mut()).await,
+                    Err(stop) => Ok(stop),
+                };
+                let stopped = match driven {
+                    Ok(Stop::Mode) => broker.finish_active().await,
+                    other => other,
+                };
+                // No other branch may drop this cleanup future. The runner also
+                // owns the process deadline, even during journal I/O.
+                broker.running.clear();
+                worker.close().await;
+                stopped
+            }
+        };
+
+        let cleanup = broker.finalize().await;
+        let stop = stop?;
+        cleanup?;
+        if let Stop::Complete(content) = stop {
+            return Ok(ToolResult::new(parent, ToolStatus::Ok, content, false));
+        }
+        let (status, reason) = match stop {
+            Stop::Cancelled => (ToolStatus::Indeterminate, "codemode cancelled"),
+            Stop::Mode => (ToolStatus::Error, "codemode stopped for a mode change"),
+            Stop::Timeout => (ToolStatus::Error, "codemode exceeded its wall deadline"),
+            Stop::Failed(reason) => (ToolStatus::Error, reason),
+            Stop::Complete(_) => unreachable!(),
+        };
+        Ok(ToolResult::new(
+            parent,
+            status,
+            broker.failure(reason),
+            false,
+        ))
+    }
+}
+
+enum Stop {
+    Complete(String),
+    Cancelled,
+    Mode,
+    Timeout,
+    Failed(&'static str),
+}
+
+struct Work {
+    id: u32,
+    call: ToolCall,
+}
+
+impl Work {
+    fn is_read(&self) -> bool {
+        self.call.name == "read_file"
+    }
+}
+
+struct Active {
+    work: Work,
+    started: Arc<AtomicBool>,
+}
+type Completion<'a> = BoxFuture<'a, (u32, ToolResult)>;
+
+struct Broker<'a> {
+    agent: &'a Agent,
+    parent: &'a CallId,
+    events: &'a EventEmitter,
+    cancel: &'a CancellationToken,
+    deadline: Instant,
+    caller: AgentId,
+    expected_id: u32,
+    attempts: usize,
+    queued: VecDeque<Work>,
+    running: FuturesUnordered<Completion<'a>>,
+    active: BTreeMap<u32, Active>,
+    effects: Vec<(String, ToolStatus)>,
+}
+
+impl<'a> Broker<'a> {
+    async fn drive(&mut self, worker: &mut dyn Worker) -> Result<Stop, AgentError> {
+        loop {
+            let can_start = self.can_start();
+            let event = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Ok(Stop::Cancelled),
+                () = self.agent.wait_mode_request() => return Ok(Stop::Mode),
+                () = sleep_until(self.deadline) => return Ok(Stop::Timeout),
+                message = worker.receive() => match message {
+                    Ok(WorkerEvent::Request { id, request }) => {
+                        if id != self.expected_id || id == u32::MAX {
+                            return Ok(Stop::Failed("invalid codemode request sequence"));
+                        }
+                        self.expected_id += 1;
+                        self.admit(id, request)
+                    }
+                    Ok(WorkerEvent::Finished(Ok(content))) if !self.pending() && content.len() <= OUTPUT_LIMIT => return Ok(Stop::Complete(content)),
+                    Ok(WorkerEvent::Finished(_)) if self.pending() => return Ok(Stop::Failed("codemode stopped with pending calls")),
+                    Ok(WorkerEvent::Finished(_)) => return Ok(Stop::Failed("codemode JavaScript failed or returned an unsupported or oversized value")),
+                    Err(_) => return Ok(Stop::Failed("codemode worker stopped or sent invalid IPC")),
+                },
+                () = ready(()), if can_start => Ok(self.start_front().await?),
+                Some((id, result)) = self.running.next(), if !self.running.is_empty() => {
+                    Ok(Some((id, self.complete(id, result).await?)))
+                }
+            };
+            match event {
+                Err(stop) => return Ok(stop),
+                Ok(Some((id, reply))) => {
+                    if worker.reply(id, reply).is_err() {
+                        return Ok(Stop::Failed("codemode reply could not be sent"));
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+    }
+
+    fn pending(&self) -> bool {
+        !self.active.is_empty() || !self.queued.is_empty()
+    }
+
+    fn admit(&mut self, id: u32, request: Request) -> Result<Option<(u32, Reply)>, Stop> {
+        let reply = match request {
+            Request::Search { query } => {
+                let query = query.trim();
+                if query.is_empty() || query.len() > MAX_QUERY_BYTES {
+                    Reply::Invalid(
+                        "search query must contain 1–256 UTF-8 bytes after trimming".to_owned(),
+                    )
+                } else {
+                    let specs = self
+                        .agent
+                        .tools
+                        .iter()
+                        .filter(|(name, tool)| {
+                            self.agent.codemode_eligible(name, *tool, &self.caller)
+                        })
+                        .map(|(_, tool)| tool.spec());
+                    Reply::Json(
+                        SearchScope::new(specs)
+                            .map_or_else(|| json!([]), |scope| scope.discover(query)),
+                    )
+                }
+            }
+            Request::Schema { name } if !valid_name(&name) => {
+                Reply::Invalid("expected a bounded tool name".to_owned())
+            }
+            Request::Schema { name } => {
+                let schema = self.agent.tools.get(&name).filter(|tool| {
+                    self.agent
+                        .codemode_eligible(&name, tool.as_ref(), &self.caller)
+                });
+                match schema {
+                    None => Reply::Json(Value::Null),
+                    Some(tool) => match serde_json::to_vec(&tool.spec()) {
+                        Ok(bytes) if bytes.len() <= OUTPUT_LIMIT => Reply::Json(
+                            serde_json::from_slice(&bytes).expect("serialized ToolSpec"),
+                        ),
+                        _ => Reply::Invalid("tool schema exceeds 32 KiB".to_owned()),
+                    },
+                }
+            }
+            Request::Call { name, args } => {
+                if self.attempts >= MAX_CALLS {
+                    return Err(Stop::Failed("codemode exceeded 32 nested call attempts"));
+                }
+                self.attempts += 1;
+                let valid = valid_name(&name)
+                    && args.is_object()
+                    && serde_json::to_vec(&args).is_ok_and(|bytes| bytes.len() <= ARGUMENT_LIMIT);
+                if valid {
+                    let call =
+                        ToolCall::new(format!("nested-{}", uuid::Uuid::new_v4()), name, args);
+                    self.events.send(AgentEvent::ToolCallStarted {
+                        call_id: call.id.as_str().to_owned(),
+                        parent_call_id: Some(self.parent.as_str().to_owned()),
+                        tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    });
+                    self.queued.push_back(Work { id, call });
+                }
+                if valid {
+                    return Ok(None);
+                }
+                Reply::Invalid(
+                    "call requires a bounded tool name and a JSON object at most 64 KiB".to_owned(),
+                )
+            }
+        };
+        Ok(Some((id, reply)))
+    }
+
+    fn can_start(&self) -> bool {
+        self.queued.front().is_some_and(|next| {
+            self.active.is_empty()
+                || (next.is_read()
+                    && self.active.len() < PARALLEL_READS
+                    && self.active.values().all(|active| active.work.is_read()))
+        })
+    }
+
+    async fn start_front(&mut self) -> Result<Option<(u32, Reply)>, AgentError> {
+        let work = self.queued.pop_front().expect("scheduled a queued call");
+        let id = work.id;
+        let started = Arc::new(AtomicBool::new(false));
+        self.active.insert(
+            id,
+            Active {
+                work,
+                started: Arc::clone(&started),
+            },
+        );
+        let call = &self.active[&id].work.call;
+        let agent = self.agent;
+        if agent.has_pending_mode_request()
+            || self.cancel.is_cancelled()
+            || Instant::now() >= self.deadline
+        {
+            return Ok(None);
+        }
+        let tool = agent.authorize_tool(call, &self.caller).and_then(|tool| {
+            if agent.codemode_eligible(&call.name, tool.as_ref(), &self.caller) {
+                Ok(tool)
+            } else {
+                Err("tool is not an eligible codemode target".to_owned())
+            }
+        });
+        let tool = match tool {
+            Ok(tool) => tool,
+            Err(reason) => {
+                return Ok(Some((
+                    id,
+                    self.complete(id, ToolResult::denied(call, reason)).await?,
+                )));
+            }
+        };
+        agent.sync_intent(call, Some(self.parent)).await?;
+
+        let call = call.clone();
+        let mut context = agent.tool_context_for(&call, self.events);
+        context.progress = None;
+        context.max_output_bytes = context.max_output_bytes.min(OUTPUT_LIMIT);
+        let cancel = self.cancel;
+        let deadline = self.deadline;
+        let caller = self.caller.clone();
+        self.running.push(Box::pin(async move {
+            let result = if agent.has_pending_mode_request()
+                || cancel.is_cancelled()
+                || Instant::now() >= deadline
+                || !agent.codemode_eligible(&call.name, tool.as_ref(), &caller)
+                || agent.policy.evaluate(tool.as_ref(), &call, &caller) != Decision::Allow
+            {
+                ToolResult::not_executed(
+                    &call,
+                    "codemode stopped admission or the target became unavailable",
+                )
+            } else {
+                started.store(true, Ordering::Relaxed);
+                invoke_tool(tool.as_ref(), &call, &context).await.result
+            };
+            (id, result)
+        }));
+        Ok(None)
+    }
+
+    async fn complete(&mut self, id: u32, mut result: ToolResult) -> Result<Reply, AgentError> {
+        let active = self
+            .active
+            .remove(&id)
+            .expect("completion for active codemode call");
+        let images = std::mem::take(&mut result.images)
+            .into_iter()
+            .take(32)
+            .filter(|image| image.media_type.len() <= 128)
+            .map(|image| ImageMetadata {
+                mime_type: image.media_type,
+            })
+            .collect();
+        let (content, truncated) = truncate_output(result.content, OUTPUT_LIMIT);
+        result.content = content;
+        result.truncated |= truncated;
+        self.persist(active.work, result.clone()).await?;
+        Ok(Reply::Tool {
+            status: result.status,
+            content: result.content,
+            truncated: result.truncated,
+            images,
+        })
+    }
+
+    async fn persist(&mut self, work: Work, result: ToolResult) -> Result<(), AgentError> {
+        let mut event = tool_result_event(&result, None);
+        if let AgentEvent::ToolResult {
+            parent_call_id,
+            nested_arguments,
+            ..
+        } = &mut event
+        {
+            *parent_call_id = Some(self.parent.as_str().to_owned());
+            *nested_arguments = Some(work.call.arguments.clone());
+        }
+        self.effects.push((work.call.name.clone(), result.status));
+        self.agent
+            .journal
+            .record_nested_result(&AuditCall {
+                parent_call_id: self.parent.clone(),
+                pending: false,
+                call: work.call,
+                result,
+            })
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
+        self.agent
+            .journal
+            .sync_nested()
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
+        self.events.send(event);
+        Ok(())
+    }
+
+    async fn finish_active(&mut self) -> Result<Stop, AgentError> {
+        while !self.running.is_empty() {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Ok(Stop::Cancelled),
+                () = sleep_until(self.deadline) => return Ok(Stop::Timeout),
+                Some((id, result)) = self.running.next() => { self.complete(id, result).await?; }
+            }
+        }
+        Ok(Stop::Mode)
+    }
+
+    async fn finalize(&mut self) -> Result<(), AgentError> {
+        self.running.clear();
+        let mut failure = None;
+        for active in std::mem::take(&mut self.active).into_values() {
+            let result = if active.started.load(Ordering::Relaxed) {
+                ToolResult::new(
+                    &active.work.call,
+                    ToolStatus::Indeterminate,
+                    "codemode stopped after dispatch; the outcome is unknown and will not be replayed",
+                    false,
+                )
+            } else {
+                ToolResult::not_executed(&active.work.call, "codemode stopped before dispatch")
+            };
+            if let Err(error) = self.persist(active.work, result).await {
+                failure.get_or_insert(error);
+            }
+        }
+        while let Some(work) = self.queued.pop_front() {
+            let result = ToolResult::not_executed(&work.call, "codemode stopped before dispatch");
+            if let Err(error) = self.persist(work, result).await {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn failure(&self, reason: &str) -> String {
+        let count = |status| self.effects.iter().filter(|(_, s)| *s == status).count();
+        if self.effects.is_empty() {
+            return reason.to_owned();
+        }
+        let finished = self.effects.len()
+            - count(ToolStatus::Indeterminate)
+            - count(ToolStatus::Denied)
+            - count(ToolStatus::NotExecuted);
+        let mut summary = format!(
+            "{reason}. Nested audit: {finished} finished, {} denied, {} not started, {} uncertain.",
+            count(ToolStatus::Denied),
+            count(ToolStatus::NotExecuted),
+            count(ToolStatus::Indeterminate)
+        );
+        for (name, status) in self
+            .effects
+            .iter()
+            .filter(|(_, status)| *status == ToolStatus::Indeterminate)
+            .take(4)
+        {
+            use std::fmt::Write as _;
+            let _ = write!(summary, " {name}: {status:?}.");
+        }
+        summary
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= MAX_QUERY_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+#[cfg(test)]
+mod tests;

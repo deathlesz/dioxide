@@ -162,12 +162,20 @@ pub(super) fn spawn_forwarder(
         let mut control_open = true;
 
         loop {
-            // Anything a control message displaced goes out before the bus is
-            // polled again, so a held event can never wait behind a later one.
-            while let Some(event) = bus.held.pop_front() {
-                if !bus.forward_agent(event) {
+            // A second queued control may also belong before a held event.
+            // Merge it before releasing the held events to the TUI.
+            if !bus.held.is_empty() {
+                if let Ok((stamp, control)) = control_rx.try_recv() {
+                    if !bus.forward_stamped_control(stamp, control, &mut event_rx) {
+                        return;
+                    }
+                } else if let Some(event) = bus.held.pop_front()
+                    && !bus.forward_agent(event)
+                {
                     return;
                 }
+
+                continue;
             }
 
             if !events_open && !control_open {
@@ -183,9 +191,7 @@ pub(super) fn spawn_forwarder(
                 // order the TUI sees.
                 received = control_rx.recv(), if control_open => match received {
                     Some((stamp, control)) => {
-                        bus.drain_agent_until(stamp, &mut event_rx);
-
-                        if !bus.forward_control(control) {
+                        if !bus.forward_stamped_control(stamp, control, &mut event_rx) {
                             return;
                         }
                     }
@@ -228,26 +234,24 @@ impl Bus {
     /// Draining stops as soon as the channel is empty: an event still in flight
     /// with a lower number cannot be waited for, and the stamp is a lower bound
     /// rather than a promise about a message that has not been sent yet.
-    fn drain_agent_until(
+    fn forward_stamped_control(
         &mut self,
         stamp: u64,
+        control: UiControl,
         event_rx: &mut mpsc::UnboundedReceiver<SequencedEvent>,
-    ) {
-        let mut early = Vec::new();
+    ) -> bool {
+        let held = std::mem::take(&mut self.held);
+        let received = std::iter::from_fn(|| event_rx.try_recv().ok());
 
-        while let Ok(event) = event_rx.try_recv() {
-            if event.seq < stamp {
-                early.push(event);
-            } else {
+        for event in held.into_iter().chain(received) {
+            if event.seq >= stamp {
                 self.held.push_back(event);
+            } else if !self.forward_agent(event) {
+                return false;
             }
         }
 
-        for event in early {
-            if !self.forward_agent(event) {
-                return;
-            }
-        }
+        self.forward_control(control)
     }
 
     /// Forward one public event, with the failure message the agent described it
@@ -416,6 +420,31 @@ pub(super) fn usage_event(record: &UsageRecord) -> AgentEvent {
 }
 
 /// Render the persisted conversation for a frontend that has no transcript yet.
+pub(super) fn history_entries_with_audit(
+    conversation: &dx_core::message::Conversation,
+    audit: Vec<dx_core::codemode::AuditCall>,
+) -> Vec<HistoryEntry> {
+    let mut by_parent = HashMap::<_, Vec<_>>::new();
+    for call in audit {
+        by_parent
+            .entry(call.parent_call_id.as_str().to_owned())
+            .or_default()
+            .push(call);
+    }
+
+    let mut entries = history_entries(conversation);
+    for entry in &mut entries {
+        if entry.tool.as_deref() == Some(dx_core::codemode::NAME)
+            && let Some(id) = &entry.call_id
+            && let Some(children) = by_parent.remove(id)
+        {
+            entry.nested_audit = children;
+        }
+    }
+
+    entries
+}
+
 pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
     let mut arguments = HashMap::new();
@@ -440,6 +469,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                 // Resume and the member view must not present it as a prompt.
                 if dx_core::notice::is_notice(&text) {
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Info,
                         text,
                         images: Vec::new(),
@@ -457,6 +487,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                     // view draws a received block instead of a prompt the member
                     // typed; input recorded before that stays a user row.
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Message,
                         text,
                         images: Vec::new(),
@@ -472,6 +503,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                     let name = name.to_owned();
 
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Tool,
                         text,
                         images: Vec::new(),
@@ -485,6 +517,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                     });
                 } else if !text.is_empty() || !images.is_empty() {
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::User,
                         text,
                         images,
@@ -513,6 +546,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
 
                 if !text.is_empty() {
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Assistant,
                         text,
                         images: Vec::new(),
@@ -530,6 +564,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                 // which is where its card belongs.
                 for call in running {
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Tool,
                         text: String::new(),
                         images: Vec::new(),
@@ -546,6 +581,7 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
             dx_core::message::Role::Tool => {
                 for result in message.results() {
                     entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
                         role: HistoryRole::Tool,
                         text: result.content.clone(),
                         images: result.images.clone(),
@@ -731,6 +767,47 @@ mod tests {
             matches!(second, UiEvent::Agent(AgentEvent::UsageRecorded { .. })),
             "the replayed usage follows the switch: {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn history_restore_does_not_clear_a_later_seed_message() {
+        let epoch = SessionEpoch::new();
+        let (agents_tx, _agents_rx) = epoch.scoped(AgentsSnapshot::default());
+        let (tasks_tx, _tasks_rx) = epoch.scoped(TasksSnapshot::default());
+        let (emitter, event_rx) = EventEmitter::channel();
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (bus_tx, mut bus_rx) = mpsc::unbounded_channel();
+        let events = Events::new(emitter, control_tx);
+
+        events.control(UiControl::SessionChanged {
+            session_id: "ses_seeded".to_owned(),
+        });
+        events.control(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+        events.send(AgentEvent::UserMessage {
+            text: "Approved plan".to_owned(),
+            source: dx_core::event::UserMessageSource::Submitted,
+            delivery_id: None,
+            images: Vec::new(),
+        });
+
+        let (_failures, _forwarder) = spawn_forwarder(
+            event_rx, control_rx, bus_tx, None, None, agents_tx, tasks_tx,
+        );
+
+        assert!(matches!(
+            next(&mut bus_rx).await,
+            UiEvent::Control(UiControl::SessionChanged { .. })
+        ));
+        assert!(matches!(
+            next(&mut bus_rx).await,
+            UiEvent::Control(UiControl::HistoryRestored { .. })
+        ));
+        assert!(matches!(
+            next(&mut bus_rx).await,
+            UiEvent::Agent(AgentEvent::UserMessage { .. })
+        ));
     }
 
     async fn next(rx: &mut mpsc::UnboundedReceiver<UiEvent>) -> UiEvent {

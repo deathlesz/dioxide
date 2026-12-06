@@ -26,6 +26,9 @@ use async_trait::async_trait;
 use dx_core::sandbox::{Sandbox, SandboxError, SandboxedCommand, SandboxedProcess};
 use tokio::process::Command;
 
+mod codemode;
+pub use codemode::limit_codemode_worker;
+
 /// Bubblewrap-backed planning sandbox.
 #[derive(Debug, Clone)]
 pub struct Bubblewrap {
@@ -561,12 +564,16 @@ fn sandbox_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
 /// happen to live inside a read-only mount. Denying `io_uring_setup` prevents
 /// using io_uring as a path-check side channel.
 fn write_seccomp_filter() -> Result<File, SandboxError> {
+    write_filter(&seccomp_program())
+}
+
+fn write_filter(program: &[u8]) -> Result<File, SandboxError> {
     use std::io::{Seek, SeekFrom, Write};
 
     let mut file = tempfile::tempfile()
         .map_err(|error| SandboxError::Launch(format!("cannot create a seccomp file: {error}")))?;
 
-    file.write_all(&seccomp_program()).map_err(|error| {
+    file.write_all(program).map_err(|error| {
         SandboxError::Launch(format!("cannot write the seccomp filter: {error}"))
     })?;
     file.seek(SeekFrom::Start(0)).map_err(|error| {
@@ -604,6 +611,15 @@ fn seccomp_program() -> Vec<u8> {
 }
 
 fn seccomp_program_for(arch: u32) -> Vec<u8> {
+    build_seccomp(
+        arch,
+        denied_syscalls(arch)
+            .iter()
+            .map(|&syscall| (syscall, EPERM)),
+    )
+}
+
+fn build_seccomp(arch: u32, denied: impl IntoIterator<Item = (u32, u32)>) -> Vec<u8> {
     let mut instructions = Vec::new();
 
     // Load seccomp_data.arch, skip the kill when it matches, then load
@@ -619,10 +635,10 @@ fn seccomp_program_for(arch: u32) -> Vec<u8> {
         push_instruction(&mut instructions, 0x06, 0, 0, SECCOMP_RET_KILL_PROCESS);
     }
 
-    for syscall in denied_syscalls(arch) {
+    for (syscall, errno) in denied {
         // if nr == syscall: fall through to the ERRNO return; else skip it.
-        push_instruction(&mut instructions, 0x15, 0, 1, *syscall);
-        push_instruction(&mut instructions, 0x06, 0, 0, SECCOMP_RET_ERRNO | EPERM);
+        push_instruction(&mut instructions, 0x15, 0, 1, syscall);
+        push_instruction(&mut instructions, 0x06, 0, 0, SECCOMP_RET_ERRNO | errno);
     }
 
     push_instruction(&mut instructions, 0x06, 0, 0, SECCOMP_RET_ALLOW);

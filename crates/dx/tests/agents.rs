@@ -2134,7 +2134,7 @@ async fn a_builtin_researcher_reaches_the_child_with_its_prompt_and_tools() {
 
     assert_eq!(
         tools,
-        ["bash", "read_file", "recall", "skill"]
+        ["bash", "codemode", "read_file", "recall", "skill"]
             .map(str::to_owned)
             .to_vec(),
         "a researcher reads and runs checks but cannot edit sources"
@@ -2143,7 +2143,7 @@ async fn a_builtin_researcher_reaches_the_child_with_its_prompt_and_tools() {
 
 /// What a child is offered is its role's tools after the spawn entry's list:
 /// an omitted list keeps the role's tools, `[]` removes them all, and a signed
-/// entry edits them.
+/// entry edits them. Codemode is offered alongside eligible targets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spawn_tools_list_resolves_against_the_roles_tools() {
     let server = FakeServer::start(vec![
@@ -2223,7 +2223,11 @@ async fn a_spawn_tools_list_resolves_against_the_roles_tools() {
 
     assert_eq!(
         offered.get("a1"),
-        Some(&vec!["bash".to_owned(), "read_file".to_owned()]),
+        Some(
+            &["bash", "codemode", "read_file"]
+                .map(str::to_owned)
+                .to_vec()
+        ),
         "an omitted list keeps the role's tools: {offered:?}"
     );
     assert_eq!(
@@ -2233,7 +2237,7 @@ async fn a_spawn_tools_list_resolves_against_the_roles_tools() {
     );
     assert_eq!(
         offered.get("a3"),
-        Some(&vec!["read_file".to_owned()]),
+        Some(&["codemode", "read_file"].map(str::to_owned).to_vec()),
         "a signed entry edits the role's tools: {offered:?}"
     );
 }

@@ -99,6 +99,7 @@ pub struct SessionHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSession {
+    pub nested_audit: Vec<dx_core::codemode::AuditCall>,
     pub header: SessionHeader,
     pub conversation: Conversation,
     /// The last committed summary projection, if any.
@@ -170,9 +171,15 @@ pub enum JournalRecord {
     ModelAttempt(ModelAttempt),
     Dispatch {
         call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<dx_core::CallId>,
     },
     ToolResult {
         result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<dx_core::CallId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<serde_json::Value>,
     },
     Compaction(CompactionRecord),
     Usage {
@@ -957,14 +964,45 @@ impl AgentJournal for SessionJournal {
     }
 
     async fn record_dispatch(&self, call: &ToolCall) -> Result<(), JournalError> {
-        self.append(JournalRecord::Dispatch { call: call.clone() })
-            .await
-            .map_err(JournalError::from)
+        self.append(JournalRecord::Dispatch {
+            call: call.clone(),
+            parent_call_id: None,
+        })
+        .await
+        .map_err(JournalError::from)
     }
 
     async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError> {
         self.append(JournalRecord::ToolResult {
             result: result.clone(),
+            parent_call_id: None,
+            arguments: None,
+        })
+        .await
+        .map_err(JournalError::from)
+    }
+
+    async fn record_nested_dispatch(
+        &self,
+        parent: &dx_core::CallId,
+        call: &ToolCall,
+    ) -> Result<(), JournalError> {
+        self.append(JournalRecord::Dispatch {
+            call: call.clone(),
+            parent_call_id: Some(parent.clone()),
+        })
+        .await
+        .map_err(JournalError::from)
+    }
+
+    async fn record_nested_result(
+        &self,
+        audit: &dx_core::codemode::AuditCall,
+    ) -> Result<(), JournalError> {
+        self.append(JournalRecord::ToolResult {
+            result: audit.result.clone(),
+            parent_call_id: Some(audit.parent_call_id.clone()),
+            arguments: Some(audit.call.arguments.clone()),
         })
         .await
         .map_err(JournalError::from)
@@ -2329,12 +2367,17 @@ mod tests {
                 }),
             ),
             (
-                JournalRecord::Dispatch { call: call.clone() },
+                JournalRecord::Dispatch {
+                    call: call.clone(),
+                    parent_call_id: None,
+                },
                 json!({"kind": "dispatch", "call": wire_call}),
             ),
             (
                 JournalRecord::ToolResult {
                     result: ToolResult::new(&call, ToolStatus::Ok, "done", false),
+                    parent_call_id: None,
+                    arguments: None,
                 },
                 json!({
                     "kind": "tool_result",
@@ -2345,6 +2388,8 @@ mod tests {
             (
                 JournalRecord::ToolResult {
                     result: ToolResult::new(&call, ToolStatus::Indeterminate, "unknown", true),
+                    parent_call_id: None,
+                    arguments: None,
                 },
                 json!({
                     "kind": "tool_result",

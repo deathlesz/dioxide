@@ -284,6 +284,11 @@ impl ToolSelection {
             .collect()
     }
 
+    /// Whether this selection explicitly removes an otherwise available tool.
+    pub fn removes(&self, name: &str) -> bool {
+        matches!(self, Self::Edit(edits) if edits.iter().any(|edit| !edit.add && edit.tool == name))
+    }
+
     /// The names this selection asks for, without their signs.
     ///
     /// Configuration diagnostics read this instead of the raw text, so a `+`

@@ -9,6 +9,7 @@
 
 pub mod agent;
 pub mod board;
+pub mod codemode;
 pub mod compaction;
 pub mod content;
 pub mod context;

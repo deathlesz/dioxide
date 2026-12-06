@@ -241,6 +241,28 @@ impl<W: Write> Renderer<W> {
                 }
             }
             dx_core::event::AgentEvent::ToolCallStarted {
+                parent_call_id: Some(_),
+                tool,
+                ..
+            } => {
+                self.close_text()?;
+                writeln!(self.out, "  → {}", terminal_safe_line(tool))?;
+            }
+            dx_core::event::AgentEvent::ToolResult {
+                parent_call_id: Some(_),
+                tool,
+                status,
+                ..
+            } => {
+                self.close_text()?;
+                writeln!(
+                    self.out,
+                    "  [{}: {}]",
+                    terminal_safe_line(tool),
+                    status_label(*status)
+                )?;
+            }
+            dx_core::event::AgentEvent::ToolCallStarted {
                 tool, arguments, ..
             } => {
                 self.close_text()?;
@@ -900,6 +922,8 @@ mod tests {
 
     fn tool_result(tool: &str, status: ToolStatus, content: &str, truncated: bool) -> AgentEvent {
         AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: tool.to_owned(),
             status,
@@ -908,6 +932,34 @@ mod tests {
             process_id: None,
             images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn codemode_nested_text_output_prints_only_indented_status() {
+        let event = AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: Some("script".into()),
+            call_id: "nested".into(),
+            tool: "read_file".into(),
+            status: ToolStatus::Ok,
+            content: "nested-only".into(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        };
+        let events = [
+            AgentEvent::ToolCallStarted {
+                parent_call_id: Some("script".into()),
+                call_id: "nested".into(),
+                tool: "read_file".into(),
+                arguments: serde_json::json!({"path":"private.txt"}),
+            },
+            event,
+        ];
+        assert_eq!(text(&events), "  → read_file\n  [read_file: ok]\n");
+        let json = render(OutputFormat::Json, &events);
+        assert!(json.contains("nested-only") && json.contains("private.txt"));
+        assert_eq!(json.matches("\"parent_call_id\":\"script\"").count(), 2);
     }
 
     #[test]
@@ -946,6 +998,7 @@ mod tests {
                         text: "looking".to_owned(),
                     },
                     AgentEvent::ToolCallStarted {
+                        parent_call_id: None,
                         call_id: "call-1".to_owned(),
                         tool: "read_file".to_owned(),
                         arguments: json!({ "path": "a.txt" }),
@@ -1095,6 +1148,7 @@ mod tests {
             (
                 "a terminal-safe line escapes what the tool name carries",
                 vec![AgentEvent::ToolCallStarted {
+                    parent_call_id: None,
                     call_id: "call-1".to_owned(),
                     tool: "read\u{1b}[31m".to_owned(),
                     arguments: json!(null),

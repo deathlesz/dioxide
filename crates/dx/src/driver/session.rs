@@ -97,6 +97,7 @@ pub(super) async fn new_session(
                     journal,
                     projection: None,
                     conversation: dx_core::message::Conversation::new(),
+                    nested_audit: Vec::new(),
                     // Nothing in a fresh session has happened yet, so the
                     // spawner and the task tools move to an empty graph.
                     tasks: Vec::new(),
@@ -282,6 +283,7 @@ async fn resume_session(
                     journal,
                     projection: loaded.projection.clone(),
                     conversation: loaded.conversation,
+                    nested_audit: loaded.nested_audit,
                     tasks: loaded.tasks,
                     queued: loaded.queued,
                     queue_paused: loaded.queue_paused,

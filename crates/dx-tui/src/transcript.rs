@@ -2130,7 +2130,7 @@ fn tool_entry(layout: ToolLayout<'_>, truncated: bool, spinner: &str) -> EntryLa
 
     if block || expanded || failed {
         let body_width = if block { width } else { label_width };
-        if !preview.is_empty() {
+        if !preview.is_empty() && preview.kind != PreviewKind::Audit {
             let mut body = preview_lines(preview, body_width, theme);
             if !expanded && !failed && body.len() > PREVIEW_COLLAPSED_LINES {
                 let hidden = body.len() - PREVIEW_COLLAPSED_LINES;
@@ -2175,6 +2175,17 @@ fn tool_entry(layout: ToolLayout<'_>, truncated: bool, spinner: &str) -> EntryLa
     }
     if truncated {
         lines.push(Line::styled("(capture truncated)", dim));
+    }
+    if preview.kind == PreviewKind::Audit && !preview.is_empty() {
+        if expanded {
+            lines.extend(preview_lines(preview, label_width, theme));
+        } else {
+            lines.extend(text_rows(
+                "Nested calls · Ctrl-O to expand",
+                label_width,
+                dim,
+            ));
+        }
     }
     if block {
         let border = if failed {
@@ -2252,8 +2263,8 @@ fn clean_shell_output(content: &str) -> Option<String> {
 /// A card whose body cannot fill more than the collapsed window looks the same
 fn expanded_affects(entry: &Entry) -> bool {
     matches!(entry, Entry::Agent { .. })
-        || matches!(entry, Entry::Tool { status, content, .. }
-        if status == "ok" && !content_reports_failure(status, content))
+        || matches!(entry, Entry::Tool { status, content, preview, .. }
+        if preview.kind == PreviewKind::Audit || (status == "ok" && !content_reports_failure(status, content)))
 }
 
 #[cfg(test)]
@@ -2343,6 +2354,9 @@ fn preview_lines(preview: &ToolPreview, width: usize, theme: &Theme) -> Vec<Line
         .into_iter()
         .map(Line::from)
         .collect(),
+        PreviewKind::Audit => {
+            text_rows(&preview.text, width, Style::default().fg(theme.dim)).collect()
+        }
         PreviewKind::None => Vec::new(),
     }
 }
@@ -3370,6 +3384,7 @@ mod tests {
             agent: "a1".to_owned(),
             session_id: "session-1".to_owned(),
             entries: vec![dx_core::event::HistoryEntry {
+                nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: String::new(),
                 images: Vec::new(),
@@ -3414,6 +3429,8 @@ mod tests {
         state.apply_event(dx_core::event::AgentEvent::AgentEvent {
             agent: "a1".to_owned(),
             event: Box::new(dx_core::event::AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "bash".to_owned(),
                 status: dx_core::tool::ToolStatus::Ok,
@@ -3447,6 +3464,7 @@ mod tests {
 
         for event in [
             dx_core::event::AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "bash".to_owned(),
                 arguments: serde_json::json!({ "command": "cargo test" }),
@@ -3834,6 +3852,8 @@ mod tests {
         appended(&mut state, &mut layout, "a post to the user");
 
         state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-steer".to_owned(),
             tool: "agent_steer".to_owned(),
             status: ToolStatus::Ok,
@@ -4031,11 +4051,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let name = "mcp__exa__web_search_exa";
 
         state.apply_event(dx_core::event::AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: name.to_owned(),
             arguments: serde_json::json!({ "query": "inkwell rust latest version" }),
         });
         state.apply_event(dx_core::event::AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: name.to_owned(),
             status: dx_core::tool::ToolStatus::Ok,
@@ -4484,6 +4507,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
 
         state.apply_event(dx_core::event::AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cargo test" }),
@@ -4518,6 +4542,8 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         );
 
         state.apply_event(dx_core::event::AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: dx_core::tool::ToolStatus::Ok,
@@ -4537,6 +4563,68 @@ héllo → wörld supercalifragilisticexpialidocious\n";
                 .lines()
                 .any(|line| line.strip_prefix("  ┃  ") == Some("ok")),
             "{finished}"
+        );
+    }
+
+    #[test]
+    fn codemode_nested_audit_expands_inside_the_parent_even_after_failure() {
+        use dx_core::event::AgentEvent;
+        use dx_core::tool::ToolStatus;
+        let mut state = state(Vec::new());
+        let mut layout = TranscriptLayout::default();
+        state.apply_event(AgentEvent::ToolCallStarted {
+            call_id: "outer".into(),
+            parent_call_id: None,
+            tool: "codemode".into(),
+            arguments: serde_json::json!({"code":"return 1"}),
+        });
+        // The view was opened after the nested start, so only its result arrives.
+        for (id, parent, tool, status, content) in [
+            (
+                "read",
+                Some("outer"),
+                "read_file",
+                ToolStatus::Ok,
+                "nested \x1b[31mdata",
+            ),
+            (
+                "outer",
+                None,
+                "codemode",
+                ToolStatus::Error,
+                "worker stopped",
+            ),
+        ] {
+            state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: parent.map(|_| serde_json::json!({"path":"audit.txt"})),
+                call_id: id.into(),
+                parent_call_id: parent.map(str::to_owned),
+                tool: tool.into(),
+                status,
+                content: content.into(),
+                truncated: false,
+                process_id: None,
+                images: Vec::new(),
+            });
+        }
+
+        layout.sync_root(&mut state, 65);
+        let collapsed = plain(&layout).join("\n");
+        assert_eq!(state.transcript.entries.len(), 1);
+        assert!(
+            collapsed.contains("worker stopped") && !collapsed.contains("audit.txt"),
+            "{collapsed}"
+        );
+        state.toggle_expanded();
+        layout.sync_root(&mut state, 65);
+        let expanded = plain(&layout).join("\n");
+        assert!(
+            expanded.contains("read_file: ok") && expanded.contains("audit.txt"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("nested") && !expanded.contains('\x1b'),
+            "{expanded}"
         );
     }
 
@@ -4618,11 +4706,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
 
         state.apply_event(dx_core::event::AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "make", "background": true }),
         });
         state.apply_event(dx_core::event::AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             status: dx_core::tool::ToolStatus::Ok,
@@ -4650,6 +4741,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
 
         state.apply_event(dx_core::event::AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cargo test" }),
@@ -4676,6 +4768,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut layout = TranscriptLayout::default();
 
         state.apply_event(dx_core::event::AgentEvent::ToolCallStarted {
+            parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({ "command": "cargo test" }),

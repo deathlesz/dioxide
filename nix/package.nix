@@ -48,6 +48,7 @@ let
     [
       ../Cargo.toml
       ../Cargo.lock
+      ../crates/dx-codemode/src/bridge.js
       (fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
     ]
     ++ testData

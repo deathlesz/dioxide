@@ -3858,7 +3858,25 @@ async fn a_saved_legacy_key_still_connects_and_can_be_removed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logout_with_an_environment_key_keeps_the_session_connected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let server = FakeServer::start(vec![Reply::body(text_stream("still connected"))]).await;
+    // A client may open a connection and drop it before sending a request.
+    // Wait for the fixture to close that connection before starting dx.
+    let address = server.base_url();
+    let mut unused = tokio::net::TcpStream::connect(address.strip_prefix("http://").unwrap())
+        .await
+        .unwrap();
+    unused.shutdown().await.unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), unused.read(&mut byte))
+            .await
+            .expect("the server closed the unused connection")
+            .unwrap(),
+        0,
+        "an empty connection must not consume a scripted response"
+    );
     let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
 

@@ -24,6 +24,7 @@ dx-opencode.workspace = true
 dx-tools.workspace = true
 dx-tui.workspace = true
 dx-sandbox.workspace = true
+dx-codemode.workspace = true
 dx-mcp.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true

@@ -37,6 +37,10 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
         "Apply a validated unified diff to one or more files",
     ),
     (
+        dx_core::codemode::NAME,
+        "Compose allowed file and MCP tool calls in a bounded JavaScript worker; direct calls are still available",
+    ),
+    (
         "bash",
         "Execute bash commands in the foreground, or start a managed background process",
     ),

@@ -50,6 +50,7 @@ struct Line<'a, T: serde::Serialize> {
 /// footer and the cards it shows describe one journal, and a request identity
 /// lets the live event for the same request merge without counting twice.
 pub struct ChildView {
+    pub nested_audit: Vec<dx_core::codemode::AuditCall>,
     /// The member's conversation as its transcript view shows it.
     pub conversation: dx_core::message::Conversation,
     /// Every usage record the journal carries, in the order it recorded them.
@@ -180,13 +181,14 @@ impl ChildJournal {
         working: bool,
     ) -> Result<ChildView, JournalError> {
         let (path, bytes) = Self::read(session_dir, agent)?;
-        let conversation = crate::session::load::replay_child_journal_for_view(&bytes, working)
-            .map_err(|error| {
-                JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
-            })?;
+        let (conversation, nested_audit) =
+            crate::session::load::replay_child_journal_for_view(&bytes, working).map_err(
+                |error| JournalError::new(format!("cannot rebuild {}: {error}", path.display())),
+            )?;
 
         Ok(ChildView {
             conversation,
+            nested_audit,
             usage: scanned_usage(&bytes),
         })
     }
@@ -349,6 +351,47 @@ impl AgentJournal for ChildJournal {
         self.record("tool_result", &Record { result }).await
     }
 
+    async fn record_nested_dispatch(
+        &self,
+        parent: &dx_core::CallId,
+        call: &ToolCall,
+    ) -> Result<(), JournalError> {
+        #[derive(serde::Serialize)]
+        struct Record<'a> {
+            parent_call_id: &'a dx_core::CallId,
+            call: &'a ToolCall,
+        }
+        self.record(
+            "dispatch",
+            &Record {
+                parent_call_id: parent,
+                call,
+            },
+        )
+        .await
+    }
+
+    async fn record_nested_result(
+        &self,
+        audit: &dx_core::codemode::AuditCall,
+    ) -> Result<(), JournalError> {
+        #[derive(serde::Serialize)]
+        struct Record<'a> {
+            parent_call_id: &'a dx_core::CallId,
+            result: &'a ToolResult,
+            arguments: &'a serde_json::Value,
+        }
+        self.record(
+            "tool_result",
+            &Record {
+                parent_call_id: &audit.parent_call_id,
+                result: &audit.result,
+                arguments: &audit.call.arguments,
+            },
+        )
+        .await
+    }
+
     async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError> {
         {
             let mut total = self
@@ -406,7 +449,31 @@ impl AgentJournal for ChildJournal {
         self.record("compaction", projection).await
     }
 
-    /// A child journal has no barrier of its own.
+    async fn sync_nested(&self) -> Result<(), JournalError> {
+        let file = std::sync::Arc::clone(&self.file);
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = file.lock().unwrap_or_else(|poison| poison.into_inner());
+            let file = guard
+                .as_ref()
+                .ok_or_else(|| JournalError::new("no child journal to sync"))?;
+            let failure =
+                |error| JournalError::new(format!("cannot sync {}: {error}", path.display()));
+            file.sync_data().map_err(failure)?;
+            // Publish journal.jsonl, agents/<id>, and the agents directory
+            // itself. The session directory is published by the root journal.
+            for dir in path.ancestors().skip(1).take(3) {
+                File::open(dir)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(failure)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| JournalError::new(format!("the journal sync stopped: {error}")))?
+    }
+
+    /// Ordinary child records keep their existing append/flush behavior.
     ///
     /// It has no separate barrier because it is the member's own record: a
     /// restored member replays this file through [`Self::load_conversation`],
@@ -416,6 +483,29 @@ impl AgentJournal for ChildJournal {
     async fn sync(&self) -> Result<(), JournalError> {
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn codemode_child_sync_refuses_an_unreachable_audit_file() {
+    let temporary = tempfile::tempdir().unwrap();
+    let journal = ChildJournal::new(temporary.path(), "session", "child", None);
+    journal.materialize().unwrap();
+    let parent = dx_core::CallId::new("outer");
+    let call = ToolCall::new("nested", "edit_file", serde_json::json!({"path":"test"}));
+    journal
+        .record_nested_dispatch(&parent, &call)
+        .await
+        .unwrap();
+    std::fs::rename(
+        temporary.path().join("agents"),
+        temporary.path().join("moved"),
+    )
+    .unwrap();
+    assert!(
+        journal.sync_nested().await.is_err(),
+        "cannot guarantee durability if the journal directory is gone"
+    );
 }
 
 /// Sum one provider-reported usage into a running total.

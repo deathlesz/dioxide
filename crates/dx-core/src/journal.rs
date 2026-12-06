@@ -65,9 +65,33 @@ pub trait AgentJournal: Send + Sync {
 
     async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError>;
 
+    async fn record_nested_dispatch(
+        &self,
+        _parent: &crate::CallId,
+        _call: &ToolCall,
+    ) -> Result<(), JournalError> {
+        Err(JournalError(
+            "journal does not support codemode audit".to_owned(),
+        ))
+    }
+
+    async fn record_nested_result(
+        &self,
+        _audit: &crate::codemode::AuditCall,
+    ) -> Result<(), JournalError> {
+        Err(JournalError(
+            "journal does not support codemode audit".to_owned(),
+        ))
+    }
+
     async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError>;
 
     async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError>;
+
+    /// Durability barrier for a codemode dispatch or result.
+    async fn sync_nested(&self) -> Result<(), JournalError> {
+        self.sync().await
+    }
 
     /// Make every record written so far durable.
     ///
@@ -94,6 +118,21 @@ impl AgentJournal for NullJournal {
     }
 
     async fn record_tool_result(&self, _result: &ToolResult) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    async fn record_nested_dispatch(
+        &self,
+        _parent: &crate::CallId,
+        _call: &ToolCall,
+    ) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    async fn record_nested_result(
+        &self,
+        _audit: &crate::codemode::AuditCall,
+    ) -> Result<(), JournalError> {
         Ok(())
     }
 

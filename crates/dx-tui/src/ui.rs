@@ -3925,6 +3925,7 @@ mod tests {
                     step,
                 },
                 dx_core::event::AgentEvent::ToolCallStarted {
+                    parent_call_id: None,
                     call_id: format!("call-{step}"),
                     tool: tool.to_owned(),
                     arguments: serde_json::json!({ "command": "cargo test" }),

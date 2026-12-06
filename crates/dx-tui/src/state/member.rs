@@ -89,6 +89,7 @@ enum PendingEvent {
         truncated: bool,
     },
     Result(MemberCall),
+    Nested(Box<AgentEvent>),
     Input {
         text: String,
         source: dx_core::event::UserMessageSource,
@@ -101,9 +102,18 @@ impl PendingEvent {
     fn of(event: &AgentEvent) -> Option<Self> {
         match event {
             AgentEvent::ToolCallStarted {
+                parent_call_id: Some(_),
+                ..
+            }
+            | AgentEvent::ToolResult {
+                parent_call_id: Some(_),
+                ..
+            } => Some(Self::Nested(Box::new(event.clone()))),
+            AgentEvent::ToolCallStarted {
                 call_id,
                 tool,
                 arguments,
+                ..
             } => Some(Self::Started {
                 call_id: call_id.clone(),
                 tool: tool.clone(),
@@ -153,7 +163,7 @@ impl PendingEvent {
         match self {
             Self::Started { call_id, .. } | Self::Progress { call_id, .. } => Some(call_id),
             Self::Result(call) => Some(&call.call_id),
-            Self::Input { .. } => None,
+            Self::Nested(_) | Self::Input { .. } => None,
         }
     }
 }
@@ -700,11 +710,12 @@ impl AppState {
             let anchor = member.transcript.entries.len();
 
             member.tools.start(
-                call_id,
+                call_id.clone(),
                 entry.tool.unwrap_or_else(|| "tool".to_owned()),
                 entry.arguments.unwrap_or_default(),
                 anchor,
             );
+            member.tools.seed_nested(&call_id, entry.nested_audit);
         }
 
         // Events applied while the read was in flight are applied again on top
@@ -734,6 +745,9 @@ impl AppState {
                     truncated,
                 } => member.tools.record_progress(&call_id, &chunk, truncated),
                 PendingEvent::Result(call) => member.complete_call(call),
+                PendingEvent::Nested(event) => {
+                    member.tools.apply_nested(&event);
+                }
                 PendingEvent::Input {
                     text,
                     source,
@@ -800,6 +814,10 @@ impl AppState {
             return;
         }
 
+        if member.tools.apply_nested(event) {
+            return;
+        }
+
         match event {
             AgentEvent::ReasoningDelta { text } => member.streams.push_reasoning(text),
             AgentEvent::TextDelta { text } => member.push_text(text),
@@ -808,6 +826,7 @@ impl AppState {
                 call_id,
                 tool,
                 arguments,
+                ..
             } => member.start_call(call_id.clone(), tool.clone(), arguments.clone()),
             AgentEvent::ToolProgress {
                 call_id,
@@ -927,6 +946,7 @@ mod tests {
 
     fn history(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
+            nested_audit: Vec::new(),
             role,
             text: text.to_owned(),
             images: Vec::new(),
@@ -943,6 +963,7 @@ mod tests {
     /// A tool row the view replay produced: a call the member is still inside.
     fn unanswered(call_id: &str) -> HistoryEntry {
         HistoryEntry {
+            nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: String::new(),
             images: Vec::new(),
@@ -959,6 +980,7 @@ mod tests {
     /// A tool row the view replay produced: a call the journal already answered.
     fn answered(call_id: &str, content: &str) -> HistoryEntry {
         HistoryEntry {
+            nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: content.to_owned(),
             images: Vec::new(),
@@ -1003,6 +1025,8 @@ mod tests {
         nested(
             "a2",
             AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "bash".to_owned(),
                 status: ToolStatus::Ok,
@@ -1031,6 +1055,7 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "board_post".to_owned(),
                 arguments: serde_json::json!({ "to": ["coordinator"], "text": "parser is green" }),
@@ -1039,6 +1064,8 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "board_post".to_owned(),
                 status: ToolStatus::Ok,
@@ -1090,6 +1117,8 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "board_post".to_owned(),
                 status: ToolStatus::Ok,
@@ -1103,6 +1132,7 @@ mod tests {
             agent: "a2".to_owned(),
             session_id: "session-1".to_owned(),
             entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 text: "posted #7, mentioning @coordinator.".to_owned(),
                 images: Vec::new(),
@@ -1326,6 +1356,7 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: "call-1".to_owned(),
                 tool: "read_file".to_owned(),
                 arguments: serde_json::json!({ "path": "src/main.rs" }),
@@ -1370,6 +1401,7 @@ mod tests {
         nested(
             "a2",
             AgentEvent::ToolCallStarted {
+                parent_call_id: None,
                 call_id: call_id.to_owned(),
                 tool: "bash".to_owned(),
                 arguments: serde_json::json!({ "command": "cargo test" }),
@@ -2069,6 +2101,7 @@ mod tests {
 
     fn delivered_history(text: &str, delivery_id: &str) -> HistoryEntry {
         HistoryEntry {
+            nested_audit: Vec::new(),
             delivery_id: Some(delivery_id.to_owned()),
             ..history(HistoryRole::Message, text)
         }

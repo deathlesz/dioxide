@@ -73,6 +73,7 @@ impl ProcessState {
 /// stores messages and tool results, not this rendering of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
+    pub nested_audit: Vec<crate::codemode::AuditCall>,
     pub role: HistoryRole,
     pub text: String,
     /// Images that belonged to this message, in their original order.
@@ -247,6 +248,8 @@ pub enum AgentEvent {
     },
     ToolCallStarted {
         call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
         tool: String,
         arguments: serde_json::Value,
     },
@@ -259,6 +262,11 @@ pub enum AgentEvent {
     },
     ToolResult {
         call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+        /// Bounded nested arguments, so a member view can recover a missed start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nested_arguments: Option<serde_json::Value>,
         tool: String,
         status: ToolStatus,
         content: String,
