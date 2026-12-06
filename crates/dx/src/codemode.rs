@@ -4,7 +4,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use dx_codemode::protocol::{Budget, EncodedText, FromWorker, Payload, Request, ToWorker, VERSION};
+use dx_codemode_protocol::{Budget, EncodedText, FromWorker, Payload, Request, ToWorker, VERSION};
 use dx_core::codemode::{self, Reply, Runner, Worker, WorkerEvent};
 use dx_sandbox::Bubblewrap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -20,18 +20,31 @@ static SLOTS: Semaphore = Semaphore::const_new(4);
 #[async_trait]
 impl Runner for ProcessRunner {
     async fn start(&self, deadline: Instant) -> Result<Box<dyn Worker>, String> {
-        let slot = SLOTS.acquire().await.map_err(|error| error.to_string())?;
-        if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
-            return Err("sandbox disabled".to_owned());
-        }
-        let sandbox = Bubblewrap::discover().map_err(|error| error.to_string())?;
-        let mut child = sandbox
-            .spawn_codemode(&[dx_codemode::WORKER_ARG])
+        let slot = SLOTS
+            .acquire()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|_| startup_failure("slots closed"))?;
+        if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
+            return Err(startup_failure("sandbox disabled"));
+        }
+
+        let sandbox = Bubblewrap::discover().map_err(|_| startup_failure("sandbox unavailable"))?;
+        let executable = std::env::current_exe()
+            .map_err(|_| startup_failure("installation path unavailable"))?
+            .with_file_name("dx-codemode-worker");
+        let mut child = sandbox
+            .spawn_codemode(&executable)
+            .await
+            .map_err(|_| startup_failure("worker launch failed"))?
             .child;
-        let mut input = child.stdin.take().ok_or("worker stdin missing")?;
-        let mut output = child.stdout.take().ok_or("worker stdout missing")?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| startup_failure("stdin unavailable"))?;
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| startup_failure("stdout unavailable"))?;
 
         let budget = Arc::new(Mutex::new(Budget::default()));
         let (inbound, received) = mpsc::unbounded_channel();
@@ -75,6 +88,14 @@ impl Runner for ProcessRunner {
             supervisor: Some(supervisor),
         }))
     }
+}
+
+// Only fixed categories: IO/parser errors can include the installation path
+// or text supplied by an incompatible worker.
+fn startup_failure(category: &'static str) -> String {
+    tracing::warn!(category, "codemode worker startup failed");
+
+    category.to_owned()
 }
 
 /// The process and its slot outlive dropped startup/IPC futures until reaped.
@@ -134,12 +155,18 @@ impl Drop for ProcessWorker {
 #[async_trait]
 impl Worker for ProcessWorker {
     async fn handshake(&mut self, code: String) -> Result<(), String> {
-        match self.next().await? {
-            FromWorker::Ready { version: VERSION } => self.send(ToWorker::Start {
-                version: VERSION,
-                code,
-            }),
-            _ => Err("worker did not complete its versioned handshake".to_owned()),
+        match self
+            .next()
+            .await
+            .map_err(|_| startup_failure("invalid or closed handshake stream"))?
+        {
+            FromWorker::Ready { version: VERSION } => self
+                .send(ToWorker::Start {
+                    version: VERSION,
+                    code,
+                })
+                .map_err(|_| startup_failure("could not send handshake")),
+            _ => Err(startup_failure("unexpected handshake message or version")),
         }
     }
 

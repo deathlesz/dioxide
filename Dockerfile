@@ -23,12 +23,27 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends musl-tools binutils \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --package dx --recipe-path recipe.json
 
 COPY . .
 RUN cargo build --release --locked --package dx \
     && ./target/release/dx --version
+
+RUN arch=$(uname -m) \
+    && target="$arch-unknown-linux-musl" \
+    && cargo_env=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_') \
+    && cc_env=$(printf '%s' "$target" | tr '-' '_') \
+    && rustup target add "$target" \
+    && env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
+        "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
+        cargo build --release --locked --package dx-codemode-worker --target "$target" \
+    && worker="target/$target/release/dx-codemode-worker" \
+    && scripts/check-codemode-worker.sh "$arch" "$worker" \
+    && cp "$worker" target/release/dx-codemode-worker
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
@@ -45,7 +60,7 @@ RUN apt-get update \
 
 RUN useradd --create-home --uid 1000 --shell /bin/bash dx
 
-COPY --from=builder /src/target/release/dx /usr/local/bin/dx
+COPY --from=builder /src/target/release/dx /src/target/release/dx-codemode-worker /usr/local/bin/
 
 USER dx
 WORKDIR /work

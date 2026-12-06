@@ -5,3 +5,4 @@
 !Cargo.lock
 !crates/
 crates/*/target/
+!scripts/check-codemode-worker.sh

@@ -1,3 +1,5 @@
+#[path = "../../dx-sandbox/tests/support/codemode.rs"]
+mod codemode_fixture;
 mod support;
 
 use std::time::Duration;
@@ -81,7 +83,11 @@ impl Project {
     /// The same environment, as a plain process command: a test that must
     /// interrupt or gate the run itself spawns it without `assert_cmd`.
     fn raw_command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dx"));
+        self.command_at(&assert_cmd::cargo::cargo_bin("dx"))
+    }
+
+    fn command_at(&self, executable: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(executable);
 
         if self.trusted {
             command.arg("--trust-project");
@@ -99,6 +105,8 @@ impl Project {
             .env_remove("OPENAI_API_KEY")
             .env("DX_BASE_URL", &self.base_url)
             .env("DX_LOG", "off")
+            .env_remove("DX_TEST_CODEMODE_WORKER")
+            .env_remove("DX_TEST_CODEMODE_PROBE")
             .env_remove("DX_MODEL")
             .env_remove("DX_MODE");
 
@@ -2946,8 +2954,36 @@ async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
     assert_eq!(result["event"]["content"], json!("echoed"));
 }
 
+fn stage_executable(source: &std::path::Path, destination: &std::path::Path) {
+    // Copy in a separate process. A writable fd opened in this test process
+    // could be inherited by a parallel test's fork before exec, leaving the
+    // destination temporarily unexecutable (ETXTBSY) even after fs::copy.
+    let status = std::process::Command::new("cp")
+        .args(["--preserve=mode", "--"])
+        .arg(source)
+        .arg(destination)
+        .status()
+        .expect("copy test executable");
+    assert!(status.success(), "stage {source:?} at {destination:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_nested_messages() {
+    let Some(worker) = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER") else {
+        return;
+    };
+    let host = std::process::Command::new(&worker).output().unwrap();
+    assert!(!host.status.success());
+    assert!(host.stdout.is_empty());
+
+    if codemode_fixture::backend_or_skip().await.is_none() {
+        return;
+    }
+    let bin = TempDir::new().unwrap();
+    let dx = bin.path().join("dx");
+    stage_executable(&assert_cmd::cargo::cargo_bin("dx"), &dx);
+    stage_executable(&worker, &bin.path().join("dx-codemode-worker"));
+
     let code = r#"
         const specs = await tools.search('mcp__fake__echo');
         const schema = await tools.schema(specs[0].name);
@@ -2975,7 +3011,8 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         bash_on_path(), mcp_server_script().display(),
     ));
     let output = project
-        .command()
+        .command_at(&dx)
+        .env_remove("DX_SANDBOX")
         .env("DX_FAKE_METHOD_LOG", project.path("methods"))
         .args(["run", "compose file work", "--format", "json"])
         .output()
@@ -2995,11 +3032,6 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         .iter()
         .find(|event| event["tool"] == "codemode")
         .unwrap();
-    if std::env::var("DX_SANDBOX_TESTS").as_deref() != Ok("required")
-        && outer["content"] == "codemode isolation or worker startup failed; use direct tool calls"
-    {
-        return;
-    }
     assert_eq!(outer["content"], r#"["ok","ok"]"#, "{events:?}");
     assert!(outer.get("parent_call_id").is_none());
     assert_eq!(project.read("left.txt"), "new\n");
@@ -3030,8 +3062,7 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
     assert_eq!(nested.len(), 4);
     assert!(nested.iter().all(|line| line["arguments"].is_object()));
 
-    project
-        .command()
+    Command::from_std(project.command_at(&dx))
         .env("DX_FAKE_METHOD_LOG", project.path("resume-methods"))
         .args(["--resume", &id, "run", "continue"])
         .assert()
@@ -3060,6 +3091,96 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         );
     }
     assert_eq!(project.read("left.txt"), "new\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_rejects_bad_siblings_and_keeps_direct_tools_working() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let real_worker = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER");
+    for case in [
+        "missing",
+        "symlink",
+        "directory",
+        "fifo",
+        "empty",
+        "nonexecutable",
+        "malformed",
+        "dynamic",
+    ] {
+        let server = FakeServer::start(vec![
+            Reply::body(tool_stream("outer", "codemode", &json!({"code":"return tools.call('write_file',{path:'untouched', content:'bad'})"}))),
+            Reply::body(tool_stream("direct", "write_file", &json!({"path":"direct", "content":"ok"}))),
+            Reply::body(text_stream("done")),
+        ]).await;
+        let project = Project::new(&server);
+        let bin = TempDir::new().unwrap();
+        let dx = bin.path().join("dx");
+        let worker = bin.path().join("dx-codemode-worker");
+        let decoys = bin.path().join("decoys");
+        std::fs::create_dir(&decoys).unwrap();
+        let decoy = decoys.join("dx-codemode-worker");
+        if let Some(worker) = &real_worker {
+            // If dx consults PATH or follows the sibling symlink, this worker
+            // could handshake and actually dispatch the nested write.
+            stage_executable(worker, &decoy);
+        } else {
+            std::fs::write(&decoy, "#!/bin/sh\necho ran > decoy-ran\n").unwrap();
+            std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        stage_executable(&assert_cmd::cargo::cargo_bin("dx"), &dx);
+        match case {
+            "missing" => {}
+            "symlink" => symlink(&decoy, &worker).unwrap(),
+            "directory" => std::fs::create_dir(&worker).unwrap(),
+            "fifo" => nix::unistd::mkfifo(&worker, nix::sys::stat::Mode::S_IRWXU).unwrap(),
+            "empty" | "nonexecutable" | "malformed" => {
+                std::fs::write(&worker, if case == "empty" { "" } else { "not ELF" }).unwrap();
+                let mode = if case == "nonexecutable" {
+                    0o644
+                } else {
+                    0o755
+                };
+                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            "dynamic" => stage_executable(&dx, &worker),
+            _ => unreachable!(),
+        }
+        let path = std::env::join_paths(
+            std::iter::once(decoys)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let output = project
+            .command_at(&dx)
+            .env("PATH", path)
+            .env("DX_TEST_CODEMODE_WORKER", &decoy)
+            .env_remove("DX_SANDBOX")
+            .args(["run", "compose", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{case}: {:?}", output.stderr);
+        let events = json_lines(&output.stdout);
+        assert!(
+            events.iter().any(|row| {
+                let event = &row["event"];
+                event["type"] == "tool_result"
+                    && event["tool"] == "codemode"
+                    && event["content"]
+                        == "codemode isolation or worker startup failed; use direct tool calls"
+            }),
+            "{case}: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|row| row["event"].get("parent_call_id").is_none()),
+            "{case}"
+        );
+        assert!(!project.path("untouched").exists(), "{case}");
+        assert!(!project.path("decoy-ran").exists(), "{case}");
+        assert_eq!(project.read("direct"), "ok", "{case}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

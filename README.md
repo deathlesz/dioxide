@@ -6,24 +6,43 @@ dx talks to [OpenRouter](https://openrouter.ai), OpenCode Go, and ChatGPT subscr
 
 ## Install
 
-Requires Linux. Plan mode needs `bwrap` (the Nix package bundles it; elsewhere install `bubblewrap`).
+Requires Linux. Plan mode and codemode need `bwrap` with user namespaces enabled (the Nix package includes `bwrap`; elsewhere install `bubblewrap`).
 
 ```bash
-# prebuilt binary (x86_64 / aarch64, glibc 2.35+) into ~/.local/bin, checksum-verified
+# prebuilt dx and companion worker (x86_64 / aarch64, glibc 2.35+ for dx)
 curl -fsSL https://github.com/deathlesz/dioxide/releases/latest/download/install.sh | sh
 
 # Nix
 nix run github:deathlesz/dioxide
 nix profile install github:deathlesz/dioxide
 
-# Cargo (Rust 1.90+)
+# Cargo (Rust 1.90+; direct tools, without the codemode companion)
 cargo install --git https://github.com/deathlesz/dioxide dx
 
 # Docker (project mounted at /work)
 docker run --rm -it -v "$PWD:/work" -e OPENROUTER_API_KEY ghcr.io/deathlesz/dioxide
 ```
 
-`DX_VERSION` pins a release and `DX_INSTALL_DIR` changes the destination of the install script. Docker's default seccomp/AppArmor profiles block Bubblewrap, so plan-mode commands are refused in a default container rather than run unsandboxed. NixOS and Home Manager modules: [docs/nix-modules.md](docs/nix-modules.md).
+`DX_VERSION` pins a release and `DX_INSTALL_DIR` changes the destination of the install script. For releases issued before the companion worker, use that release's tagged installer. Docker's default seccomp/AppArmor profiles can block Bubblewrap; plan-mode commands and codemode then fail closed rather than running unsandboxed. See [NixOS and Home Manager modules](docs/nix-modules.md).
+
+Codemode requires the static `dx-codemode-worker` executable beside the real `dx` binary. The release installer, Nix package, and Docker image ship the pair. A plain `cargo install dx` does not install the companion; direct tools still work. For a full install from source, run these from the **same checkout** with Rustup, the native musl development tools (`musl-gcc`), and GNU binutils:
+
+```bash
+arch=$(uname -m)  # x86_64 or aarch64
+gnu="$arch-unknown-linux-gnu"
+musl="$arch-unknown-linux-musl"
+rustup target add "$gnu" "$musl"
+cc_key=$(printf '%s' "$musl" | tr '-' '_')
+cargo_key=$(printf '%s' "$musl" | tr '[:lower:]-' '[:upper:]_')
+export "CC_$cc_key=musl-gcc" "CARGO_TARGET_${cargo_key}_LINKER=musl-gcc"
+export "CARGO_TARGET_${cargo_key}_RUSTFLAGS=-C target-feature=+crt-static"
+cargo build --release --locked -p dx --target "$gnu"
+cargo build --release --locked -p dx-codemode-worker --target "$musl"
+scripts/check-codemode-worker.sh "$arch" "target/$musl/release/dx-codemode-worker"
+mkdir -p "$HOME/.local/bin"
+install -m 755 "target/$musl/release/dx-codemode-worker" "$HOME/.local/bin/"
+install -m 755 "target/$gnu/release/dx" "$HOME/.local/bin/"
+```
 
 ## Sign in
 
@@ -157,6 +176,16 @@ The coordinator posts each member's brief to the board and delegates over it. Ev
 ## Development
 
 See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs. The default suite is hermetic; the live provider tests in `crates/dx/tests/live.rs` talk to the real providers and spend real money, so they only run with `DX_LIVE_TESTS=1` (see AGENTS.md).
+
+For codemode with a native development build, stage the static worker beside the `dx` you actually run. For example, after building the worker above:
+
+```bash
+cargo build --profile fast -p dx
+install -m 755 "target/$musl/release/dx-codemode-worker" target/fast/
+target/fast/dx
+```
+
+With the Nix toolchain, you can get the worker from `nix build --no-link --print-out-paths .#dx` instead (look in that output's `bin/`). For required Bubblewrap tests, build the static probe as well (`cargo build --release -p dx-codemode-worker --target "$musl" --example sandbox_probe` with the musl toolchain above). Set `DX_SANDBOX_TESTS=required` and point `DX_TEST_CODEMODE_WORKER` and `DX_TEST_CODEMODE_PROBE` at the two artifacts. The last two variables are for test harnesses only.
 
 ## License
 

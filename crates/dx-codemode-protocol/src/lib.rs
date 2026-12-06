@@ -48,26 +48,6 @@ pub enum Payload {
     },
 }
 
-impl Payload {
-    pub(crate) fn into_json(self) -> Value {
-        match self {
-            Self::Json { value } => value,
-            Self::Tool {
-                status,
-                content,
-                truncated,
-                mime_types,
-            } => {
-                let images: Vec<Value> = mime_types
-                    .into_iter()
-                    .map(|mime_type| serde_json::json!({"mime_type": mime_type}))
-                    .collect();
-                serde_json::json!({"status": status, "content": content.0, "truncated": truncated, "images": images})
-            }
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -129,5 +109,28 @@ impl Budget {
         writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
         writer.write_all(&bytes)?;
         writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Budget, ToWorker};
+
+    #[test]
+    fn frames_reject_bad_length_utf8_and_unknown_fields() {
+        let mut budget = Budget::default();
+        for input in [
+            0_u32.to_be_bytes().to_vec(),
+            (128_u32 * 1024 + 1).to_be_bytes().to_vec(),
+            b"\x00\x00\x00\x01\xff".to_vec(),
+            b"\x00\x00\x00\x02{".to_vec(),
+        ] {
+            assert!(budget.read::<ToWorker>(&input[..]).is_err());
+        }
+
+        let body = br#"{"type":"start","version":1,"code":"YQ==","extra":true}"#;
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body);
+        assert!(budget.read::<ToWorker>(&frame[..]).is_err());
     }
 }

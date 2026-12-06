@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a prebuilt dx release binary.
+# Installs a prebuilt dx release and its codemode companion.
 #
 #   curl -fsSL https://github.com/deathlesz/dioxide/releases/latest/download/install.sh | sh
 #
@@ -63,7 +63,9 @@ asset="dx-$version-$target.tar.gz"
 base="https://github.com/$repo/releases/download/v$version"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+stage=
+trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
+trap 'exit 1' INT TERM
 
 say "downloading dx $version for $target"
 
@@ -79,10 +81,24 @@ curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" ||
     sha256sum --check --status expected || die "checksum mismatch for $asset"
 )
 
-tar -xzf "$tmp/$asset" -C "$tmp"
+prefix="dx-$version-$target"
+tar -xzf "$tmp/$asset" -C "$tmp" -- "$prefix/dx" "$prefix/dx-codemode-worker" ||
+    die "archive must contain both executables; use the matching tagged installer for older releases"
+
+for bin in dx dx-codemode-worker; do
+    member="$tmp/$prefix/$bin"
+    [ -f "$member" ] && [ ! -L "$member" ] && [ -s "$member" ] && [ -x "$member" ] ||
+        die "invalid executable in archive: $bin"
+done
 
 mkdir -p "$install_dir"
-install -m 755 "$tmp/dx-$version-$target/dx" "$install_dir/dx"
+stage=$(mktemp -d "$install_dir/.dx-install.XXXXXXXX")
+for bin in dx dx-codemode-worker; do
+    install -m 755 "$tmp/$prefix/$bin" "$stage/$bin"
+done
+
+mv -fT "$stage/dx-codemode-worker" "$install_dir/dx-codemode-worker"
+mv -fT "$stage/dx" "$install_dir/dx"
 
 say "installed $("$install_dir/dx" --version) to $install_dir/dx"
 
@@ -92,4 +108,4 @@ case ":$PATH:" in
 esac
 
 command -v bwrap >/dev/null 2>&1 ||
-    say "note: plan mode needs Bubblewrap ('bwrap'); install your distribution's bubblewrap package"
+    say "note: plan mode and codemode need Bubblewrap ('bwrap'); install your distribution's bubblewrap package"

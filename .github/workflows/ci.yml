@@ -38,13 +38,14 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
 
       # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, which
       # Bubblewrap needs for the planning sandbox.
-      - name: Install Bubblewrap and allow user namespaces
+      - name: Install Bubblewrap and musl tools, and allow user namespaces
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo apt-get install --yes --no-install-recommends bubblewrap musl-tools binutils
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --ro-bind / / true
 
@@ -58,6 +59,21 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Build static codemode fixtures
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          target=x86_64-unknown-linux-musl
+          cargo build --locked --profile fast --package dx-codemode-worker \
+            --target "$target" --bin dx-codemode-worker --example sandbox_probe
+          dir="$PWD/target/$target/fast"
+          scripts/check-codemode-worker.sh x86_64 "$dir/dx-codemode-worker"
+          scripts/check-codemode-worker.sh x86_64 "$dir/examples/sandbox_probe"
+          echo "DX_TEST_CODEMODE_WORKER=$dir/dx-codemode-worker" >> "$GITHUB_ENV"
+          echo "DX_TEST_CODEMODE_PROBE=$dir/examples/sandbox_probe" >> "$GITHUB_ENV"
 
       - name: Tests
         run: cargo test --profile fast --workspace --locked

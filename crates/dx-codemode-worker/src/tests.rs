@@ -1,25 +1,7 @@
 use std::time::Duration;
 
 use super::evaluate_for_test;
-use crate::protocol::{Budget, FromWorker, Payload, Request, ToWorker, VERSION};
-
-#[test]
-fn frames_reject_bad_length_utf8_and_unknown_fields() {
-    let mut budget = Budget::default();
-    for input in [
-        0_u32.to_be_bytes().to_vec(),
-        (128_u32 * 1024 + 1).to_be_bytes().to_vec(),
-        b"\x00\x00\x00\x01\xff".to_vec(),
-        b"\x00\x00\x00\x02{".to_vec(),
-    ] {
-        assert!(budget.read::<ToWorker>(&input[..]).is_err());
-    }
-
-    let body = br#"{"type":"start","version":1,"code":"YQ==","extra":true}"#;
-    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(body);
-    assert!(budget.read::<ToWorker>(&frame[..]).is_err());
-}
+use dx_codemode_protocol::{Budget, FromWorker, Payload, Request, ToWorker, VERSION};
 
 #[test]
 fn promises_submit_in_order_and_correlate_out_of_order_replies() {

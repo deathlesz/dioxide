@@ -5,6 +5,7 @@
 {
   pkgs,
   craneLib,
+  staticCraneLib,
 }:
 let
   inherit (pkgs) lib;
@@ -48,7 +49,8 @@ let
     [
       ../Cargo.toml
       ../Cargo.lock
-      ../crates/dx-codemode/src/bridge.js
+      ../crates/dx-codemode-worker/src/bridge.js
+      ../scripts/check-codemode-worker.sh
       (fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
     ]
     ++ testData
@@ -96,6 +98,41 @@ let
     strictDeps = true;
   };
 
+  # Only this derivation targets musl. The related probe is a separate
+  # output used by tests and never copied into the package.
+  muslTarget = pkgs.pkgsStatic.stdenv.hostPlatform.rust.rustcTarget;
+  arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+  staticWorker = staticCraneLib.mkCargoDerivation (
+    commonArgs
+    // {
+      pname = "dx-codemode-worker";
+      cargoArtifacts = null;
+      doInstallCargoArtifacts = false;
+      outputs = [
+        "out"
+        "probe"
+      ];
+
+      CARGO_BUILD_TARGET = muslTarget;
+      CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+      nativeBuildInputs = [ pkgs.binutils ];
+
+      buildPhaseCargoCommand = ''
+        cargo build --release --locked -p dx-codemode-worker \
+          --bin dx-codemode-worker --example sandbox_probe
+      '';
+
+      installPhaseCommand = ''
+        worker=target/${muslTarget}/release/dx-codemode-worker
+        example=target/${muslTarget}/release/examples/sandbox_probe
+        sh scripts/check-codemode-worker.sh ${arch} "$worker"
+        sh scripts/check-codemode-worker.sh ${arch} "$example"
+        install -Dm755 "$worker" "$out/bin/dx-codemode-worker"
+        install -Dm755 "$example" "$probe/bin/sandbox_probe"
+      '';
+    }
+  );
+
   # Every third-party crate, compiled once for the package and clippy.
   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
@@ -107,11 +144,13 @@ let
       inherit cargoArtifacts;
 
       doCheck = false;
+      cargoBuildExtraArgs = "--package dx";
 
       nativeBuildInputs = [ pkgs.makeWrapper ];
 
       # Suffixed, so the user's own tools win and these are only a fallback.
       postInstall = ''
+        install -m755 ${staticWorker}/bin/dx-codemode-worker $out/bin/dx-codemode-worker
         wrapProgram $out/bin/dx \
           --suffix PATH : ${lib.makeBinPath runtimeTools}
       '';
@@ -159,6 +198,8 @@ in
 
         # Report every failing test, not just the first.
         cargoNextestExtraArgs = "--no-fail-fast";
+        DX_TEST_CODEMODE_WORKER = "${staticWorker}/bin/dx-codemode-worker";
+        DX_TEST_CODEMODE_PROBE = "${staticWorker.probe}/bin/sandbox_probe";
 
         nativeBuildInputs = runtimeTools ++ [
           pkgs.python3

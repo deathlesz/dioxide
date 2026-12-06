@@ -37,6 +37,7 @@
           import ./nix/package.nix {
             inherit pkgs;
             craneLib = inputs.crane.mkLib pkgs;
+            staticCraneLib = inputs.crane.mkLib pkgs.pkgsStatic;
           };
       in
       {
