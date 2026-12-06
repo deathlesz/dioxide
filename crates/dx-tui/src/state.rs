@@ -1477,8 +1477,10 @@ fn entries_from_history(
                     // post, and a landing are the exception — the text the
                     // person wrote is still worth reading after a crash — so
                     // each resumes as the card it was dispatched as, marked
-                    // indeterminate rather than silently dropped.
-                    if entry.running {
+                    // indeterminate rather than silently dropped. A codemode
+                    // call keeps its row for the same reason: its nested audit
+                    // is the only record of what the script already did.
+                    if entry.running && entry.nested_audit.is_empty() {
                         return tools::call_card(
                             &name,
                             entry.arguments.as_ref(),
@@ -1502,19 +1504,19 @@ fn entries_from_history(
                         return vec![card];
                     }
 
+                    // An unanswered call has no status of its own: the row says
+                    // the outcome is unknown instead of claiming success.
                     let status = entry
                         .status
-                        .map(status_label)
-                        .unwrap_or_else(|| "ok".to_owned());
+                        .or(entry.running.then_some(ToolStatus::Indeterminate));
+                    let label = status.map(status_label).unwrap_or_else(|| "ok".to_owned());
                     let preview = if !entry.nested_audit.is_empty() {
                         tools::restored_audit_preview(&entry.nested_audit)
                     } else {
                         entry
                             .arguments
                             .as_ref()
-                            .map(|args| {
-                                preview_from_restored(&name, args, entry.status, &entry.text)
-                            })
+                            .map(|args| preview_from_restored(&name, args, status, &entry.text))
                             .unwrap_or_default()
                     };
                     let title = entry
@@ -1529,7 +1531,7 @@ fn entries_from_history(
                         // adding a second card for the same call.
                         call_id: entry.call_id.unwrap_or_default(),
                         name,
-                        status,
+                        status: label,
                         content: entry.text,
                         truncated: entry.truncated,
                         title,

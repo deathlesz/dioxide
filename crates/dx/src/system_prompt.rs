@@ -455,7 +455,12 @@ mod tests {
 
         // Conditional tools are described by the request that offers one, so
         // the static list never names them.
-        for tool in ["process_output", "process_wait", "process_stop"] {
+        for tool in [
+            "process_output",
+            "process_wait",
+            "process_stop",
+            dx_core::codemode::NAME,
+        ] {
             assert!(
                 !prompt.contains(&format!("- {tool}:")),
                 "the static list named conditional {tool}: {prompt}"
@@ -570,6 +575,31 @@ mod tests {
         assert!(
             !conditional_guidance(&tools).contains_key("process_status"),
             "a static tool has no conditional guidance"
+        );
+    }
+
+    /// Codemode is offered only on requests with an eligible target, so its
+    /// guidance belongs to the per-request section, not the static table.
+    #[test]
+    fn codemode_guidance_travels_with_the_request_that_offers_it() {
+        let tools = registry();
+        let prompt = system_prompt(
+            &settings(),
+            &Instructions::default(),
+            &SkillCatalog::default(),
+            Mode::Coding,
+            &tools,
+        );
+
+        assert!(
+            !prompt.contains("- codemode:"),
+            "the static list must not advertise codemode: {prompt}"
+        );
+        assert!(
+            conditional_guidance(&tools)
+                .get(dx_core::codemode::NAME)
+                .is_some_and(|row| row.contains("Compose allowed file and MCP")),
+            "the request guidance carries the codemode words"
         );
     }
 

@@ -114,7 +114,7 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, ToWorker};
+    use super::{Budget, FRAME_LIMIT, TRAFFIC_LIMIT, ToWorker};
 
     #[test]
     fn frames_reject_bad_length_utf8_and_unknown_fields() {
@@ -132,5 +132,23 @@ mod tests {
         let mut frame = (body.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(body);
         assert!(budget.read::<ToWorker>(&frame[..]).is_err());
+    }
+
+    #[test]
+    fn the_traffic_budget_stops_at_the_limit() {
+        let mut budget = Budget::default();
+
+        for _ in 0..31 {
+            budget
+                .charge(FRAME_LIMIT)
+                .expect("max frames stay inside the traffic budget");
+        }
+
+        // The 31 max frames leave room for one more frame, charged up to the byte.
+        budget
+            .charge(TRAFFIC_LIMIT - 31 * (FRAME_LIMIT + 4) - 4)
+            .expect("exactly at the limit is allowed");
+
+        assert!(budget.charge(1).is_err(), "one byte past the limit fails");
     }
 }

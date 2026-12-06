@@ -455,9 +455,15 @@ async fn a_child_runs_on_the_model_effort_and_system_section_its_spec_names() {
         .as_str()
         .expect("child system prompt");
 
+    // The child's own section stays the last part of the composed prompt; the
+    // agent loop appends the per-request conditional tool list after it.
+    let composed = pinned_system
+        .split_once("\n\n<conditional_tools>")
+        .map_or(pinned_system, |(before, _)| before);
+
     assert!(
-        pinned_system.trim_end().ends_with("Child rules."),
-        "the extra section is the last system-prompt part: {pinned_system}"
+        composed.trim_end().ends_with("Child rules."),
+        "the extra section is the last composed system-prompt part: {pinned_system}"
     );
     assert!(
         user_texts(pinned) == vec!["count the files".to_owned()],

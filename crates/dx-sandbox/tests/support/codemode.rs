@@ -21,7 +21,11 @@ pub fn fixture(name: &str) -> Option<PathBuf> {
             );
             Some(path)
         }
-        None if required() => panic!("DX_SANDBOX_TESTS=required needs {name}"),
+        None if required() => panic!(
+            "DX_SANDBOX_TESTS=required needs {name}; build the static worker and probe as \
+             described in README Development, then export DX_TEST_CODEMODE_WORKER and \
+             DX_TEST_CODEMODE_PROBE"
+        ),
         None => {
             eprintln!("skipping codemode test without {name}");
             None

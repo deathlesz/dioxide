@@ -123,9 +123,51 @@ struct Fixture {
     controls: Arc<Controls>,
 }
 
+struct McpTool {
+    name: &'static str,
+    denial: Option<&'static str>,
+}
+
+#[async_trait]
+impl Tool for McpTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: "remote echo".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn plan_tool_denial(&self) -> Option<String> {
+        self.denial.map(str::to_owned)
+    }
+
+    async fn execute(&self, _: &ToolCall, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("echo"))
+    }
+}
+
 fn fixture(mode: Mode, requests: Vec<Request>) -> Fixture {
+    fixture_with(mode, requests, &[])
+}
+
+fn fixture_with(
+    mode: Mode,
+    requests: Vec<Request>,
+    mcp: &[(&'static str, Option<&'static str>)],
+) -> Fixture {
     let mut tools = ToolRegistry::new();
     tools.register(codemode::Codemode);
+    for (name, denial) in mcp {
+        tools.register(McpTool {
+            name,
+            denial: *denial,
+        });
+    }
     let log = Arc::new(Mutex::new(Vec::new()));
     let controls = Arc::new(Controls::default());
     for (name, effect) in [
@@ -537,4 +579,211 @@ async fn a_mode_request_drains_running_calls_but_cancel_marks_them_indeterminate
         assert_eq!(journal.intents.lock().unwrap().len(), 1);
         assert!(!result.content.contains("must not run"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wall_deadline_stops_admission_and_finalizes_the_audit() {
+    let Fixture { mut agent, log, .. } = fixture(
+        Mode::Coding,
+        vec![call("edit_file", "hold"), call("edit_file", "queued")],
+    );
+    let journal = Arc::new(AuditJournal::default());
+    agent.set_journal(journal.clone());
+    let (events, _) = EventEmitter::channel();
+
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(
+        result.content.contains("exceeded its wall deadline"),
+        "the deadline is named: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("1 uncertain") && result.content.contains("1 not started"),
+        "the deadline summary counts the audit: {}",
+        result.content
+    );
+    let outcomes: Vec<_> = journal
+        .results
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|audit| {
+            (
+                audit.call.arguments["token"].as_str().unwrap().to_owned(),
+                audit.result.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("hold".to_owned(), ToolStatus::Indeterminate),
+            ("queued".to_owned(), ToolStatus::NotExecuted),
+        ]
+    );
+    assert_eq!(log.lock().unwrap().as_slice(), ["start hold"]);
+    assert_eq!(journal.intents.lock().unwrap().len(), 1);
+}
+
+struct DiesAfterStart {
+    controls: Arc<Controls>,
+}
+
+#[async_trait]
+impl Runner for DiesAfterStart {
+    async fn start(&self, _: Instant) -> Result<Box<dyn Worker>, String> {
+        Ok(Box::new(DyingWorker {
+            controls: self.controls.clone(),
+            step: 0,
+        }))
+    }
+}
+
+struct DyingWorker {
+    controls: Arc<Controls>,
+    step: u8,
+}
+
+#[async_trait]
+impl Worker for DyingWorker {
+    async fn handshake(&mut self, _: String) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> Result<WorkerEvent, String> {
+        match self.step {
+            0 => {
+                self.step = 1;
+                Ok(WorkerEvent::Request {
+                    id: 1,
+                    request: call("edit_file", "hold"),
+                })
+            }
+            1 => {
+                self.controls.entered.notified().await;
+                self.step = 2;
+                Ok(WorkerEvent::Request {
+                    id: 2,
+                    request: call("edit_file", "queued"),
+                })
+            }
+            _ => Err("injected worker failure".to_owned()),
+        }
+    }
+
+    fn reply(&mut self, _: u32, _: Reply) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn close(self: Box<Self>) {}
+}
+
+#[tokio::test]
+async fn worker_failure_marks_dispatched_calls_indeterminate_and_queued_ones_not_executed() {
+    let Fixture {
+        mut agent,
+        log,
+        controls,
+        ..
+    } = fixture(Mode::Coding, Vec::new());
+    agent.set_codemode_runner(Arc::new(DiesAfterStart {
+        controls: controls.clone(),
+    }));
+    let journal = Arc::new(AuditJournal::default());
+    agent.set_journal(journal.clone());
+    let (events, _) = EventEmitter::channel();
+
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(
+        result
+            .content
+            .contains("worker stopped or sent invalid IPC"),
+        "the worker failure is the reported reason: {}",
+        result.content
+    );
+    let outcomes: Vec<_> = journal
+        .results
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|audit| {
+            (
+                audit.call.arguments["token"].as_str().unwrap().to_owned(),
+                audit.result.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("hold".to_owned(), ToolStatus::Indeterminate),
+            ("queued".to_owned(), ToolStatus::NotExecuted),
+        ]
+    );
+    assert_eq!(log.lock().unwrap().as_slice(), ["start hold"]);
+    assert_eq!(journal.intents.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn plan_offers_trusted_mcp_targets_and_hides_untrusted_ones() {
+    let Fixture { agent, replies, .. } = fixture_with(
+        Mode::Plan,
+        vec![
+            Request::Search {
+                query: "fake".into(),
+            },
+            Request::Schema {
+                name: "mcp__fake__trusted".into(),
+            },
+            Request::Schema {
+                name: "mcp__fake__untrusted".into(),
+            },
+            call("mcp__fake__untrusted", "blocked"),
+        ],
+        &[
+            ("mcp__fake__trusted", None),
+            (
+                "mcp__fake__untrusted",
+                Some("this MCP server is not trusted for plan mode"),
+            ),
+        ],
+    );
+    let (events, _) = EventEmitter::channel();
+
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ToolStatus::Ok);
+    let replies = replies.lock().unwrap();
+    let names: Vec<_> = match &replies[0] {
+        Reply::Json(rows) => rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect(),
+        other => panic!("expected a search reply, got {other:?}"),
+    };
+    assert_eq!(names, ["mcp__fake__trusted"]);
+    assert!(matches!(&replies[1], Reply::Json(schema) if schema["name"] == "mcp__fake__trusted"));
+    assert!(matches!(&replies[2], Reply::Json(v) if v.is_null()));
+    assert!(matches!(
+        &replies[3],
+        Reply::Tool {
+            status: ToolStatus::Denied,
+            ..
+        }
+    ));
 }

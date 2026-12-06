@@ -2935,6 +2935,100 @@ mod tests {
         }
     }
 
+    /// A read-only file target codemode can compose.
+    struct TargetTool;
+
+    #[async_trait]
+    impl Tool for TargetTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read_file".to_owned(),
+                description: "reads a file".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("read"))
+        }
+    }
+
+    /// A runner that never launches: the offered-tools tests only need the host
+    /// to have a runner, not a worker.
+    struct NoopRunner;
+
+    #[async_trait]
+    impl crate::codemode::Runner for NoopRunner {
+        async fn start(
+            &self,
+            _deadline: tokio::time::Instant,
+        ) -> Result<Box<dyn crate::codemode::Worker>, String> {
+            Err("no worker".to_owned())
+        }
+    }
+
+    fn agent_with(tools: ToolRegistry) -> Agent {
+        let mut agent = Agent::new(
+            Arc::new(WatchingProvider::new(
+                Vec::new(),
+                Arc::new(Mutex::new(Vec::new())),
+            )),
+            Arc::new(tools),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_codemode_runner(Arc::new(NoopRunner));
+
+        agent
+    }
+
+    /// Codemode is offered only when the request has something to compose, and
+    /// its guidance travels with that request instead of the static prompt.
+    #[test]
+    fn codemode_is_offered_only_with_an_eligible_target() {
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::codemode::Codemode);
+
+        let (specs, conditional) = agent_with(tools).offered_tools(&AgentId::root());
+
+        assert!(
+            specs.iter().all(|spec| spec.name != crate::codemode::NAME),
+            "codemode has no target to compose: {specs:?}"
+        );
+        assert!(
+            !conditional.contains(crate::codemode::NAME),
+            "{conditional}"
+        );
+    }
+
+    #[test]
+    fn codemode_is_offered_with_a_file_target() {
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::codemode::Codemode);
+        tools.register(TargetTool);
+
+        let (specs, conditional) = agent_with(tools).offered_tools(&AgentId::root());
+
+        assert!(
+            specs.iter().any(|spec| spec.name == crate::codemode::NAME),
+            "an eligible target offers codemode: {specs:?}"
+        );
+        assert!(
+            conditional.contains("- `codemode`:"),
+            "the request guidance names codemode: {conditional}"
+        );
+    }
+
     /// The no-replay contract: the dispatch intent is on the disk before the
     /// call can have a side effect, and every other record of the step waits for
     /// its own boundary instead of paying a barrier each.
