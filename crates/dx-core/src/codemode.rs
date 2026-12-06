@@ -5,9 +5,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ids::CallId;
+use crate::subagent::AgentId;
 use crate::tool::{
-    Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolResult, ToolSpec,
-    ToolStatus,
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolResult,
+    ToolSpec, ToolStatus,
 };
 
 pub const NAME: &str = "codemode";
@@ -38,6 +39,11 @@ impl Tool for Codemode {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::Control
+    }
+
+    fn availability(&self, _caller: &AgentId) -> Availability {
+        // Conditionally offered by the agent, which knows the eligible targets.
+        Availability::Offered
     }
 
     async fn execute(&self, _: &ToolCall, _: &ToolContext) -> Result<ToolOutput, ToolError> {

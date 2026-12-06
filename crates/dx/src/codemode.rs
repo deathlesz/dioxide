@@ -237,6 +237,32 @@ mod tests {
 
     use super::*;
 
+    /// Startup failures must not leak the process-wide worker slot: a leak
+    /// would make the fifth codemode invocation block forever.
+    #[tokio::test]
+    async fn a_failed_startup_releases_its_slot() {
+        let sibling = std::env::current_exe()
+            .unwrap()
+            .with_file_name("dx-codemode-worker");
+        assert!(
+            !sibling.exists(),
+            "the test binary must not have a sibling worker: {sibling:?}"
+        );
+
+        for attempt in 1..=5 {
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                ProcessRunner.start(Instant::now() + Duration::from_secs(5)),
+            )
+            .await;
+
+            assert!(
+                matches!(outcome, Ok(Err(_))),
+                "attempt {attempt} must fail after releasing its slot"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_and_deadline_kill_and_reap_the_process() {
         for cancel in [false, true] {

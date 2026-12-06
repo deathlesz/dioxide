@@ -44,27 +44,7 @@ impl Bubblewrap {
         let child = Command::new(bash)
             .args(["-c", &close_descriptors, "dx-codemode-launcher"])
             .arg(&self.program)
-            .args([
-                "--die-with-parent",
-                "--new-session",
-                "--unshare-all",
-                "--unshare-user",
-                "--disable-userns",
-                "--clearenv",
-                "--dir",
-                "/runtime",
-                "--ro-bind-fd",
-                &worker_fd,
-                EXECUTABLE,
-                "--remount-ro",
-                "/",
-                "--chdir",
-                "/",
-                "--seccomp",
-                &seccomp_fd,
-                "--",
-                EXECUTABLE,
-            ])
+            .args(codemode_args(&worker_fd, &seccomp_fd))
             .env_clear()
             .env("DX_KEEP_FDS", format!("{seccomp_fd} {worker_fd}"))
             .stdin(Stdio::piped())
@@ -80,7 +60,10 @@ impl Bubblewrap {
 
 fn pin_worker(path: &Path) -> Result<File, SandboxError> {
     // Don't follow a replacement symlink or block on a FIFO. Validate the
-    // same descriptor that is passed to Bubblewrap, not the pathname again.
+    // descriptor that is passed to Bubblewrap. Bubblewrap resolves
+    // --ro-bind-fd through /proc/self/fd, so this rejects a bad target and
+    // narrows the window; it does not defend against another writer of the
+    // installation directory.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -97,6 +80,35 @@ fn pin_worker(path: &Path) -> Result<File, SandboxError> {
 
 fn launch(error: impl std::fmt::Display) -> SandboxError {
     SandboxError::Launch(format!("codemode sandbox: {error}"))
+}
+
+/// The exact Bubblewrap argv for one isolated worker. Nothing here may bind a
+/// host path, create a device, or mount a procfs.
+fn codemode_args(worker_fd: &str, seccomp_fd: &str) -> Vec<std::ffi::OsString> {
+    [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--clearenv",
+        "--dir",
+        "/runtime",
+        "--ro-bind-fd",
+        worker_fd,
+        EXECUTABLE,
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/",
+        "--seccomp",
+        seccomp_fd,
+        "--",
+        EXECUTABLE,
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect()
 }
 
 fn worker_filter() -> Vec<u8> {
@@ -123,4 +135,47 @@ fn worker_filter() -> Vec<u8> {
                     .map(|&nr| (nr, nix::errno::Errno::EAGAIN as u32)),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worker_profile_binds_only_the_pinned_executable() {
+        let args = codemode_args("7", "8");
+        let expected: Vec<std::ffi::OsString> = [
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--clearenv",
+            "--dir",
+            "/runtime",
+            "--ro-bind-fd",
+            "7",
+            EXECUTABLE,
+            "--remount-ro",
+            "/",
+            "--chdir",
+            "/",
+            "--seccomp",
+            "8",
+            "--",
+            EXECUTABLE,
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+
+        assert_eq!(args, expected);
+
+        for forbidden in ["--bind", "--ro-bind", "--proc", "--dev", "--tmpfs"] {
+            assert!(
+                !args.iter().any(|arg| arg.to_str() == Some(forbidden)),
+                "{forbidden} would expose the host: {args:?}"
+            );
+        }
+    }
 }

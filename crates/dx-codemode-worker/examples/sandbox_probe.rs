@@ -11,7 +11,7 @@ fn main() {
             self.0
         }
     }
-    for fd in 3..256 {
+    for fd in 3..1024 {
         assert_eq!(
             nix::unistd::close(Raw(fd)),
             Err(nix::errno::Errno::EBADF),

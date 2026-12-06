@@ -180,6 +180,7 @@ See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md
 For codemode with a native development build, stage the static worker beside the `dx` you actually run. For example, after building the worker above:
 
 ```bash
+musl="$(uname -m)-unknown-linux-musl"
 cargo build --profile fast -p dx
 install -m 755 "target/$musl/release/dx-codemode-worker" target/fast/
 target/fast/dx

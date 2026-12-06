@@ -655,11 +655,17 @@ async fn conditional_tools_are_offered_only_once_their_condition_holds() {
             !first_system.contains(&format!("- {name}:")),
             "the first <tools> list must not name {name}: {first_system}"
         );
+        assert!(
+            !first_system.contains(&format!("- `{name}`:")),
+            "the first conditional section must not name {name}: {first_system}"
+        );
     }
 
+    // Codemode is the one conditional builtin whose condition already holds:
+    // its target, read_file, is registered, so the section names it up front.
     assert!(
-        !first_system.contains("<conditional_tools>"),
-        "nothing conditional is offered, so the section is absent: {first_system}"
+        first_system.contains("- `codemode`:"),
+        "the first request offers codemode: {first_system}"
     );
 
     let second_tools = tool_names(&requests[1]);
@@ -752,7 +758,7 @@ async fn member_tools_are_offered_only_once_a_member_exists() {
         );
         assert!(
             !first_system.contains(&format!("- `{name}`:")),
-            "nothing conditional is offered, so the section is absent: {first_system}"
+            "the first request must not name {name} in the conditional section: {first_system}"
         );
     }
 

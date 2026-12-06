@@ -42,9 +42,11 @@ Rust edition 2024, resolver 3.
 | `dx-chatgpt` | First-party OpenAI Responses API for ChatGPT subscribers and account-specific model discovery. |
 | `dx-openrouter` | OpenRouter catalog, attribution headers, and `reasoning` request shape. |
 | `dx-opencode` | OpenCode Go catalog, endpoints, `x-opencode-session` header, and `reasoning_effort` request shape. |
-| `dx-tools` | `read_file` (text and images), `write_file`, `edit_file`, `apply_patch`, `ask_user_question`, `present_plan`, `recall`, `bash`, managed-process tools, `spawn_agents`, `agent_wait`, `agent_status`, and `task_*` tools, plus the injected `AttachmentStore` image storage is written through. |
+| `dx-tools` | `read_file` (text and images), `write_file`, `edit_file`, `apply_patch`, `codemode`, `ask_user_question`, `present_plan`, `recall`, `bash`, managed-process tools, `spawn_agents`, `agent_wait`, `agent_status`, and `task_*` tools, plus the injected `AttachmentStore` image storage is written through. |
 | `dx-mcp` | MCP server lifecycle over `rmcp` (stdio and Streamable HTTP), tool discovery, per-server plan-mode trust, credential-free `ServerConfig`, bounded result rendering. The `mcp__server__tool` naming contract lives in `dx-core` and is used here and by the UI. |
-| `dx-sandbox` | Bubblewrap planning sandbox: fd-pinned read-only mounts, private scratch, seccomp, descriptor closing. |
+| `dx-sandbox` | Bubblewrap planning and isolated codemode-worker profiles: fd-pinned read-only mounts, private scratch, seccomp, descriptor closing. |
+| `dx-codemode-protocol` | Private versioned stdio messages and framing shared by dx and the worker. |
+| `dx-codemode-worker` | Standalone static QuickJS executable; no tool registry or provider access. |
 | `dx-tui` | Dashboard, render cache, slash-command table, markdown, clipboard, terminal lifecycle. |
 | `dx` | CLI, config resolution, root/instruction discovery, skill discovery and Git install, session/usage storage, journal search (`recall`), compaction wiring, headless renderer, composition. |
 
@@ -99,7 +101,8 @@ GitHub Actions in `.github/workflows/`:
 Run from the repo root after changes:
 
 ```bash
-# every time
+# every time (export DX_TEST_CODEMODE_WORKER and DX_TEST_CODEMODE_PROBE first;
+# see the fixture note below)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 env -u DX_MODEL -u DX_MODE -u DX_LIVE_TESTS DX_SANDBOX_TESTS=required \
@@ -112,6 +115,8 @@ cargo bench --no-run
 nix fmt
 nix flake check
 ```
+
+- The codemode integration tests run the static `dx-codemode-worker` and its `sandbox_probe` example under Bubblewrap. Build them as README Development describes (or take the worker from `nix build --no-link --print-out-paths .#dx`'s `bin/`; the probe needs the musl build) and export `DX_TEST_CODEMODE_WORKER` and `DX_TEST_CODEMODE_PROBE` before the full suite; under `DX_SANDBOX_TESTS=required` a missing artifact fails the test instead of skipping, and without the two variables those tests skip. CI and the `dx-tests` flake check set both.
 
 - The flake builds with crane: third-party crates compile in their own derivation, keyed only by the manifests and `Cargo.lock`, and the package and `checks.<system>.dx-tests` reuse it. A source edit recompiles only the workspace; a dependency or lockfile change rebuilds everything. `nix build .#dx` does not run the tests; build `.#checks.x86_64-linux.dx-tests` to run just the suite, which uses the `fast` profile and cargo-nextest (every test binary concurrently, no retries). The vendored crates are flattened into one store path on purpose: each input store path is a bind mount in the Nix builder, and the planning sandbox re-binds every host mount per launch.
 

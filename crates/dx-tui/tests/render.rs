@@ -2655,6 +2655,80 @@ fn the_picker_shows_each_rows_provider_in_brackets() {
     assert!(screen.contains("kimi-k3 [opencode-go]"), "{screen}");
 }
 
+/// A codemode call the journal dispatched and never answered still shows its
+/// row and its nested audit: the script may already have written something.
+#[test]
+fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
+    let mut app = state();
+    let pending_call =
+        dx_core::tool::ToolCall::new("nested-read", "read_file", json!({ "path": "a.txt" }));
+    let pending_result =
+        dx_core::tool::ToolResult::new(&pending_call, ToolStatus::NotExecuted, "", false);
+    let done_call =
+        dx_core::tool::ToolCall::new("nested-edit", "edit_file", json!({ "path": "b.txt" }));
+    let done_result =
+        dx_core::tool::ToolResult::new(&done_call, ToolStatus::Ok, "applied\n", false);
+
+    app.apply_event(UiControl::HistoryRestored {
+        entries: vec![dx_core::event::HistoryEntry {
+            nested_audit: vec![
+                dx_core::codemode::AuditCall {
+                    pending: true,
+                    parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                    call: pending_call,
+                    result: pending_result,
+                },
+                dx_core::codemode::AuditCall {
+                    pending: false,
+                    parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                    call: done_call,
+                    result: done_result,
+                },
+            ],
+            role: dx_core::event::HistoryRole::Tool,
+            text: String::new(),
+            images: Vec::new(),
+            tool: Some("codemode".to_owned()),
+            arguments: Some(json!({ "code": "await tools.call('edit_file', {})" })),
+            status: None,
+            truncated: false,
+            call_id: Some("call-codemode".to_owned()),
+            running: true,
+            delivery_id: None,
+        }],
+    });
+
+    let restored = app.transcript.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, status, .. } if name == "codemode" => Some(status.clone()),
+        _ => None,
+    });
+
+    assert_eq!(
+        restored.as_deref(),
+        Some("indeterminate"),
+        "the unresolved call reports an unknown outcome, not success"
+    );
+
+    let screen = draw(&mut app, 120, 30);
+
+    assert!(
+        screen.contains("Run JavaScript"),
+        "the unresolved call keeps its row: {screen}"
+    );
+    assert!(
+        screen.contains("Nested calls · Ctrl-O to expand"),
+        "the script keeps its nested audit: {screen}"
+    );
+
+    app.transcript.expanded = true;
+
+    let expanded = draw(&mut app, 120, 30);
+
+    assert!(expanded.contains("read_file: pending"), "{expanded}");
+    assert!(expanded.contains("edit_file: ok"), "{expanded}");
+    assert!(expanded.contains("result: applied"), "{expanded}");
+}
+
 /// A journal-restored notice, as the resume path sees it.
 fn resumed_notice() -> dx_core::event::HistoryEntry {
     dx_core::event::HistoryEntry {
@@ -3240,6 +3314,55 @@ fn one_blank_row_separates_the_transcript_from_the_member_banner() {
     let screen = draw(&mut app, 80, 24);
 
     assert_one_blank_row_above(&screen, "viewing @a1");
+}
+
+/// A member opened mid-call draws the running call as a live card and seeds its
+/// nested audit from the journal. This guards that `seed_nested` path; the root
+/// restore branch is covered by the test above.
+#[test]
+fn a_member_view_keeps_a_running_codemode_calls_nested_audit() {
+    let mut app = state();
+
+    swarm_state(&mut app);
+    working_member(&mut app);
+
+    let view = app.agents.views[0].clone();
+    app.open_member(&view);
+
+    let read = dx_core::tool::ToolCall::new("nested-read", "read_file", json!({ "path": "a.txt" }));
+    let read_result = dx_core::tool::ToolResult::new(&read, ToolStatus::Ok, "alpha\n", false);
+
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: vec![dx_core::event::HistoryEntry {
+            nested_audit: vec![dx_core::codemode::AuditCall {
+                pending: false,
+                parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                call: read,
+                result: read_result,
+            }],
+            role: dx_core::event::HistoryRole::Tool,
+            text: String::new(),
+            images: Vec::new(),
+            tool: Some("codemode".to_owned()),
+            arguments: Some(json!({ "code": "return 1" })),
+            status: None,
+            truncated: false,
+            call_id: Some("call-codemode".to_owned()),
+            running: true,
+            delivery_id: None,
+        }],
+        usage: Vec::new(),
+    });
+
+    let screen = draw(&mut app, 120, 30);
+
+    assert!(screen.contains("Run JavaScript"), "{screen}");
+    assert!(
+        screen.contains("Nested calls · Ctrl-O to expand"),
+        "the seeded audit reached the live member card: {screen}"
+    );
 }
 
 #[test]

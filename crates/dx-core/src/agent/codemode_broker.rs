@@ -282,23 +282,26 @@ impl<'a> Broker<'a> {
                 let valid = valid_name(&name)
                     && args.is_object()
                     && serde_json::to_vec(&args).is_ok_and(|bytes| bytes.len() <= ARGUMENT_LIMIT);
-                if valid {
-                    let call =
-                        ToolCall::new(format!("nested-{}", uuid::Uuid::new_v4()), name, args);
-                    self.events.send(AgentEvent::ToolCallStarted {
-                        call_id: call.id.as_str().to_owned(),
-                        parent_call_id: Some(self.parent.as_str().to_owned()),
-                        tool: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    });
-                    self.queued.push_back(Work { id, call });
+                if !valid {
+                    return Ok(Some((
+                        id,
+                        Reply::Invalid(
+                            "call requires a bounded tool name and a JSON object at most 64 KiB"
+                                .to_owned(),
+                        ),
+                    )));
                 }
-                if valid {
-                    return Ok(None);
-                }
-                Reply::Invalid(
-                    "call requires a bounded tool name and a JSON object at most 64 KiB".to_owned(),
-                )
+
+                let call = ToolCall::new(format!("nested-{}", uuid::Uuid::new_v4()), name, args);
+                self.events.send(AgentEvent::ToolCallStarted {
+                    call_id: call.id.as_str().to_owned(),
+                    parent_call_id: Some(self.parent.as_str().to_owned()),
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                self.queued.push_back(Work { id, call });
+
+                return Ok(None);
             }
         };
         Ok(Some((id, reply)))
