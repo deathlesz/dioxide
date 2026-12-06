@@ -70,17 +70,6 @@ mod usage;
 mod worktrees;
 
 fn main() -> std::process::ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some(dx_codemode::WORKER_ARG.as_ref()) {
-        let limited = dx_sandbox::limit_codemode_worker().is_ok();
-        let ok = limited
-            && dx_codemode::worker(std::io::stdin().lock(), std::io::stdout().lock()).is_ok();
-        return if ok {
-            std::process::ExitCode::SUCCESS
-        } else {
-            std::process::ExitCode::FAILURE
-        };
-    }
-
     let cli = Cli::parse();
 
     let paths = match StatePaths::discover(&EnvSource::Process) {

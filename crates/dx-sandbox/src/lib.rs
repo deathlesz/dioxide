@@ -27,7 +27,6 @@ use dx_core::sandbox::{Sandbox, SandboxError, SandboxedCommand, SandboxedProcess
 use tokio::process::Command;
 
 mod codemode;
-pub use codemode::limit_codemode_worker;
 
 /// Bubblewrap-backed planning sandbox.
 #[derive(Debug, Clone)]

@@ -1,27 +1,47 @@
-//! Bounded JavaScript worker and its private stdio protocol. This crate has
-//! no registry, filesystem tool, provider, or credential dependencies.
+//! Bounded JavaScript worker. It has no tool registry or provider access.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Promise, Runtime, Value};
-
-pub mod protocol;
-use protocol::{
-    Budget, EncodedText, FromWorker, Request, SOURCE_LIMIT, ToWorker, VALUE_LIMIT, VERSION,
+use dx_codemode_protocol::{
+    Budget, EncodedText, FromWorker, Payload, Request, SOURCE_LIMIT, ToWorker, VALUE_LIMIT, VERSION,
 };
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Promise, Runtime, Value};
 
 #[cfg(test)]
 mod tests;
 
-pub const WORKER_ARG: &str = "--internal-codemode-worker-v1";
 const HEAP: usize = 64 * 1024 * 1024;
 const STACK: usize = 1024 * 1024;
 
-pub fn worker(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some()
+        || Path::new("/proc/self").exists()
+        || !Path::new("/runtime/dx-codemode-worker").is_file()
+        || limit_address_space().is_err()
+    {
+        return ExitCode::FAILURE;
+    }
+
+    match worker(io::stdin().lock(), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn limit_address_space() -> nix::Result<()> {
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    let (soft, hard) = getrlimit(Resource::RLIMIT_AS)?;
+    setrlimit(Resource::RLIMIT_AS, soft.min(LIMIT), hard.min(LIMIT))
+}
+
+fn worker(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     let mut budget = Budget::default();
     budget.write(&mut output, &FromWorker::Ready { version: VERSION })?;
     let ToWorker::Start {
@@ -226,7 +246,7 @@ fn evaluate_in<'js>(
             match response {
                 Ok(value) => {
                     let value = ctx
-                        .json_parse(value.into_json().to_string())
+                        .json_parse(bridge_value(value).to_string())
                         .map_err(js_error)?;
                     resolve.call::<_, ()>((value,)).map_err(js_error)?;
                 }
@@ -239,6 +259,24 @@ fn evaluate_in<'js>(
     })();
     pending.borrow_mut().resolvers.clear();
     output
+}
+
+fn bridge_value(payload: Payload) -> serde_json::Value {
+    match payload {
+        Payload::Json { value } => value,
+        Payload::Tool {
+            status,
+            content,
+            truncated,
+            mime_types,
+        } => {
+            let images: Vec<_> = mime_types
+                .into_iter()
+                .map(|mime_type| serde_json::json!({"mime_type": mime_type}))
+                .collect();
+            serde_json::json!({"status": status, "content": content.0, "truncated": truncated, "images": images})
+        }
+    }
 }
 
 #[cfg(test)]
