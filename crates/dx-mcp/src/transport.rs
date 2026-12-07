@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use dx_core::sandbox::{Sandbox, SandboxedCommand};
 use dx_core::tool::ToolContext;
+use dx_http::ProxyPolicy;
+use dx_http::client::tls_client_builder;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{ClientConfig, ProtocolVersion};
 use rmcp::service::{ClientInitializeError, RunningService};
@@ -51,11 +53,12 @@ pub(crate) async fn connect(
     mode: SpawnMode,
     ctx: &ToolContext,
     env: &dyn Env,
+    proxy: &ProxyPolicy,
     child: &mut Option<Child>,
 ) -> Result<Client, String> {
     let (command, cwd) = match &config.transport {
         Transport::Stdio { command, cwd } => (command, cwd),
-        Transport::Http { url, .. } => return connect_http(config, url, env).await,
+        Transport::Http { url, .. } => return connect_http(config, url, env, proxy).await,
     };
     let program = command
         .first()
@@ -218,7 +221,12 @@ fn describe_sandbox_error(
     )
 }
 
-async fn connect_http(config: &ServerConfig, url: &str, env: &dyn Env) -> Result<Client, String> {
+async fn connect_http(
+    config: &ServerConfig,
+    url: &str,
+    env: &dyn Env,
+    proxy: &ProxyPolicy,
+) -> Result<Client, String> {
     let Transport::Http {
         bearer_token_env,
         headers,
@@ -267,7 +275,7 @@ async fn connect_http(config: &ServerConfig, url: &str, env: &dyn Env) -> Result
     // Nix build sandbox with no `/etc/ssl/certs`. Building the client here with
     // the bundled Mozilla roots makes a remote server behave the same way
     // everywhere, which is how the provider client already works.
-    let http = tls_client(credentialed, direct).map_err(|error| {
+    let http = tls_client(credentialed, direct, proxy).map_err(|error| {
         format!(
             "server `{}` could not create an HTTP client: {error}",
             config.name
@@ -331,24 +339,24 @@ fn literal_loopback(authority: &str) -> bool {
 /// The bundled Mozilla root set is used instead of the host certificate store,
 /// so a remote MCP server works the same in a development shell, a Nix build
 /// sandbox, and a minimal container.
-fn tls_client(credentialed: bool, direct: bool) -> Result<reqwest::Client, String> {
-    let mut roots = rustls::RootCertStore::empty();
-
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-
-    let mut builder = reqwest::Client::builder().use_preconfigured_tls(tls);
+fn tls_client(
+    credentialed: bool,
+    direct: bool,
+    proxy: &ProxyPolicy,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = tls_client_builder();
     if credentialed {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    if direct {
-        builder = builder.no_proxy();
-    }
 
-    builder.build().map_err(|error| error.to_string())
+    // The validated literal-loopback exception keeps plaintext credentials off
+    // all proxies, even when the user explicitly selected one.
+    let builder = if direct {
+        builder.no_proxy()
+    } else {
+        proxy.apply(builder)
+    };
+    builder.build()
 }
 
 /// Turn an initialization failure into an actionable message.

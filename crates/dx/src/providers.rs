@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use dx_chatgpt::ChatGptClient;
 use dx_core::error::ProviderError;
 use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
+use dx_http::ProxyPolicy;
 use dx_opencode::OpenCodeGoClient;
 use dx_openrouter::OpenRouterClient;
 
@@ -78,6 +79,7 @@ pub struct RoutingProvider {
     cache_root: Option<PathBuf>,
     openrouter_base_url: String,
     opencode_base_url: String,
+    proxy: ProxyPolicy,
 }
 
 impl std::fmt::Debug for RoutingProvider {
@@ -94,6 +96,7 @@ impl RoutingProvider {
             cache_root: settings.catalog_cache_root.clone(),
             openrouter_base_url: settings.base_url.clone(),
             opencode_base_url: crate::config::DEFAULT_OPENCODE_GO_BASE_URL.to_owned(),
+            proxy: settings.proxy.clone(),
         };
         for (route, key) in [
             (Route::OpenRouter, settings.openrouter_api_key.as_deref()),
@@ -127,11 +130,15 @@ impl RoutingProvider {
                 dx_chatgpt::CATALOG_ENDPOINT,
                 &revision,
             );
-            let client: Arc<dyn Provider> =
-                Arc::new(ChatGptClient::new(Arc::new(ChatGptSource {
-                    path: path.to_owned(),
-                    revision,
-                }))?);
+            let source = ChatGptSource {
+                path: path.to_owned(),
+                revision,
+                proxy: self.proxy.clone(),
+            };
+            let client: Arc<dyn Provider> = Arc::new(ChatGptClient::new_with_proxy(
+                Arc::new(source),
+                &self.proxy,
+            )?);
             Some((client, scope))
         } else {
             None
@@ -160,6 +167,7 @@ impl RoutingProvider {
             cache_root: None,
             openrouter_base_url: crate::config::DEFAULT_BASE_URL.to_owned(),
             opencode_base_url: dx_opencode::DEFAULT_BASE_URL.to_owned(),
+            proxy: ProxyPolicy::default(),
         }
     }
 
@@ -183,13 +191,15 @@ impl RoutingProvider {
     pub fn set_credential(&self, route: Route, key: Option<&str>) -> Result<(), ProviderError> {
         let client: Option<Arc<dyn Provider>> = match key.filter(|key| !key.trim().is_empty()) {
             Some(key) => Some(match route {
-                Route::OpenRouter => Arc::new(OpenRouterClient::with_base_url(
+                Route::OpenRouter => Arc::new(OpenRouterClient::with_base_url_and_proxy(
                     &self.openrouter_base_url,
                     key,
+                    &self.proxy,
                 )?),
-                Route::OpencodeGo => Arc::new(OpenCodeGoClient::with_base_url(
+                Route::OpencodeGo => Arc::new(OpenCodeGoClient::with_base_url_and_proxy(
                     &self.opencode_base_url,
                     key,
+                    &self.proxy,
                 )?),
                 Route::ChatGpt => return Err(subscription_unavailable()),
             }),
@@ -392,14 +402,19 @@ fn unavailable(route: Route) -> ProviderError {
 struct ChatGptSource {
     path: PathBuf,
     revision: String,
+    proxy: ProxyPolicy,
 }
 
 #[async_trait]
 impl dx_chatgpt::SubscriptionCredentials for ChatGptSource {
     async fn access_token(&self) -> Result<dx_openai::Secret, ProviderError> {
-        crate::chatgpt_auth::credentials(self.path.clone(), self.revision.clone())
-            .await
-            .map_err(|error| ProviderError::Auth(error.to_string()))
+        crate::chatgpt_auth::credentials(
+            self.path.clone(),
+            self.revision.clone(),
+            self.proxy.clone(),
+        )
+        .await
+        .map_err(|error| ProviderError::Auth(error.to_string()))
     }
 }
 
@@ -865,6 +880,43 @@ mod tests {
                 "a missing key must name its own route instead of substituting another: {missing:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_is_retained_when_the_provider_credential_is_replaced() {
+        use dx_http::test_support::{FakeServer, Reply};
+
+        let catalog_json = r#"{"data":[{"id":"vendor/proxied"}]}"#;
+        let origin = FakeServer::start(vec![Reply::status(500, "{}"); 2]).await;
+        let proxy = FakeServer::start(vec![Reply::json(catalog_json); 2]).await;
+        let mut settings = crate::compose::tests::settings();
+        settings.base_url = origin.base_url();
+        settings.proxy = dx_http::ProxyPolicy::parse(&proxy.base_url()).unwrap();
+        let routing = RoutingProvider::new(&settings).unwrap();
+
+        for credential in ["key", "replacement"] {
+            if credential == "replacement" {
+                routing
+                    .set_credential(Route::OpenRouter, Some(credential))
+                    .unwrap();
+            }
+            let found = catalog(&routing).await;
+            assert!(found.warnings.is_empty(), "{found:?}");
+            assert_eq!(found.models[0].id, "vendor/proxied");
+        }
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.path == format!("{}/models", origin.base_url()))
+        );
+        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer key"));
+        assert_eq!(
+            requests[1].authorization.as_deref(),
+            Some("Bearer replacement")
+        );
+        assert!(origin.requests().is_empty());
     }
 
     #[tokio::test]

@@ -1200,6 +1200,7 @@ pub(crate) mod tests {
             launch_dir: "/work".into(),
             model: Some("vendor/model".to_owned()),
             base_url: "http://127.0.0.1".to_owned(),
+            proxy: dx_http::ProxyPolicy::default(),
             openrouter_api_key: Some("key".to_owned()),
             opencode_go_api_key: None,
             chatgpt_auth_path: None,

@@ -57,6 +57,7 @@ let
     provider.model = "openrouter:test/model";
     agent.reasoning_effort = "high";
     tools.lazy_mcp = false;
+    network.proxy = "socks5h://127.0.0.1:1080";
     agents.roles = {
       empty = {
         instructions = "Hold no tools.";
@@ -78,6 +79,8 @@ let
       bearer_token_env = "LINEAR_TOKEN";
     };
   };
+
+  homeWithoutProxy = builtins.removeAttrs homeSettings [ "network" ];
 
   nixosSettings = {
     provider.model = "openrouter:test/model";
@@ -107,6 +110,7 @@ let
         programs.dx = {
           enable = true;
           skills.demo = skill;
+          settings = homeWithoutProxy;
         };
         home.file.${writableSkill}.text = "A skill the user installs by hand.";
       }
@@ -213,6 +217,10 @@ let
       message = "NixOS: provider.base_url is accepted in the system scope";
     }
     {
+      failed = !systemRejects { network.proxy = "direct"; };
+      message = "NixOS: network.proxy is accepted in the system scope";
+    }
+    {
       failed = !systemRejects { skills.paths = [ "/srv/skills" ]; };
       message = "NixOS: skills.paths is accepted in the system scope";
     }
@@ -243,6 +251,8 @@ else
 
       homeToml = homeEnabled.xdg.configFile."dx/config.toml".source;
       homeExpected = builtins.toJSON homeSettings;
+      homeWithoutProxyToml = homeWritable.xdg.configFile."dx/config.toml".source;
+      homeWithoutProxyExpected = builtins.toJSON homeWithoutProxy;
       nixosToml = nixosEnabled.environment.etc."xdg/dx/config.toml".source;
       nixosExpected = builtins.toJSON nixosSettings;
     }
@@ -252,7 +262,7 @@ else
 
       failed = False
 
-      for layer in ("home", "nixos"):
+      for layer in ("home", "homeWithoutProxy", "nixos"):
           with open(os.environ[f"{layer}Toml"], "rb") as file:
               actual = tomllib.load(file)
 

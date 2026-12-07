@@ -306,6 +306,11 @@ in
         };
       }
       // optionalAttrs (!isSystem) {
+        network.proxy = optional types.str ''
+          Outbound HTTP proxy: "env" (default), "direct", or an HTTP(S) or
+          SOCKS4/4a/5/5h proxy URL. Never include credentials in the URL.
+        '';
+
         skills.paths = mkOption {
           type = types.listOf types.path;
           default = [ ];

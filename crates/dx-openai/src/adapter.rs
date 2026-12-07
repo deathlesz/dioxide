@@ -12,7 +12,10 @@ use std::time::Duration;
 use dx_core::Secret;
 use dx_core::error::ProviderError;
 use dx_core::provider::{ProviderRequest, ProviderStream};
-use dx_http::client::{ClientPolicy, HttpStream, build_client, read_capped_body, transport_error};
+use dx_http::ProxyPolicy;
+use dx_http::client::{
+    ClientPolicy, HttpStream, build_client_with_proxy, read_capped_body, transport_error,
+};
 use tokio::sync::mpsc;
 
 use crate::error::check_response_with;
@@ -85,8 +88,17 @@ impl ChatClient {
         api_key: Option<Secret>,
         policy: ClientPolicy,
     ) -> Result<Self, ProviderError> {
+        Self::new_with_proxy(base_url, api_key, policy, &ProxyPolicy::default())
+    }
+
+    pub fn new_with_proxy(
+        base_url: impl Into<String>,
+        api_key: Option<Secret>,
+        policy: ClientPolicy,
+        proxy: &ProxyPolicy,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
-            http: build_client(policy)?,
+            http: build_client_with_proxy(policy, proxy)?,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,

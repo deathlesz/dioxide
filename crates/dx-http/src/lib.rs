@@ -6,7 +6,13 @@
 //! HTTP stack defaults to underneath each adapter.
 
 pub mod client;
+mod proxy;
 pub mod sse;
+
+pub use proxy::{ProxyConfigError, ProxyPolicy};
+
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

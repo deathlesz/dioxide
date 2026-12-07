@@ -110,6 +110,9 @@ model = "openrouter:anthropic/claude-sonnet-4"
 mode = "coding"            # or "plan"
 reasoning_effort = "high"
 
+[network]
+proxy = "http://proxy.example.net:3128"  # optional; defaults to "env"
+
 [tools]
 disabled = ["recall"]
 
@@ -120,6 +123,18 @@ plan = "read-only"                  # allow in plan mode
 ```
 
 The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
+
+### Outbound HTTP proxy
+
+Set `[network] proxy` in your user config, a trusted project's config, or an explicit `--config` file (in order of increasing precedence). System and untrusted project values are ignored. Use:
+
+- `"env"` (or omit the setting) for reqwest's usual `HTTP_PROXY` and `HTTPS_PROXY` by **destination** scheme, `ALL_PROXY` fallback, and `NO_PROXY` bypasses, including lowercase variants.
+- A credential-free `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, or `socks5h://` URL for one proxy for both HTTP and HTTPS destinations. The scheme identifies the **proxy** protocol: an HTTP proxy can tunnel an HTTPS destination via CONNECT. SOCKS4a and SOCKS5h resolve destination names at the proxy. This overrides ambient proxy addresses but still honors `NO_PROXY`/`no_proxy`. A failed proxy request does not fall back to direct.
+- `"direct"` to ignore the proxy environment entirely.
+
+Use runtime proxy environment variables in `"env"` mode if your proxy needs authentication and reqwest supports it. Never put proxy credentials in TOML or Nix. dx uses bundled Mozilla roots for HTTPS, not host-installed enterprise CAs.
+
+This covers provider requests and catalogs, ChatGPT sign-in and refresh (including JWKS), and remote HTTP MCP in both modes. Credentialed plaintext MCP to a literal loopback IP is always direct. The external sign-in browser, incoming callback, Git, shell tools, and stdio MCP are unaffected.
 
 ## Skills, MCP, and subagents
 

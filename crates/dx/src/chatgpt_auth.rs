@@ -20,7 +20,8 @@ use tokio::{
 
 use crate::auth::{self, ChatGptGrant, ChatGptRegistration, ChatGptTokens};
 use dx_core::Secret;
-use dx_http::client::{ClientPolicy, build_client};
+use dx_http::ProxyPolicy;
+use dx_http::client::{ClientPolicy, build_client_with_proxy};
 
 const ISSUER: &str = "https://auth.openai.com";
 const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
@@ -268,8 +269,14 @@ impl Attempt {
         }
     }
 
-    pub async fn finish(self, path: PathBuf, paste: mpsc::Receiver<Secret>) -> Result<(), Error> {
-        self.finish_with(path, paste, Service::official()?).await
+    pub async fn finish(
+        self,
+        path: PathBuf,
+        paste: mpsc::Receiver<Secret>,
+        proxy: &ProxyPolicy,
+    ) -> Result<(), Error> {
+        self.finish_with(path, paste, Service::official(proxy)?)
+            .await
     }
 
     async fn finish_with(
@@ -416,14 +423,14 @@ struct Service {
 }
 
 impl Service {
-    fn official() -> Result<Self, Error> {
+    fn official(proxy: &ProxyPolicy) -> Result<Self, Error> {
         Ok(Self {
             // The OAuth endpoints are OpenAI's own, so this request is pinned to
             // its origin: no redirects and no implicit resend of a form that
             // carries a grant code.
-            client: build_client(ClientPolicy::FIXED_ORIGIN).map_err(|error| {
-                Error::service(format!("the credential client is unavailable: {error}"))
-            })?,
+            client: build_client_with_proxy(ClientPolicy::FIXED_ORIGIN, proxy).map_err(
+                |error| Error::service(format!("the credential client is unavailable: {error}")),
+            )?,
             token: TOKEN.into(),
             jwks: JWKS.into(),
         })
@@ -649,8 +656,18 @@ pub(crate) async fn finish_refreshes() -> bool {
     refreshes().wait(REFRESH_LIMIT).await
 }
 
-pub(crate) async fn credentials(path: PathBuf, revision: String) -> Result<Secret, Error> {
-    credentials_for_grant(path, Some(revision), Service::official, refreshes()).await
+pub(crate) async fn credentials(
+    path: PathBuf,
+    revision: String,
+    proxy: ProxyPolicy,
+) -> Result<Secret, Error> {
+    credentials_for_grant(
+        path,
+        Some(revision),
+        move || Service::official(&proxy),
+        refreshes(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -790,7 +807,7 @@ pub(crate) async fn open_browser(url: &str) -> std::io::Result<()> {
     }
 }
 
-pub(crate) async fn terminal_login(path: PathBuf) -> Result<(), Error> {
+pub(crate) async fn terminal_login(path: PathBuf, proxy: &ProxyPolicy) -> Result<(), Error> {
     use crossterm::{
         event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind},
         execute,
@@ -819,7 +836,7 @@ pub(crate) async fn terminal_login(path: PathBuf) -> Result<(), Error> {
     );
     std::io::Write::flush(&mut stdout()).map_err(|_| Error::Terminal)?;
     let (paste, receive) = mpsc::channel(1);
-    let finish = attempt.finish(path, receive);
+    let finish = attempt.finish(path, receive, proxy);
     tokio::pin!(finish);
     let mut input = Secret::default();
     let mut events = EventStream::new();
@@ -938,7 +955,7 @@ mod tests {
         Service {
             token: format!("{origin}/token"),
             jwks: format!("{origin}/jwks"),
-            ..Service::official().unwrap()
+            ..Service::official(&ProxyPolicy::default()).unwrap()
         }
     }
 
@@ -970,6 +987,63 @@ mod tests {
             tx.try_send(Secret::new(callback(&attempt, extra))).unwrap();
         }
         attempt.finish_with(path, rx, service).await
+    }
+
+    #[tokio::test]
+    async fn proxy_routes_token_and_jwks_without_following_redirects() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = FakeServer::start(vec![Reply::status(500, "{}"); 3]).await;
+        let origin = target.base_url();
+        let path = dir.path().join("auth.json");
+        let attempt = begin(path.clone()).await.unwrap();
+        let id = id_token(
+            "issued-test",
+            "subject",
+            &attempt.nonce,
+            ISSUER,
+            now().unwrap() + 900,
+        );
+        let proxy = FakeServer::start(vec![
+            response(Some(&id), 3600, SCOPES, "proxied"),
+            Reply::json(JWKS_FIXTURE),
+            Reply::status(307, "{}").with_header("Location", &format!("{origin}/redirected")),
+            Reply::status(500, "{}"), // Recorded if the client follows the redirect.
+        ])
+        .await;
+        let policy = ProxyPolicy::parse(&proxy.base_url()).unwrap();
+        let service = || Service {
+            token: format!("{origin}/token"),
+            jwks: format!("{origin}/jwks"),
+            ..Service::official(&policy).unwrap()
+        };
+        paste(
+            attempt,
+            path.clone(),
+            service(),
+            "&code=test&client_id=issued-test",
+        )
+        .await
+        .unwrap();
+        let attempt = begin(path.clone()).await.unwrap();
+        assert!(
+            paste(attempt, path, service(), "&code=reconnect")
+                .await
+                .is_err()
+        );
+        let requests = proxy.requests();
+        let paths = requests
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                format!("{origin}/token"),
+                format!("{origin}/jwks"),
+                format!("{origin}/token")
+            ]
+        );
+        assert!(target.requests().is_empty());
     }
 
     #[tokio::test]
@@ -1061,7 +1135,7 @@ mod tests {
             "issued-test"
         );
         assert_eq!(
-            credentials_with(path, Service::official)
+            credentials_with(path, || Service::official(&ProxyPolicy::default()))
                 .await
                 .unwrap()
                 .expose(),
@@ -1280,7 +1354,7 @@ mod tests {
             Err(Error::Reconnect)
         ));
         assert!(matches!(
-            credentials_with(path.clone(), Service::official).await,
+            credentials_with(path.clone(), || Service::official(&ProxyPolicy::default())).await,
             Err(Error::Reconnect)
         ));
         let grant = auth::read_chatgpt(&path).unwrap().unwrap().grant.unwrap();

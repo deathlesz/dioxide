@@ -108,7 +108,14 @@ pub(super) async fn chatgpt_login_command(
     events: &Events,
 ) -> bool {
     let path = crate::auth::path(&runtime.paths);
-    let outcome = chatgpt_login(&path, &runtime.auth, commands, events).await;
+    let outcome = chatgpt_login(
+        &path,
+        &session.prompt_inputs.settings.proxy,
+        &runtime.auth,
+        commands,
+        events,
+    )
+    .await;
     runtime.auth.publish_login_link(None);
 
     match outcome {
@@ -164,6 +171,7 @@ pub(super) async fn logout_command(
 /// Run one ChatGPT sign-in, forwarding the browser and paste commands it needs.
 async fn chatgpt_login(
     path: &std::path::Path,
+    proxy: &dx_http::ProxyPolicy,
     auth: &Auth,
     commands: &mut mpsc::UnboundedReceiver<TuiCommand>,
     events: &Events,
@@ -176,7 +184,7 @@ async fn chatgpt_login(
     let url = attempt.url.to_string();
     auth.publish_login_link(Some(&url));
     let (paste, receiver) = mpsc::channel(1);
-    let finish = attempt.finish(path.to_owned(), receiver);
+    let finish = attempt.finish(path.to_owned(), receiver, proxy);
     tokio::pin!(finish);
 
     loop {

@@ -3047,6 +3047,7 @@ mod tests {
             crate::compose::McpStartup {
                 configs: vec![server],
                 timeout: Duration::from_secs(5),
+                proxy: dx_http::ProxyPolicy::default(),
             },
             context,
         );
@@ -3125,6 +3126,7 @@ mod tests {
             crate::compose::McpStartup {
                 configs,
                 timeout: std::time::Duration::from_secs(5),
+                proxy: dx_http::ProxyPolicy::default(),
             },
             dx_core::tool::ToolContext::new(std::env::temp_dir(), std::env::temp_dir()),
         );

@@ -463,6 +463,107 @@ async fn credentialed_endpoints_never_follow_redirects() {
 }
 
 #[tokio::test]
+async fn proxy_policy_for_http_and_cancellable_startup() {
+    // Run in a child with known credentials and no ambient proxy or bypass.
+    const TOKEN: &str = "DX_TEST_MCP_PROXY_TOKEN";
+    if std::env::var_os(TOKEN).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(TOKEN, "test-token")
+            .args([
+                "--exact",
+                "proxy_policy_for_http_and_cancellable_startup",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let origin = start_fixture().await;
+    let proxy = start_fixture().await;
+    let policy = dx_http::ProxyPolicy::parse(&format!("http://127.0.0.1:{}", proxy.port)).unwrap();
+    let deadline = Duration::from_secs(3);
+    let mut warnings = Vec::new();
+    let mut ctx = context();
+    ctx.default_timeout = deadline;
+    let mut server = remote(origin.url(), None, &[]);
+    server.plan = PlanTrust::ReadOnly;
+
+    for mode in [Mode::Coding, Mode::Plan] {
+        ctx.mode = mode;
+        let (_cancel, receiver) = watch::channel(());
+        let hub = match mode {
+            Mode::Coding => {
+                McpHub::start_with_proxy(
+                    vec![server.clone()],
+                    &ctx,
+                    deadline,
+                    &policy,
+                    &mut warnings,
+                )
+                .await
+            }
+            Mode::Plan => {
+                McpHub::start_cancellable_with_proxy(
+                    vec![server.clone()],
+                    &ctx,
+                    deadline,
+                    receiver,
+                    &policy,
+                    &mut warnings,
+                )
+                .await
+            }
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let tool = hub.tools().pop().expect("discovered the proxied tool");
+        let call = ToolCall::new(
+            "proxy-call",
+            "mcp__remote__lookup",
+            json!({ "query": "anything" }),
+        );
+        assert_eq!(
+            tool.execute(&call, &ctx).await.unwrap().content,
+            "remote answer"
+        );
+    }
+    let before = proxy.methods();
+    assert!(before.contains(&"tools/list".to_owned()));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|method| *method == "tools/call")
+            .count(),
+        2
+    );
+    assert!(origin.methods().is_empty());
+
+    ctx.mode = Mode::Coding;
+    let hub = McpHub::start_with_proxy(
+        vec![remote(origin.url(), Some(TOKEN), &[])],
+        &ctx,
+        deadline,
+        &policy,
+        &mut warnings,
+    )
+    .await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(hub.state("remote"), Some(&ServerState::Ready { tools: 1 }));
+    assert_eq!(
+        origin.headers_for("initialize")["authorization"],
+        "Bearer test-token"
+    );
+    assert_eq!(proxy.methods(), before);
+}
+
+#[tokio::test]
 async fn a_remote_server_discovers_and_calls_a_tool() {
     let fixture = start_fixture().await;
     let mut warnings = Vec::new();
