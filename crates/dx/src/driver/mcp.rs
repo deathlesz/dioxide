@@ -83,13 +83,18 @@ impl McpRun {
         self.cancel = Some(cancel_tx);
         let _ = self.snapshot_tx.send(McpSnapshot::Pending);
         self.task = Some(tokio::spawn(async move {
-            let McpStartup { configs, timeout } = startup;
+            let McpStartup {
+                configs,
+                timeout,
+                proxy,
+            } = startup;
             let mut warnings = Vec::new();
-            let hub = dx_mcp::McpHub::start_cancellable(
+            let hub = dx_mcp::McpHub::start_cancellable_with_proxy(
                 configs,
                 &context,
                 timeout,
                 cancel_rx,
+                &proxy,
                 &mut warnings,
             )
             .await;

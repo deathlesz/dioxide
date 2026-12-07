@@ -5,6 +5,7 @@ mod support;
 use std::time::Duration;
 
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
 use serde_json::{Value, json};
 use support::{
     FakeServer, Reply, chunked, reasoning_stream, text_stream, text_stream_with_usage, tool_stream,
@@ -119,6 +120,8 @@ impl Project {
             "http_proxy",
             "https_proxy",
             "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
         ] {
             command.env_remove(variable);
         }
@@ -412,7 +415,7 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
 async fn subscription_commands_never_start_sign_in_implicitly() {
     let server = FakeServer::start(vec![]).await;
     let project = Project::new(&server);
-    project.write(".dx/config.toml", "invalid project config intentionally");
+    // Login resolves network configuration before checking the terminal.
     project
         .command()
         .args(["login", "chatgpt"])
@@ -1263,6 +1266,86 @@ async fn warm_catalog_dispatches_before_refresh_and_uses_cached_limits() {
     let request = requested.expect("inference must not wait for warm discovery");
     assert_eq!(request.body["max_tokens"], 1234);
     assert_eq!(server.models_requests(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_proxy_routes_catalog_and_chat() {
+    for mode in ["explicit", "env", "bypass"] {
+        let catalog = r#"{"data":[{"id":"vendor/test-model","context_length":32000}]}"#;
+        let origin =
+            FakeServer::start_with_models(vec![Reply::body(text_stream("origin answer"))], catalog)
+                .await;
+        let proxy =
+            FakeServer::start_with_models(vec![Reply::body(text_stream("proxy answer"))], catalog)
+                .await;
+        let project = Project::new(&origin);
+        if mode == "explicit" {
+            project.write_user_config(&format!("[network]\nproxy = {:?}\n", proxy.base_url()));
+        }
+
+        for (args, expected) in [
+            (["models", "--json"], "vendor/test-model"),
+            (
+                ["run", "hello"],
+                if mode == "bypass" {
+                    "origin answer"
+                } else {
+                    "proxy answer"
+                },
+            ),
+        ] {
+            let mut command = project.command();
+            command.args(args).timeout(Duration::from_secs(8));
+            if mode != "explicit" {
+                command.env("HTTP_PROXY", proxy.base_url());
+            }
+            if mode == "bypass" {
+                command.env("NO_PROXY", "127.0.0.1");
+            }
+            command
+                .assert()
+                .success()
+                .stdout(predicates::str::contains(expected));
+        }
+
+        if mode == "bypass" {
+            assert!(origin.models_requests() >= 1);
+            assert_eq!(origin.requests()[0].path, "/chat/completions");
+            assert!(proxy.requests().is_empty());
+            assert_eq!(proxy.models_requests(), 0);
+        } else {
+            assert!(proxy.models_requests() >= 1);
+            assert_eq!(
+                proxy.requests()[0].path,
+                format!("{}/chat/completions", origin.base_url())
+            );
+            assert!(origin.requests().is_empty());
+            assert_eq!(origin.models_requests(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn network_proxy_is_validated_for_chatgpt_login_but_not_logout() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+    project.write(
+        "config.toml",
+        "[network]\nproxy = 'http://login-secret@proxy.test'",
+    );
+    project
+        .command()
+        .args(["--config", "config.toml", "login", "chatgpt"])
+        .timeout(Duration::from_secs(6))
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("network.proxy"))
+        .stderr(predicates::str::contains("login-secret").not());
+    project
+        .command()
+        .args(["--config", "config.toml", "logout", "chatgpt"])
+        .assert()
+        .success();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -113,10 +113,16 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         Some(Command::Models(args)) => run_models(&cli, args, paths).await,
         Some(Command::Login {
             provider: cli::LoginProvider::Chatgpt,
-        }) => chatgpt_cli(true, paths).await,
+        }) => {
+            let settings = match settings_for(&cli, CliOverrides::default(), false, paths) {
+                Ok(settings) => settings,
+                Err(code) => return code,
+            };
+            chatgpt_cli(Some(&settings.proxy), paths).await
+        }
         Some(Command::Logout {
             provider: cli::LoginProvider::Chatgpt,
-        }) => chatgpt_cli(false, paths).await,
+        }) => chatgpt_cli(None, paths).await,
         Some(Command::Login {
             provider: cli::LoginProvider::Openrouter,
         }) => api_key_cli(true, providers::OPENROUTER, paths),
@@ -136,16 +142,16 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
     }
 }
 
-async fn chatgpt_cli(login: bool, paths: &StatePaths) -> i32 {
+async fn chatgpt_cli(proxy: Option<&dx_http::ProxyPolicy>, paths: &StatePaths) -> i32 {
     let path = auth::path(paths);
-    let result = if login {
-        chatgpt_auth::terminal_login(path).await
+    let result = if let Some(proxy) = proxy {
+        chatgpt_auth::terminal_login(path, proxy).await
     } else {
         chatgpt_auth::logout(&path).await
     };
     match result {
         Ok(()) => {
-            if login {
+            if proxy.is_some() {
                 println!("{}", chatgpt_auth::CONNECTED);
             } else {
                 println!("{}", chatgpt_auth::SIGNED_OUT);
@@ -323,23 +329,6 @@ impl Startup {
         require_model: bool,
         project: ProjectTrust,
     ) -> Result<Settings, i32> {
-        self.resolve_quietly(overrides, require_model, project, true)
-    }
-
-    /// Resolve settings, optionally reporting warnings.
-    ///
-    /// The trust prompt probes the restricted resolution to learn what the
-    /// project would set, before the user has decided. Reporting "ignoring …"
-    /// warnings at that point would be wrong twice over: they would appear
-    /// before the answer, and they would be false if the user then trusts the
-    /// project. The probe is silent and the final resolution speaks.
-    fn resolve_quietly(
-        &self,
-        overrides: CliOverrides,
-        require_model: bool,
-        project: ProjectTrust,
-        report: bool,
-    ) -> Result<Settings, i32> {
         let env = EnvSource::Process;
         let settings = resolve(
             self.root.clone(),
@@ -355,10 +344,8 @@ impl Startup {
             exit::USAGE
         })?;
 
-        if report {
-            for warning in &settings.warnings {
-                eprintln!("dx: warning: {warning}");
-            }
+        for warning in &settings.warnings {
+            eprintln!("dx: warning: {warning}");
         }
 
         for source in &settings.config_sources {
@@ -1918,16 +1905,12 @@ async fn trust_gate(
         return startup.resolve(overrides, false, ProjectTrust::Trusted);
     }
 
-    // What would the project layer like to set? Resolved restricted, so the
-    // probe cannot itself grant anything.
-    let probe =
-        startup.resolve_quietly(overrides.clone(), false, ProjectTrust::Restricted, false)?;
+    // Classify the project snapshot without resolving any layer. The trust
+    // answer decides which settings win, and only those should be validated.
     let wanted = startup.snapshot.requires_trust();
 
     if wanted.is_empty() {
-        // Nothing to ask about: keep the restricted resolution, which for such a
-        // project is identical to the trusted one.
-        return Ok(probe);
+        return startup.resolve(overrides, false, ProjectTrust::Restricted);
     }
 
     let request = trust_request(startup, &wanted, recorded);
@@ -2006,6 +1989,9 @@ fn trust_request(
 
     for key in wanted {
         intro.push_str(&format!("\n  - {key}"));
+        if key == "network.proxy" {
+            intro.push_str(" (change the network proxy for dx HTTP requests)");
+        }
     }
 
     let option = |label: &str, description: &str| QuestionOption {

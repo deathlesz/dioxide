@@ -53,6 +53,7 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `provider.model` | string | Default `route:model-id` pin (`--model` and `DX_MODEL` override it). |
 | `provider.base_url` | string | OpenRouter endpoint. **User layer only.** |
 | `provider.catalog_timeout_ms` | int | Model catalog deadline. |
+| `network.proxy` | string | Outbound HTTP proxy URL, `"env"`, or `"direct"`. **Home Manager only.** |
 | `agent.max_steps` | int | Tool steps per turn; unlimited when unset. |
 | `agent.max_output_tokens` | int | Output token budget. |
 | `agent.context_limit` | int | Context window; overrides catalog metadata. |
@@ -92,7 +93,17 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `mcp.servers.<name>.headers` | attrs of string | Header name to env var *name*. |
 | `mcp.servers.<name>.plan` | `"read-only"` \| `"mutating"` | `read-only` allows the server in plan mode. |
 
-dx ignores `provider.base_url`, `skills.paths`, `[mcp.servers.*]`, and `[warming]` in system config, because they redirect credentials, widen sandbox reads, launch programs, or spend money in the background. The NixOS module therefore omits them; set them in Home Manager, via `DX_BASE_URL`, or in a `--config` file.
+dx ignores `network.proxy`, `provider.base_url`, `skills.paths`, `[mcp.servers.*]`, and `[warming]` in system config, because they redirect credentials, widen sandbox reads, launch programs, or spend money in the background. The NixOS module therefore omits them; set them in Home Manager or in a `--config` file (`DX_BASE_URL` is also available for the provider endpoint).
+
+### Outbound HTTP proxy
+
+```nix
+programs.dx.settings.network.proxy = "http://proxy.example.net:3128";
+```
+
+This produces `[network] proxy` in the user layer, below a trusted project and an explicit `--config` file. Unset means dx defaults to `"env"` (standard `HTTP_PROXY`/`HTTPS_PROXY` for the destination scheme, `ALL_PROXY` fallback, and `NO_PROXY` exclusions, including lowercase variants). An explicit HTTP(S) or SOCKS4/4a/5/5h URL sets one proxy for both destination schemes and keeps `NO_PROXY` matching. The URL scheme is the protocol to the proxy; `"direct"` disables all proxying. TLS uses bundled Mozilla roots, not host enterprise CAs. Use supported runtime proxy environment variables for authentication in `"env"` mode: never put credentials in the Nix store.
+
+This setting covers provider requests/catalogs, ChatGPT token exchange/refresh/JWKS, and native remote HTTP MCP in both modes except credentialed plaintext literal loopback, which always goes direct. It does not affect subprocesses, the sign-in browser, or the incoming callback. See [design.md](design.md#d02--project-root-and-configuration) for validation and trust rules.
 
 ### Subagent roles
 
@@ -149,4 +160,4 @@ Names are one path segment of letters, digits, `.`, `_`, or `-`; anything else f
 
 ## Checks
 
-`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `provider.base_url`, `skills.paths`, or `warming`, skills link individually, and invalid skill names fail.
+`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `network.proxy`, `provider.base_url`, `skills.paths`, or `warming`, skills link individually, and invalid skill names fail.

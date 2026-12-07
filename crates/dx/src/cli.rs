@@ -33,9 +33,10 @@ pub struct Cli {
 
     /// Trust this project's configuration for this run only.
     ///
-    /// Project configuration may define MCP servers and select the provider
-    /// endpoint. It is restricted unless the project has been trusted, which is
-    /// normally decided interactively. This flag grants that trust without
+    /// Project configuration may define MCP servers, select the provider
+    /// endpoint, or change the network proxy. It is restricted unless the
+    /// project has been trusted, which is normally decided interactively.
+    /// This flag grants that trust without
     /// recording it, so it is safe in a script.
     #[arg(long, global = true)]
     pub trust_project: bool,

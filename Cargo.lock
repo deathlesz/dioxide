@@ -1013,6 +1013,7 @@ dependencies = [
  "dx-core",
  "futures-core",
  "futures-util",
+ "http",
  "reqwest",
  "rustls",
  "serde_json",
@@ -1027,11 +1028,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "dx-core",
+ "dx-http",
  "dx-sandbox",
  "http",
  "reqwest",
  "rmcp",
- "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -1039,7 +1040,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]

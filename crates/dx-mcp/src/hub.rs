@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use dx_core::policy::Mode;
 use dx_core::tool::{Tool, ToolContext, ToolRegistry};
+use dx_http::ProxyPolicy;
 use tokio::process::Child;
 use tokio::sync::watch;
 
@@ -131,11 +132,31 @@ impl McpHub {
         startup_timeout: Duration,
         warnings: &mut Vec<String>,
     ) -> Self {
-        Self::start_with_env(
+        Self::start_with_proxy(
             configs,
             ctx,
             startup_timeout,
-            Arc::new(ProcessEnv),
+            &ProxyPolicy::default(),
+            warnings,
+        )
+        .await
+    }
+
+    /// Start every configured server with a forward proxy for HTTP transports.
+    pub async fn start_with_proxy(
+        configs: Vec<ServerConfig>,
+        ctx: &ToolContext,
+        startup_timeout: Duration,
+        proxy: &ProxyPolicy,
+        warnings: &mut Vec<String>,
+    ) -> Self {
+        Self::start_inner(
+            configs,
+            ctx,
+            startup_timeout,
+            &ProcessEnv,
+            None,
+            proxy,
             warnings,
         )
         .await
@@ -152,7 +173,16 @@ impl McpHub {
         env: Arc<dyn Env>,
         warnings: &mut Vec<String>,
     ) -> Self {
-        Self::start_inner(configs, ctx, startup_timeout, env.as_ref(), None, warnings).await
+        Self::start_inner(
+            configs,
+            ctx,
+            startup_timeout,
+            env.as_ref(),
+            None,
+            &ProxyPolicy::default(),
+            warnings,
+        )
+        .await
     }
 
     /// Start a generation that can be retired before discovery settles. The
@@ -164,12 +194,33 @@ impl McpHub {
         cancel: watch::Receiver<()>,
         warnings: &mut Vec<String>,
     ) -> Self {
+        Self::start_cancellable_with_proxy(
+            configs,
+            ctx,
+            startup_timeout,
+            cancel,
+            &ProxyPolicy::default(),
+            warnings,
+        )
+        .await
+    }
+
+    /// Start a cancellable generation with a forward proxy for HTTP transports.
+    pub async fn start_cancellable_with_proxy(
+        configs: Vec<ServerConfig>,
+        ctx: &ToolContext,
+        startup_timeout: Duration,
+        cancel: watch::Receiver<()>,
+        proxy: &ProxyPolicy,
+        warnings: &mut Vec<String>,
+    ) -> Self {
         Self::start_inner(
             configs,
             ctx,
             startup_timeout,
             &ProcessEnv,
             Some(cancel),
+            proxy,
             warnings,
         )
         .await
@@ -181,6 +232,7 @@ impl McpHub {
         startup_timeout: Duration,
         env: &dyn Env,
         cancel: Option<watch::Receiver<()>>,
+        proxy: &ProxyPolicy,
         warnings: &mut Vec<String>,
     ) -> Self {
         let mut hub = Self::new();
@@ -210,7 +262,7 @@ impl McpHub {
             let cancel = cancel.clone();
             async move {
                 let (outcome, retirement) =
-                    start_one(&config, mode, ctx, startup_timeout, env, cancel).await;
+                    start_one(&config, mode, ctx, startup_timeout, env, cancel, proxy).await;
                 (config, outcome, retirement)
             }
         }))
@@ -515,13 +567,14 @@ async fn start_one(
     startup_timeout: Duration,
     env: &dyn Env,
     mut cancel: Option<watch::Receiver<()>>,
+    proxy: &ProxyPolicy,
 ) -> (StartOutcome, Option<String>) {
     let mut child = None;
     let mut client = None;
     let discover = async {
         let initialized = tokio::time::timeout(
             startup_timeout,
-            transport::connect(config, mode, ctx, env, &mut child),
+            transport::connect(config, mode, ctx, env, proxy, &mut child),
         )
         .await
         .map_err(|_| {

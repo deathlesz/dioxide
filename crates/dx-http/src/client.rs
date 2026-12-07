@@ -7,6 +7,8 @@ use dx_core::error::ProviderError;
 use dx_core::provider::ProviderEvent;
 use futures_core::Stream;
 
+use crate::ProxyPolicy;
+
 /// How one route's client treats redirects and an implicit resend.
 ///
 /// The routes differ on purpose, so each adapter names its own policy instead of
@@ -56,7 +58,15 @@ impl ClientPolicy {
 /// client at startup. Redirects and implicit retries follow `policy`, and the
 /// unset half of that policy is the HTTP stack's default.
 pub fn build_client(policy: ClientPolicy) -> Result<reqwest::Client, ProviderError> {
-    let mut builder = http_builder();
+    build_client_with_proxy(policy, &ProxyPolicy::default())
+}
+
+/// Build a route's HTTP client with an explicit forward proxy policy.
+pub fn build_client_with_proxy(
+    policy: ClientPolicy,
+    proxy: &ProxyPolicy,
+) -> Result<reqwest::Client, ProviderError> {
+    let mut builder = proxy.apply(tls_client_builder());
 
     if !policy.follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -71,7 +81,8 @@ pub fn build_client(policy: ClientPolicy) -> Result<reqwest::Client, ProviderErr
         .map_err(|error| ProviderError::Transport(error.to_string()))
 }
 
-fn http_builder() -> reqwest::ClientBuilder {
+/// Start an HTTP client builder with dx's bundled Mozilla trust roots.
+pub fn tls_client_builder() -> reqwest::ClientBuilder {
     let mut roots = rustls::RootCertStore::empty();
 
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

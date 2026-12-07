@@ -43,6 +43,7 @@ pub enum CatalogState {
 pub(crate) struct McpStartup {
     pub configs: Vec<dx_mcp::ServerConfig>,
     pub timeout: Duration,
+    pub proxy: dx_http::ProxyPolicy,
 }
 
 /// The inputs both system prompts are rendered from.
@@ -602,6 +603,7 @@ async fn build_with(
         Some(McpStartup {
             configs: settings.mcp_servers.clone(),
             timeout: settings.mcp_startup_timeout,
+            proxy: settings.proxy.clone(),
         })
     } else {
         None
@@ -1012,10 +1014,11 @@ async fn start_mcp(settings: &Settings, context: &ToolContext) -> (dx_mcp::McpHu
     }
 
     let mut warnings = Vec::new();
-    let hub = dx_mcp::McpHub::start(
+    let hub = dx_mcp::McpHub::start_with_proxy(
         settings.mcp_servers.clone(),
         context,
         settings.mcp_startup_timeout,
+        &settings.proxy,
         &mut warnings,
     )
     .await;
@@ -1204,6 +1207,7 @@ pub(crate) mod tests {
             launch_dir: PathBuf::from("/work/project/sub"),
             model: Some("openrouter:vendor/model".to_owned()),
             base_url: DEFAULT_BASE_URL.to_owned(),
+            proxy: dx_http::ProxyPolicy::default(),
             openrouter_api_key: Some("key".to_owned()),
             opencode_go_api_key: None,
             chatgpt_auth_path: None,

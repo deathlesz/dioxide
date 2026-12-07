@@ -6761,10 +6761,19 @@ async fn dismissing_the_trust_prompt_continues_restricted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trusting_a_project_records_the_decision_and_stops_asking() {
     let server = FakeServer::start(vec![Reply::body(text_stream("unused"))]).await;
-    let fixture = TuiFixture::with_config(&server, untrusted_project_config()).untrusted();
-    let mut session = Session::start(&fixture);
+    let config = format!(
+        "{}\n[network]\nproxy = 'direct'\n",
+        untrusted_project_config()
+    );
+    let fixture = TuiFixture::with_config(&server, &config).untrusted();
+    let user = fixture.home.path().join("config/dx");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("config.toml"), "[network]\nproxy = ''\n").unwrap();
 
+    // The lower user URL is invalid but only the winning string is validated.
+    let mut session = Session::start(&fixture);
     assert!(session.wait_for("Do not start the session", Duration::from_secs(20)));
+    assert!(session.screen.contains("network.proxy"));
     session.send(b"1");
 
     let status = wait_for_trust_file(&fixture);

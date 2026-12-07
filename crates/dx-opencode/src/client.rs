@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use dx_core::Secret;
 use dx_core::error::ProviderError;
 use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
+use dx_http::ProxyPolicy;
 use dx_http::client::ClientPolicy;
 use dx_openai::adapter::{CatalogRoute, ChatClient, ChatRoute};
 
@@ -71,8 +72,16 @@ impl OpenCodeGoClient {
         base_url: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Result<Self, ProviderError> {
+        Self::with_base_url_and_proxy(base_url, api_key, &ProxyPolicy::default())
+    }
+
+    pub fn with_base_url_and_proxy(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        proxy: &ProxyPolicy,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
-            client: transport(base_url, Some(Secret::new(api_key)))?,
+            client: transport(base_url, Some(Secret::new(api_key)), proxy)?,
         })
     }
 
@@ -83,7 +92,7 @@ impl OpenCodeGoClient {
     /// [`ProviderError::MissingCredentials`].
     pub fn unauthenticated(base_url: impl Into<String>) -> Result<Self, ProviderError> {
         Ok(Self {
-            client: transport(base_url, None)?,
+            client: transport(base_url, None, &ProxyPolicy::default())?,
         })
     }
 
@@ -140,8 +149,9 @@ impl OpenCodeGoClient {
 fn transport(
     base_url: impl Into<String>,
     api_key: Option<Secret>,
+    proxy: &ProxyPolicy,
 ) -> Result<ChatClient, ProviderError> {
-    ChatClient::new(base_url, api_key, ClientPolicy::PROXIED)
+    ChatClient::new_with_proxy(base_url, api_key, ClientPolicy::PROXIED, proxy)
 }
 
 /// The chat route: the shared body with the usage request and the flat reasoning

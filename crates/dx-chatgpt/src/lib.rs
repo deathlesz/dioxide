@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use dx_core::provider::ProviderStream;
 use dx_core::provider::ReasoningProfile;
 use dx_core::{ModelInfo, Provider, ProviderError, ProviderEvent, ProviderRequest, Secret};
-use dx_http::client::{ClientPolicy, HttpStream, build_client, read_capped_body, transport_error};
+use dx_http::ProxyPolicy;
+use dx_http::client::{
+    ClientPolicy, HttpStream, build_client_with_proxy, read_capped_body, transport_error,
+};
 use dx_http::sse::SseDecoder;
 use dx_openai::error::{bounded_error_body, status_error};
 use dx_openai::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, stalled};
@@ -34,18 +37,26 @@ pub struct ChatGptClient {
 
 impl ChatGptClient {
     pub fn new(credentials: Arc<dyn SubscriptionCredentials>) -> Result<Self, ProviderError> {
-        Self::with_credentials(ORIGIN, credentials)
+        Self::new_with_proxy(credentials, &ProxyPolicy::default())
+    }
+
+    pub fn new_with_proxy(
+        credentials: Arc<dyn SubscriptionCredentials>,
+        proxy: &ProxyPolicy,
+    ) -> Result<Self, ProviderError> {
+        Self::with_credentials(ORIGIN, credentials, proxy)
     }
 
     fn with_credentials(
         origin: &str,
         credentials: Arc<dyn SubscriptionCredentials>,
+        proxy: &ProxyPolicy,
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             // Fixed origin, no redirects, and no implicit retries: the token is
             // only valid for this host, and a generation request the caller did
             // not ask to repeat is never repeated.
-            http: build_client(ClientPolicy::FIXED_ORIGIN)?,
+            http: build_client_with_proxy(ClientPolicy::FIXED_ORIGIN, proxy)?,
             origin: origin.into(),
             credentials,
         })
@@ -259,6 +270,7 @@ mod tests {
     use dx_core::{
         Content, FinishReason, Message, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
     };
+    use dx_http::ProxyPolicy;
     use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
     use futures_util::StreamExt;
     use serde_json::{Value, json};
@@ -275,8 +287,12 @@ mod tests {
     }
 
     fn client(server: &FakeServer) -> ChatGptClient {
-        ChatGptClient::with_credentials(&server.base_url(), std::sync::Arc::new(FakeCredentials))
-            .unwrap()
+        ChatGptClient::with_credentials(
+            &server.base_url(),
+            std::sync::Arc::new(FakeCredentials),
+            &ProxyPolicy::default(),
+        )
+        .unwrap()
     }
 
     fn request() -> ProviderRequest {

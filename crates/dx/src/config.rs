@@ -80,6 +80,7 @@ pub const MAX_WARMING_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 #[serde(default)]
 pub struct FileConfig {
     pub provider: ProviderSection,
+    pub network: NetworkConfig,
     pub agent: AgentSection,
     pub shell: ShellSection,
     pub ui: UiSection,
@@ -89,6 +90,22 @@ pub struct FileConfig {
     pub swarm: SwarmSection,
     pub warming: WarmingSection,
     pub mcp: dx_mcp::McpSection,
+}
+
+/// Non-secret transport configuration. Still redact the unvalidated string:
+/// someone may have included credentials before we had a chance to reject it.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub proxy: Option<String>,
+}
+
+impl std::fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkConfig")
+            .field("proxy", &self.proxy.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Optional idle session warming (`[warming]`), disabled by default.
@@ -296,6 +313,7 @@ impl FileConfig {
             .provider
             .catalog_timeout_ms
             .or(self.provider.catalog_timeout_ms);
+        self.network.proxy = higher.network.proxy.or(self.network.proxy);
         self.agent.max_steps = higher.agent.max_steps.or(self.agent.max_steps);
         self.agent.max_output_tokens = higher
             .agent
@@ -594,6 +612,7 @@ pub struct Settings {
     pub warming: WarmingSettings,
     pub model: Option<String>,
     pub base_url: String,
+    pub proxy: dx_http::ProxyPolicy,
     /// OpenRouter credential. The environment pairs with `base_url`; the Go
     /// credential has no configurable endpoint.
     pub openrouter_api_key: Option<String>,
@@ -1194,6 +1213,10 @@ impl FileConfig {
             keys.push("provider.base_url".to_owned());
         }
 
+        if self.network.proxy.is_some() {
+            keys.push("network.proxy".to_owned());
+        }
+
         if self.provider.model.is_some() {
             keys.push("provider.model".to_owned());
         }
@@ -1339,6 +1362,7 @@ fn restrict_untrusted_layer(
 ) {
     let FileConfig {
         provider,
+        network,
         agent,
         shell,
         ui,
@@ -1370,6 +1394,15 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         provider.base_url = None;
+    }
+
+    if network.proxy.take().is_some() {
+        warnings.push(format!(
+            "ignoring `network.proxy` from {} configuration {}: only user configuration, an \
+             explicitly selected --config file, or a trusted project may change the network proxy",
+            kind.description(),
+            path.display()
+        ));
     }
 
     if provider.model.is_some() {
@@ -1552,14 +1585,27 @@ fn parse_layer(
     // go through the document parser explicitly.
     let value = toml::from_str::<toml::Value>(text).map_err(|error| ConfigError::Parse {
         path: path.to_path_buf(),
-        message: error.to_string(),
+        // Source excerpts can print a proxy URL containing rejected credentials.
+        message: error.message().to_owned(),
     })?;
+
+    if value
+        .get("network")
+        .and_then(|section| section.get("proxy"))
+        .is_some_and(|proxy| !proxy.is_str())
+    {
+        return Err(ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: "`network.proxy` must be a string".to_owned(),
+        });
+    }
 
     if let Some(table) = value.as_table() {
         for key in table.keys() {
             if !matches!(
                 key.as_str(),
                 "provider"
+                    | "network"
                     | "agent"
                     | "shell"
                     | "ui"
@@ -1579,7 +1625,7 @@ fn parse_layer(
 
     toml::from_str::<FileConfig>(text).map_err(|error| ConfigError::Parse {
         path: path.to_path_buf(),
-        message: error.to_string(),
+        message: error.message().to_owned(),
     })
 }
 
@@ -1608,6 +1654,8 @@ pub fn resolve(
                 .map_err(ConfigError::Invalid)
         })
         .transpose()?;
+    let proxy = dx_http::ProxyPolicy::parse(merged.network.proxy.as_deref().unwrap_or("env"))
+        .map_err(|error| ConfigError::Invalid(format!("`network.proxy`: {error}")))?;
     let base_url = non_empty(merged.provider.base_url)
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
         .trim_end_matches('/')
@@ -1729,6 +1777,7 @@ pub fn resolve(
         launch_dir,
         model,
         base_url,
+        proxy,
         openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")),
         opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")),
         chatgpt_auth_path: None,
@@ -1962,6 +2011,90 @@ mod tests {
             require_model,
             (&snapshot, project),
         )
+    }
+
+    #[test]
+    fn network_proxy_trust_and_precedence() {
+        let fixture = Fixture::new();
+        let mut paths = fixture.paths();
+        let explicit = fixture.dir.path().join("explicit.toml");
+        let bad = "[network]\nproxy = 'http://proxy-secret@proxy.test'\n";
+        let with_proxy = |value| format!("[network]\nproxy = '{value}'\n");
+        fixture.write(&paths.system[0], bad);
+        fixture.write(&paths.project, bad);
+        let parsed = super::parse_layer(&paths.project, bad, &mut Vec::new()).unwrap();
+        assert!(!format!("{parsed:?}").contains("proxy-secret"));
+
+        let cli = CliOverrides::default();
+        let env = fixture.env();
+        let resolve_at = |paths: &ConfigPaths, trust| {
+            let snapshot = super::ProjectConfigSnapshot::load(&paths.project)?;
+            resolve(
+                fixture.root(),
+                fixture.root().path,
+                paths,
+                &cli,
+                &env,
+                false,
+                (&snapshot, trust),
+            )
+        };
+        use super::ProjectTrust::{Restricted, Trusted};
+
+        let default = resolve_at(&paths, Restricted).unwrap();
+        assert_eq!(format!("{:?}", default.proxy), "ProxyPolicy(\"env\")");
+        for scope in ["system", "project"] {
+            assert!(
+                default
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("network.proxy") && w.contains(scope)),
+                "{:?}",
+                default.warnings
+            );
+        }
+        assert!(!format!("{default:?}").contains("proxy-secret"));
+        assert_eq!(project_keys(&fixture).unwrap(), ["network.proxy"]);
+
+        fixture.write(&paths.user, &with_proxy("http://user-proxy.test"));
+        let user = resolve_at(&paths, Restricted).unwrap();
+        assert!(!format!("{user:?}").contains("user-proxy.test"));
+        assert_eq!(format!("{:?}", user.proxy), "ProxyPolicy(\"explicit\")");
+        let error = resolve_at(&paths, Trusted).unwrap_err();
+        assert!(error.to_string().contains("network.proxy"));
+        assert!(!format!("{error} {error:?}").contains("proxy-secret"));
+
+        paths.explicit = Some(explicit.clone());
+        for mode in ["env", "direct"] {
+            fixture.write(&explicit, &with_proxy(mode));
+            let settings = resolve_at(&paths, Trusted).unwrap();
+            assert_eq!(
+                format!("{:?}", settings.proxy),
+                format!("ProxyPolicy({mode:?})")
+            );
+        }
+
+        fixture.write(&paths.user, bad);
+        fixture.write(&paths.project, &with_proxy("http://project-proxy.test"));
+        paths.explicit = None;
+        assert!(resolve_at(&paths, Restricted).is_err());
+        let project = resolve_at(&paths, Trusted).unwrap();
+        assert_eq!(format!("{:?}", project.proxy), "ProxyPolicy(\"explicit\")");
+        assert!(!format!("{project:?}").contains("project-proxy.test"));
+    }
+
+    #[test]
+    fn network_proxy_wrong_type_has_no_source_excerpt() {
+        let path = Path::new("settings.toml");
+        let error = super::parse_layer(
+            path,
+            "network = { proxy = ['type-secret'] }",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        let diagnostic = format!("{error} {error:?}");
+        assert!(diagnostic.contains("settings.toml") && diagnostic.contains("network.proxy"));
+        assert!(!diagnostic.contains("type-secret"));
     }
 
     #[test]
