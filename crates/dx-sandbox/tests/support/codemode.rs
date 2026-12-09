@@ -1,5 +1,8 @@
 //! Host preflight shared by the codemode integration tests.
 
+#[path = "host.rs"]
+mod host;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,18 +76,8 @@ pub async fn backend_or_skip() -> Option<Bubblewrap> {
         return Some(sandbox);
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-    if !required()
-        && [
-            "no permissions to create",
-            "no permissions to creating",
-            "creating new namespace failed",
-            "setting up uid map",
-            "setting up gid map",
-        ]
-        .iter()
-        .any(|reason| stderr.contains(reason))
-    {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !required() && host::namespace_setup_denied(&stderr) {
         eprintln!("skipping codemode test: {stderr}");
         return None;
     }

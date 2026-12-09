@@ -6,6 +6,9 @@
 //! `DX_SANDBOX_TESTS=required` to turn the recognised limitations into
 //! failures too. A Nix build sandbox may leave the variable unset.
 
+#[path = "support/host.rs"]
+mod host;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -77,23 +80,8 @@ fn decide(mode: SandboxTestMode, host: SandboxHostState) -> SandboxTestDecision 
     }
 }
 
-/// The `bwrap` messages that mean "this kernel or container forbids the
-/// namespaces a sandbox needs", lowercased.
-const NAMESPACE_DENIALS: [&str; 5] = [
-    "no permissions to create a new namespace",
-    "no permissions to creating new namespace",
-    "creating new namespace failed",
-    "setting up uid map",
-    "setting up gid map",
-];
-
 fn classify_probe_failure(detail: &str) -> SandboxHostState {
-    let lowered = detail.to_lowercase();
-
-    if NAMESPACE_DENIALS
-        .iter()
-        .any(|signal| lowered.contains(signal))
-    {
+    if host::namespace_setup_denied(detail) {
         return SandboxHostState::NamespacesDenied;
     }
 
@@ -206,6 +194,21 @@ fn only_a_recognised_host_limitation_skips_the_suite() {
 }
 
 #[test]
+fn loopback_permission_denial_only_skips_in_optional_mode() {
+    let state =
+        classify_probe_failure(" bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n");
+
+    assert!(matches!(
+        decide(SandboxTestMode::Optional, state),
+        SandboxTestDecision::Skip(_)
+    ));
+    assert!(matches!(
+        decide(SandboxTestMode::Required, state),
+        SandboxTestDecision::Fail(_)
+    ));
+}
+
+#[test]
 fn only_namespace_denials_are_recognised_in_probe_output() {
     let cases = [
         (
@@ -224,6 +227,10 @@ fn only_namespace_denials_are_recognised_in_probe_output() {
         ),
         (
             "bwrap: Can't mount proc on /newroot/proc: Invalid argument",
+            SandboxHostState::OtherFailure,
+        ),
+        (
+            "bwrap: loopback: Failed RTM_NEWADDR: Invalid argument",
             SandboxHostState::OtherFailure,
         ),
         ("", SandboxHostState::OtherFailure),
