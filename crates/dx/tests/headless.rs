@@ -3084,7 +3084,13 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         if (left.status !== 'ok' || right.status !== 'ok') throw new Error('read failed');
         const edit = await tools.call('edit_file', {path: 'left.txt', edits: [{old_text:'old', new_text:'new'}]});
         const echo = await tools.call(schema.name, {text: right.content});
-        return [edit.status, echo.status];
+        const shell = await tools.call('bash', {command: "printf 'nested-shell\\n' > shell.txt && cat shell.txt"});
+        if (shell.status !== 'ok' || !shell.content.includes('nested-shell')) throw new Error('shell failed');
+        const background = await tools.call('bash', {command: 'sleep 30', background: true});
+        if (!background.metadata || !background.metadata.process_id) throw new Error('no process id');
+        const status = await tools.call('process_status', {process_id: background.metadata.process_id});
+        const stop = await tools.call('process_stop', {process_id: background.metadata.process_id});
+        return [edit.status, echo.status, shell.status, status.status, stop.status];
     "#;
     let server = FakeServer::start(vec![
         Reply::body(tool_stream("outer", "codemode", &json!({"code": code}))),
@@ -3121,7 +3127,10 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         .iter()
         .find(|event| event["tool"] == "codemode")
         .unwrap();
-    assert_eq!(outer["content"], r#"["ok","ok"]"#, "{events:?}");
+    assert_eq!(
+        outer["content"], r#"["ok","ok","ok","ok","ok"]"#,
+        "{events:?}"
+    );
     assert!(outer.get("parent_call_id").is_none());
     assert_eq!(project.read("left.txt"), "new\n");
     assert_eq!(
@@ -3129,8 +3138,9 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
             .iter()
             .filter(|event| event["parent_call_id"] == "outer")
             .count(),
-        4
+        8
     );
+    assert_eq!(project.read("shell.txt"), "nested-shell\n");
     assert!(
         project
             .read("methods")
@@ -3148,7 +3158,7 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         .into_iter()
         .filter(|line| line["parent_call_id"] == "outer")
         .collect();
-    assert_eq!(nested.len(), 4);
+    assert_eq!(nested.len(), 8);
     assert!(nested.iter().all(|line| line["arguments"].is_object()));
 
     Command::from_std(project.command_at(&dx))
@@ -3180,6 +3190,69 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
         );
     }
     assert_eq!(project.read("left.txt"), "new\n");
+}
+
+/// A nested shell inherits the plan boundary exactly like a direct call: it
+/// runs inside the sandbox, cannot write, and reports that it was sandboxed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_nested_shells_inherit_the_plan_mode_sandbox() {
+    let Some(worker) = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER") else {
+        return;
+    };
+    if codemode_fixture::backend_or_skip().await.is_none() {
+        return;
+    }
+    let bin = TempDir::new().unwrap();
+    let dx = bin.path().join("dx");
+    stage_executable(&assert_cmd::cargo::cargo_bin("dx"), &dx);
+    stage_executable(&worker, &bin.path().join("dx-codemode-worker"));
+
+    let code = r#"
+        const write = await tools.call('bash', {command: 'echo nope > nested-write.txt'});
+        const read = await tools.call('bash', {command: 'cat project-note.txt'});
+        return [
+            write.metadata.sandboxed,
+            write.content.includes('[plan mode: mounts are read-only]'),
+            read.metadata.sandboxed,
+            read.content.includes('readable from the host'),
+        ];
+    "#;
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream("outer", "codemode", &json!({"code": code}))),
+        Reply::body(text_stream("done")),
+    ])
+    .await;
+    let project = Project::new(&server);
+    project.write("project-note.txt", "readable from the host\n");
+    let output = project
+        .command_at(&dx)
+        .env_remove("DX_SANDBOX")
+        .args([
+            "run",
+            "inspect in plan mode",
+            "--mode",
+            "plan",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !project.path("nested-write.txt").exists(),
+        "a nested shell cannot write in plan mode"
+    );
+    let events = json_lines(&output.stdout);
+    let outer = events
+        .iter()
+        .map(|event| &event["event"])
+        .find(|event| event["type"] == "tool_result" && event["tool"] == "codemode")
+        .unwrap_or_else(|| panic!("no codemode result: {events:?}"));
+    assert_eq!(outer["content"], r#"[true,true,true,true]"#, "{events:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

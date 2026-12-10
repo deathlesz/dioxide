@@ -1741,6 +1741,48 @@ async fn background_processes_can_be_inspected_and_stopped() {
     fixture.processes.shutdown().await;
 }
 
+#[tokio::test]
+async fn process_output_keeps_the_newest_retained_bytes_within_the_reply_limit() {
+    let mut fixture = Fixture::new();
+    let retained = format!("first line\n{}\nlast line ★\n", "é".repeat(20_000));
+    fixture.write("retained.txt", &retained);
+    let started = fixture
+        .ok(
+            "bash",
+            json!({"command": "cat retained.txt", "background": true}),
+        )
+        .await;
+    let process_id = &started["metadata"]["process_id"];
+    fixture
+        .ok(
+            "process_wait",
+            json!({"process_id": process_id, "timeout_s": 20}),
+        )
+        .await;
+
+    let full = fixture
+        .ok("process_output", json!({"process_id": process_id}))
+        .await;
+    assert!(content(&full).ends_with(&retained));
+    assert_eq!(full["truncated"], false);
+
+    fixture.context.max_output_bytes = dx_core::codemode::OUTPUT_LIMIT;
+    let clipped = fixture
+        .ok("process_output", json!({"process_id": process_id}))
+        .await;
+    let text = content(&clipped);
+    assert!(
+        text.len() <= fixture.context.max_output_bytes,
+        "{} bytes",
+        text.len()
+    );
+    assert!(text.ends_with("last line ★\n"));
+    assert!(!text.contains("first line"));
+    assert_eq!(clipped["truncated"], true);
+
+    fixture.processes.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 fn pid_alive(pid: &str) -> bool {
     std::process::Command::new("kill")

@@ -487,6 +487,7 @@ impl ChildFactory for SessionChildFactory {
         );
 
         agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
+        agent.set_codemode_timeout(self.runtime.settings.codemode_timeout);
         agent.set_reasoning_effort(request.profile.reasoning_effort);
         agent.set_reasoning_profile(request.profile.reasoning_profile.clone());
         // One conversation per child invocation. The parent's id alone would
@@ -1225,6 +1226,7 @@ pub(crate) mod tests {
             deny_env: Vec::new(),
             tool_disabled: std::collections::BTreeSet::new(),
             lazy_mcp: true,
+            codemode_timeout: std::time::Duration::from_secs(300),
             skill_roots: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,
@@ -1316,6 +1318,7 @@ pub(crate) mod tests {
             "read_file",
             "write_file",
             "bash",
+            "process_wait",
             "codemode",
         ])));
         for (role_tools, spawn_tools, want) in [
@@ -1330,7 +1333,14 @@ pub(crate) mod tests {
                 vec!["codemode", "read_file"],
             ),
             (None, selection(&[]), vec![]),
-            (None, selection(&["bash", "codemode"]), vec!["bash"]),
+            // `bash` became a script target, so a shell-only child keeps codemode.
+            (
+                None,
+                selection(&["bash", "codemode"]),
+                vec!["bash", "codemode"],
+            ),
+            // A blocking wait is not a target: it alone does not earn codemode.
+            (None, selection(&["process_wait"]), vec!["process_wait"]),
             (
                 selection(&["-codemode"]),
                 selection(&["read_file", "codemode"]),

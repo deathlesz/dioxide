@@ -81,6 +81,7 @@ struct Behaviour {
     redirect: Option<String>,
     /// Answer `initialize` with a session id and hold the session's `DELETE`.
     termination: Option<Termination>,
+    read_only_hint: Option<bool>,
 }
 
 /// A held session termination.
@@ -139,6 +140,7 @@ async fn session_fixture(termination: &Termination) -> Fixture {
     fixture(Behaviour {
         redirect: None,
         termination: Some(termination.clone()),
+        ..Behaviour::default()
     })
     .await
 }
@@ -233,7 +235,12 @@ async fn serve(
             return terminate(stream).await;
         }
 
-        let response = respond(&request);
+        let mut response = respond(&request);
+        if request["method"] == "tools/list"
+            && let Some(hint) = behaviour.read_only_hint
+        {
+            response["result"]["tools"][0]["annotations"] = json!({"readOnlyHint": hint});
+        }
         let payload = serde_json::to_vec(&response).expect("serialize");
         let session = if behaviour.termination.is_some() && is_initialize(&request) {
             "mcp-session-id: dx-test-session\r\n"
@@ -421,7 +428,7 @@ async fn credentialed_endpoints_never_follow_redirects() {
         let target = start_fixture().await;
         let source = fixture(Behaviour {
             redirect: Some(target.url()),
-            termination: None,
+            ..Behaviour::default()
         })
         .await;
         let mut warnings = Vec::new();
@@ -788,6 +795,39 @@ async fn a_trusted_remote_server_reconnects_in_plan_mode() {
         tool.execute(&call, &plan).await.unwrap().content,
         "remote answer"
     );
+}
+
+#[tokio::test]
+async fn codemode_overlap_requires_plan_trust_and_a_tool_read_only_hint() {
+    for (trust, hint, overlap) in [
+        (PlanTrust::ReadOnly, None, false),
+        (PlanTrust::ReadOnly, Some(false), false),
+        (PlanTrust::ReadOnly, Some(true), true),
+        (PlanTrust::Mutating, Some(true), false),
+    ] {
+        let fixture = fixture(Behaviour {
+            read_only_hint: hint,
+            ..Behaviour::default()
+        })
+        .await;
+        let mut config = remote(fixture.url(), None, &[]);
+        config.plan = trust;
+        let mut hub = McpHub::start(
+            vec![config],
+            &context(),
+            Duration::from_secs(10),
+            &mut Vec::new(),
+        )
+        .await;
+        let tool = hub.tools().pop().expect("discovered the remote tool");
+
+        assert_eq!(tool.codemode_can_overlap(), overlap, "{trust:?}, {hint:?}");
+        assert_eq!(
+            tool.effect() == dx_core::tool::ToolEffect::ReadOnly,
+            trust.is_read_only()
+        );
+        hub.stop_all().await;
+    }
 }
 
 #[tokio::test]

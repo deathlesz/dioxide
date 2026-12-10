@@ -38,7 +38,9 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ),
     (
         dx_core::codemode::NAME,
-        "Compose allowed file and MCP tool calls in a bounded JavaScript worker; direct calls are still available",
+        "Compose any available tool in one bounded JavaScript worker: files, shell and managed \
+         processes, MCP, recall, skills, tasks, the swarm board, and subagents; direct calls are \
+         still available",
     ),
     (
         "bash",
@@ -598,7 +600,7 @@ mod tests {
         assert!(
             conditional_guidance(&tools)
                 .get(dx_core::codemode::NAME)
-                .is_some_and(|row| row.contains("Compose allowed file and MCP")),
+                .is_some_and(|row| row.contains("Compose any available tool")),
             "the request guidance carries the codemode words"
         );
     }

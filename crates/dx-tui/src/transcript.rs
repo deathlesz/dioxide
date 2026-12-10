@@ -4812,7 +4812,23 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
         fresh.sync_root(&mut state, 60);
 
-        assert_eq!(plain(&layout), plain(&fresh));
+        // Both renders carry the card's live elapsed time, which advances
+        // between them. This test is about geometry, so that one token is
+        // blanked before the comparison instead of racing a fast machine.
+        fn without_elapsed(lines: Vec<String>) -> Vec<String> {
+            lines
+                .into_iter()
+                .map(|line| match line.rsplit_once(" · ") {
+                    Some((prefix, _)) => format!("{prefix} · <elapsed>"),
+                    None => line,
+                })
+                .collect()
+        }
+
+        assert_eq!(
+            without_elapsed(plain(&layout)),
+            without_elapsed(plain(&fresh))
+        );
     }
 
     #[test]

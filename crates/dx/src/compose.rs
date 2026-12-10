@@ -857,6 +857,7 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
     let mut agent = Agent::new(provider, tools, Policy::new(mode), config, context);
 
     agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
+    agent.set_codemode_timeout(settings.codemode_timeout);
     agent.set_projection(projection);
     agent.set_reasoning_effort(settings.reasoning_effort);
     // Configuration alone can narrow the levels before any catalog arrives, so
@@ -1232,6 +1233,7 @@ pub(crate) mod tests {
             deny_env: Vec::new(),
             tool_disabled: std::collections::BTreeSet::new(),
             lazy_mcp: true,
+            codemode_timeout: std::time::Duration::from_secs(300),
             skill_roots: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,
