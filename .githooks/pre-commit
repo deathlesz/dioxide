@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+git diff --cached --check
+
+# Skip Cargo for changes that cannot affect the Rust build or its formatting.
+if git diff --cached --quiet --no-renames -- \
+    ':(glob)**/*.rs' ':(glob)**/Cargo.toml' Cargo.lock \
+    ':(glob)**/rustfmt.toml' ':(glob)**/.rustfmt.toml' \
+    ':(glob)**/clippy.toml' ':(glob)**/.clippy.toml' \
+    ':(glob)**/.cargo/**'; then
+    exit 0
+fi
+
+cargo fmt --all -- --check
+cargo clippy --workspace --lib --bins --tests --locked -- -D warnings
