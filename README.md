@@ -4,6 +4,11 @@ Breathe out code. A fast, Linux-first coding agent for the terminal, with a full
 
 dx talks to [OpenRouter](https://openrouter.ai), OpenCode Go, and ChatGPT subscriptions through one merged model catalog. Coding mode edits files and runs commands without asking; plan mode explores in a read-only [Bubblewrap](https://github.com/containers/bubblewrap) sandbox.
 
+> [!CAUTION]
+> This is a personal project not intended for use anywhere outside my own machines. DO NOT USE THIS UNLESS YOU WANT YOUR PC BLOWN UP TO SMITHEREENS!
+> Also it is a fully vibe-coded project, not a single line of code (or documentation for that matter) was written by me or any other human being (except this notice)!
+> I have warned you.
+
 ## Install
 
 Requires Linux. Plan mode and codemode need `bwrap` with user namespaces enabled (the Nix package includes `bwrap`; elsewhere install `bubblewrap`).
@@ -144,7 +149,7 @@ This covers provider requests and catalogs, ChatGPT sign-in and refresh (includi
 
 ### Compose tool calls with codemode
 
-The model can use `codemode` to combine native file tools and eligible MCP tools in one model call. It supplies `{"code":"..."}`, an async JavaScript function body. `tools.search(query)` finds up to three matches without activating MCP schemas; `tools.schema(name)` returns a tool's exact schema or `null`; `tools.call(name, args)` returns `{status, content, truncated, images}`. Image entries only describe MIME types; use direct `read_file` to see an image.
+The model can use `codemode` to combine any tool dx offers in one model call: files, shell and managed processes, MCP, `recall`, skills, tasks, the swarm board, and subagents. It supplies `{"code":"..."}`, an async JavaScript function body. `tools.search(query)` finds up to three matches without activating MCP schemas; `tools.schema(name)` returns a tool's exact schema or `null`; `tools.call(name, args)` returns `{status, content, truncated, images, metadata}`. `metadata` is the tool's own structured output (a background process id, for example), available to the script only. Image entries only describe MIME types; use direct `read_file` to see an image.
 
 Read files concurrently and return a small excerpt from each:
 
@@ -169,9 +174,22 @@ const edit = await tools.call("edit_file", {
 return {status: edit.status, detail: edit.content.slice(0, 1000)};
 ```
 
-Each call has 60 seconds, 32 nested call attempts, and a 32 KiB explicit-return limit. Source and per-call JSON arguments are capped at 64 KiB; schemas and each nested text result are capped at 32 KiB. At most eight consecutive reads overlap; writes and MCP calls are exclusive and ordered. Await all requests. Scripts have no shell, host I/O, imports, or persistent state. Plan mode only permits native reads and existing Plan-trusted MCP calls.
+Each call has the script's wall budget (`[tools] codemode_timeout_ms`, default 300 seconds), 32 nested call attempts, and a 32 KiB explicit-return limit. Source and per-call JSON arguments are capped at 64 KiB; schemas and each nested text result are capped at 32 KiB. Up to eight read-only calls can overlap. An MCP call can overlap only if its server is trusted for plan mode and the tool declares `readOnlyHint: true`. All other calls are exclusive and ordered. Await all requests. Scripts have no shell of their own, no host I/O, imports, or persistent state. Plan mode keeps its boundary: mutating targets are absent, and a nested shell runs in the same sandbox as a direct one.
 
-`codemode` is available by default when there is an eligible target, independently of `lazy_mcp`. Children can only use their own allowed tools and can explicitly exclude codemode with `-codemode`. To turn it off, set `disabled = ["codemode"]` under `[tools]`. If Bubblewrap or the worker cannot start, use direct tools; dx never runs the script unsandboxed. Direct tool calls and `tool_search` are unchanged. Nested calls are journaled under the outer call and expandable with **Ctrl-O**; JSONL v1 start/result events carry the optional `parent_call_id`. Text output shows nested names and statuses, not their payloads.
+Start a long build in the background, note what it has produced so far, and track the follow-up in the same call. A script has no timers, so it hands back the id and the model polls it later:
+
+```js
+const build = await tools.call("bash", {command: "cargo build 2>&1", background: true});
+const id = build.metadata?.process_id;
+if (!id) return build;
+const so_far = await tools.call("process_output", {process_id: id});
+const task = await tools.call("task_create", {title: `watch the build (${id})`});
+return {process: id, tail: so_far.content.split("\n").slice(-5), task: task.content.slice(0, 200)};
+```
+
+`bash` with `background: true` returns the managed process id in `metadata`, so a script can start work, read it, and register the follow-up without a round trip through the model. If the reply is too large, `process_output` keeps the newest bytes that are still in the process buffer. `agent_wait`, `process_wait`, `ask_user_question`, and `present_plan` stay direct-only: the first two would sit out the whole script, and the last two belong to the user's screen rather than to a script.
+
+`codemode` is available by default when there is an eligible target, independently of `lazy_mcp`. Children can only use their own allowed tools and can explicitly exclude codemode with `-codemode`. To turn it off, set `disabled = ["codemode"]` under `[tools]`. If Bubblewrap or the worker cannot start, use direct tools; dx never runs the script unsandboxed. Direct tool calls and `tool_search` are unchanged. Nested calls are journaled under the outer call and expandable with **Ctrl-O**; a running nested call streams its live output into that row, and JSONL v1 start/result events carry the optional `parent_call_id`. Text output shows nested names and statuses, not their payloads.
 
 ## Swarms
 
@@ -191,6 +209,8 @@ The coordinator posts each member's brief to the board and delegates over it. Ev
 ## Development
 
 See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs. The default suite is hermetic; the live provider tests in `crates/dx/tests/live.rs` talk to the real providers and spend real money, so they only run with `DX_LIVE_TESTS=1` (see AGENTS.md).
+
+To enable the repository's pre-commit hook, run `git config --local core.hooksPath .githooks`. It checks staged whitespace and, when staged changes affect Rust or Cargo, runs `cargo fmt --check` and Clippy on workspace libraries, binaries, and tests without running the tests. Cargo checks your working tree, including unstaged edits. Enable this only if you are not already using a custom hook path; the full suite still runs in CI.
 
 For codemode with a native development build, stage the static worker beside the `dx` you actually run. For example, after building the worker above:
 

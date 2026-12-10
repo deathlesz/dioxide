@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::evaluate_for_test;
-use dx_codemode_protocol::{Budget, FromWorker, Payload, Request, ToWorker, VERSION};
+use dx_codemode_protocol::{Budget, EncodedText, FromWorker, Payload, Request, ToWorker, VERSION};
 
 #[test]
 fn promises_submit_in_order_and_correlate_out_of_order_replies() {
@@ -18,6 +18,7 @@ fn promises_submit_in_order_and_correlate_out_of_order_replies() {
             &ToWorker::Start {
                 version: VERSION,
                 code: code.to_owned(),
+                timeout_ms: 60_000,
             },
         )
         .unwrap();
@@ -101,6 +102,7 @@ fn result_encoding_rejects_bridge_work_submitted_during_conversion() {
             &ToWorker::Start {
                 version: VERSION,
                 code: code.to_owned(),
+                timeout_ms: 60_000,
             },
         )
         .unwrap();
@@ -113,6 +115,89 @@ fn result_encoding_rejects_bridge_work_submitted_during_conversion() {
         FromWorker::Finished { result: Err(_) }
     ));
     assert!(output.is_empty(), "conversion must not submit requests");
+}
+
+#[test]
+fn the_host_budget_bounds_the_script() {
+    let mut budget = Budget::default();
+    let mut input = Vec::new();
+    budget
+        .write(
+            &mut input,
+            &ToWorker::Start {
+                version: VERSION,
+                code: "while (true) {}".to_owned(),
+                timeout_ms: 50,
+            },
+        )
+        .unwrap();
+    let mut output = Vec::new();
+    super::worker(&input[..], &mut output).unwrap();
+    let mut output = &output[..];
+    let _: FromWorker = budget.read(&mut output).unwrap();
+    assert!(
+        matches!(
+            budget.read(&mut output).unwrap(),
+            FromWorker::Finished { result: Err(_) }
+        ),
+        "the script budget comes from the host"
+    );
+}
+
+#[test]
+fn nested_replies_carry_structured_metadata_to_the_script() {
+    let mut budget = Budget::default();
+    let code = r#"
+        const started = await tools.call('bash', {command: 'long-job'});
+        const plain = await tools.call('read_file', {path: 'notes.txt'});
+        return [started.metadata.process_id, started.metadata.background, plain.metadata];
+    "#;
+    let mut input = Vec::new();
+    budget
+        .write(
+            &mut input,
+            &ToWorker::Start {
+                version: VERSION,
+                code: code.to_owned(),
+                timeout_ms: 60_000,
+            },
+        )
+        .unwrap();
+    for (id, metadata, content) in [
+        (
+            1,
+            Some(serde_json::json!({"process_id": "proc-1", "background": true})),
+            "started proc-1 in the background",
+        ),
+        (2, None, "notes"),
+    ] {
+        budget
+            .write(
+                &mut input,
+                &ToWorker::Reply {
+                    id,
+                    response: Ok(Payload::Tool {
+                        status: "ok".to_owned(),
+                        content: EncodedText(content.to_owned()),
+                        truncated: false,
+                        mime_types: Vec::new(),
+                        metadata,
+                    }),
+                },
+            )
+            .unwrap();
+    }
+    let mut output = Vec::new();
+    super::worker(&input[..], &mut output).unwrap();
+    let mut output = &output[..];
+    for _ in 0..3 {
+        let _: FromWorker = budget.read(&mut output).unwrap();
+    }
+    let FromWorker::Finished { result } = budget.read(&mut output).unwrap() else {
+        panic!("expected a script result")
+    };
+    assert_eq!(result.unwrap().0, r#"["proc-1",true,null]"#);
+    assert!(output.is_empty());
 }
 
 #[test]

@@ -8,6 +8,7 @@ use dx_core::notice::ProcessNotice;
 use dx_core::subagent::AgentId;
 use dx_core::tool::{
     Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+    truncate_output,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -115,36 +116,61 @@ impl Tool for ProcessOutputTool {
         process_availability(&self.processes)
     }
 
-    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: ProcessIdArgs = serde_json::from_value(call.arguments.clone())
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let snapshot = self.processes.snapshot(&args.process_id)?;
-        let (output, truncated, total_bytes) = self.processes.output(&args.process_id)?;
+        let (output, buffer_truncated, total_bytes) = self.processes.output(&args.process_id)?;
 
-        let mut content = format!(
-            "[{} • {} • {total_bytes} bytes]\n{output}",
+        let mut header = format!(
+            "[{} • {} • {total_bytes} bytes]\n",
             snapshot.state.as_str(),
             snapshot.elapsed_ms
         );
+        let mut notes = String::new();
 
-        if truncated {
-            content.push_str("\n[output truncated: older bytes were dropped]\n");
+        if buffer_truncated {
+            notes.push_str("\n[output truncated: process buffer limit reached]\n");
         }
 
         if snapshot.output_incomplete {
-            content
+            notes
                 .push_str("\n[output may be incomplete: a descendant kept the output pipe open]\n");
         }
 
         if let Some(error) = &snapshot.cleanup_error {
-            content.push_str(&format!(
+            notes.push_str(&format!(
                 "\n[cleanup error: {error}; the process outcome is indeterminate]\n"
             ));
         }
 
+        // The reply can be much smaller than the process buffer. Fit it here
+        // so generic result clipping cannot remove the newest retained bytes.
+        let limit = ctx.max_output_bytes;
+        let reply_truncated = header.len() + output.len() + notes.len() > limit;
+        if reply_truncated && !output.is_empty() {
+            const TAIL_NOTE: &str = "[showing the newest retained output]\n";
+            if header.len() + TAIL_NOTE.len() + notes.len() < limit {
+                header.push_str(TAIL_NOTE);
+            } else if header.len() + notes.len() >= limit {
+                header.clear();
+                notes.clear();
+            }
+        }
+
+        let room = limit.saturating_sub(header.len() + notes.len());
+        let mut start = output.len().saturating_sub(room);
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+
+        header.push_str(&output[start..]);
+        header.push_str(&notes);
+        let (content, _) = truncate_output(header, limit);
+
         Ok(ToolOutput {
             content,
-            truncated,
+            truncated: buffer_truncated || reply_truncated,
             metadata: Some(self.processes.describe(&args.process_id)?),
             images: Vec::new(),
         })

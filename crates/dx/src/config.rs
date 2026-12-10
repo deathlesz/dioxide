@@ -20,6 +20,10 @@ pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_OPENCODE_GO_BASE_URL: &str = dx_opencode::DEFAULT_BASE_URL;
 /// The provider a bare, unresolvable model id defaults to.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default wall for one codemode script, including nested calls.
+pub const DEFAULT_CODEMODE_TIMEOUT_MS: u64 = 300_000;
+pub const MIN_CODEMODE_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_CODEMODE_TIMEOUT_MS: u64 = 3_600_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_CONTEXT_LIMIT_FALLBACK: u64 = dx_core::DEFAULT_CONTEXT_LIMIT_FALLBACK;
 pub const DEFAULT_CATALOG_TIMEOUT_MS: u64 = 10_000;
@@ -205,6 +209,10 @@ pub struct ToolsSection {
     pub disabled: Vec<String>,
     /// User presentation preference: defer schemas until search (default).
     pub lazy_mcp: Option<bool>,
+    /// Hard wall for one codemode script, in milliseconds. Raising it above the
+    /// default lengthens unattended shell work, so an untrusted layer may only
+    /// lower it.
+    pub codemode_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -369,6 +377,10 @@ impl FileConfig {
             append_new_names(&mut self.tools.disabled, higher.tools.disabled);
         }
         self.tools.lazy_mcp = higher.tools.lazy_mcp.or(self.tools.lazy_mcp);
+        self.tools.codemode_timeout_ms = higher
+            .tools
+            .codemode_timeout_ms
+            .or(self.tools.codemode_timeout_ms);
         self.mcp.startup_timeout_ms = higher
             .mcp
             .startup_timeout_ms
@@ -651,6 +663,8 @@ pub struct Settings {
     /// Tools withheld from the model for this run.
     pub tool_disabled: BTreeSet<String>,
     pub lazy_mcp: bool,
+    /// Hard wall for one codemode script, including nested calls.
+    pub codemode_timeout: Duration,
     /// Skill roots in precedence order: project, user, system, extras.
     pub skill_roots: Vec<SkillRoot>,
     /// Configured MCP servers, resolved and credential-free.
@@ -1245,6 +1259,14 @@ impl FileConfig {
             keys.push("shell.max_output_bytes".to_owned());
         }
 
+        if raises(
+            self.tools.codemode_timeout_ms,
+            None,
+            DEFAULT_CODEMODE_TIMEOUT_MS,
+        ) {
+            keys.push("tools.codemode_timeout_ms".to_owned());
+        }
+
         let limits = dx_core::AgentLimits::default();
 
         if raises(self.agents.max_concurrent, None, limits.max_concurrent) {
@@ -1368,7 +1390,7 @@ fn restrict_untrusted_layer(
         ui,
         skills,
         agents,
-        tools: _,
+        tools,
         swarm,
         warming,
         mcp,
@@ -1560,6 +1582,21 @@ fn restrict_untrusted_layer(
     }
 
     if raises(
+        tools.codemode_timeout_ms,
+        baseline.tools.codemode_timeout_ms,
+        DEFAULT_CODEMODE_TIMEOUT_MS,
+    ) {
+        warnings.push(format!(
+            "ignoring `tools.codemode_timeout_ms` from {} configuration {}: untrusted \
+             configuration may shorten the codemode budget but not lengthen it; trust the project \
+             or raise it in user configuration",
+            kind.description(),
+            path.display()
+        ));
+        tools.codemode_timeout_ms = None;
+    }
+
+    if raises(
         shell.max_output_bytes,
         baseline.shell.max_output_bytes,
         DEFAULT_MAX_OUTPUT_BYTES,
@@ -1744,6 +1781,17 @@ pub fn resolve(
     let swarm = resolve_swarm(merged.swarm)?;
     let warming = resolve_warming(merged.warming, &mut warnings);
     let lazy_mcp = merged.tools.lazy_mcp.unwrap_or(true);
+    let codemode_timeout_ms = merged
+        .tools
+        .codemode_timeout_ms
+        .unwrap_or(DEFAULT_CODEMODE_TIMEOUT_MS);
+
+    if !(MIN_CODEMODE_TIMEOUT_MS..=MAX_CODEMODE_TIMEOUT_MS).contains(&codemode_timeout_ms) {
+        return Err(ConfigError::Invalid(format!(
+            "tools.codemode_timeout_ms must be between {MIN_CODEMODE_TIMEOUT_MS} and \
+             {MAX_CODEMODE_TIMEOUT_MS}"
+        )));
+    }
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;
@@ -1809,6 +1857,7 @@ pub fn resolve(
         deny_env,
         tool_disabled,
         lazy_mcp,
+        codemode_timeout: Duration::from_millis(codemode_timeout_ms),
         skill_roots,
         mcp_servers,
         mcp_startup_timeout,
@@ -1921,6 +1970,7 @@ fn sends_credentials_in_plaintext(url: &str) -> bool {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use dx_core::policy::Mode;
     use dx_core::provider::ReasoningEffort;
@@ -3058,6 +3108,95 @@ mod tests {
     }
 
     #[test]
+    fn codemode_timeout_is_parsed_and_bounded() {
+        let fixture = Fixture::new();
+
+        let default = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false)
+            .expect("settings");
+        assert_eq!(
+            default.codemode_timeout,
+            Duration::from_millis(super::DEFAULT_CODEMODE_TIMEOUT_MS)
+        );
+
+        fixture.write(
+            &fixture.paths().user,
+            "[tools]\ncodemode_timeout_ms = 60000\n",
+        );
+        let shortened = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false)
+            .expect("settings");
+        assert_eq!(shortened.codemode_timeout, Duration::from_secs(60));
+
+        for value in [0_u64, 999, 3_600_001] {
+            let fixture = Fixture::new();
+            fixture.write(
+                &fixture.paths().user,
+                &format!("[tools]\ncodemode_timeout_ms = {value}\n"),
+            );
+            let error = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false)
+                .expect_err("an out-of-range timeout is refused");
+            assert!(
+                error.to_string().contains("tools.codemode_timeout_ms"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_layers_may_shorten_the_codemode_budget_but_not_lengthen_it() {
+        use super::ProjectTrust::{Restricted, Trusted};
+
+        let raising = "[tools]\ncodemode_timeout_ms = 600000\n";
+        let lowering = "[tools]\ncodemode_timeout_ms = 60000\n";
+        let user_budget = "[tools]\ncodemode_timeout_ms = 900000\n";
+        let default = Duration::from_millis(super::DEFAULT_CODEMODE_TIMEOUT_MS);
+
+        for (user, project, trust, expected, warned) in [
+            ("", raising, Restricted, default, true),
+            ("", lowering, Restricted, Duration::from_secs(60), false),
+            ("", raising, Trusted, Duration::from_secs(600), false),
+            (
+                user_budget,
+                lowering,
+                Restricted,
+                Duration::from_secs(60),
+                false,
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let paths = fixture.paths();
+
+            if !user.is_empty() {
+                fixture.write(&paths.user, user);
+            }
+
+            fixture.write(&paths.project, project);
+
+            let settings = resolve_with_trust(
+                &fixture,
+                CliOverrides::default(),
+                &fixture.env(),
+                false,
+                trust,
+            )
+            .expect("settings");
+
+            assert_eq!(
+                settings.codemode_timeout, expected,
+                "{trust:?}, user={user}, project={project}"
+            );
+            assert_eq!(
+                settings
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("tools.codemode_timeout_ms")),
+                warned,
+                "{trust:?}, user={user}, project={project}: {:?}",
+                settings.warnings
+            );
+        }
+    }
+
+    #[test]
     fn billing_and_limit_raises_reach_the_trust_prompt() {
         for (body, key) in [
             (
@@ -3081,6 +3220,10 @@ mod tests {
                 "[shell]\nmax_output_bytes = 1048576\n",
                 "shell.max_output_bytes",
             ),
+            (
+                "[tools]\ncodemode_timeout_ms = 600000\n",
+                "tools.codemode_timeout_ms",
+            ),
         ] {
             let fixture = Fixture::new();
             fixture.write(&fixture.paths().project, body);
@@ -3099,6 +3242,7 @@ mod tests {
             &fixture.paths().project,
             "[agent]\nmax_steps = 4\nreasoning_effort = \"default\"\n\
              [shell]\nmax_output_bytes = 4096\n\
+             [tools]\ncodemode_timeout_ms = 60000\n\
              [agents]\nmax_concurrent = 2\nmax_spawns_per_turn = 4\nwake_on_finish = true\n\
              [agents.roles.worker]\ninstructions = \"do the work\"\n",
         );

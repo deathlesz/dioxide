@@ -70,6 +70,9 @@ impl ToolRuns {
     }
 
     /// Grow the live card of a call that is still running.
+    ///
+    /// A nested call has no card of its own: its bytes grow the row under the
+    /// parent, which is where the model's audit will land anyway.
     pub(crate) fn record_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
         if let Some(index) = self.index.get(call_id).copied() {
             let run = &mut self.runs[index];
@@ -88,6 +91,40 @@ impl ToolRuns {
             }
 
             run.truncated |= truncated;
+            run.generation = run.generation.wrapping_add(1);
+
+            return;
+        }
+
+        let mut owner = None;
+
+        for (parent, calls) in &mut self.nested {
+            let Some(row) = calls.iter_mut().find(|row| row.id == call_id) else {
+                continue;
+            };
+
+            if row.progress.len() < TOOL_PROGRESS_CAP {
+                let room = TOOL_PROGRESS_CAP - row.progress.len();
+                let mut take = chunk.len().min(room);
+
+                while take > 0 && !chunk.is_char_boundary(take) {
+                    take -= 1;
+                }
+
+                row.progress.push_str(&chunk[..take]);
+            }
+
+            owner = Some(parent.clone());
+
+            break;
+        }
+
+        if let Some(parent) = owner
+            && let Some(&index) = self.index.get(&parent)
+            && let Some(calls) = self.nested.get(&parent)
+        {
+            let run = &mut self.runs[index];
+            run.preview = audit_preview(calls);
             run.generation = run.generation.wrapping_add(1);
         }
     }
@@ -160,6 +197,7 @@ impl ToolRuns {
                 tool: tool.clone(),
                 args: None,
                 outcome: None,
+                progress: String::new(),
             });
             calls.last_mut().expect("inserted nested row")
         };
@@ -200,6 +238,8 @@ struct NestedRow {
     tool: String,
     args: Option<String>,
     outcome: Option<(ToolStatus, String, bool)>,
+    /// Display-only bytes streamed while this nested call runs.
+    progress: String,
 }
 
 impl From<&AuditCall> for NestedRow {
@@ -215,6 +255,7 @@ impl From<&AuditCall> for NestedRow {
                     audit.result.truncated,
                 )
             }),
+            progress: String::new(),
         }
     }
 }
@@ -259,6 +300,16 @@ fn audit_preview(calls: &[NestedRow]) -> ToolPreview {
                 } else {
                     ""
                 }
+            );
+        } else if !child.progress.is_empty() {
+            // A running nested call shows what it has produced so far; the
+            // capped row is display-only and the result replaces it.
+            let (progress, clipped) =
+                truncate_output(safe(&child.progress), dx_core::codemode::OUTPUT_LIMIT);
+            let _ = writeln!(
+                text,
+                "    progress{}: {progress}",
+                if clipped { " (truncated)" } else { "" }
             );
         }
     }

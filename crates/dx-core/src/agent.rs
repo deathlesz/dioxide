@@ -31,7 +31,8 @@ use crate::provider::{
 };
 use crate::subagent::AgentId;
 use crate::tool::{
-    Availability, ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolSpec, ToolStatus,
+    Availability, Tool, ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolSpec,
+    ToolStatus,
 };
 use crate::tool_search::{self, Activation, SearchScope};
 
@@ -359,6 +360,12 @@ pub struct Agent {
     requested_mode: AtomicU8,
     mode_requested: tokio::sync::Notify,
     codemode_runner: Option<Arc<dyn crate::codemode::Runner>>,
+    /// Hard wall for one script, including slot waiting and nested calls.
+    ///
+    /// Shell work is the reason this is longer than a model step: a nested
+    /// `bash` may legitimately run for minutes, and the value is configuration,
+    /// not a security boundary.
+    codemode_timeout: std::time::Duration,
     /// A real switch waiting to be announced in the next request built.
     mode_change: Mutex<Option<(Mode, Mode)>>,
     warned_unknown_images: AtomicBool,
@@ -660,6 +667,7 @@ impl Agent {
             requested_mode: AtomicU8::new(0),
             mode_requested: tokio::sync::Notify::new(),
             codemode_runner: None,
+            codemode_timeout: crate::codemode::DEFAULT_TIMEOUT,
             mode_change: Mutex::new(None),
             warned_unknown_images: AtomicBool::new(false),
             reasoning_effort: Mutex::new(ReasoningEffort::Default),
@@ -1129,18 +1137,19 @@ impl Agent {
         lines.push_str(&format!("\n- `{}`: {guidance}", spec.name));
     }
 
-    fn search_scope(&self, caller: &AgentId) -> Option<SearchScope> {
-        if !self.tools.lazy_mcp() {
-            return None;
-        }
-
-        let eligible = self.tools.iter().filter(|&(_, tool)| {
-            tool.schema_deferred()
+    fn searchable_tools<'a>(&'a self, caller: &'a AgentId) -> impl Iterator<Item = &'a dyn Tool> {
+        let lazy = self.tools.lazy_mcp();
+        self.tools.iter().filter_map(move |(_, tool)| {
+            (lazy
+                && tool.schema_deferred()
                 && !matches!(tool.availability(caller), Availability::Unavailable(_))
-                && self.policy.mode_denial(tool).is_none()
-        });
+                && self.policy.mode_denial(tool).is_none())
+            .then_some(tool)
+        })
+    }
 
-        SearchScope::new(eligible.map(|(_, tool)| tool.spec()))
+    fn search_scope(&self, caller: &AgentId) -> Option<SearchScope> {
+        SearchScope::new(self.searchable_tools(caller).map(Tool::spec))
     }
 
     /// The system prompt for the next request, with a pending switch notice.
@@ -1171,6 +1180,10 @@ impl Agent {
 
     pub fn set_codemode_runner(&mut self, runner: Arc<dyn crate::codemode::Runner>) {
         self.codemode_runner = Some(runner);
+    }
+
+    pub fn set_codemode_timeout(&mut self, timeout: std::time::Duration) {
+        self.codemode_timeout = timeout;
     }
 
     pub fn has_pending_mode_request(&self) -> bool {
@@ -1639,7 +1652,7 @@ impl Agent {
                     }
                 }
             } else {
-                let mut context = self.tool_context_for(call, events);
+                let mut context = self.tool_context_for(call, events, None);
                 context.search_scope = search_scope.clone();
                 tokio::select! {
                     biased;
@@ -2052,9 +2065,17 @@ impl Agent {
     /// Clone the run context with a reporter scoped to this call.
     ///
     /// The reporter forwards lossy UTF-8 chunks to `ToolProgress` until the
-    /// context's output budget is spent, then stops; the final tool result is
-    /// still the only thing the journal or the conversation sees.
-    fn tool_context_for(&self, call: &ToolCall, events: &EventEmitter) -> ToolContext {
+    /// output budget is spent, then stops; the final tool result is still the
+    /// only thing the journal or the conversation sees. `output_cap` lowers both
+    /// the tool's result budget and the reporter's, so a codemode script never
+    /// sees more than its nested result can carry or the card more than the
+    /// script can receive.
+    fn tool_context_for(
+        &self,
+        call: &ToolCall,
+        events: &EventEmitter,
+        output_cap: Option<usize>,
+    ) -> ToolContext {
         let mut context = self.context.clone();
 
         // The copy a tool sees carries the agent's live mode and model settings.
@@ -2065,7 +2086,10 @@ impl Agent {
         context.agent = AgentId::new(self.config.agent_id.clone());
 
         let call_id = call.id.as_str().to_owned();
-        let limit = self.context.max_output_bytes;
+        let limit = output_cap
+            .map(|cap| cap.min(self.context.max_output_bytes))
+            .unwrap_or(self.context.max_output_bytes);
+        context.max_output_bytes = limit;
         // stdout and stderr report concurrently, so the decoder and the byte
         // budget share one lock: a split character is held until its tail, and
         // the combined chunks never exceed the limit.

@@ -4292,6 +4292,61 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_call_streams_into_its_row_under_the_parent() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
+            call_id: "script".to_owned(),
+            tool: "codemode".to_owned(),
+            arguments: serde_json::json!({ "code": "return 1" }),
+        });
+        state.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: Some("script".to_owned()),
+            call_id: "nested".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "cargo test" }),
+        });
+
+        let generation = state.tools.runs[0].generation;
+
+        state.apply_event(AgentEvent::ToolProgress {
+            call_id: "nested".to_owned(),
+            chunk: "running 42 tests".to_owned(),
+            truncated: false,
+        });
+
+        let preview = &state.tools.runs[0].preview.text;
+        assert!(
+            preview.contains("running 42 tests"),
+            "the nested row shows live output: {preview}"
+        );
+        assert!(
+            preview.contains("bash") && preview.contains("pending"),
+            "the row is still the nested audit's pending form: {preview}"
+        );
+        assert!(state.tools.runs[0].generation > generation);
+
+        state.apply_event(AgentEvent::ToolResult {
+            nested_arguments: Some(serde_json::json!({ "command": "cargo test" })),
+            parent_call_id: Some("script".to_owned()),
+            call_id: "nested".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "all 42 passed".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        });
+
+        let preview = &state.tools.runs[0].preview.text;
+        assert!(
+            preview.contains("all 42 passed") && !preview.contains("running 42 tests"),
+            "the result replaces the streamed bytes: {preview}"
+        );
+    }
+
+    #[test]
     fn streamed_progress_is_capped() {
         let mut state = state();
 

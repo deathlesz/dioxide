@@ -70,6 +70,7 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `skills.paths` | list of path | Extra skill roots. **User layer only.** |
 | `tools.disabled` | list of string | Tools withheld from the model and child agents. |
 | `tools.lazy_mcp` | bool | Defer MCP schemas until `tool_search` (default `true`); set `false` for eager schemas. Home Manager/user config or `--config` only. |
+| `tools.codemode_timeout_ms` | int | Wall budget for one codemode script, 1000–3600000 ms (default 300000). Home Manager/user config or `--config` may raise it; an untrusted project may only shorten it. |
 | `agents.enabled` | bool | Allow child agents (default on). |
 | `agents.max_concurrent` | int | Simultaneous children. |
 | `agents.max_spawns_per_turn` | int | Children per root turn. |

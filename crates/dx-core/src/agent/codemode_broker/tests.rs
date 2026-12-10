@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -94,25 +95,37 @@ impl Tool for FileTool {
         self.effect
     }
 
-    async fn execute(&self, call: &ToolCall, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(
+        &self,
+        call: &ToolCall,
+        context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
         let token = call.arguments["token"].as_str().unwrap_or("unknown");
         self.log.lock().unwrap().push(format!("start {token}"));
-        if token == "hold" {
-            self.controls.entered.notify_one();
-            self.controls.release.notified().await;
-        } else {
-            tokio::task::yield_now().await;
+        match token {
+            "hold" => {
+                self.controls.entered.notify_one();
+                self.controls.release.notified().await;
+            }
+            "progress" => {
+                context.report_progress(b"working");
+                tokio::task::yield_now().await;
+            }
+            _ => tokio::task::yield_now().await,
         }
         self.log.lock().unwrap().push(format!("end {token}"));
-        Ok(
+        let mut output =
             ToolOutput::text("α".repeat(32768)).with_images(vec![crate::ImageInput::new(
                 "image/png",
                 "/secret/path".into(),
                 1,
                 1,
                 3,
-            )]),
-        )
+            )]);
+        if token == "process" {
+            output.metadata = Some(json!({"process_id": "proc-1", "background": true}));
+        }
+        Ok(output)
     }
 }
 
@@ -126,6 +139,9 @@ struct Fixture {
 struct McpTool {
     name: &'static str,
     denial: Option<&'static str>,
+    effect: ToolEffect,
+    log: Arc<Mutex<Vec<String>>>,
+    controls: Arc<Controls>,
 }
 
 #[async_trait]
@@ -139,14 +155,31 @@ impl Tool for McpTool {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
+        self.effect
+    }
+
+    fn codemode_can_overlap(&self) -> bool {
+        self.effect == ToolEffect::ReadOnly && self.name != "mcp__fake__exclusive"
+    }
+
+    fn schema_deferred(&self) -> bool {
+        true
     }
 
     fn plan_tool_denial(&self) -> Option<String> {
         self.denial.map(str::to_owned)
     }
 
-    async fn execute(&self, _: &ToolCall, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, call: &ToolCall, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let token = call.arguments["token"].as_str().unwrap_or("unknown");
+        self.log.lock().unwrap().push(format!("start {token}"));
+        if token == "hold" {
+            self.controls.entered.notify_one();
+            self.controls.release.notified().await;
+        } else {
+            tokio::task::yield_now().await;
+        }
+        self.log.lock().unwrap().push(format!("end {token}"));
         Ok(ToolOutput::text("echo"))
     }
 }
@@ -160,28 +193,82 @@ fn fixture_with(
     requests: Vec<Request>,
     mcp: &[(&'static str, Option<&'static str>)],
 ) -> Fixture {
+    let mut descriptors = Vec::new();
+
+    for (name, denial) in mcp {
+        descriptors.push((*name, *denial, ToolEffect::ReadOnly));
+    }
+
+    fixture_mcp(mode, requests, &descriptors)
+}
+
+fn fixture_mcp(
+    mode: Mode,
+    requests: Vec<Request>,
+    mcp: &[(&'static str, Option<&'static str>, ToolEffect)],
+) -> Fixture {
+    fixture_extra(mode, requests, mcp, &[])
+}
+
+fn fixture_extra(
+    mode: Mode,
+    requests: Vec<Request>,
+    mcp: &[(&'static str, Option<&'static str>, ToolEffect)],
+    extra: &[(&'static str, ToolEffect)],
+) -> Fixture {
+    build_fixture(mode, requests, mcp, extra, false)
+}
+
+fn build_fixture(
+    mode: Mode,
+    requests: Vec<Request>,
+    mcp: &[(&'static str, Option<&'static str>, ToolEffect)],
+    extra: &[(&'static str, ToolEffect)],
+    search: bool,
+) -> Fixture {
     let mut tools = ToolRegistry::new();
     tools.register(codemode::Codemode);
-    for (name, denial) in mcp {
-        tools.register(McpTool {
-            name,
-            denial: *denial,
-        });
+
+    if search {
+        tools.register(crate::tool_search::ToolSearch);
     }
     let log = Arc::new(Mutex::new(Vec::new()));
     let controls = Arc::new(Controls::default());
+
+    for (name, denial, effect) in mcp {
+        tools.register(McpTool {
+            name,
+            denial: *denial,
+            effect: *effect,
+            log: Arc::clone(&log),
+            controls: Arc::clone(&controls),
+        });
+    }
+
+    // One tool per effect the scheduler distinguishes, plus the names a script
+    // may never dispatch even though the registry holds them.
     for (name, effect) in [
         ("read_file", ToolEffect::ReadOnly),
+        ("recall", ToolEffect::ReadOnly),
         ("edit_file", ToolEffect::Mutating),
         ("bash", ToolEffect::Process),
-    ] {
+        ("spawn_agents", ToolEffect::Control),
+        ("ask_user_question", ToolEffect::Control),
+        ("present_plan", ToolEffect::Control),
+        ("agent_wait", ToolEffect::ReadOnly),
+        ("process_wait", ToolEffect::ReadOnly),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    {
         tools.register(FileTool {
             name,
             effect,
-            log: log.clone(),
-            controls: controls.clone(),
+            log: Arc::clone(&log),
+            controls: Arc::clone(&controls),
         });
     }
+
     let mut agent = Agent::new(
         Arc::new(NoProvider),
         Arc::new(tools),
@@ -209,15 +296,8 @@ fn fixture_with(
     }
 }
 
-fn call(name: &str, token: &str) -> Request {
-    Request::Call {
-        name: name.into(),
-        args: json!({"token":token}),
-    }
-}
-
 #[tokio::test]
-async fn plan_denies_native_writes_and_never_admits_bash() {
+async fn plan_admits_shell_and_denies_mutating_targets() {
     let Fixture {
         agent,
         replies,
@@ -247,24 +327,354 @@ async fn plan_denies_native_writes_and_never_admits_bash() {
         (result.status, result.content.as_str()),
         (ToolStatus::Ok, "outer only")
     );
-    assert_eq!(log.lock().unwrap().as_slice(), ["start read", "end read"]);
-    let replies = replies.lock().unwrap();
-    assert!(
-        matches!(&replies[0], Reply::Json(v) if v.as_array().unwrap().len() == 1 && v[0]["name"] == "read_file")
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        ["start shell", "end shell", "start read", "end read"]
     );
+    let replies = replies.lock().unwrap();
+    let names: Vec<_> = match &replies[0] {
+        Reply::Json(rows) => rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect(),
+        other => panic!("expected a search reply, got {other:?}"),
+    };
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, ["bash", "read_file", "recall"]);
     assert!(matches!(&replies[1], Reply::Json(v) if v.is_null()));
-    for reply in &replies[2..4] {
-        assert!(matches!(
-            reply,
+    assert!(matches!(
+        &replies[2],
+        Reply::Tool {
+            status: ToolStatus::Denied,
+            ..
+        }
+    ));
+    assert!(
+        matches!(
+            &replies[3],
             Reply::Tool {
-                status: ToolStatus::Denied,
+                status: ToolStatus::Ok,
                 ..
             }
-        ));
-    }
-    assert!(
-        matches!(&replies[4], Reply::Tool { status: ToolStatus::Ok, content, truncated: true, images } if content.len() <= 32768 && images.len() == 1 && images[0].mime_type == "image/png")
+        ),
+        "a plan-mode shell is admitted: {:?}",
+        replies[3]
     );
+    assert!(
+        matches!(&replies[4], Reply::Tool { status: ToolStatus::Ok, content, truncated: true, images, metadata: None } if content.len() <= 32768 && images.len() == 1 && images[0].mime_type == "image/png")
+    );
+}
+
+#[tokio::test]
+async fn excluded_tools_are_invisible_to_search_schema_and_call() {
+    let Fixture { agent, replies, .. } = fixture(
+        Mode::Coding,
+        vec![
+            Request::Search {
+                query: "tool".into(),
+            },
+            Request::Schema {
+                name: "present_plan".into(),
+            },
+            call("present_plan", "plan"),
+            call("agent_wait", "wait"),
+            call("codemode", "recurse"),
+        ],
+    );
+    let (events, _) = EventEmitter::channel();
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Ok);
+    let replies = replies.lock().unwrap();
+    let names: Vec<_> = match &replies[0] {
+        Reply::Json(rows) => rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap().to_owned())
+            .collect(),
+        other => panic!("expected a search reply, got {other:?}"),
+    };
+    for excluded in codemode::NEST_EXCLUDED {
+        assert!(
+            !names.iter().any(|name| name == excluded),
+            "{excluded} must not be discoverable: {names:?}"
+        );
+    }
+    assert!(matches!(&replies[1], Reply::Json(v) if v.is_null()));
+    for reply in &replies[2..] {
+        assert!(
+            matches!(
+                reply,
+                Reply::Tool {
+                    status: ToolStatus::Denied,
+                    content,
+                    ..
+                } if content.contains("not an eligible codemode target")
+            ),
+            "excluded targets are denied without dispatch: {reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_only_native_and_mcp_calls_overlap_while_barriers_wait() {
+    let Fixture { agent, log, .. } = fixture_mcp(
+        Mode::Coding,
+        vec![
+            call("read_file", "a"),
+            call("recall", "b"),
+            call("mcp__fake__read", "c"),
+            call("edit_file", "write"),
+            call("bash", "shell"),
+            call("spawn_agents", "spawn"),
+        ],
+        &[("mcp__fake__read", None, ToolEffect::ReadOnly)],
+    );
+    let (events, _) = EventEmitter::channel();
+    assert_eq!(
+        agent
+            .run_codemode(&parent(), &events, &CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        ToolStatus::Ok
+    );
+    let log = log.lock().unwrap();
+    assert!(
+        log[..3].iter().all(|line| line.starts_with("start")),
+        "every read-only call starts before any finishes: {log:?}"
+    );
+    assert!(
+        log[3..6].iter().all(|line| line.starts_with("end")),
+        "every read-only call finishes before the barrier starts: {log:?}"
+    );
+    assert_eq!(
+        &log[6..],
+        [
+            "start write",
+            "end write",
+            "start shell",
+            "end shell",
+            "start spawn",
+            "end spawn",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn read_only_tools_can_require_exclusive_dispatch() {
+    let Fixture { agent, log, .. } = fixture_mcp(
+        Mode::Plan,
+        vec![call("mcp__fake__exclusive", "a"), call("read_file", "b")],
+        &[("mcp__fake__exclusive", None, ToolEffect::ReadOnly)],
+    );
+    let (events, _) = EventEmitter::channel();
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        ["start a", "end a", "start b", "end b"]
+    );
+}
+
+#[tokio::test]
+async fn nested_metadata_and_the_process_card_reach_the_outer_audit() {
+    let Fixture { agent, replies, .. } = fixture(Mode::Coding, vec![call("bash", "process")]);
+    let (events, mut seen) = EventEmitter::channel();
+    let parent = parent();
+    let result = agent
+        .run_codemode(&parent, &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Ok);
+    let replies = replies.lock().unwrap();
+    assert!(
+        matches!(
+            &replies[0],
+            Reply::Tool {
+                metadata: Some(metadata),
+                ..
+            } if metadata["process_id"] == "proc-1" && metadata["background"] == true
+        ),
+        "the script sees structured metadata: {:?}",
+        replies[0]
+    );
+    let mut process = None;
+    while let Ok(event) = seen.try_recv() {
+        if let AgentEvent::ToolResult {
+            tool, process_id, ..
+        } = event.event
+            && tool == "bash"
+        {
+            process = process_id;
+        }
+    }
+    assert_eq!(process.as_deref(), Some("proc-1"));
+}
+
+#[tokio::test]
+async fn nested_progress_streams_under_the_nested_call() {
+    let Fixture { agent, .. } = fixture(Mode::Coding, vec![call("bash", "progress")]);
+    let (events, mut seen) = EventEmitter::channel();
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Ok);
+    let mut nested = None;
+    while let Ok(event) = seen.try_recv() {
+        match event.event {
+            AgentEvent::ToolCallStarted { call_id, tool, .. } if tool == "bash" => {
+                nested = Some(call_id)
+            }
+            AgentEvent::ToolProgress { call_id, chunk, .. } => {
+                assert_eq!(chunk, "working");
+                assert_eq!(Some(call_id), nested, "progress names the nested call");
+            }
+            _ => {}
+        }
+    }
+    assert!(nested.is_some(), "the nested call was announced");
+}
+
+#[tokio::test]
+async fn a_nested_search_activates_deferred_schemas() {
+    let Fixture { agent, replies, .. } = build_fixture(
+        Mode::Coding,
+        vec![Request::Call {
+            name: tool_search::NAME.into(),
+            args: json!({"query": "mcp__fake__read"}),
+        }],
+        &[("mcp__fake__read", None, ToolEffect::ReadOnly)],
+        &[],
+        true,
+    );
+    let (events, _) = EventEmitter::channel();
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Ok);
+    let replies = replies.lock().unwrap();
+    assert!(
+        matches!(&replies[0], Reply::Tool { status: ToolStatus::Ok, metadata: Some(metadata), .. } if metadata["selected"] == json!(["mcp__fake__read"])),
+        "the search reports what it activated: {:?}",
+        replies[0]
+    );
+    let activation = agent
+        .activation
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    assert!(
+        activation.contains("mcp__fake__read"),
+        "a nested search activates deferred schemas for the next request"
+    );
+}
+
+#[tokio::test]
+async fn nested_search_without_a_scope_is_hidden_and_denied() {
+    for (lazy, deferred) in [
+        (true, &[][..]),
+        (
+            false,
+            &[("mcp__fake__read", None, ToolEffect::ReadOnly)][..],
+        ),
+    ] {
+        let Fixture {
+            mut agent, replies, ..
+        } = build_fixture(
+            Mode::Coding,
+            vec![
+                Request::Search {
+                    query: tool_search::NAME.into(),
+                },
+                Request::Schema {
+                    name: tool_search::NAME.into(),
+                },
+                Request::Call {
+                    name: tool_search::NAME.into(),
+                    args: json!({"query": "mcp__fake__read"}),
+                },
+            ],
+            deferred,
+            &[],
+            true,
+        );
+        Arc::get_mut(&mut agent.tools).unwrap().set_lazy_mcp(lazy);
+        let (events, _) = EventEmitter::channel();
+        let result = agent
+            .run_codemode(&parent(), &events, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, ToolStatus::Ok);
+        let replies = replies.lock().unwrap();
+        assert!(
+            matches!(&replies[0], Reply::Json(hits) if hits.as_array().is_some_and(|hits| !hits.iter().any(|hit| hit["name"] == tool_search::NAME))),
+            "{replies:?}"
+        );
+        assert!(
+            matches!(&replies[1], Reply::Json(Value::Null)),
+            "{replies:?}"
+        );
+        assert!(
+            matches!(
+                &replies[2],
+                Reply::Tool {
+                    status: ToolStatus::Denied,
+                    ..
+                }
+            ),
+            "{replies:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_search_without_a_scope_does_not_make_codemode_available() {
+    let Fixture { mut agent, .. } = fixture(Mode::Coding, Vec::new());
+    let mut tools = ToolRegistry::new();
+    tools.register(codemode::Codemode);
+    tools.register(tool_search::ToolSearch);
+    agent.tools = Arc::new(tools);
+
+    let (specs, _) = agent.offered_tools(&AgentId::root());
+    assert!(!specs.iter().any(|spec| spec.name == codemode::NAME));
+}
+
+#[tokio::test]
+async fn the_configured_timeout_replaces_the_default_wall() {
+    let Fixture { mut agent, log, .. } = fixture(Mode::Coding, vec![call("bash", "hold")]);
+    agent.set_codemode_timeout(Duration::from_millis(20));
+    let (events, _) = EventEmitter::channel();
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Error);
+    assert!(
+        result.content.contains("exceeded its wall deadline"),
+        "the configured wall is what stopped it: {}",
+        result.content
+    );
+    assert_eq!(log.lock().unwrap().as_slice(), ["start hold"]);
+}
+
+fn call(name: &str, token: &str) -> Request {
+    Request::Call {
+        name: name.into(),
+        args: json!({"token":token}),
+    }
 }
 
 #[tokio::test]

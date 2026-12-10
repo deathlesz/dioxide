@@ -3442,14 +3442,13 @@ mod member_tests {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .iter()
-                    .find(|request| {
+                    .any(|request| {
                         request.system.contains("You are @watcher")
                             && request.messages.iter().any(|message| {
                                 message.text().contains("<board_notice")
                                     && message.text().contains("the parser is done")
                             })
-                    })
-                    .is_some();
+                    });
 
                 if found {
                     return;

@@ -6,11 +6,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FRAME_LIMIT: usize = 128 * 1024;
 pub const TRAFFIC_LIMIT: usize = 4 * 1024 * 1024;
 pub const SOURCE_LIMIT: usize = 64 * 1024;
 pub const VALUE_LIMIT: usize = 32 * 1024;
+/// Ceiling for the script budget the host hands the worker.
+pub const DEADLINE_LIMIT_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -19,6 +21,8 @@ pub enum ToWorker {
         version: u32,
         #[serde(with = "text")]
         code: String,
+        /// Remaining host wall budget, so the worker's own timer agrees with it.
+        timeout_ms: u64,
     },
     Reply {
         id: u32,
@@ -45,6 +49,10 @@ pub enum Payload {
         content: EncodedText,
         truncated: bool,
         mime_types: Vec<String>,
+        /// Structured tool output for the script. Never journaled, never shown
+        /// to the model; `null` when the tool produced none.
+        #[serde(default)]
+        metadata: Option<Value>,
     },
 }
 

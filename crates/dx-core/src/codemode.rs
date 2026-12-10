@@ -14,12 +14,30 @@ use crate::tool::{
 pub const NAME: &str = "codemode";
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
 pub const OUTPUT_LIMIT: usize = 32 * 1024;
+/// Hard wall for one script unless configuration says otherwise.
+pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Tools a script may never dispatch.
+///
+/// Everything else a caller can use is a target. `codemode` would recurse, the
+/// two interactive tools own the user's attention rather than the workspace
+/// (a script could neither show its question nor present its plan), and the
+/// blocking waits exist to sit out a turn that a script's wall budget cannot
+/// carry. Scripts poll processes with `process_output` and `process_status`.
+pub const NEST_EXCLUDED: &[&str] = &[
+    NAME,
+    "ask_user_question",
+    "present_plan",
+    "agent_wait",
+    "process_wait",
+];
+
+/// Whether a tool name may be dispatched from a script.
+///
+/// This is the name-only half of eligibility: live availability and the mode
+/// gate are checked against the registry, per caller, by the broker.
 pub fn target_name(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "write_file" | "edit_file" | "apply_patch"
-    ) || crate::mcp_name::split_model_name(name).is_some()
+    !NEST_EXCLUDED.contains(&name)
 }
 
 pub struct Codemode;
@@ -29,7 +47,7 @@ impl Tool for Codemode {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.to_owned(),
-            description: "Compose file and MCP tools with an async JavaScript function body. Use `await tools.search(query)`, `await tools.schema(name)`, and `await tools.call(name, args)`. Return the answer explicitly. Await all requests (use Promise.all for reads). Direct tools remain available.".to_owned(),
+            description: "Compose any available tool with an async JavaScript function body: files, shell and managed processes, MCP, recall, skills, tasks, the swarm board, and subagents. Use `await tools.search(query)`, `await tools.schema(name)`, and `await tools.call(name, args)`. Calls resolve to `{status, content, truncated, images, metadata}`. Return the answer explicitly. Await all requests (use Promise.all for reads). Direct tools remain available.".to_owned(),
             parameters: json!({
                 "type": "object", "properties": {"code": {"type": "string"}},
                 "required": ["code"], "additionalProperties": false,
@@ -79,6 +97,9 @@ pub enum Reply {
         content: String,
         truncated: bool,
         images: Vec<ImageMetadata>,
+        /// Structured tool output (a background process id, activation names)
+        /// for the script, never for the conversation or the journal.
+        metadata: Option<Value>,
     },
     Invalid(String),
 }

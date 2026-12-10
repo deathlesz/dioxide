@@ -9,7 +9,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dx_codemode_protocol::{
-    Budget, EncodedText, FromWorker, Payload, Request, SOURCE_LIMIT, ToWorker, VALUE_LIMIT, VERSION,
+    Budget, DEADLINE_LIMIT_MS, EncodedText, FromWorker, Payload, Request, SOURCE_LIMIT, ToWorker,
+    VALUE_LIMIT, VERSION,
 };
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use rquickjs::{Array, Context, Ctx, Exception, Function, Object, Promise, Runtime, Value};
@@ -47,6 +48,7 @@ fn worker(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     let ToWorker::Start {
         version: VERSION,
         code,
+        timeout_ms,
     } = budget.read(&mut input)?
     else {
         return Err(io::Error::other("invalid codemode handshake"));
@@ -60,8 +62,8 @@ fn worker(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         output,
         budget,
     };
-    let result =
-        evaluate(&code, Instant::now() + Duration::from_secs(60), &mut pipe).map(EncodedText);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1, DEADLINE_LIMIT_MS));
+    let result = evaluate(&code, deadline, &mut pipe).map(EncodedText);
     pipe.budget
         .write(&mut pipe.output, &FromWorker::Finished { result })
 }
@@ -269,12 +271,19 @@ fn bridge_value(payload: Payload) -> serde_json::Value {
             content,
             truncated,
             mime_types,
+            metadata,
         } => {
             let images: Vec<_> = mime_types
                 .into_iter()
                 .map(|mime_type| serde_json::json!({"mime_type": mime_type}))
                 .collect();
-            serde_json::json!({"status": status, "content": content.0, "truncated": truncated, "images": images})
+            serde_json::json!({
+                "status": status,
+                "content": content.0,
+                "truncated": truncated,
+                "images": images,
+                "metadata": metadata.unwrap_or(serde_json::Value::Null),
+            })
         }
     }
 }

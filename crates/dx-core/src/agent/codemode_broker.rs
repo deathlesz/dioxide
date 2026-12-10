@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::ready;
-use std::time::Duration;
 
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde::Deserialize;
@@ -19,8 +18,7 @@ use crate::tool::{Tool, truncate_output};
 use crate::tool_search::MAX_QUERY_BYTES;
 
 const MAX_CALLS: usize = 32;
-const PARALLEL_READS: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(60);
+const PARALLEL_CALLS: usize = 8;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,10 +29,9 @@ struct Arguments {
 impl Agent {
     fn codemode_eligible(&self, name: &str, tool: &dyn Tool, caller: &AgentId) -> bool {
         codemode::target_name(name)
-            && (self.policy.mode() != Mode::Plan
-                || !matches!(name, "write_file" | "edit_file" | "apply_patch"))
             && !matches!(tool.availability(caller), Availability::Unavailable(_))
             && self.policy.mode_denial(tool).is_none()
+            && (name != tool_search::NAME || self.searchable_tools(caller).next().is_some())
     }
 
     pub(super) fn codemode_available(&self, caller: &AgentId) -> bool {
@@ -57,7 +54,7 @@ impl Agent {
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<ToolResult, AgentError> {
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = Instant::now() + self.codemode_timeout;
         let Some(runner) = self.codemode_runner.as_ref() else {
             return Ok(ToolResult::denied(
                 parent,
@@ -161,19 +158,19 @@ enum Stop {
 struct Work {
     id: u32,
     call: ToolCall,
-}
-
-impl Work {
-    fn is_read(&self) -> bool {
-        self.call.name == "read_file"
-    }
+    /// Tools that opt into overlap may share a batch. All other calls,
+    /// including unknown tools, are exclusive barriers in submission order.
+    parallel: bool,
 }
 
 struct Active {
     work: Work,
     started: Arc<AtomicBool>,
+    /// The deferred-schema scope this call was dispatched with, so a successful
+    /// nested `tool_search` activates exactly what it could see.
+    search_scope: Option<SearchScope>,
 }
-type Completion<'a> = BoxFuture<'a, (u32, ToolResult)>;
+type Completion<'a> = BoxFuture<'a, (u32, Invocation)>;
 
 struct Broker<'a> {
     agent: &'a Agent,
@@ -213,8 +210,8 @@ impl<'a> Broker<'a> {
                     Err(_) => return Ok(Stop::Failed("codemode worker stopped or sent invalid IPC")),
                 },
                 () = ready(()), if can_start => Ok(self.start_front().await?),
-                Some((id, result)) = self.running.next(), if !self.running.is_empty() => {
-                    Ok(Some((id, self.complete(id, result).await?)))
+                Some((id, invocation)) = self.running.next(), if !self.running.is_empty() => {
+                    Ok(Some((id, self.complete(id, invocation).await?)))
                 }
             };
             match event {
@@ -299,7 +296,12 @@ impl<'a> Broker<'a> {
                     tool: call.name.clone(),
                     arguments: call.arguments.clone(),
                 });
-                self.queued.push_back(Work { id, call });
+                let parallel = self
+                    .agent
+                    .tools
+                    .get(&call.name)
+                    .is_some_and(|tool| tool.codemode_can_overlap());
+                self.queued.push_back(Work { id, call, parallel });
 
                 return Ok(None);
             }
@@ -310,9 +312,9 @@ impl<'a> Broker<'a> {
     fn can_start(&self) -> bool {
         self.queued.front().is_some_and(|next| {
             self.active.is_empty()
-                || (next.is_read()
-                    && self.active.len() < PARALLEL_READS
-                    && self.active.values().all(|active| active.work.is_read()))
+                || (next.parallel
+                    && self.active.len() < PARALLEL_CALLS
+                    && self.active.values().all(|active| active.work.parallel))
         })
     }
 
@@ -325,6 +327,7 @@ impl<'a> Broker<'a> {
             Active {
                 work,
                 started: Arc::clone(&started),
+                search_scope: None,
             },
         );
         let call = &self.active[&id].work.call;
@@ -347,40 +350,73 @@ impl<'a> Broker<'a> {
             Err(reason) => {
                 return Ok(Some((
                     id,
-                    self.complete(id, ToolResult::denied(call, reason)).await?,
+                    self.complete(id, Invocation::plain(ToolResult::denied(call, reason)))
+                        .await?,
                 )));
             }
         };
+
+        // A nested search sees exactly what a direct one would: the caller's
+        // deferred, enabled, mode-eligible schemas.
+        let search_scope = if call.name == tool_search::NAME {
+            match agent.search_scope(&self.caller) {
+                Some(scope) => Some(scope),
+                None => {
+                    return Ok(Some((
+                        id,
+                        self.complete(
+                            id,
+                            Invocation::plain(ToolResult::denied(
+                                call,
+                                "no eligible deferred tools are available for search",
+                            )),
+                        )
+                        .await?,
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
         agent.sync_intent(call, Some(self.parent)).await?;
 
         let call = call.clone();
-        let mut context = agent.tool_context_for(&call, self.events);
-        context.progress = None;
-        context.max_output_bytes = context.max_output_bytes.min(OUTPUT_LIMIT);
+        let mut context = agent.tool_context_for(&call, self.events, Some(OUTPUT_LIMIT));
+        context.search_scope = search_scope.clone();
+        self.active
+            .get_mut(&id)
+            .expect("the call being started is active")
+            .search_scope = search_scope;
         let cancel = self.cancel;
         let deadline = self.deadline;
         let caller = self.caller.clone();
         self.running.push(Box::pin(async move {
-            let result = if agent.has_pending_mode_request()
+            let invocation = if agent.has_pending_mode_request()
                 || cancel.is_cancelled()
                 || Instant::now() >= deadline
                 || !agent.codemode_eligible(&call.name, tool.as_ref(), &caller)
                 || agent.policy.evaluate(tool.as_ref(), &call, &caller) != Decision::Allow
             {
-                ToolResult::not_executed(
+                Invocation::plain(ToolResult::not_executed(
                     &call,
                     "codemode stopped admission or the target became unavailable",
-                )
+                ))
             } else {
                 started.store(true, Ordering::Relaxed);
-                invoke_tool(tool.as_ref(), &call, &context).await.result
+                invoke_tool(tool.as_ref(), &call, &context).await
             };
-            (id, result)
+            (id, invocation)
         }));
         Ok(None)
     }
 
-    async fn complete(&mut self, id: u32, mut result: ToolResult) -> Result<Reply, AgentError> {
+    async fn complete(&mut self, id: u32, invocation: Invocation) -> Result<Reply, AgentError> {
+        let Invocation {
+            mut result,
+            process_id,
+            metadata,
+        } = invocation;
         let active = self
             .active
             .remove(&id)
@@ -396,17 +432,41 @@ impl<'a> Broker<'a> {
         let (content, truncated) = truncate_output(result.content, OUTPUT_LIMIT);
         result.content = content;
         result.truncated |= truncated;
-        self.persist(active.work, result.clone()).await?;
+        // The script sees metadata, the journal never does, and an absurd value
+        // cannot crowd the frame budget.
+        let metadata = metadata.filter(|value| {
+            serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= OUTPUT_LIMIT)
+        });
+        self.persist(active.work, result.clone(), process_id)
+            .await?;
+        // Activation follows the journal, exactly like a direct search: a
+        // search that could not be recorded offers nothing to the next request.
+        if result.status == ToolStatus::Ok
+            && let (Some(scope), Some(selected)) = (active.search_scope.as_ref(), &metadata)
+        {
+            let mut activation = self
+                .agent
+                .activation
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            scope.apply(&mut activation, selected);
+        }
         Ok(Reply::Tool {
             status: result.status,
             content: result.content,
             truncated: result.truncated,
             images,
+            metadata,
         })
     }
 
-    async fn persist(&mut self, work: Work, result: ToolResult) -> Result<(), AgentError> {
-        let mut event = tool_result_event(&result, None);
+    async fn persist(
+        &mut self,
+        work: Work,
+        result: ToolResult,
+        process_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        let mut event = tool_result_event(&result, process_id);
         if let AgentEvent::ToolResult {
             parent_call_id,
             nested_arguments,
@@ -442,7 +502,7 @@ impl<'a> Broker<'a> {
                 biased;
                 () = self.cancel.cancelled() => return Ok(Stop::Cancelled),
                 () = sleep_until(self.deadline) => return Ok(Stop::Timeout),
-                Some((id, result)) = self.running.next() => { self.complete(id, result).await?; }
+                Some((id, invocation)) = self.running.next() => { self.complete(id, invocation).await?; }
             }
         }
         Ok(Stop::Mode)
@@ -462,13 +522,13 @@ impl<'a> Broker<'a> {
             } else {
                 ToolResult::not_executed(&active.work.call, "codemode stopped before dispatch")
             };
-            if let Err(error) = self.persist(active.work, result).await {
+            if let Err(error) = self.persist(active.work, result, None).await {
                 failure.get_or_insert(error);
             }
         }
         while let Some(work) = self.queued.pop_front() {
             let result = ToolResult::not_executed(&work.call, "codemode stopped before dispatch");
-            if let Err(error) = self.persist(work, result).await {
+            if let Err(error) = self.persist(work, result, None).await {
                 failure.get_or_insert(error);
             }
         }

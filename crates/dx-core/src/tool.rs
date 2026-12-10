@@ -496,6 +496,12 @@ pub trait Tool: Send + Sync {
         ToolEffect::Mutating
     }
 
+    /// Whether codemode may overlap this call with other read-only calls.
+    /// This does not grant authorization or affect plan-mode eligibility.
+    fn codemode_can_overlap(&self) -> bool {
+        self.effect() == ToolEffect::ReadOnly
+    }
+
     /// Whether live state offers this tool to `caller` right now.
     ///
     /// `caller` is the id of the agent making the request

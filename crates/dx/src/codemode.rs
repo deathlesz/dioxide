@@ -4,7 +4,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use dx_codemode_protocol::{Budget, EncodedText, FromWorker, Payload, Request, ToWorker, VERSION};
+use dx_codemode_protocol::{
+    Budget, DEADLINE_LIMIT_MS, EncodedText, FromWorker, Payload, Request, ToWorker, VERSION,
+};
 use dx_core::codemode::{self, Reply, Runner, Worker, WorkerEvent};
 use dx_sandbox::Bubblewrap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -83,6 +85,7 @@ impl Runner for ProcessRunner {
             received,
             send,
             budget,
+            deadline,
             reader,
             writer,
             supervisor: Some(supervisor),
@@ -115,6 +118,9 @@ struct ProcessWorker {
     received: mpsc::UnboundedReceiver<Result<FromWorker, String>>,
     send: mpsc::UnboundedSender<Vec<u8>>,
     budget: Arc<Mutex<Budget>>,
+    /// The run's wall budget: the worker's own JS timer is set to what is left
+    /// of it, so a slow nested call cannot outlive the host's deadline.
+    deadline: Instant,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
     supervisor: Option<JoinHandle<()>>,
@@ -160,12 +166,22 @@ impl Worker for ProcessWorker {
             .await
             .map_err(|_| startup_failure("invalid or closed handshake stream"))?
         {
-            FromWorker::Ready { version: VERSION } => self
-                .send(ToWorker::Start {
+            FromWorker::Ready { version: VERSION } => {
+                let remaining = self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
+                let timeout_ms = u64::try_from(remaining)
+                    .unwrap_or(DEADLINE_LIMIT_MS)
+                    .clamp(1, DEADLINE_LIMIT_MS);
+
+                self.send(ToWorker::Start {
                     version: VERSION,
                     code,
+                    timeout_ms,
                 })
-                .map_err(|_| startup_failure("could not send handshake")),
+                .map_err(|_| startup_failure("could not send handshake"))
+            }
             _ => Err(startup_failure("unexpected handshake message or version")),
         }
     }
@@ -193,6 +209,7 @@ impl Worker for ProcessWorker {
                 content,
                 truncated,
                 images,
+                metadata,
             } => Ok(Payload::Tool {
                 status: serde_json::to_value(status)
                     .expect("serialize ToolStatus")
@@ -202,6 +219,7 @@ impl Worker for ProcessWorker {
                 content: EncodedText(content),
                 truncated,
                 mime_types: images.into_iter().map(|image| image.mime_type).collect(),
+                metadata,
             }),
             Reply::Invalid(reason) => Err(reason),
         };

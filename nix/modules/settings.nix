@@ -289,6 +289,12 @@ in
             `tool_search` (the default). Set false to send every MCP schema
             eagerly. This does not change server startup or authorization.
           '';
+
+          codemode_timeout_ms = optional (types.ints.between 1000 3600000) ''
+            Hard wall for one codemode script, in milliseconds, including nested
+            tool calls. Five minutes when unset. An untrusted project may shorten
+            it but not lengthen it.
+          '';
         };
 
         mcp = scopedMcp;

@@ -27,6 +27,7 @@ pub struct McpTool {
     server: String,
     spec: ToolSpec,
     plan: crate::config::PlanTrust,
+    read_only_hint: bool,
     /// Whether the server is a local child, and how that child was spawned.
     ///
     /// A local server started for a coding generation runs on the host with
@@ -61,6 +62,10 @@ impl McpTool {
             server: server.name.clone(),
             spec,
             plan: server.plan,
+            read_only_hint: definition
+                .annotations
+                .as_ref()
+                .is_some_and(|annotations| annotations.read_only_hint == Some(true)),
             local: matches!(server.transport, Transport::Stdio { .. }),
             spawn,
             client,
@@ -144,6 +149,12 @@ impl Tool for McpTool {
         } else {
             ToolEffect::Mutating
         }
+    }
+
+    fn codemode_can_overlap(&self) -> bool {
+        // Plan trust authorizes the whole server; it does not, by itself,
+        // promise that any particular pair of calls can run concurrently.
+        self.plan.is_read_only() && self.read_only_hint
     }
 
     fn denial_reason(&self) -> Option<String> {
