@@ -98,7 +98,7 @@ In the TUI:
 
 - **Coding mode is autonomous.** No approval prompts and no sandbox: tools run with your privileges. Your safeguards are the mode you pick and where you launch dx.
 - **Plan mode cannot write.** File tools are blocked and shell commands run in Bubblewrap with a read-only host, a throwaway `/tmp`, and no network. If the sandbox cannot start, plan mode errors instead of falling back. Reads are not confined: the model can read anything your user can.
-- **Project trust.** A project's `.dx/config.toml` cannot set the provider endpoint or model, skill paths, MCP servers, a notify command, or coding mode until you trust it. The TUI asks; `dx run` ignores those settings with a warning (`--trust-project` trusts for one run). Decisions are bound to the config file's hash; see `dx trust list` and `dx trust revoke`.
+- **Project trust.** A project's `.dx/config.toml` cannot set the provider endpoint or model, skill paths, MCP servers, a notify command, coding mode, or compaction timing until you trust it. The TUI asks; `dx run` ignores those settings with a warning (`--trust-project` trusts for one run). Decisions are bound to the config file's hash; see `dx trust list` and `dx trust revoke`.
 - **Credentials** stay out of config, logs, and journals. MCP settings name environment variables, never values.
 
 The full list of guarantees and non-guarantees is in [docs/design.md](docs/design.md) (D16).
@@ -128,6 +128,25 @@ plan = "read-only"                  # allow in plan mode
 ```
 
 The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
+
+### Automatic compaction
+
+dx summarizes older history before a request would overrun the model's context window. `[agent.compaction]` starts that earlier, globally or for exact models:
+
+```toml
+[agent.compaction]
+threshold_percent = 80           # once ~80% of the window is estimated in use
+
+[agent.compaction.models]
+"opencode-go:deepseek-v4.1-flash" = 70
+"openrouter:deepseek/deepseek-v4.1-flash" = 100
+```
+
+Percentages are integers from 1 to 100 and apply to the same estimated input dx already measures. dx compacts at whichever comes first, the configured share of the window or the built-in reserve trigger, so this only moves the trigger earlier: the recent suffix kept verbatim, the reserve, the safe-cut rule, and everything sent to the provider stay as they are. `100` makes a model ignore a global earlier trigger; it never disables compaction, and a crossing with no safe cut is ignored rather than forcing a summary.
+
+Keys are exact canonical `route:model-id` pins (`openrouter`, `opencode-go`, `chatgpt`): no bare id, alias, or wildcard, and the pin need not appear in the catalog. The global value and each key merge independently, highest first through `--config`, a trusted project, then user config, and an exact entry for the active route and model wins over the global value. The same model id on another route never matches. Only user config, `--config`, or a trusted project may set `[agent.compaction]`, and an empty table grants nothing; a system or untrusted project layer is ignored with a warning.
+
+Child agents and swarm members compact their own context the same way, at the window of the model they run and on the route that pays for their requests (the one their profile pins, or the parent's when they inherit), so a percentage set for a model applies to a member running it too. A member's summary and the records of when it compacted stay in that member's own journal, and a resumed member continues from the latest summary its journal still covers.
 
 ### Outbound HTTP proxy
 

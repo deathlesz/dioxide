@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dx_core::agent::{Agent, AgentConfig};
+use dx_core::agent::{Agent, AgentConfig, AgentModelProfile};
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::message::Conversation;
 use dx_core::policy::{Mode, Policy};
@@ -28,8 +28,10 @@ use dx_core::subagent::{
 };
 use dx_core::tool::{ToolContext, ToolRegistry};
 
-use crate::child_journal::ChildJournal;
+use crate::child_journal::{ChildJournal, ChildResume};
+use crate::compaction::ModelCompactor;
 use crate::config::Settings;
+use crate::providers::Route;
 use crate::state::StatePaths;
 use crate::usage::UsageLedger;
 
@@ -125,32 +127,49 @@ impl ChildRuntime {
             .clone()
     }
 
-    /// The provider a member runs on: the route its profile pins, or the
-    /// parent's route as it is now.
+    /// The provider a member runs on and the billing route behind it: the route
+    /// its profile pins, or the parent's route as it is now.
     ///
-    /// A member outlives the turn that started it, so the provider is resolved
-    /// again for every turn and every model change instead of being inherited
-    /// once.
-    pub(crate) fn provider_for(&self, route: Option<&str>) -> Result<Arc<dyn Provider>, String> {
+    /// Both come from one resolution because both are the same decision. The
+    /// provider is what the member's own requests go to, and the route keys the
+    /// compaction threshold and the summary requests' provider, so resolving
+    /// them apart could pair a member's requests with another route's
+    /// summarizer. A member outlives the turn that started it, so this runs when
+    /// the member is built and again for every model change.
+    ///
+    /// `None` is the route of a child with no routing façade, which is the case
+    /// for a session built around one provider: there is no billing route to key
+    /// a per-route setting on, so only the global value applies.
+    fn provider_and_route(
+        &self,
+        route: Option<&str>,
+    ) -> Result<(Arc<dyn Provider>, Option<crate::providers::Route>), String> {
         let Some((routing, cell)) = &self.routing else {
-            return Ok(Arc::clone(&self.provider));
+            return Ok((Arc::clone(&self.provider), None));
         };
 
-        match route {
-            Some(id) => {
-                let pinned = crate::providers::Route::from_id(id)
-                    .ok_or_else(|| format!("`{id}` is not a billing route"))?;
+        let resolved = match route {
+            Some(id) => crate::providers::Route::from_id(id)
+                .ok_or_else(|| format!("`{id}` is not a billing route"))?,
+            None => *cell.lock().unwrap_or_else(|poison| poison.into_inner()),
+        };
 
-                Ok(Arc::new(crate::providers::RouteSelector::new(
-                    Arc::clone(routing),
-                    Arc::new(std::sync::Mutex::new(pinned)),
-                )))
-            }
-            None => Ok(crate::providers::RouteSelector::snapshot(
-                Arc::clone(routing),
-                cell,
-            )),
-        }
+        // The snapshot freezes the route, not the client or its credential: a
+        // request always follows the selection in force when it started.
+        let provider: Arc<dyn Provider> = Arc::new(crate::providers::RouteSelector::new(
+            Arc::clone(routing),
+            Arc::new(std::sync::Mutex::new(resolved)),
+        ));
+
+        Ok((provider, Some(resolved)))
+    }
+
+    /// The percentage that may start auto-compaction earlier for one child
+    /// profile, keyed by the route that profile's requests are billed to.
+    fn compaction_threshold(&self, profile: &ChildProfile, route: Option<Route>) -> Option<u8> {
+        self.settings
+            .compaction
+            .threshold_for(route.map(Route::id), &profile.model)
     }
 
     /// Wake the driver's idle loop, if it attached one.
@@ -238,14 +257,12 @@ impl SessionChildFactory {
         selection: Option<&ToolSelection>,
     ) -> ToolRegistry {
         let allowed = self.tool_names_for(role, selection);
-        let mut registry = ToolRegistry::new();
         let root = self
             .runtime
             .root
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-
-        registry.set_lazy_mcp(root.tools.lazy_mcp());
+        let mut registry = ToolRegistry::new().with_lazy_mcp(root.tools.lazy_mcp());
 
         for name in allowed {
             if let Some(tool) = root.tools.get(&name) {
@@ -364,16 +381,17 @@ impl SessionChildFactory {
         system
     }
 
-    /// The conversation a member continues.
+    /// The conversation a member continues and the summary projection that
+    /// belongs with it.
     ///
     /// A member's input arrives as turns, so a fresh one starts empty; a member
     /// that already has a journal continues the conversation that journal
     /// records, with every unresolved tool call marked indeterminate and none
     /// replayed.
-    fn conversation_for(&self, request: &SpawnRequest) -> Result<Conversation, SpawnError> {
+    fn conversation_for(&self, request: &SpawnRequest) -> Result<ChildResume, SpawnError> {
         let session_dir = self.runtime.paths.session_dir(&request.session_id);
 
-        ChildJournal::load_conversation(&session_dir, request.id.as_str()).map_err(|error| {
+        ChildJournal::load_resume(&session_dir, request.id.as_str()).map_err(|error| {
             SpawnError::Refused {
                 agent: request.id.to_string(),
                 message: format!("cannot rebuild the child conversation: {error}"),
@@ -422,25 +440,45 @@ impl ChildFactory for SessionChildFactory {
             dx_tools::task_tools::pin_task_tools(&mut tools, tasks, &request.session_id);
         }
 
-        let system = self.system_for(request, &role);
-        let mut config = AgentConfig::new(request.profile.model.clone(), system.clone());
+        // One resolution serves the member's own requests, its summarize
+        // requests, and the route its threshold is keyed to, so the three can
+        // never disagree about who pays.
+        let (provider, route) = self
+            .runtime
+            .provider_and_route(request.profile.route.as_deref())
+            .map_err(|message| SpawnError::Refused {
+                agent: request.id.to_string(),
+                message,
+            })?;
 
-        // Both mode prompts are the child's own prompt. Nothing switches a
-        // child's mode today, and if a later path ever calls `set_mode` on it,
-        // it must not swap in the root's prompt and lose the child identity,
-        // role, swarm, and worktree sections.
-        config.system_coding = Some(system.clone());
-        config.system_plan = Some(system);
+        // A child keeps one prompt for every mode, so a later mode change cannot
+        // swap in the root's prompt and lose its identity, role, swarm, and
+        // worktree sections.
+        let system = self.system_for(request, &role);
+        let mut config = AgentConfig::new(request.profile.model.clone(), system);
+
         // The window and the budget come from the same model, so a child never
         // pairs a live window with the output budget of a model the parent left.
-        config.max_output_tokens = request
-            .profile
-            .max_output_tokens
-            .or(Some(self.runtime.max_output_tokens));
-        config.context_limit = Some(request.profile.context_limit);
-        config.supports_images = request.profile.supports_images;
-        config.supports_reasoning = request.profile.supports_reasoning;
+        config.model = AgentModelProfile {
+            model: request.profile.model.clone(),
+            context_limit: Some(request.profile.context_limit),
+            max_output_tokens: request
+                .profile
+                .max_output_tokens
+                .or(Some(self.runtime.max_output_tokens)),
+            compaction_threshold_percent: self
+                .runtime
+                .compaction_threshold(&request.profile, route),
+            supports_images: request.profile.supports_images,
+            supports_reasoning: request.profile.supports_reasoning,
+        };
         config.agent_id = request.id.as_str().to_owned();
+        // One conversation per child invocation. The parent's id alone would
+        // give a provider one prompt-cache and attribution identity to every
+        // child of that session, including the parent itself.
+        let wire_session = wire_session_id(request);
+
+        config.session_id = wire_session.clone();
         // Request ids must stay unique across the tree, so the agent id is part
         // of the namespace rather than just the session.
         config.request_namespace = format!(
@@ -478,23 +516,6 @@ impl ChildFactory for SessionChildFactory {
                 .push(("CARGO_TARGET_DIR".to_owned(), target.display().to_string()));
         }
 
-        let mut agent = Agent::new(
-            Arc::clone(&self.runtime.provider),
-            Arc::new(tools),
-            Policy::new(request.mode),
-            config,
-            context,
-        );
-
-        agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
-        agent.set_codemode_timeout(self.runtime.settings.codemode_timeout);
-        agent.set_reasoning_effort(request.profile.reasoning_effort);
-        agent.set_reasoning_profile(request.profile.reasoning_profile.clone());
-        // One conversation per child invocation. The parent's id alone would
-        // give a provider one prompt-cache and attribution identity to every
-        // child of that session, including the parent itself.
-        agent.set_session_id(format!("{}-{}", request.session_id, request.id.as_str()));
-
         // One journal instance per child: two would each keep their own file
         // handle and mutex over the same path, which is two writers to one file.
         let spend = request
@@ -518,18 +539,60 @@ impl ChildFactory for SessionChildFactory {
 
         let as_trait: Arc<dyn dx_core::journal::AgentJournal> = journal.clone();
 
-        agent.set_journal(as_trait);
-
-        let conversation = self.conversation_for(request)?;
+        let resume = self.conversation_for(request)?;
         let usage = journal.usage();
+        let agent = Agent::builder(
+            Arc::clone(&provider),
+            Arc::new(tools),
+            Policy::new(request.mode),
+            config,
+            context,
+        )
+        .codemode(
+            Arc::new(crate::codemode::ProcessRunner),
+            self.runtime.settings.codemode_timeout,
+        )
+        .journal(Some(as_trait))
+        .compactor(child_compactor(&provider, &wire_session))
+        // The summary the member was compacted with belongs with the
+        // conversation the journal replays: without it the restored member
+        // re-sends a prefix the model already had summarized, and without the
+        // conversation it would summarize messages that are no longer there.
+        .projection(resume.projection)
+        .reasoning(
+            request.profile.reasoning_effort,
+            request.profile.reasoning_profile.clone(),
+        )
+        .build();
 
         Ok(ChildAgent {
             agent,
-            conversation,
+            conversation: resume.conversation,
             journal,
             usage,
         })
     }
+}
+
+/// The conversation identity a member's requests carry on the wire.
+///
+/// One conversation per child invocation: the parent's id alone would give a
+/// provider one prompt-cache and attribution identity to every child of that
+/// session, including the parent itself.
+fn wire_session_id(request: &SpawnRequest) -> String {
+    format!("{}-{}", request.session_id, request.id.as_str())
+}
+
+/// The summarizer a member compacts with.
+///
+/// It uses the member's provider and wire conversation identity, so summary
+/// requests are attributed to the same conversation and billing route.
+fn child_compactor(provider: &Arc<dyn Provider>, wire_session: &str) -> Arc<ModelCompactor> {
+    let compactor = Arc::new(ModelCompactor::new(Arc::clone(provider)));
+
+    compactor.set_session_id(Some(wire_session.to_owned()));
+
+    compactor
 }
 
 /// Run one member: build the child once, then answer its commands until the
@@ -565,27 +628,11 @@ pub async fn run_member(
         }
     };
 
-    // The route the member's profile pins decides which credential pays for its
-    // requests; without a pin it follows the parent's live route.
-    match runtime.provider_for(request.profile.route.as_deref()) {
-        Ok(provider) => child.agent.set_provider(provider),
-        Err(message) => {
-            let report = AgentReport {
-                agent: request.id.clone(),
-                role: request.role.clone(),
-                status: ChildStatus::Failed,
-                summary: format!("could not start: {message}"),
-                steps: 0,
-                usage: dx_core::usage::Usage::default(),
-                worktree: request.worktree.clone(),
-                elapsed_ms: 0,
-            };
-
-            finish_turn(&runtime, &request, report, ChildStatus::Failed).await;
-
-            return;
-        }
-    }
+    // The factory already resolved the route the member's profile pins, or the
+    // parent's live route when it inherits, and built both the member's provider
+    // and its summarizer from it. Selecting a provider again here would be a
+    // second, independent choice: the agent could end up on one route while the
+    // compactor it summarizes with stays on another.
 
     // The member keeps the mode it was spawned in for every later turn. Its
     // policy, tool context, sandbox, and system prompt were all built from the
@@ -964,8 +1011,8 @@ async fn apply_profile(
     request: &SpawnRequest,
     profile: &ChildProfile,
 ) {
-    match runtime.provider_for(profile.route.as_deref()) {
-        Ok(provider) => agent.set_provider(provider),
+    let (provider, route) = match runtime.provider_and_route(profile.route.as_deref()) {
+        Ok(resolved) => resolved,
         Err(error) => {
             runtime.events.send(AgentEvent::Warning {
                 message: format!("cannot change the model of {}: {error}", request.id),
@@ -973,22 +1020,32 @@ async fn apply_profile(
 
             return;
         }
-    }
+    };
+
+    agent.set_provider(Arc::clone(&provider));
 
     let max_output_tokens = profile
         .max_output_tokens
         .unwrap_or(runtime.max_output_tokens);
 
-    agent.set_model_profile(
-        profile.model.clone(),
-        profile.context_limit,
-        max_output_tokens,
-        profile.supports_images,
-        profile.supports_reasoning,
-    );
+    // The percentage follows the profile that replaces the old one, so a model
+    // with no entry of its own returns to the global value, and the new route's
+    // entry counts only for a model the profiles name the same way.
+    agent.set_model_profile(AgentModelProfile {
+        model: profile.model.clone(),
+        context_limit: Some(profile.context_limit),
+        max_output_tokens: Some(max_output_tokens),
+        compaction_threshold_percent: runtime.compaction_threshold(profile, route),
+        supports_images: profile.supports_images,
+        supports_reasoning: profile.supports_reasoning,
+    });
     agent.set_reasoning_effort(profile.reasoning_effort);
 
     let clamp = agent.set_reasoning_profile(profile.reasoning_profile.clone());
+    // Summaries are billed like the requests they summarize for, so the
+    // summarizer moves with the provider rather than keeping the route the
+    // member left.
+    agent.set_compactor(child_compactor(&provider, &wire_session_id(request)));
 
     if let Some(message) = clamp {
         runtime.events.send(AgentEvent::Warning { message });
@@ -1067,7 +1124,7 @@ pub(crate) mod tests {
 
     use dx_core::subagent::ChildFactory;
 
-    use super::{ChildRuntime, SessionChildFactory};
+    use super::{ChildRuntime, Route, SessionChildFactory};
 
     /// A provider that never streams: these tests build agents, they do not run
     /// them.
@@ -1140,6 +1197,42 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn runtime_at(state: &std::path::Path, tools: ToolRegistry) -> Arc<ChildRuntime> {
+        let settings = crate::config::Settings {
+            agents: crate::config::AgentSettings {
+                limits: AgentLimits::default(),
+                ..crate::config::AgentSettings::default()
+            },
+            ..test_settings()
+        };
+
+        build_runtime(state, tools, settings, None)
+    }
+
+    /// A runtime whose children resolve providers through the routing façade, so
+    /// a child without a route pin follows the parent's live route.
+    fn routed_runtime(
+        state: &std::path::Path,
+        tools: ToolRegistry,
+        settings: crate::config::Settings,
+        route: crate::providers::Route,
+    ) -> Arc<ChildRuntime> {
+        let routing = Arc::new(
+            crate::providers::RoutingProvider::new(&settings).expect("the fixture credentials"),
+        );
+        let cell = Arc::new(std::sync::Mutex::new(route));
+
+        build_runtime(state, tools, settings, Some((routing, cell)))
+    }
+
+    pub(crate) fn build_runtime(
+        state: &std::path::Path,
+        tools: ToolRegistry,
+        settings: crate::config::Settings,
+        routing: Option<(
+            Arc<crate::providers::RoutingProvider>,
+            crate::providers::RouteCell,
+        )>,
+    ) -> Arc<ChildRuntime> {
         let binding = Arc::new(std::sync::Mutex::new(super::SessionBinding {
             id: "session-1".to_owned(),
             journal: None,
@@ -1158,7 +1251,7 @@ pub(crate) mod tests {
 
         Arc::new(ChildRuntime {
             provider: Arc::new(NoProvider),
-            routing: None,
+            routing,
             root: Arc::new(std::sync::RwLock::new(super::RootView {
                 tools: Arc::new(tools),
                 system_coding: "coding rules".to_owned(),
@@ -1167,13 +1260,7 @@ pub(crate) mod tests {
             context: ToolContext::new("/work".into(), "/work".into()),
             max_output_tokens: 8_192,
             roles: Arc::new(std::collections::BTreeMap::new()),
-            settings: Arc::new(crate::config::Settings {
-                agents: crate::config::AgentSettings {
-                    limits: AgentLimits::default(),
-                    ..crate::config::AgentSettings::default()
-                },
-                ..test_settings()
-            }),
+            settings: Arc::new(settings),
             paths: crate::state::StatePaths {
                 root: state.to_path_buf(),
                 sessions: state.join("sessions"),
@@ -1194,6 +1281,7 @@ pub(crate) mod tests {
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
             warming: crate::config::WarmingSettings::default(),
+            compaction: crate::config::CompactionSettings::default(),
             root: crate::root::RootInfo {
                 path: "/work".into(),
                 source: crate::root::RootSource::Git,
@@ -1309,6 +1397,42 @@ pub(crate) mod tests {
         assert!(
             tools.get("web_search").is_none(),
             "a role cannot name a tool the parent lacks"
+        );
+    }
+
+    #[test]
+    fn child_registry_inherits_parent_mcp_discovery_option() {
+        let mut selected = Vec::new();
+
+        for lazy in [false, true] {
+            let factory = factory(runtime(
+                registry(&["read_file", "write_file", "bash"]).with_lazy_mcp(lazy),
+            ));
+            let role = RoleProfile {
+                tools: selection(&["read_file", "web_search"]),
+                ..RoleProfile::default()
+            };
+
+            let tools = factory.tools_for(&role, None);
+
+            assert_eq!(
+                tools.lazy_mcp(),
+                lazy,
+                "the child inherits the root setting"
+            );
+            selected.push(
+                tools
+                    .names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        assert_eq!(
+            selected,
+            [vec!["read_file".to_owned()], vec!["read_file".to_owned()]],
+            "the option changes discovery, not the tools a child may use"
         );
     }
 
@@ -1721,7 +1845,7 @@ pub(crate) mod tests {
                 "the sandbox the shell reads follows the child's own mode"
             );
             assert_eq!(
-                child.agent.config().system,
+                child.agent.system_prompt(),
                 factory
                     .system_for(&request, &RoleProfile::default())
                     .as_str()
@@ -1742,16 +1866,16 @@ pub(crate) mod tests {
         request.mode = Mode::Plan;
 
         let mut child = factory.build(&request).await.expect("built");
-        let own = child.agent.config().system.clone();
+        let own = child.agent.system_prompt().to_owned();
 
         assert!(own.starts_with("plan rules"), "{own}");
         assert!(own.contains("<subagent"), "{own}");
 
         child.agent.set_mode(Mode::Coding);
-        assert_eq!(child.agent.config().system, own);
+        assert_eq!(child.agent.system_prompt(), own.as_str());
 
         child.agent.set_mode(Mode::Plan);
-        assert_eq!(child.agent.config().system, own);
+        assert_eq!(child.agent.system_prompt(), own.as_str());
     }
 
     #[tokio::test]
@@ -1883,6 +2007,160 @@ pub(crate) mod tests {
             factory.system_for(&request(Isolation::Shared, None), &RoleProfile::default());
 
         assert!(!plain_system.contains("<swarm "), "{plain_system}");
+    }
+
+    /// The child's percentage is keyed by the route its profile pins, so one
+    /// model id on two routes holds two independent values and a route with no
+    /// entry takes the global one.
+    #[tokio::test]
+    async fn compaction_threshold_for_a_child_follows_its_pinned_route() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut settings = test_settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+        settings
+            .compaction
+            .models
+            .insert("chatgpt:vendor/model".to_owned(), 65);
+
+        let factory = factory(routed_runtime(
+            dir.path(),
+            registry(&["read_file"]),
+            settings,
+            Route::OpenRouter,
+        ));
+
+        for (route, expected) in [
+            ("opencode-go", Some(40)),
+            ("chatgpt", Some(65)),
+            ("openrouter", Some(80)),
+        ] {
+            let mut request = request(Isolation::Shared, None);
+
+            request.profile.route = Some(route.to_owned());
+
+            let child = factory.build(&request).await.expect("built");
+
+            assert_eq!(
+                child.agent.config().model.compaction_threshold_percent,
+                expected,
+                "{route} must use only its own entry"
+            );
+        }
+    }
+
+    /// Without a route pin a child is billed to the parent's live route, so that
+    /// route's entry is the one that applies.
+    #[tokio::test]
+    async fn compaction_threshold_for_an_inheriting_child_follows_the_parents_route() {
+        let mut settings = test_settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+
+        for (parent_route, expected) in [
+            (crate::providers::Route::OpencodeGo, Some(40)),
+            (crate::providers::Route::OpenRouter, Some(80)),
+        ] {
+            let dir = tempfile::tempdir().expect("state dir");
+            let runtime = routed_runtime(
+                dir.path(),
+                registry(&["read_file"]),
+                settings.clone(),
+                parent_route,
+            );
+
+            let child = factory(runtime)
+                .build(&request(Isolation::Shared, None))
+                .await
+                .expect("built");
+
+            assert_eq!(
+                child.agent.config().model.compaction_threshold_percent,
+                expected,
+                "a child without a pin is billed to the parent's {} route",
+                parent_route.id()
+            );
+        }
+    }
+
+    /// A live profile change re-resolves the percentage for the new profile, and
+    /// a profile matching no exact entry falls back instead of holding the value
+    /// of the model it left.
+    #[tokio::test]
+    async fn a_child_profile_change_reresolves_the_compaction_threshold() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut settings = test_settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+        settings
+            .compaction
+            .models
+            .insert("chatgpt:vendor/model".to_owned(), 65);
+
+        let runtime = routed_runtime(
+            dir.path(),
+            registry(&["read_file"]),
+            settings,
+            Route::OpenRouter,
+        );
+        let request = request(Isolation::Shared, None);
+        let mut child = factory(Arc::clone(&runtime))
+            .build(&request)
+            .await
+            .expect("built");
+
+        // This fixture has no routing façade, so an unpinned profile can name no
+        // route and takes the global value.
+        assert_eq!(
+            child.agent.config().model.compaction_threshold_percent,
+            Some(80)
+        );
+
+        let mut chatgpt = profile();
+
+        chatgpt.route = Some("chatgpt".to_owned());
+
+        super::apply_profile(&mut child.agent, &runtime, &request, &chatgpt).await;
+
+        assert_eq!(
+            child.agent.config().model.compaction_threshold_percent,
+            Some(65)
+        );
+
+        let mut go = profile();
+
+        go.route = Some("opencode-go".to_owned());
+
+        super::apply_profile(&mut child.agent, &runtime, &request, &go).await;
+
+        assert_eq!(
+            child.agent.config().model.compaction_threshold_percent,
+            Some(40)
+        );
+
+        let mut other = profile();
+
+        other.model = "vendor/other".to_owned();
+
+        super::apply_profile(&mut child.agent, &runtime, &request, &other).await;
+
+        assert_eq!(
+            child.agent.config().model.compaction_threshold_percent,
+            Some(80),
+            "the previous model's entry must not carry forward"
+        );
     }
 }
 
@@ -2036,7 +2314,7 @@ mod member_tests {
 
     use async_trait::async_trait;
     use dx_core::event::{AgentEvent, EventEmitter};
-    use dx_core::journal::AgentJournal;
+    use dx_core::journal::{AgentJournal, CompactionRecord};
     use dx_core::message::Message;
     use dx_core::policy::Mode;
     use dx_core::provider::{
@@ -2050,6 +2328,7 @@ mod member_tests {
         Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
         ToolStatus,
     };
+    use tokio_util::sync::CancellationToken;
 
     use super::tests::{request, runtime_at, test_settings};
     use super::{ChildJournal, ChildRuntime, RootView, SessionBinding, SessionChildFactory};
@@ -2174,6 +2453,21 @@ mod member_tests {
         Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
         tokio::sync::mpsc::UnboundedReceiver<dx_core::event::SequencedEvent>,
     ) {
+        scripted_runtime_with_settings(state, tool_registry, test_settings(), turns)
+    }
+
+    /// The same runtime, with the settings a test configured and its events left
+    /// readable.
+    fn scripted_runtime_with_settings(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        settings: crate::config::Settings,
+        turns: Vec<Vec<ProviderEvent>>,
+    ) -> (
+        Arc<ChildRuntime>,
+        Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+        tokio::sync::mpsc::UnboundedReceiver<dx_core::event::SequencedEvent>,
+    ) {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider {
             turns: std::sync::Mutex::new(turns.into()),
@@ -2206,7 +2500,7 @@ mod member_tests {
             context: ToolContext::new("/work".into(), "/work".into()),
             max_output_tokens: 8_192,
             roles: Arc::new(std::collections::BTreeMap::new()),
-            settings: Arc::new(test_settings()),
+            settings: Arc::new(settings),
             paths: crate::state::StatePaths {
                 root: state.to_path_buf(),
                 sessions: state.join("sessions"),
@@ -2233,6 +2527,18 @@ mod member_tests {
             ProviderEvent::TextDelta(text.to_owned()),
             ProviderEvent::Finished(FinishReason::Stop),
         ]
+    }
+
+    /// One routed client of a test runtime: a script per route and its own
+    /// request log, so a route can be told apart by what it was asked.
+    fn route_client(
+        turns: std::collections::VecDeque<Vec<ProviderEvent>>,
+        requests: &Arc<std::sync::Mutex<Vec<ProviderRequest>>>,
+    ) -> Arc<dyn Provider> {
+        Arc::new(ScriptedProvider {
+            turns: std::sync::Mutex::new(turns),
+            requests: Arc::clone(requests),
+        })
     }
 
     #[tokio::test]
@@ -2444,9 +2750,9 @@ mod member_tests {
             })
             .expect("the idle wake was not published live");
 
-        let conversation =
-            ChildJournal::load_conversation(&runtime.paths.session_dir("session-1"), "a1")
-                .expect("the journal rebuilds");
+        let conversation = ChildJournal::load_resume(&runtime.paths.session_dir("session-1"), "a1")
+            .expect("the journal rebuilds")
+            .conversation;
         let delivered = conversation
             .messages()
             .iter()
@@ -2737,8 +3043,9 @@ mod member_tests {
 
         // The journal is the member's own record, so a restore reads exactly
         // what the member lived — starting with the turn it was given.
-        let conversation =
-            ChildJournal::load_conversation(&session_dir, "a1").expect("the member's journal");
+        let conversation = ChildJournal::load_resume(&session_dir, "a1")
+            .expect("the member's journal")
+            .conversation;
         let lines = conversation
             .messages()
             .iter()
@@ -3021,5 +3328,363 @@ mod member_tests {
                 ),
             }
         }
+    }
+
+    /// A member journal holding `count` messages that cost `bytes` each, so a
+    /// turn crosses a window's compaction trigger while a safe cut still exists.
+    ///
+    /// The first message carries a marker: a summary request has to carry it and
+    /// the request that follows must not, which is what "the prefix was
+    /// summarized" means to the model.
+    async fn member_history(state: &std::path::Path, count: usize, bytes: usize) {
+        let session_dir = state.join("sessions/session-1");
+        let journal = ChildJournal::new(&session_dir, "session-1", "a1", None);
+
+        journal.materialize().expect("journal");
+
+        for index in 0..count {
+            let text = match index {
+                0 => format!("OLDEST-MARKER{}", "x".repeat(bytes)),
+                _ => "x".repeat(bytes),
+            };
+            let message = match index % 2 {
+                0 => Message::user_text(text),
+                _ => Message::assistant(vec![dx_core::content::Content::text(text)]),
+            };
+
+            journal.record_message(&message).await.expect("message");
+        }
+    }
+
+    /// A member summarizes its own context before its next request: the summary
+    /// request comes first, the turn's request carries the summary instead of the
+    /// covered prefix, and both carry the member's wire conversation identity.
+    ///
+    /// The configured percentage is what starts it. On a 100,000 token window the
+    /// reserve crossing is 16,384 tokens below the limit, and this history is far
+    /// short of that, so nothing but the configured trigger can compact here.
+    #[tokio::test]
+    async fn a_member_summarizes_its_own_context_before_its_next_request() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut settings = test_settings();
+
+        settings.compaction.threshold_percent = Some(5);
+
+        let (runtime, requests, _events) = scripted_runtime_with_settings(
+            dir.path(),
+            super::tests::registry(&["read_file"]),
+            settings,
+            vec![
+                text_turn("a summary of the earlier work"),
+                text_turn("the answer"),
+            ],
+        );
+
+        member_history(dir.path(), 12, 8_000).await;
+
+        let mut request = request(Isolation::Shared, None);
+
+        request.profile.context_limit = 100_000;
+
+        let child = SessionChildFactory::new(runtime, AgentId::root())
+            .build(&request)
+            .await
+            .expect("built");
+        let agent = child.agent;
+        let mut conversation = child.conversation;
+
+        assert_eq!(
+            conversation.messages().len(),
+            12,
+            "the journal replays whole"
+        );
+
+        let messages_before = conversation.messages().len();
+        let (events, _reported) = EventEmitter::channel();
+
+        agent
+            .run(&mut conversation, &events, &CancellationToken::new())
+            .await
+            .expect("the turn runs");
+
+        let logged = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+
+        assert_eq!(
+            logged.len(),
+            2,
+            "one summarize request, then the turn's own request"
+        );
+        assert!(
+            logged[0].tools.is_empty(),
+            "a summary request offers no tools"
+        );
+        assert!(
+            logged[0]
+                .messages
+                .iter()
+                .any(|message| message.text().contains("OLDEST-MARKER")),
+            "the summary is asked for the covered prefix"
+        );
+
+        let projection = agent.projection().expect("the member committed a summary");
+
+        assert!(projection.covered_messages > 0, "{projection:?}");
+        assert!(
+            logged[1].system.contains("[earlier conversation summary]"),
+            "{}",
+            logged[1].system
+        );
+        assert!(
+            logged[1].system.contains("a summary of the earlier work"),
+            "{}",
+            logged[1].system
+        );
+        assert!(
+            !logged[1]
+                .messages
+                .iter()
+                .any(|message| message.text().contains("OLDEST-MARKER")),
+            "the covered prefix is not sent again beside its summary"
+        );
+        assert_eq!(
+            logged[1].messages.len(),
+            messages_before - projection.covered_messages,
+            "the request carries exactly the messages the summary does not cover"
+        );
+
+        for request in logged.iter() {
+            assert_eq!(
+                request.session_id.as_deref(),
+                Some("session-1-a1"),
+                "both requests are the member's own wire conversation"
+            );
+        }
+    }
+
+    /// A member's summarize requests are billed to the route its own requests
+    /// use, at build time and after a live model change.
+    ///
+    /// Two routes, two scripted providers, and two request logs: the route the
+    /// member is not on must receive nothing, so a summarizer wired to another
+    /// route is visible as a request in the wrong log.
+    #[tokio::test]
+    async fn a_member_summarizes_on_the_route_its_requests_use() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut settings = test_settings();
+
+        settings.compaction.threshold_percent = Some(5);
+
+        let openrouter = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opencode = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let routing = Arc::new(crate::providers::RoutingProvider::from_clients(
+            Some(route_client(
+                vec![
+                    text_turn("openrouter summary"),
+                    text_turn("openrouter answer"),
+                ]
+                .into(),
+                &openrouter,
+            )),
+            Some(route_client(
+                vec![text_turn("opencode summary"), text_turn("opencode answer")].into(),
+                &opencode,
+            )),
+        ));
+        let runtime = super::tests::build_runtime(
+            dir.path(),
+            super::tests::registry(&["read_file"]),
+            settings,
+            Some((
+                routing,
+                Arc::new(std::sync::Mutex::new(crate::providers::Route::OpenRouter)),
+            )),
+        );
+
+        member_history(dir.path(), 12, 8_000).await;
+
+        let mut request = request(Isolation::Shared, None);
+
+        request.profile.context_limit = 100_000;
+
+        let child = SessionChildFactory::new(Arc::clone(&runtime), AgentId::root())
+            .build(&request)
+            .await
+            .expect("built");
+        let mut agent = child.agent;
+        let mut conversation = child.conversation;
+        let (events, _reported) = EventEmitter::channel();
+        let cancel = CancellationToken::new();
+
+        agent
+            .run(&mut conversation, &events, &cancel)
+            .await
+            .expect("the first turn runs");
+
+        // The profile pins no route, so the member is billed to the parent's,
+        // and its summary request is billed there with it.
+        {
+            let logged = openrouter
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            assert_eq!(
+                logged.len(),
+                2,
+                "the inherited route gets the summary and the turn"
+            );
+            assert!(logged[0].tools.is_empty(), "the first request is a summary");
+        }
+        assert!(
+            opencode
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "the route the member is not on pays for nothing"
+        );
+
+        let mut profile = request.profile.clone();
+
+        profile.route = Some("opencode-go".to_owned());
+        profile.model = "vendor/go-model".to_owned();
+
+        super::apply_profile(&mut agent, &runtime, &request, &profile).await;
+
+        // A turn's worth of new context the retention budget keeps, so the
+        // switched member compacts again and the summarize request says which
+        // route its summarizer points at.
+        conversation.push(Message::user_text("y".repeat(80_000)));
+
+        agent
+            .run(&mut conversation, &events, &cancel)
+            .await
+            .expect("the second turn runs");
+
+        {
+            let logged = opencode.lock().unwrap_or_else(|poison| poison.into_inner());
+
+            assert_eq!(
+                logged.len(),
+                2,
+                "the new route gets the summary and the turn"
+            );
+            assert!(
+                logged[0].tools.is_empty(),
+                "the summarizer moved with the provider"
+            );
+            assert!(
+                logged[1].system.contains("[earlier conversation summary]"),
+                "{}",
+                logged[1].system
+            );
+        }
+        assert_eq!(
+            openrouter
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len(),
+            2,
+            "the route the member left is not billed again"
+        );
+    }
+
+    /// A restored member continues from the summary its journal committed: the
+    /// conversation stays whole and in order, and the projection only marks the
+    /// prefix the summary covers.
+    #[tokio::test]
+    async fn a_restored_member_continues_from_its_journaled_summary() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let session_dir = dir.path().join("sessions/session-1");
+        let journal = ChildJournal::new(&session_dir, "session-1", "a1", None);
+
+        journal.materialize().expect("journal");
+
+        for text in ["first", "second", "third"] {
+            journal
+                .record_message(&Message::user_text(text))
+                .await
+                .expect("message");
+        }
+
+        journal
+            .record_compaction(&CompactionRecord {
+                summary: "the first two are summarized".to_owned(),
+                covered_messages: 2,
+                model: "vendor/model".to_owned(),
+                chunks: 1,
+            })
+            .await
+            .expect("compaction");
+
+        let runtime = runtime_at(dir.path(), super::tests::registry(&["read_file"]));
+        let child = SessionChildFactory::new(runtime, AgentId::root())
+            .build(&request(Isolation::Shared, None))
+            .await
+            .expect("built");
+
+        assert_eq!(
+            child
+                .conversation
+                .messages()
+                .iter()
+                .map(Message::text)
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"],
+            "the journal's history is restored whole and in order"
+        );
+
+        let projection = child.agent.projection().expect("the summary restores");
+
+        assert_eq!(projection.summary, "the first two are summarized");
+        assert_eq!(projection.covered_messages, 2);
+    }
+
+    /// A compaction covering messages the replay does not hold is not restored:
+    /// the member keeps a summary over messages it actually has instead of one
+    /// over messages that are gone.
+    #[tokio::test]
+    async fn a_compaction_covering_missing_messages_is_not_restored() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let session_dir = dir.path().join("sessions/session-1");
+        let journal = ChildJournal::new(&session_dir, "session-1", "a1", None);
+
+        journal.materialize().expect("journal");
+
+        for text in ["first", "second"] {
+            journal
+                .record_message(&Message::user_text(text))
+                .await
+                .expect("message");
+        }
+
+        let record = |covered_messages: usize| CompactionRecord {
+            summary: format!("covering {covered_messages}"),
+            covered_messages,
+            model: "vendor/model".to_owned(),
+            chunks: 1,
+        };
+
+        journal.record_compaction(&record(1)).await.expect("first");
+        // A journal that lost the messages this one summarizes.
+        journal.record_compaction(&record(9)).await.expect("second");
+
+        let runtime = runtime_at(dir.path(), super::tests::registry(&["read_file"]));
+        let child = SessionChildFactory::new(runtime, AgentId::root())
+            .build(&request(Isolation::Shared, None))
+            .await
+            .expect("built");
+
+        assert_eq!(
+            child.conversation.messages().len(),
+            2,
+            "a projection never rewrites the history it sits over"
+        );
+        assert_eq!(
+            child
+                .agent
+                .projection()
+                .map(|projection| projection.covered_messages),
+            Some(1),
+            "the latest record that covers present messages is restored"
+        );
     }
 }

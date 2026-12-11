@@ -6,7 +6,8 @@
 #
 # `scope = "system"` omits the settings dx refuses to read from system
 # configuration: only user configuration, the environment, or an explicitly
-# selected file may select the provider endpoint or widen the skill roots.
+# selected file may select the provider endpoint, widen the skill roots, or
+# change when automatic compaction starts.
 {
   lib,
   scope,
@@ -178,6 +179,29 @@ in
           system_prompt_extra = optional types.lines ''
             Extra text appended to the built-in system prompt.
           '';
+        }
+        // optionalAttrs (!isSystem) {
+          compaction = {
+            threshold_percent = optional (types.ints.between 1 100) ''
+              Start automatic compaction once the estimated input reaches this
+              percentage of the model's context window and that is earlier than
+              the built-in reserve trigger. `100` opts a model out of a global
+              earlier trigger; it never disables compaction. Only a trusted layer
+              may set it, so the option is offered in the user scope only.
+            '';
+            models = mkOption {
+              type = types.attrsOf (types.ints.between 1 100);
+              default = { };
+              description = ''
+                Per-model percentages keyed by an exact canonical
+                `route:model-id` pin, for example
+                `"opencode-go:deepseek-v4.1-flash"`. An exact entry wins over
+                `threshold_percent`, and the same model id on another route
+                never matches it. Only a trusted layer may set it, so the
+                option is offered in the user scope only.
+              '';
+            };
+          };
         };
 
         agents = {

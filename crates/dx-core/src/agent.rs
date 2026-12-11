@@ -36,24 +36,42 @@ use crate::tool::{
 };
 use crate::tool_search::{self, Activation, SearchScope};
 
+/// The base system prompt the agent sends.
+///
+/// A root session carries one prompt per mode and follows the committed policy;
+/// a child carries a fixed prompt because its identity and role must survive any
+/// later mode change.
+#[derive(Debug, Clone)]
+pub enum SystemPrompts {
+    Fixed(String),
+    ByMode { coding: String, plan: String },
+}
+
+/// The selected model together with every limit and capability that must move
+/// with it.
+///
+/// The compaction percentage is already resolved for this model by the caller;
+/// the configuration it was resolved from stays outside the agent. Replacing
+/// the whole profile is what stops one model's window, budget, capabilities, or
+/// threshold from surviving a switch to another model.
+#[derive(Debug, Clone)]
+pub struct AgentModelProfile {
+    pub model: String,
+    pub context_limit: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+    pub compaction_threshold_percent: Option<u8>,
+    pub supports_images: Option<bool>,
+    pub supports_reasoning: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    pub model: String,
-    pub system: String,
-    /// Prompt variants used when the user switches modes at a turn boundary.
-    pub system_coding: Option<String>,
-    pub system_plan: Option<String>,
+    pub model: AgentModelProfile,
+    pub system_prompts: SystemPrompts,
     /// Per-turn model step limit. `None` means a turn is unbounded and only
     /// ends through a finish reason, input, a mode change, cancellation, or an
     /// error.
     pub max_steps: Option<u32>,
-    pub max_output_tokens: Option<u32>,
-    /// Effective context window, when known or configured.
-    pub context_limit: Option<u64>,
-    /// `Some(false)` means the selected model is known not to accept images.
-    pub supports_images: Option<bool>,
-    /// `Some(false)` means the selected model does not advertise reasoning.
-    pub supports_reasoning: Option<bool>,
     pub agent_id: String,
     /// Unique per run; keeps request IDs distinct across resumed sessions.
     pub request_namespace: String,
@@ -73,15 +91,16 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn new(model: impl Into<String>, system: impl Into<String>) -> Self {
         Self {
-            model: model.into(),
-            system: system.into(),
-            system_coding: None,
-            system_plan: None,
+            model: AgentModelProfile {
+                model: model.into(),
+                context_limit: None,
+                max_output_tokens: None,
+                compaction_threshold_percent: None,
+                supports_images: None,
+                supports_reasoning: None,
+            },
+            system_prompts: SystemPrompts::Fixed(system.into()),
             max_steps: None,
-            max_output_tokens: None,
-            context_limit: None,
-            supports_images: None,
-            supports_reasoning: None,
             agent_id: "root".to_owned(),
             request_namespace: "run".to_owned(),
             session_id: String::new(),
@@ -642,6 +661,34 @@ impl ConversationSnapshot {
 }
 
 impl Agent {
+    /// Stage the required inputs and any optional startup wiring.
+    ///
+    /// A value not staged this way starts with its default: a null journal, no
+    /// compactor, projection, or codemode runner, the default codemode wall,
+    /// and default reasoning. Live reconfiguration still goes through the
+    /// setters on the built agent.
+    pub fn builder(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        policy: Policy,
+        config: AgentConfig,
+        context: ToolContext,
+    ) -> AgentBuilder {
+        AgentBuilder {
+            provider,
+            tools,
+            policy,
+            config,
+            context,
+            codemode_runner: None,
+            codemode_timeout: crate::codemode::DEFAULT_TIMEOUT,
+            journal: Arc::new(NullJournal),
+            compactor: None,
+            projection: None,
+            reasoning: (ReasoningEffort::Default, ReasoningProfile::unknown()),
+        }
+    }
+
     pub fn new(
         provider: Arc<dyn Provider>,
         tools: Arc<ToolRegistry>,
@@ -649,32 +696,7 @@ impl Agent {
         config: AgentConfig,
         context: ToolContext,
     ) -> Self {
-        Self {
-            provider,
-            tools,
-            activation: Mutex::default(),
-            policy,
-            config,
-            context,
-            turns: AtomicU64::new(0),
-            steps: AtomicU32::new(0),
-            compactions: AtomicU64::new(0),
-            journal: Arc::new(NullJournal),
-            compactor: None,
-            projection: Mutex::new(None),
-            usage_baseline: Mutex::new(None),
-            steering: Steering::default(),
-            requested_mode: AtomicU8::new(0),
-            mode_requested: tokio::sync::Notify::new(),
-            codemode_runner: None,
-            codemode_timeout: crate::codemode::DEFAULT_TIMEOUT,
-            mode_change: Mutex::new(None),
-            warned_unknown_images: AtomicBool::new(false),
-            reasoning_effort: Mutex::new(ReasoningEffort::Default),
-            reasoning_profile: ReasoningProfile::unknown(),
-            soft_stop: Mutex::new(None),
-            snapshot: None,
-        }
+        Self::builder(provider, tools, policy, config, context).build()
     }
 
     /// Arm (or disarm) the turn's step-boundary stop.
@@ -732,7 +754,7 @@ impl Agent {
 
         messages.push(side_question(question));
 
-        let system = with_summary(self.config.system.clone(), projection.as_ref());
+        let system = with_summary(self.system_prompt().to_owned(), projection.as_ref());
 
         self.build_side_request(system, messages)
     }
@@ -747,7 +769,7 @@ impl Agent {
 
         messages.push(side_question(question));
 
-        let system = with_summary(self.config.system.clone(), projection.as_ref());
+        let system = with_summary(self.system_prompt().to_owned(), projection.as_ref());
 
         Some(self.build_side_request(system, messages))
     }
@@ -756,7 +778,7 @@ impl Agent {
         let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
 
         ProviderRequest {
-            model: self.config.model.clone(),
+            model: self.config.model.model.clone(),
             system,
             // A side answer is a derived request even on the route that produced
             // the state, so the opaque payload never travels with it.
@@ -767,7 +789,7 @@ impl Agent {
                     .collect::<Vec<_>>(),
             ),
             tools: Vec::new(),
-            max_output_tokens: self.config.max_output_tokens,
+            max_output_tokens: self.config.model.max_output_tokens,
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
@@ -790,7 +812,7 @@ impl Agent {
 
         messages.push(Message::user_text(prompt));
 
-        let mut base_system = self.config.system.clone();
+        let mut base_system = self.system_prompt().to_owned();
 
         if let Some((previous, mode)) = self.peek_mode_change()
             && let Some(section) = crate::policy::mode_change_section(previous, mode)
@@ -804,11 +826,11 @@ impl Agent {
         let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
 
         ProviderRequest {
-            model: self.config.model.clone(),
+            model: self.config.model.model.clone(),
             system,
             messages: Arc::new(messages),
             tools,
-            max_output_tokens: self.config.max_output_tokens,
+            max_output_tokens: self.config.model.max_output_tokens,
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
@@ -818,6 +840,17 @@ impl Agent {
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// The active base system prompt, selected from the committed policy mode.
+    pub fn system_prompt(&self) -> &str {
+        match &self.config.system_prompts {
+            SystemPrompts::Fixed(system) => system,
+            SystemPrompts::ByMode { coding, plan } => match self.policy.mode() {
+                Mode::Coding => coding,
+                Mode::Plan => plan,
+            },
+        }
     }
 
     /// The tool names in the live registry, in sorted order.
@@ -887,35 +920,26 @@ impl Agent {
             .clone()
     }
 
-    /// Apply the model's context and capability limits together with its name.
-    /// Context and output limits must never be left over from a previous model.
+    /// Replace the model profile: name, limits, capabilities, and the
+    /// compaction percentage already resolved for that model.
     ///
-    /// A model that does not advertise reasoning drops a non-default effort
-    /// back to `default`; the returned message explains the reset so the
+    /// The whole value is replaced so nothing from a previous model survives a
+    /// switch. A model that does not advertise reasoning drops a non-default
+    /// effort back to `default`; the returned message explains the reset so the
     /// frontend can surface it.
-    pub fn set_model_profile(
-        &mut self,
-        model: impl Into<String>,
-        context_limit: u64,
-        max_output_tokens: u32,
-        supports_images: Option<bool>,
-        supports_reasoning: Option<bool>,
-    ) -> Option<String> {
-        self.config.model = model.into();
-        self.config.context_limit = Some(context_limit);
-        self.config.max_output_tokens = Some(max_output_tokens);
-        self.config.supports_images = supports_images;
-        self.config.supports_reasoning = supports_reasoning;
+    pub fn set_model_profile(&mut self, profile: AgentModelProfile) -> Option<String> {
+        self.config.model = profile;
         self.warned_unknown_images.store(false, Ordering::Relaxed);
         self.clear_usage_baseline();
 
-        if supports_reasoning == Some(false) && self.reasoning_effort() != ReasoningEffort::Default
+        if self.config.model.supports_reasoning == Some(false)
+            && self.reasoning_effort() != ReasoningEffort::Default
         {
             self.set_reasoning_effort(ReasoningEffort::Default);
 
             return Some(format!(
                 "model `{}` does not advertise reasoning; reasoning effort was reset to default",
-                self.config.model
+                self.config.model.model
             ));
         }
 
@@ -923,7 +947,7 @@ impl Agent {
     }
 
     pub fn model(&self) -> &str {
-        &self.config.model
+        &self.config.model.model
     }
 
     /// Point the agent at a different conversation.
@@ -937,7 +961,7 @@ impl Agent {
     }
 
     pub fn supports_reasoning(&self) -> Option<bool> {
-        self.config.supports_reasoning
+        self.config.model.supports_reasoning
     }
 
     pub fn reasoning_effort(&self) -> ReasoningEffort {
@@ -966,7 +990,7 @@ impl Agent {
 
         Some(format!(
             "model `{}` does not offer reasoning level `{}`; using `{}`",
-            self.config.model,
+            self.config.model.model,
             requested.label(),
             effective.label()
         ))
@@ -994,36 +1018,17 @@ impl Agent {
         }
         self.policy.set_mode(mode);
         self.context.mode = mode;
-
-        let system = match mode {
-            Mode::Coding => self.config.system_coding.as_ref(),
-            Mode::Plan => self.config.system_plan.as_ref(),
-        };
-
-        if let Some(system) = system {
-            self.config.system.clone_from(system);
-        }
-
         self.requested_mode.store(0, Ordering::SeqCst);
     }
 
     /// Replace both mode prompts at a turn boundary.
     ///
-    /// This is the same derivation [`Agent::set_mode`] makes, so the active
-    /// prompt always matches the mode the gate reports. It is used when a
-    /// deferred discovery step rebuilds the prompts from a wider tool list.
+    /// The active prompt is derived from the committed policy mode, so a
+    /// replacement takes effect for the next request without copying it into a
+    /// cache. It is used when a deferred discovery step rebuilds the prompts
+    /// from a wider tool list.
     pub fn set_system_prompts(&mut self, coding: String, plan: String) {
-        self.config.system_coding = Some(coding);
-        self.config.system_plan = Some(plan);
-
-        let system = match self.policy.mode() {
-            Mode::Coding => self.config.system_coding.as_ref(),
-            Mode::Plan => self.config.system_plan.as_ref(),
-        };
-
-        if let Some(system) = system {
-            self.config.system.clone_from(system);
-        }
+        self.config.system_prompts = SystemPrompts::ByMode { coding, plan };
     }
 
     /// Apply a user-initiated switch and announce it in the next request.
@@ -1154,7 +1159,7 @@ impl Agent {
 
     /// The system prompt for the next request, with a pending switch notice.
     fn request_system(&self) -> String {
-        let mut system = self.config.system.clone();
+        let mut system = self.system_prompt().to_owned();
 
         if let Some((previous, mode)) = self.take_mode_change()
             && let Some(section) = crate::policy::mode_change_section(previous, mode)
@@ -1176,14 +1181,6 @@ impl Agent {
             Ordering::SeqCst,
         );
         self.mode_requested.notify_one();
-    }
-
-    pub fn set_codemode_runner(&mut self, runner: Arc<dyn crate::codemode::Runner>) {
-        self.codemode_runner = Some(runner);
-    }
-
-    pub fn set_codemode_timeout(&mut self, timeout: std::time::Duration) {
-        self.codemode_timeout = timeout;
     }
 
     pub fn has_pending_mode_request(&self) -> bool {
@@ -1382,7 +1379,7 @@ impl Agent {
             // boundary: a tool whose condition became true during the previous
             // step joins this request instead of the next turn.
             let (tool_specs, conditional) = self.offered_tools(&caller);
-            let system_for_estimate = format!("{}{}", self.config.system, conditional);
+            let system_for_estimate = format!("{}{}", self.system_prompt(), conditional);
 
             if self.should_compact(conversation, &tool_specs, &system_for_estimate) {
                 self.compact(
@@ -1407,10 +1404,10 @@ impl Agent {
             let request_id = format!("{}-{}-{}", self.config.request_namespace, turn, step);
             let attempt = ModelAttempt {
                 request_id: request_id.clone(),
-                model: self.config.model.clone(),
+                model: self.config.model.model.clone(),
                 agent: self.config.agent_id.clone(),
                 step,
-                max_output_tokens: self.config.max_output_tokens,
+                max_output_tokens: self.config.model.max_output_tokens,
                 message_count: messages.len(),
             };
 
@@ -1434,7 +1431,7 @@ impl Agent {
             }
 
             events.send(AgentEvent::ModelStarted {
-                model: self.config.model.clone(),
+                model: self.config.model.model.clone(),
                 step,
             });
 
@@ -1444,11 +1441,11 @@ impl Agent {
             );
             let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
             let request = ProviderRequest {
-                model: self.config.model.clone(),
+                model: self.config.model.model.clone(),
                 system,
                 messages,
                 tools: tool_specs.clone(),
-                max_output_tokens: self.config.max_output_tokens,
+                max_output_tokens: self.config.model.max_output_tokens,
                 reasoning,
                 reasoning_value: self.reasoning_profile.provider_value(reasoning),
                 session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
@@ -1942,7 +1939,7 @@ impl Agent {
                     context_tokens = usage.context_tokens();
                     let record = UsageRecord {
                         request_id: request_id.to_owned(),
-                        model: self.config.model.clone(),
+                        model: self.config.model.model.clone(),
                         agent: self.config.agent_id.clone(),
                         kind: "turn".to_owned(),
                         usage,
@@ -1961,7 +1958,7 @@ impl Agent {
         if !usage_seen {
             let record = UsageRecord {
                 request_id: request_id.to_owned(),
-                model: self.config.model.clone(),
+                model: self.config.model.model.clone(),
                 agent: self.config.agent_id.clone(),
                 kind: "turn".to_owned(),
                 usage: crate::usage::Usage::default(),
@@ -2052,12 +2049,12 @@ impl Agent {
     /// The agent's live model settings, for tools that start child agents.
     fn spawn_context(&self) -> crate::SpawnContext {
         crate::SpawnContext {
-            model: self.config.model.clone(),
-            context_limit: self.config.context_limit,
-            max_output_tokens: self.config.max_output_tokens,
+            model: self.config.model.model.clone(),
+            context_limit: self.config.model.context_limit,
+            max_output_tokens: self.config.model.max_output_tokens,
             reasoning_effort: self.reasoning_effort(),
-            supports_images: self.config.supports_images,
-            supports_reasoning: self.config.supports_reasoning,
+            supports_images: self.config.model.supports_images,
+            supports_reasoning: self.config.model.supports_reasoning,
             reasoning_profile: self.reasoning_profile.clone(),
         }
     }
@@ -2234,7 +2231,7 @@ impl Agent {
     /// `None` means the request caps no output, so the compaction trigger keeps
     /// only its fixed reserve.
     fn output_budget(&self) -> Option<u64> {
-        self.config.max_output_tokens.map(u64::from)
+        self.config.model.max_output_tokens.map(u64::from)
     }
 
     fn should_compact(
@@ -2243,12 +2240,14 @@ impl Agent {
         tools: &[ToolSpec],
         system: &str,
     ) -> bool {
-        let Some(limit) = self.config.context_limit else {
+        let Some(limit) = self.config.model.context_limit else {
             return false;
         };
 
-        ContextBudget::new(limit, self.output_budget())
-            .should_compact(self.estimated_context_tokens(conversation, tools, system))
+        ContextBudget::new(limit, self.output_budget()).should_compact_at(
+            self.estimated_context_tokens(conversation, tools, system),
+            self.config.model.compaction_threshold_percent,
+        )
     }
 
     async fn compact(
@@ -2259,7 +2258,7 @@ impl Agent {
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<(), AgentError> {
-        let Some(limit) = self.config.context_limit else {
+        let Some(limit) = self.config.model.context_limit else {
             return Ok(());
         };
         let previous = self.projection();
@@ -2279,17 +2278,25 @@ impl Agent {
             .map(|projection| projection.covered_messages)
             .unwrap_or(0);
         let remaining = conversation.messages().get(covered..).unwrap_or_default();
-        let Some(cut) = ContextBudget::new(limit, self.output_budget()).cut_point(remaining) else {
+        let budget = ContextBudget::new(limit, self.output_budget());
+        let Some(cut) = budget.cut_point(remaining) else {
             // Nothing safe to summarize: the retention budget already covers the
             // whole remainder. That is not a failure, so the turn continues and
             // the provider bounds the request. Treating it as one would end a
             // small-window session's turn before its first request, because the
             // static system and tool estimate alone can reach the trigger.
-            events.send(AgentEvent::Warning {
-                message: "there is no safe compactable prefix: the recent context already fills \
-                          the retention budget; continuing without compaction"
-                    .to_owned(),
-            });
+            //
+            // A configured percentage crossing this early without a cut is
+            // expected, so only the reserve crossing reports it: warning about
+            // nothing a user can act on would repeat on every early turn.
+            if budget.should_compact(estimated) {
+                events.send(AgentEvent::Warning {
+                    message:
+                        "there is no safe compactable prefix: the recent context already fills \
+                              the retention budget; continuing without compaction"
+                            .to_owned(),
+                });
+            }
 
             return Ok(());
         };
@@ -2335,7 +2342,7 @@ impl Agent {
             .record_compaction(&CompactionRecord {
                 summary: output.summary.clone(),
                 covered_messages: cut_index,
-                model: self.config.model.clone(),
+                model: self.config.model.model.clone(),
                 chunks: output.chunks,
             })
             .await
@@ -2491,13 +2498,13 @@ impl Agent {
             .collect::<Vec<_>>();
         let limits = crate::compaction::CompactionLimits {
             context_limit: limit,
-            max_output_tokens: self.config.max_output_tokens,
+            max_output_tokens: self.config.model.max_output_tokens,
         };
 
         match compactor
             .summarize(
                 &prefix,
-                &self.config.model,
+                &self.config.model.model,
                 &self.config.agent_id,
                 &request_prefix,
                 limits,
@@ -2552,25 +2559,119 @@ impl Agent {
             return Ok(());
         }
 
-        match self.config.supports_images {
+        match self.config.model.supports_images {
             Some(false) => Err(AgentError::Provider(ProviderError::UnsupportedModel(
                 format!(
                     "model `{}` does not accept image input; remove the attachment or choose an \
                      image-capable model",
-                    self.config.model
+                    self.config.model.model
                 ),
             ))),
             None if !self.warned_unknown_images.swap(true, Ordering::Relaxed) => {
                 events.send(AgentEvent::Warning {
                     message: format!(
                         "image capability for `{}` is unknown; attempting the request",
-                        self.config.model
+                        self.config.model.model
                     ),
                 });
 
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+}
+
+/// Stages the initial wiring for an [`Agent`].
+///
+/// The builder owns every value that cannot change without constructing a new
+/// agent; state that a runtime reconfigures later stays on the setters. Fields
+/// stay private so the construction recipe is the only way to assemble one.
+pub struct AgentBuilder {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    policy: Policy,
+    config: AgentConfig,
+    context: ToolContext,
+    codemode_runner: Option<Arc<dyn crate::codemode::Runner>>,
+    codemode_timeout: std::time::Duration,
+    journal: Arc<dyn AgentJournal>,
+    compactor: Option<Arc<dyn ContextCompactor>>,
+    projection: Option<Projection>,
+    reasoning: (ReasoningEffort, ReasoningProfile),
+}
+
+impl AgentBuilder {
+    /// Install the codemode runner and its wall deadline as one pair.
+    pub fn codemode(
+        mut self,
+        runner: Arc<dyn crate::codemode::Runner>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        self.codemode_runner = Some(runner);
+        self.codemode_timeout = timeout;
+        self
+    }
+
+    /// Install the conversation journal; `None` keeps the null journal.
+    pub fn journal(mut self, journal: Option<Arc<dyn AgentJournal>>) -> Self {
+        if let Some(journal) = journal {
+            self.journal = journal;
+        }
+        self
+    }
+
+    /// Install the compactor used at step boundaries.
+    pub fn compactor(mut self, compactor: Arc<dyn ContextCompactor>) -> Self {
+        self.compactor = Some(compactor);
+        self
+    }
+
+    /// Restore the summary projection that belongs with the initial conversation.
+    pub fn projection(mut self, projection: Option<Projection>) -> Self {
+        self.projection = projection;
+        self
+    }
+
+    /// Stage the requested effort and the selected model's levels.
+    ///
+    /// Build clamps the effort through the profile once, before the first turn,
+    /// so the live value never disagrees with what the request sends.
+    pub fn reasoning(mut self, effort: ReasoningEffort, profile: ReasoningProfile) -> Self {
+        self.reasoning = (effort, profile);
+        self
+    }
+
+    /// Create the agent with fresh counters, steering, and mode state.
+    pub fn build(self) -> Agent {
+        let (requested_effort, reasoning_profile) = self.reasoning;
+        let effort = reasoning_profile.clamp(requested_effort);
+
+        Agent {
+            provider: self.provider,
+            tools: self.tools,
+            activation: Mutex::default(),
+            policy: self.policy,
+            config: self.config,
+            context: self.context,
+            turns: AtomicU64::new(0),
+            steps: AtomicU32::new(0),
+            compactions: AtomicU64::new(0),
+            journal: self.journal,
+            compactor: self.compactor,
+            projection: Mutex::new(self.projection),
+            usage_baseline: Mutex::new(None),
+            steering: Steering::default(),
+            requested_mode: AtomicU8::new(0),
+            mode_requested: tokio::sync::Notify::new(),
+            codemode_runner: self.codemode_runner,
+            codemode_timeout: self.codemode_timeout,
+            mode_change: Mutex::new(None),
+            warned_unknown_images: AtomicBool::new(false),
+            reasoning_effort: Mutex::new(effort),
+            reasoning_profile,
+            soft_stop: Mutex::new(None),
+            snapshot: None,
         }
     }
 }
@@ -3000,7 +3101,7 @@ mod tests {
     }
 
     fn agent_with(tools: ToolRegistry) -> Agent {
-        let mut agent = Agent::new(
+        Agent::builder(
             Arc::new(WatchingProvider::new(
                 Vec::new(),
                 Arc::new(Mutex::new(Vec::new())),
@@ -3009,11 +3110,9 @@ mod tests {
             Policy::new(Mode::Coding),
             AgentConfig::new("test/model", "system"),
             ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
-        );
-
-        agent.set_codemode_runner(Arc::new(NoopRunner));
-
-        agent
+        )
+        .codemode(Arc::new(NoopRunner), crate::codemode::DEFAULT_TIMEOUT)
+        .build()
     }
 
     /// Codemode is offered only when the request has something to compose, and

@@ -61,6 +61,8 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `agent.reasoning_effort` | enum | `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `agent.mode` | `"coding"` \| `"plan"` | `plan` denies writes and sandboxes shell commands. |
 | `agent.system_prompt_extra` | lines | Appended to the system prompt. |
+| `agent.compaction.threshold_percent` | int | Start automatic compaction once the estimate reaches this percentage (1–100) of the context window, when earlier than the built-in reserve trigger. `100` opts a model out of a global earlier trigger. **Home Manager only.** |
+| `agent.compaction.models` | attrs of int | Per-model percentages (1–100) keyed by an exact canonical `route:model-id` pin, e.g. `"opencode-go:deepseek-v4.1-flash"`. An exact entry wins over `threshold_percent` and never matches the same id on another route. **Home Manager only.** |
 | `shell.default_timeout_ms` | int | Default shell timeout. |
 | `shell.max_output_bytes` | int | Captured output cap. |
 | `shell.deny_env` | list of string | Env vars stripped from every tool shell. |
@@ -94,7 +96,7 @@ Options mirror `config.toml`. Numeric limits start at `1`, except `shell.default
 | `mcp.servers.<name>.headers` | attrs of string | Header name to env var *name*. |
 | `mcp.servers.<name>.plan` | `"read-only"` \| `"mutating"` | `read-only` allows the server in plan mode. |
 
-dx ignores `network.proxy`, `provider.base_url`, `skills.paths`, `[mcp.servers.*]`, and `[warming]` in system config, because they redirect credentials, widen sandbox reads, launch programs, or spend money in the background. The NixOS module therefore omits them; set them in Home Manager or in a `--config` file (`DX_BASE_URL` is also available for the provider endpoint).
+dx ignores `network.proxy`, `provider.base_url`, `skills.paths`, `[mcp.servers.*]`, `[warming]`, and `[agent.compaction]` in system config, because they redirect credentials, widen sandbox reads, launch programs, spend money in the background, or spend it on extra summarize requests. The NixOS module therefore omits them; set them in Home Manager or in a `--config` file (`DX_BASE_URL` is also available for the provider endpoint).
 
 ### Outbound HTTP proxy
 
@@ -161,4 +163,4 @@ Names are one path segment of letters, digits, `.`, `_`, or `-`; anything else f
 
 ## Checks
 
-`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `network.proxy`, `provider.base_url`, `skills.paths`, or `warming`, skills link individually, and invalid skill names fail.
+`nix flake check` builds the package, runs the test suite (`dx-tests`), and evaluates both modules (`dx-modules`) without activation or network: enabling installs `dx`, only configured settings reach the TOML, the system module never exposes `network.proxy`, `provider.base_url`, `skills.paths`, `warming`, or `agent.compaction`, skills link individually, and invalid skill names fail.

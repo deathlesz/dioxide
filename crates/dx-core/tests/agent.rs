@@ -20,8 +20,8 @@ use dx_core::tool::{
     ToolSpec, ToolStatus,
 };
 use dx_core::{
-    Agent, AgentConfig, COMPACTION_RESERVE_TOKENS, Continuation, TurnFinishReason,
-    estimate_projected, estimate_tokens,
+    Agent, AgentConfig, AgentModelProfile, COMPACTION_RESERVE_TOKENS, Continuation,
+    TurnFinishReason, estimate_projected, estimate_tokens,
 };
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
@@ -312,7 +312,14 @@ struct SpawnRecordingTool {
 }
 
 /// What `ToolContext::spawn` held on one dispatch.
-type SpawnSnapshot = (String, Option<u64>, Option<u32>, ReasoningEffort);
+type SpawnSnapshot = (
+    String,
+    Option<u64>,
+    Option<u32>,
+    ReasoningEffort,
+    Option<bool>,
+    Option<bool>,
+);
 
 #[async_trait]
 impl Tool for SpawnRecordingTool {
@@ -334,6 +341,8 @@ impl Tool for SpawnRecordingTool {
             ctx.spawn.context_limit,
             ctx.spawn.max_output_tokens,
             ctx.spawn.reasoning_effort,
+            ctx.spawn.supports_images,
+            ctx.spawn.supports_reasoning,
         ));
 
         Ok(ToolOutput::text("recorded"))
@@ -385,6 +394,113 @@ async fn a_model_specific_reasoning_profile_drives_the_request() {
         request.reasoning_value.as_deref(),
         Some("high-provider-value")
     );
+}
+
+#[tokio::test]
+async fn builder_applies_initial_wiring_to_the_first_turn() {
+    use dx_core::provider::ReasoningProfile;
+
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let journal = Arc::new(FailingJournal::default());
+    // Only low and high exist here, and high maps to a provider-specific value.
+    let profile = ReasoningProfile::from_support(Some(true))
+        .with_mapped(ReasoningEffort::Minimal, None)
+        .with_mapped(ReasoningEffort::Medium, None)
+        .with_mapped(
+            ReasoningEffort::High,
+            Some("high-provider-value".to_owned()),
+        );
+
+    let agent = Agent::builder(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "system"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    )
+    .journal(Some(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>))
+    .projection(Some(dx_core::Projection {
+        summary: "earlier turns".to_owned(),
+        covered_messages: 1,
+    }))
+    .reasoning(ReasoningEffort::Medium, profile)
+    .build();
+
+    // The startup clamp reaches the live agent, not only the request path.
+    assert_eq!(agent.reasoning_effort(), ReasoningEffort::High);
+
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("covered prompt");
+    conversation.push_user_text("kept prompt");
+
+    let (emitter, _events) = EventEmitter::channel();
+
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn runs");
+
+    {
+        let attempts = journal.attempts.lock().expect("attempt log");
+
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(attempts[0].model, "test/model");
+
+        let sent = requests.lock().expect("request log");
+        let sent_texts: Vec<_> = sent[0]
+            .messages
+            .iter()
+            .map(dx_core::Message::text)
+            .collect();
+
+        assert_eq!(sent[0].reasoning, ReasoningEffort::High);
+        assert_eq!(
+            sent[0].reasoning_value.as_deref(),
+            Some("high-provider-value")
+        );
+        assert!(
+            sent[0]
+                .system
+                .ends_with("[earlier conversation summary]\nearlier turns")
+        );
+        assert_eq!(sent_texts, ["kept prompt"]);
+    }
+
+    let default_provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let default_requests = default_provider.requests();
+    let agent = Agent::builder(
+        Arc::new(default_provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "system"),
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    )
+    .build();
+    let mut conversation = Conversation::new();
+
+    conversation.push_user_text("covered prompt");
+    conversation.push_user_text("kept prompt");
+
+    let (emitter, _events) = EventEmitter::channel();
+
+    agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("turn runs");
+
+    let sent = default_requests.lock().expect("request log");
+    let sent_texts: Vec<_> = sent[0]
+        .messages
+        .iter()
+        .map(dx_core::Message::text)
+        .collect();
+
+    assert_eq!(sent[0].reasoning, ReasoningEffort::Default);
+    assert_eq!(sent[0].reasoning_value, None);
+    assert_eq!(sent_texts, ["covered prompt", "kept prompt"]);
+    assert!(!sent[0].system.contains("[earlier conversation summary]"));
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +874,14 @@ fn an_unsupported_model_resets_reasoning_with_a_warning() {
 
     let warning = harness
         .agent
-        .set_model_profile("test/model", 8_000, 1_000, Some(true), Some(false))
+        .set_model_profile(AgentModelProfile {
+            model: "test/model".to_owned(),
+            context_limit: Some(8_000),
+            max_output_tokens: Some(1_000),
+            compaction_threshold_percent: None,
+            supports_images: Some(true),
+            supports_reasoning: Some(false),
+        })
         .expect("warning");
 
     assert!(
@@ -777,7 +900,14 @@ fn an_unsupported_model_resets_reasoning_with_a_warning() {
     assert!(
         harness
             .agent
-            .set_model_profile("test/model", 8_000, 1_000, Some(true), Some(true))
+            .set_model_profile(AgentModelProfile {
+                model: "test/model".to_owned(),
+                context_limit: Some(8_000),
+                max_output_tokens: Some(1_000),
+                compaction_threshold_percent: None,
+                supports_images: Some(true),
+                supports_reasoning: Some(true),
+            })
             .is_none()
     );
     assert_eq!(
@@ -1907,35 +2037,56 @@ async fn a_switched_model_reaches_the_tool_context_at_the_next_dispatch() {
         })],
     );
 
+    harness.agent.set_model_profile(AgentModelProfile {
+        model: "test/model".to_owned(),
+        context_limit: Some(8_000),
+        max_output_tokens: Some(1_000),
+        compaction_threshold_percent: None,
+        supports_images: Some(false),
+        supports_reasoning: Some(true),
+    });
+
     let first = harness.run().await.expect("first turn");
 
     assert_eq!(first.finish, dx_core::TurnFinish::Stop);
 
-    harness
-        .agent
-        .set_model_profile("vendor/switched", 200_000, 16_384, None, None);
+    harness.agent.set_model_profile(AgentModelProfile {
+        model: "vendor/switched".to_owned(),
+        context_limit: Some(200_000),
+        max_output_tokens: Some(16_384),
+        compaction_threshold_percent: None,
+        supports_images: Some(true),
+        supports_reasoning: None,
+    });
     harness.agent.set_reasoning_effort(ReasoningEffort::High);
 
     harness.run().await.expect("second turn");
 
+    let snapshots = snapshots.lock().expect("spawn log");
+
     assert_eq!(
-        *snapshots.lock().expect("spawn log"),
-        vec![
-            (
-                "test/model".to_owned(),
-                None,
-                None,
-                ReasoningEffort::Default
-            ),
-            (
-                "vendor/switched".to_owned(),
-                Some(200_000),
-                Some(16_384),
-                ReasoningEffort::High
-            ),
-        ],
-        "each dispatch carries the model, window, output budget, and reasoning level the \
-         agent has at that moment"
+        snapshots[0],
+        (
+            "test/model".into(),
+            Some(8_000),
+            Some(1_000),
+            ReasoningEffort::Default,
+            Some(false),
+            Some(true)
+        )
+    );
+    assert_eq!(
+        snapshots[1],
+        (
+            "vendor/switched".into(),
+            Some(200_000),
+            Some(16_384),
+            ReasoningEffort::High,
+            Some(true),
+            None
+        ),
+        "each dispatch carries the model, window, output budget, reasoning level, and \
+         capabilities the agent has at that moment"
     );
 }
 
@@ -2102,8 +2253,8 @@ async fn separate_compactions_use_distinct_request_prefixes() {
     ]);
     let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
-    config.max_output_tokens = Some(20);
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = Some(20);
     config.request_namespace = "session-1".to_owned();
 
     let mut agent = Agent::new(
@@ -2151,9 +2302,9 @@ async fn compaction_commits_a_projection_only_after_success() {
     let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
     let mut config = agent.config().clone();
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
-    config.max_output_tokens = Some(20);
-    agent = Agent::new(
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = Some(20);
+    agent = Agent::builder(
         Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
             "finish",
         )])),
@@ -2161,15 +2312,16 @@ async fn compaction_commits_a_projection_only_after_success() {
         Policy::new(Mode::Coding),
         config,
         ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
-    );
-    agent.set_compactor(Arc::new(FixedCompactor {
+    )
+    .compactor(Arc::new(FixedCompactor {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "summary of the first turn".to_owned(),
             chunks: 1,
         }),
         called: Arc::clone(&called),
         prefix_len: Arc::clone(&prefix_len),
-    }));
+    }))
+    .build();
 
     let mut conversation = compactable_conversation(10);
 
@@ -2211,8 +2363,8 @@ async fn compaction_failure_retains_the_original_context_and_stops() {
     );
     let mut config = agent.config().clone();
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
-    config.max_output_tokens = Some(20);
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = Some(20);
     let agent = {
         let mut rebuilt = Agent::new(
             Arc::new(ScriptedProvider::new(vec![])),
@@ -2327,8 +2479,8 @@ async fn a_failed_compaction_still_journals_its_attempts_and_usage() {
     );
     let mut config = agent.config().clone();
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
-    config.max_output_tokens = Some(20);
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = Some(20);
 
     let journal = Arc::new(FailingJournal::default());
     let mut agent = Agent::new(
@@ -2385,7 +2537,7 @@ async fn provider_usage_is_the_compaction_baseline() {
     ]);
     let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
 
     let mut agent = Agent::new(
         Arc::new(provider),
@@ -2434,7 +2586,7 @@ async fn a_split_turn_is_summarized_as_two_ordered_segments() {
         );
         let mut config = agent.config().clone();
 
-        config.context_limit = Some(TEST_CONTEXT_LIMIT);
+        config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
         agent = Agent::new(
             Arc::new(ScriptedProvider::new(vec![
                 ScriptedProvider::text_step("finish"),
@@ -2500,7 +2652,7 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
         );
         let mut config = agent.config().clone();
 
-        config.context_limit = Some(TEST_CONTEXT_LIMIT);
+        config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
         agent = Agent::new(
             Arc::new(ScriptedProvider::new(vec![
                 ScriptedProvider::text_step("first"),
@@ -2902,8 +3054,8 @@ async fn cancelled_compaction_ends_the_turn_as_cancelled_and_retains_the_context
         let called = Arc::new(AtomicUsize::new(0));
         let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-        config.context_limit = Some(TEST_CONTEXT_LIMIT);
-        config.max_output_tokens = Some(20);
+        config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+        config.model.max_output_tokens = Some(20);
 
         // No scripted steps: a turn that continued past the cancel would fail
         // on its model request instead of reporting the cancel.
@@ -2965,8 +3117,8 @@ async fn cancelled_compaction_ends_the_turn_as_cancelled_and_retains_the_context
 async fn a_window_with_nothing_to_compact_still_runs_the_turn() {
     let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-    config.context_limit = Some(500);
-    config.max_output_tokens = Some(50);
+    config.model.context_limit = Some(500);
+    config.model.max_output_tokens = Some(50);
 
     let mut agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
@@ -3019,6 +3171,138 @@ async fn a_window_with_nothing_to_compact_still_runs_the_turn() {
     assert!(
         message.contains("already fills the retention budget"),
         "unexpected warning text: {message}"
+    );
+}
+
+/// A configured threshold starts compaction before the reserve crossing; with
+/// nothing configured the same conversation stays uncompacted.
+#[tokio::test]
+async fn a_configured_compaction_threshold_starts_compaction_earlier() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![
+            ScriptedProvider::text_step("first"),
+            ScriptedProvider::text_step("second"),
+        ])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "early summary".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::clone(&called),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    // Nine large turns exceed the 20,000 token retention budget, so a safe cut
+    // exists, but they stay under the reserve crossing at 40,000 - 16,384, so
+    // only the configured percentage can start compaction here.
+    let mut conversation = compactable_conversation(9);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut uncompacted = conversation.clone();
+
+    agent
+        .run(&mut uncompacted, &emitter, &cancel)
+        .await
+        .expect("turn without a configured threshold");
+
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert!(agent.projection().is_none());
+
+    agent.set_model_profile(AgentModelProfile {
+        model: "test/model".to_owned(),
+        context_limit: Some(TEST_CONTEXT_LIMIT),
+        max_output_tokens: None,
+        compaction_threshold_percent: Some(30),
+        supports_images: None,
+        supports_reasoning: None,
+    });
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn with a configured threshold");
+
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(agent.projection().is_some());
+}
+
+/// An early-only crossing with nothing safe to summarize must neither add a
+/// warning nor force a summary: the request goes out normally.
+#[tokio::test]
+async fn an_early_compaction_threshold_with_nothing_to_compact_stays_silent() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.compaction_threshold_percent = Some(10);
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(
+            "answer",
+        )])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "unused".to_owned(),
+            chunks: 1,
+        }),
+        called: Arc::clone(&called),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let mut conversation = Conversation::new();
+
+    // About 6,000 estimated tokens: past the 10% crossing at 4,000, far below
+    // the reserve crossing at 23,616, and one message can never be split into a
+    // summarized prefix and a kept suffix.
+    conversation.push_user_text("x".repeat(24_000));
+
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("an early threshold with nothing to compact must not fail the turn");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    assert!(
+        observed
+            .iter()
+            .any(|event| matches!(event, AgentEvent::TextDelta { text } if text == "answer")),
+        "the turn must still answer: {observed:?}"
+    );
+    assert!(
+        !observed
+            .iter()
+            .any(|event| matches!(event, AgentEvent::CompactionStarted { .. })),
+        "nothing safe can be summarized: {observed:?}"
+    );
+    assert!(
+        !observed
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Warning { .. })),
+        "an early-only crossing must not warn about a missing cut: {observed:?}"
     );
 }
 
@@ -3117,8 +3401,8 @@ async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
     let rejected = Arc::clone(&provider.rejected);
     let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-    config.context_limit = Some(WINDOW);
-    config.max_output_tokens = Some(OUTPUT_BUDGET);
+    config.model.context_limit = Some(WINDOW);
+    config.model.max_output_tokens = Some(OUTPUT_BUDGET);
 
     let mut agent = Agent::new(
         Arc::new(provider),
@@ -3147,7 +3431,7 @@ async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
         conversation.messages(),
         None,
         &[],
-        estimate_tokens(&config.system),
+        estimate_tokens(agent.system_prompt()),
     );
 
     assert!(
@@ -3213,7 +3497,7 @@ fn a_side_request_carries_the_conversation_without_tools() {
     let last = request.messages.last().expect("the side question").text();
 
     assert!(last.contains("what does the sandbox deny?"), "{last}");
-    assert_eq!(request.system, agent.config().system);
+    assert_eq!(request.system, agent.system_prompt());
 }
 
 /// Both `/btw` paths frame the question identically: a tool-less prose answer.
@@ -3250,7 +3534,7 @@ fn a_side_request_tells_the_model_its_reply_carries_no_tools() {
 
     for (path, request) in requests {
         assert!(request.tools.is_empty(), "{path}: {:?}", request.tools);
-        assert_eq!(request.system, agent.config().system, "{path}");
+        assert_eq!(request.system, agent.system_prompt(), "{path}");
 
         let framed = request.messages.last().expect("the side question").text();
 
@@ -3478,6 +3762,66 @@ async fn a_side_request_does_not_consume_a_pending_mode_change() {
         "the mode change was consumed by the side request: {}",
         sent[0].system
     );
+}
+
+#[tokio::test]
+async fn mode_prompts_follow_committed_policy_and_live_replacement() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut config = AgentConfig::new("test/model", "coding base");
+
+    config.system_prompts = dx_core::SystemPrompts::ByMode {
+        coding: "coding base\nThe coding rules.".to_owned(),
+        plan: "plan base\nThe plan rules.".to_owned(),
+    };
+
+    let mut agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let mut conversation = Conversation::new();
+
+    // A pending request selects nothing: only the committed policy does.
+    agent.request_mode(Mode::Plan);
+
+    let side_before_switch = agent.side_request(&conversation, "what next?");
+
+    assert!(side_before_switch.system.starts_with("coding base"));
+    assert!(!side_before_switch.system.contains("plan base"));
+
+    agent.switch_mode(Mode::Plan);
+
+    let side_after_switch = agent.side_request(&conversation, "what next?");
+
+    assert!(side_after_switch.system.starts_with("plan base"));
+
+    // Replacing the pair while plan mode is active takes effect without a
+    // separate prompt-cache update, and the switch notice survives the side
+    // request made after the switch.
+    agent.set_system_prompts(
+        "new coding base\nThe new coding rules.".to_owned(),
+        "new plan base\nThe new plan rules.".to_owned(),
+    );
+
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("turn runs");
+
+    let sent = requests.lock().expect("request log");
+
+    assert!(sent[0].system.starts_with("new plan base"));
+    assert!(!sent[0].system.contains("coding base"));
+
+    let notice = dx_core::policy::mode_change_section(Mode::Coding, Mode::Plan).unwrap();
+
+    assert!(sent[0].system.contains(notice.as_str()));
 }
 
 // ---------------------------------------------------------------------------
@@ -3877,8 +4221,8 @@ async fn a_summary_never_receives_continuation_state() {
     let visible = Arc::new(AtomicUsize::new(0));
     let mut config = AgentConfig::new("test/model", "you are a test agent");
 
-    config.context_limit = Some(TEST_CONTEXT_LIMIT);
-    config.max_output_tokens = Some(20);
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = Some(20);
 
     let mut agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![ScriptedProvider::text_step(

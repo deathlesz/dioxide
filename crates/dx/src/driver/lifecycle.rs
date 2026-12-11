@@ -68,7 +68,7 @@ impl Lifecycle {
     /// Publish the context budget and route of the session now in effect.
     pub(super) fn publish_context(&self, session: &Session) {
         let _ = self.context.send(ContextSnapshot {
-            limit: session.agent.config().context_limit,
+            limit: session.agent.config().model.context_limit,
             route: session_has_model(session).then(|| session.selected_route().id()),
         });
     }

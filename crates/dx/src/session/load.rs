@@ -44,6 +44,7 @@ use super::{
     JOURNAL_VERSION, JournalLine, JournalRecord, LoadedSession, MAX_JOURNAL_BYTES, QueuedInput,
     SessionError, SessionHeader, SessionId,
 };
+use crate::child_journal::ChildResume;
 
 /// Parse journal bytes that are already in memory.
 ///
@@ -564,7 +565,7 @@ fn journaled_usd(value: &str) -> Decimal {
     Decimal::parse(value).unwrap_or_else(Decimal::zero)
 }
 
-/// Rebuild a member's conversation from its own journal.
+/// Rebuild a member's conversation and the summary projection it continues from.
 ///
 /// A child journal uses the nested envelope, so its records are decoded here
 /// rather than through [`scan_records`]; the replay and its no-replay rule are
@@ -576,15 +577,20 @@ fn journaled_usd(value: &str) -> Decimal {
 /// record at a time, so a final record that does not decode is dropped. An
 /// earlier record that does not decode is corruption and fails the load rather
 /// than handing the member a conversation with a hole in it.
-pub(crate) fn replay_child_journal(bytes: &[u8]) -> Result<Conversation, String> {
+pub(crate) fn replay_child_resume(bytes: &[u8]) -> Result<ChildResume, String> {
     let mut scan = child_messages(bytes)?;
+    let conversation = replay_messages(scan.messages, &mut scan.original_ids).conversation;
+    let projection = restored_projection(scan.projections, &conversation);
 
-    Ok(replay_messages(scan.messages, &mut scan.original_ids).conversation)
+    Ok(ChildResume {
+        conversation,
+        projection,
+    })
 }
 
 /// Rebuild a member's conversation for its transcript view.
 ///
-/// The scan is the one [`replay_child_journal`] uses, so the view and a resume
+/// The scan is the one [`replay_child_resume`] uses, so the view and a resume
 /// read the journal the same way. The difference is the verdict on a call the
 /// journal dispatched and never answered: that is not an unknown outcome while
 /// the member is still inside the call, so a working member's unanswered call
@@ -616,6 +622,28 @@ struct ChildScan {
     messages: Vec<RecordedMessage>,
     original_ids: HashSet<CallId>,
     audit: NestedReplay,
+    /// Every compaction the journal recorded, in journal order.
+    projections: Vec<Projection>,
+}
+
+/// The projection a resumed member continues from.
+///
+/// The journal is append-only, so the last compaction it holds is the one in
+/// force. A record covering messages the replay does not have describes a
+/// conversation the member cannot continue, so an older record that still fits
+/// is used instead; a journal without one leaves the member uncompacted with
+/// every message it does have. A projection never rewrites history either way:
+/// it only marks how much of the front of the conversation the summary covers.
+fn restored_projection(
+    projections: Vec<Projection>,
+    conversation: &Conversation,
+) -> Option<Projection> {
+    let present = conversation.messages().len();
+
+    projections
+        .into_iter()
+        .rev()
+        .find(|projection| projection.covered_messages <= present)
 }
 
 /// Decode a child journal into independent conversation and audit projections.
@@ -628,6 +656,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     let mut messages: Vec<RecordedMessage> = Vec::new();
     let mut original_ids: HashSet<CallId> = HashSet::new();
     let mut audit = NestedReplay::default();
+    let mut projections = Vec::new();
 
     for (number, raw) in journal_read::records(accepted) {
         let line = child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
@@ -676,6 +705,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
                         .push(result);
                 }
             }
+            ChildLine::Compaction(projection) => projections.push(projection),
             // Every other record is history for the child's own inspection: it
             // contributes nothing to the conversation.
             ChildLine::Other => {}
@@ -686,6 +716,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
         messages,
         original_ids,
         audit,
+        projections,
     })
 }
 
@@ -757,6 +788,8 @@ enum ChildLine {
     Message(Message),
     Dispatch(ToolCall, Option<CallId>),
     ToolResult(ToolResult, Option<CallId>, Option<serde_json::Value>),
+    /// A committed compaction: the summary a resumed member continues from.
+    Compaction(Projection),
     Other,
 }
 
@@ -788,6 +821,15 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
         arguments: Option<serde_json::Value>,
     }
 
+    /// The projection fields a member continues from. `model` and `chunks`
+    /// describe the request that produced the summary, not the summary, so a
+    /// record that carries extra fields still restores.
+    #[derive(Deserialize)]
+    struct SummaryRecord {
+        summary: String,
+        covered_messages: usize,
+    }
+
     let decoded = match envelope.kind.as_str() {
         "message" => serde_json::from_value::<MessageRecord>(envelope.record)
             .map(|record| ChildLine::Message(record.message)),
@@ -795,6 +837,12 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
             .map(|record| ChildLine::Dispatch(record.call, record.parent_call_id)),
         "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record).map(|record| {
             ChildLine::ToolResult(record.result, record.parent_call_id, record.arguments)
+        }),
+        "compaction" => serde_json::from_value::<SummaryRecord>(envelope.record).map(|record| {
+            ChildLine::Compaction(Projection {
+                summary: record.summary,
+                covered_messages: record.covered_messages,
+            })
         }),
         _ => return Ok(ChildLine::Other),
     };
@@ -1203,7 +1251,12 @@ mod tests {
         let conversations = [
             (root.conversation, Some(root.nested_audit)),
             (child_view, Some(child_audit)),
-            (super::replay_child_journal(child.as_bytes()).unwrap(), None),
+            (
+                super::replay_child_resume(child.as_bytes())
+                    .unwrap()
+                    .conversation,
+                None,
+            ),
         ];
         for (conversation, audit) in conversations {
             let results = conversation
@@ -1351,14 +1404,52 @@ mod tests {
         assert_eq!(results[0].content, "done");
 
         // Resume is untouched: the same unanswered journal stays indeterminate.
-        let resumed = super::replay_child_journal(unanswered.as_bytes()).unwrap();
-        let results = calls(&resumed);
+        let resumed = super::replay_child_resume(unanswered.as_bytes()).unwrap();
+        let results = calls(&resumed.conversation);
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].status, ToolStatus::Indeterminate);
         assert!(
             results[0].content.contains("no unambiguous result"),
             "{}",
             results[0].content
+        );
+    }
+
+    /// A compaction record is not conversation: a member's transcript view still
+    /// shows every message the journal holds, and the resume alone turns the
+    /// record into the projection the next request is built from.
+    #[test]
+    fn a_child_compaction_leaves_the_member_view_and_the_history_whole() {
+        let bytes = [
+            child_record(
+                "message",
+                r#"{"message":{"role":"user","content":[{"kind":"text","text":"first"}]}}"#,
+            ),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"second"}]}}"#,
+            ),
+            child_record(
+                "compaction",
+                r#"{"summary":"the first is summarized","covered_messages":1,"model":"vendor/model","chunks":1}"#,
+            ),
+        ]
+        .join("\n");
+
+        let (view, _audit) = super::replay_child_journal_for_view(bytes.as_bytes(), false)
+            .expect("a compaction record does not break the view");
+
+        assert_eq!(view.messages().len(), 2, "the view shows every message");
+
+        let resume = super::replay_child_resume(bytes.as_bytes()).expect("the resume replays");
+
+        assert_eq!(resume.conversation.messages().len(), 2);
+        assert_eq!(
+            resume
+                .projection
+                .expect("the summary restores")
+                .covered_messages,
+            1
         );
     }
 

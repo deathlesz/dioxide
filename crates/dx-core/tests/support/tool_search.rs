@@ -100,6 +100,35 @@ fn deferred(request: &ProviderRequest) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn eager_registry_offers_deferred_schemas_without_search() {
+    for lazy in [false, true] {
+        let tools =
+            registry([Deferred::new("mcp__fake__read", "Read through MCP")]).with_lazy_mcp(lazy);
+        let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
+        let requests = provider.requests();
+        let mut harness = scripted(provider, tools, Mode::Coding);
+        harness.run().await.unwrap();
+
+        let seen = requests.lock().unwrap();
+        let expected = if lazy {
+            Vec::new()
+        } else {
+            vec!["mcp__fake__read"]
+        };
+        assert_eq!(
+            deferred(&seen[0]),
+            expected,
+            "an eager registry lists the MCP schema on the first request"
+        );
+        assert_eq!(
+            seen[0].tools.iter().any(|tool| tool.name == NAME),
+            lazy,
+            "tool_search is offered only while discovery is lazy"
+        );
+    }
+}
+
+#[tokio::test]
 async fn search_ranks_matches_and_offers_them_at_the_next_boundary() {
     let tools = registry([
         Deferred::new("mcp__zz__read_issue", "Show details.\nPrivate second line."),
@@ -388,7 +417,7 @@ async fn an_activated_schema_updates_the_measured_context_estimate() {
     ]);
     let requests = provider.requests();
     let mut config = AgentConfig::new("test/model", "system");
-    config.context_limit = Some(8_000);
+    config.model.context_limit = Some(8_000);
     let tools = registry([Deferred {
         padding: 33_000,
         ..Deferred::new("mcp__s__large", "Large schema")
