@@ -584,8 +584,9 @@ impl ToolRegistry {
         self.tools.values().map(|tool| tool.spec()).collect()
     }
 
-    pub fn set_lazy_mcp(&mut self, lazy: bool) {
+    pub fn with_lazy_mcp(mut self, lazy: bool) -> Self {
         self.lazy_mcp = lazy;
+        self
     }
 
     pub fn lazy_mcp(&self) -> bool {

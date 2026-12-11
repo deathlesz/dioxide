@@ -57,6 +57,15 @@ pub struct ChildView {
     pub usage: Vec<UsageRecord>,
 }
 
+/// A member's journal replayed: the conversation it continues from and the
+/// summary projection that belongs with it.
+pub struct ChildResume {
+    pub conversation: dx_core::message::Conversation,
+    /// The latest compaction the journal committed, when the replay still holds
+    /// every message it covered.
+    pub projection: Option<dx_core::context::Projection>,
+}
+
 /// The journal one child agent writes to.
 pub struct ChildJournal {
     path: PathBuf,
@@ -148,26 +157,24 @@ impl ChildJournal {
         std::sync::Arc::clone(&self.usage)
     }
 
-    /// Rebuild a member's conversation from the journal it left behind.
+    /// Rebuild a member's conversation, and the summary it continues from, from
+    /// the journal it left behind.
     ///
     /// A member that is restored continues the conversation it had: dropping it
     /// would throw away every tool result it collected, and replaying it would
     /// repeat side effects. A journal that does not exist is a member that never
     /// ran a turn, so the conversation starts empty.
-    pub fn load_conversation(
-        session_dir: &Path,
-        agent: &str,
-    ) -> Result<dx_core::message::Conversation, JournalError> {
+    pub fn load_resume(session_dir: &Path, agent: &str) -> Result<ChildResume, JournalError> {
         let (path, bytes) = Self::read(session_dir, agent)?;
 
-        crate::session::load::replay_child_journal(&bytes).map_err(|error| {
+        crate::session::load::replay_child_resume(&bytes).map_err(|error| {
             JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
         })
     }
 
     /// Rebuild a member's conversation as its transcript view shows it.
     ///
-    /// The scan and the conversation are the same as [`Self::load_conversation`]'s,
+    /// The scan and the conversation are the same as [`Self::load_resume`]'s,
     /// except that a call the journal dispatched and never answered is reported as
     /// running while `working`. A view knows the member is inside the call; a
     /// resume cannot, which is why it keeps the strict classifier.
@@ -476,7 +483,7 @@ impl AgentJournal for ChildJournal {
     /// Ordinary child records keep their existing append/flush behavior.
     ///
     /// It has no separate barrier because it is the member's own record: a
-    /// restored member replays this file through [`Self::load_conversation`],
+    /// restored member replays this file through [`Self::load_resume`],
     /// and every record is written with one buffered append that flushes, so the
     /// append is the whole contract. The root journal keeps the roster and the
     /// reports, and this file keeps the conversation they describe.

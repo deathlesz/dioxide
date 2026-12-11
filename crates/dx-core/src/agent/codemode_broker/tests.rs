@@ -210,13 +210,32 @@ fn fixture_mcp(
     fixture_extra(mode, requests, mcp, &[])
 }
 
+/// Optional construction inputs for [`build_fixture`].
+struct FixtureOptions {
+    search: bool,
+    lazy_mcp: bool,
+    timeout: Duration,
+    runner: Option<Arc<dyn Runner>>,
+}
+
+impl Default for FixtureOptions {
+    fn default() -> Self {
+        Self {
+            search: false,
+            lazy_mcp: true,
+            timeout: codemode::DEFAULT_TIMEOUT,
+            runner: None,
+        }
+    }
+}
+
 fn fixture_extra(
     mode: Mode,
     requests: Vec<Request>,
     mcp: &[(&'static str, Option<&'static str>, ToolEffect)],
     extra: &[(&'static str, ToolEffect)],
 ) -> Fixture {
-    build_fixture(mode, requests, mcp, extra, false)
+    build_fixture(mode, requests, mcp, extra, FixtureOptions::default())
 }
 
 fn build_fixture(
@@ -224,12 +243,12 @@ fn build_fixture(
     requests: Vec<Request>,
     mcp: &[(&'static str, Option<&'static str>, ToolEffect)],
     extra: &[(&'static str, ToolEffect)],
-    search: bool,
+    options: FixtureOptions,
 ) -> Fixture {
-    let mut tools = ToolRegistry::new();
+    let mut tools = ToolRegistry::new().with_lazy_mcp(options.lazy_mcp);
     tools.register(codemode::Codemode);
 
-    if search {
+    if options.search {
         tools.register(crate::tool_search::ToolSearch);
     }
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -269,25 +288,30 @@ fn build_fixture(
         });
     }
 
-    let mut agent = Agent::new(
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let runner = options.runner.unwrap_or_else(|| {
+        Arc::new(Script {
+            n_replies: requests.len(),
+            requests: Mutex::new(Some(
+                requests
+                    .into_iter()
+                    .zip(1..)
+                    .map(|(request, id)| WorkerEvent::Request { id, request })
+                    .collect(),
+            )),
+            replies: replies.clone(),
+        })
+    });
+    let agent = Agent::builder(
         Arc::new(NoProvider),
         Arc::new(tools),
         Policy::new(mode),
         AgentConfig::new("test/model", "system"),
         ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
-    );
-    let replies = Arc::new(Mutex::new(Vec::new()));
-    agent.set_codemode_runner(Arc::new(Script {
-        n_replies: requests.len(),
-        requests: Mutex::new(Some(
-            requests
-                .into_iter()
-                .zip(1..)
-                .map(|(request, id)| WorkerEvent::Request { id, request })
-                .collect(),
-        )),
-        replies: replies.clone(),
-    }));
+    )
+    .codemode(runner, options.timeout)
+    .build();
+
     Fixture {
         agent,
         replies,
@@ -557,7 +581,10 @@ async fn a_nested_search_activates_deferred_schemas() {
         }],
         &[("mcp__fake__read", None, ToolEffect::ReadOnly)],
         &[],
-        true,
+        FixtureOptions {
+            search: true,
+            ..FixtureOptions::default()
+        },
     );
     let (events, _) = EventEmitter::channel();
     let result = agent
@@ -590,9 +617,7 @@ async fn nested_search_without_a_scope_is_hidden_and_denied() {
             &[("mcp__fake__read", None, ToolEffect::ReadOnly)][..],
         ),
     ] {
-        let Fixture {
-            mut agent, replies, ..
-        } = build_fixture(
+        let Fixture { agent, replies, .. } = build_fixture(
             Mode::Coding,
             vec![
                 Request::Search {
@@ -608,9 +633,12 @@ async fn nested_search_without_a_scope_is_hidden_and_denied() {
             ],
             deferred,
             &[],
-            true,
+            FixtureOptions {
+                search: true,
+                lazy_mcp: lazy,
+                ..FixtureOptions::default()
+            },
         );
-        Arc::get_mut(&mut agent.tools).unwrap().set_lazy_mcp(lazy);
         let (events, _) = EventEmitter::channel();
         let result = agent
             .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -654,8 +682,16 @@ fn nested_search_without_a_scope_does_not_make_codemode_available() {
 
 #[tokio::test]
 async fn the_configured_timeout_replaces_the_default_wall() {
-    let Fixture { mut agent, log, .. } = fixture(Mode::Coding, vec![call("bash", "hold")]);
-    agent.set_codemode_timeout(Duration::from_millis(20));
+    let Fixture { agent, log, .. } = build_fixture(
+        Mode::Coding,
+        vec![call("bash", "hold")],
+        &[],
+        &[],
+        FixtureOptions {
+            timeout: Duration::from_millis(20),
+            ..FixtureOptions::default()
+        },
+    );
     let (events, _) = EventEmitter::channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -844,13 +880,22 @@ impl Worker for AwaitingReady {
 
 #[tokio::test]
 async fn cancellation_during_worker_handshake_waits_for_cleanup() {
-    let Fixture { mut agent, log, .. } = fixture(Mode::Coding, Vec::new());
     let ready = Arc::new(tokio::sync::Notify::new());
     let closed = Arc::new(AtomicBool::new(false));
-    agent.set_codemode_runner(Arc::new(AwaitingReady {
+    let runner = Arc::new(AwaitingReady {
         ready: ready.clone(),
         closed: closed.clone(),
-    }));
+    });
+    let Fixture { agent, log, .. } = build_fixture(
+        Mode::Coding,
+        Vec::new(),
+        &[],
+        &[],
+        FixtureOptions {
+            runner: Some(runner),
+            ..FixtureOptions::default()
+        },
+    );
     let (events, _) = EventEmitter::channel();
     let cancel = CancellationToken::new();
     let outer = parent();
@@ -869,10 +914,7 @@ async fn cancellation_during_worker_handshake_waits_for_cleanup() {
 
 #[tokio::test]
 async fn returning_with_pending_calls_closes_without_dispatching_the_queue() {
-    let Fixture { mut agent, log, .. } = fixture(Mode::Coding, Vec::new());
-    let journal = Arc::new(AuditJournal::default());
-    agent.set_journal(journal.clone());
-    agent.set_codemode_runner(Arc::new(Script {
+    let runner = Arc::new(Script {
         requests: Mutex::new(Some(VecDeque::from([
             WorkerEvent::Request {
                 id: 1,
@@ -882,7 +924,21 @@ async fn returning_with_pending_calls_closes_without_dispatching_the_queue() {
         ]))),
         n_replies: 0,
         replies: Arc::new(Mutex::new(Vec::new())),
-    }));
+    });
+    let Fixture { mut agent, log, .. } = build_fixture(
+        Mode::Coding,
+        Vec::new(),
+        &[],
+        &[],
+        FixtureOptions {
+            runner: Some(runner),
+            ..FixtureOptions::default()
+        },
+    );
+    let journal = Arc::new(AuditJournal::default());
+
+    agent.set_journal(journal.clone());
+
     let (events, _) = EventEmitter::channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1041,7 +1097,9 @@ async fn the_wall_deadline_stops_admission_and_finalizes_the_audit() {
 }
 
 struct DiesAfterStart {
-    controls: Arc<Controls>,
+    /// The fixture creates its scheduling controls after this runner, so the
+    /// slot joins the two before the worker reaches its second request.
+    controls: Arc<std::sync::OnceLock<Arc<Controls>>>,
 }
 
 #[async_trait]
@@ -1055,7 +1113,7 @@ impl Runner for DiesAfterStart {
 }
 
 struct DyingWorker {
-    controls: Arc<Controls>,
+    controls: Arc<std::sync::OnceLock<Arc<Controls>>>,
     step: u8,
 }
 
@@ -1075,7 +1133,12 @@ impl Worker for DyingWorker {
                 })
             }
             1 => {
-                self.controls.entered.notified().await;
+                self.controls
+                    .get()
+                    .expect("the fixture installed its scheduling controls")
+                    .entered
+                    .notified()
+                    .await;
                 self.step = 2;
                 Ok(WorkerEvent::Request {
                     id: 2,
@@ -1095,17 +1158,32 @@ impl Worker for DyingWorker {
 
 #[tokio::test]
 async fn worker_failure_marks_dispatched_calls_indeterminate_and_queued_ones_not_executed() {
+    let controls = Arc::new(std::sync::OnceLock::new());
+    let runner = Arc::new(DiesAfterStart {
+        controls: Arc::clone(&controls),
+    });
     let Fixture {
         mut agent,
         log,
-        controls,
+        controls: fixture_controls,
         ..
-    } = fixture(Mode::Coding, Vec::new());
-    agent.set_codemode_runner(Arc::new(DiesAfterStart {
-        controls: controls.clone(),
-    }));
+    } = build_fixture(
+        Mode::Coding,
+        Vec::new(),
+        &[],
+        &[],
+        FixtureOptions {
+            runner: Some(runner),
+            ..FixtureOptions::default()
+        },
+    );
+
+    assert!(controls.set(fixture_controls).is_ok());
+
     let journal = Arc::new(AuditJournal::default());
+
     agent.set_journal(journal.clone());
+
     let (events, _) = EventEmitter::channel();
 
     let result = agent

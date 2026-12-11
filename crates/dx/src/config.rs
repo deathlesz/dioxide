@@ -161,6 +161,35 @@ pub struct AgentSection {
     /// Per-model reasoning overrides: `[agent.models."vendor/model"]`.
     pub models: BTreeMap<String, ModelReasoningSection>,
     pub system_prompt_extra: Option<String>,
+    /// When automatic compaction may start early: `[agent.compaction]`.
+    pub compaction: CompactionSection,
+}
+
+/// `[agent.compaction]`: the configured earlier trigger, as percentages of the
+/// active model's context window.
+///
+/// Percentages are integers from 1 through 100. Keys in `models` are exact
+/// canonical `route:model-id` pins; an empty table grants nothing.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CompactionSection {
+    /// Global percentage, or `None` for the built-in reserve trigger alone.
+    pub threshold_percent: Option<u32>,
+    /// Exact-pin percentages that win over the global value.
+    pub models: BTreeMap<String, u32>,
+}
+
+impl CompactionSection {
+    fn merge_from(&mut self, higher: CompactionSection) {
+        self.threshold_percent = higher.threshold_percent.or(self.threshold_percent);
+        // Entry by entry, so a lower layer's other pins survive.
+        self.models.extend(higher.models);
+    }
+
+    /// Whether this section carries a value instead of being an empty table.
+    fn has_authority_setting(&self) -> bool {
+        self.threshold_percent.is_some() || !self.models.is_empty()
+    }
 }
 
 /// One model's reasoning overrides, in Pi's vocabulary.
@@ -388,6 +417,7 @@ impl FileConfig {
         // Servers are merged by name: a higher layer replaces one definition
         // whole rather than blending a local command with a remote URL.
         self.mcp.servers.extend(higher.mcp.servers);
+        self.agent.compaction.merge_from(higher.agent.compaction);
         self.agents.merge_from(higher.agents);
         self.swarm.merge_from(higher.swarm);
         self.warming.merge_from(higher.warming);
@@ -622,6 +652,8 @@ pub struct Settings {
     pub swarm: SwarmSettings,
     /// Opt-in idle session warming (`[warming]`).
     pub warming: WarmingSettings,
+    /// When automatic compaction starts early (`[agent.compaction]`).
+    pub compaction: CompactionSettings,
     pub model: Option<String>,
     pub base_url: String,
     pub proxy: dx_http::ProxyPolicy,
@@ -745,6 +777,35 @@ impl Default for WarmingSettings {
     }
 }
 
+/// Fully resolved automatic-compaction settings (`[agent.compaction]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionSettings {
+    /// Global percentage of the context window, or `None` for the reserve
+    /// trigger alone.
+    pub threshold_percent: Option<u8>,
+    /// Exact `route:model-id` percentages that win over the global value.
+    pub models: BTreeMap<String, u8>,
+}
+
+impl CompactionSettings {
+    /// The percentage that may start auto-compaction earlier for one model.
+    ///
+    /// `route` is the canonical billing route id of the request (`openrouter`,
+    /// `opencode-go`, or `chatgpt`), or `None` when no route is known. An exact
+    /// `route:model-id` entry wins over the global value; `None` matches no
+    /// exact entry but still finds the global one. With no percentage at all the
+    /// reserve-based trigger stands alone.
+    pub fn threshold_for(&self, route: Option<&str>, model: &str) -> Option<u8> {
+        if let Some(route) = route
+            && let Some(percent) = self.models.get(&format!("{route}:{model}"))
+        {
+            return Some(*percent);
+        }
+
+        self.threshold_percent
+    }
+}
+
 /// Add every built-in role whose name the resolved configuration leaves absent.
 ///
 /// Installed after the last configuration layer is resolved, so a role the user
@@ -859,6 +920,56 @@ fn resolve_swarm(section: SwarmSection) -> Result<SwarmSettings, ConfigError> {
 fn default_swarm_budget() -> dx_core::usage::Decimal {
     dx_core::usage::Decimal::parse(DEFAULT_SWARM_BUDGET_USD)
         .expect("the built-in swarm budget is a dollar amount")
+}
+
+/// Validate and flatten the `[agent.compaction]` section.
+///
+/// The map is keyed by the canonical pin, so a lookup is one exact string. A
+/// key that does not round-trip through [`ModelPin`](crate::model_select::ModelPin)
+/// is refused rather than normalized: two spellings of one pin would otherwise
+/// silently become two entries, one of them unreachable.
+fn resolve_compaction(section: CompactionSection) -> Result<CompactionSettings, ConfigError> {
+    let threshold_percent = match section.threshold_percent {
+        Some(percent) => Some(compaction_percent(
+            "agent.compaction.threshold_percent",
+            percent,
+        )?),
+        None => None,
+    };
+    let mut models = BTreeMap::new();
+
+    for (raw, percent) in section.models {
+        let pin = crate::model_select::ModelPin::parse(&raw).map_err(|error| {
+            ConfigError::Invalid(format!("`agent.compaction.models` key `{raw}`: {error}"))
+        })?;
+        let canonical = pin.to_string();
+
+        if canonical != raw {
+            return Err(ConfigError::Invalid(format!(
+                "`agent.compaction.models` key `{raw}` is not a canonical pin; write `{canonical}`"
+            )));
+        }
+
+        let setting = format!("agent.compaction.models.\"{canonical}\"");
+
+        models.insert(canonical, compaction_percent(&setting, percent)?);
+    }
+
+    Ok(CompactionSettings {
+        threshold_percent,
+        models,
+    })
+}
+
+/// Validate one configured percentage, naming the setting that carried it.
+fn compaction_percent(setting: &str, percent: u32) -> Result<u8, ConfigError> {
+    if !(1..=100).contains(&percent) {
+        return Err(ConfigError::Invalid(format!(
+            "`{setting}` must be between 1 and 100"
+        )));
+    }
+
+    Ok(percent as u8)
 }
 
 /// Parse a human-readable positive duration such as `"30s"`, `"4m"`, `"4m30s"`,
@@ -1293,6 +1404,10 @@ impl FileConfig {
             keys.push("warming".to_owned());
         }
 
+        if self.agent.compaction.has_authority_setting() {
+            keys.push("agent.compaction".to_owned());
+        }
+
         for (name, server) in &self.mcp.servers {
             // Name what the server would do, because "defines an MCP server"
             // does not tell the user whether it runs a program or talks to a
@@ -1556,6 +1671,21 @@ fn restrict_untrusted_layer(
         warming.prompt = None;
     }
 
+    // Moving the compaction trigger earlier spends money on summarize requests
+    // with nobody typing, which is the same class of authority as warming. Both
+    // forms are dropped together, so a restricted layer can neither set a value
+    // nor replace one a lower allowed layer carries.
+    if agent.compaction.has_authority_setting() {
+        warnings.push(format!(
+            "ignoring `agent.compaction` from {} configuration {}: only user configuration, an \
+             explicitly selected --config file, or a trusted project may change when automatic \
+             compaction starts",
+            kind.description(),
+            path.display()
+        ));
+        agent.compaction = CompactionSection::default();
+    }
+
     if raises_output_budget(agent.max_output_tokens, baseline.agent.max_output_tokens) {
         warnings.push(format!(
             "ignoring `agent.max_output_tokens` from {} configuration {}: untrusted configuration \
@@ -1780,6 +1910,7 @@ pub fn resolve(
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
     let swarm = resolve_swarm(merged.swarm)?;
     let warming = resolve_warming(merged.warming, &mut warnings);
+    let compaction = resolve_compaction(merged.agent.compaction)?;
     let lazy_mcp = merged.tools.lazy_mcp.unwrap_or(true);
     let codemode_timeout_ms = merged
         .tools
@@ -1821,6 +1952,7 @@ pub fn resolve(
         agents,
         swarm,
         warming,
+        compaction,
         root,
         launch_dir,
         model,
@@ -2059,6 +2191,24 @@ mod tests {
             &cli,
             env,
             require_model,
+            (&snapshot, project),
+        )
+    }
+
+    /// Resolve a fixture whose paths a test adjusted with a `--config` file.
+    fn resolve_paths(
+        fixture: &Fixture,
+        paths: &ConfigPaths,
+        project: super::ProjectTrust,
+    ) -> Result<super::Settings, ConfigError> {
+        let snapshot = super::ProjectConfigSnapshot::load(&paths.project)?;
+        resolve(
+            fixture.root(),
+            fixture.root().path,
+            paths,
+            &CliOverrides::default(),
+            &fixture.env(),
+            false,
             (&snapshot, project),
         )
     }
@@ -4801,5 +4951,235 @@ mod tests {
         let resolved = super::resolve_warming(config.warming, &mut warnings);
 
         assert!(!resolved.enabled, "a system layer cannot switch warming on");
+    }
+
+    #[test]
+    fn compaction_threshold_merges_by_setting_and_exact_pin() {
+        use super::ProjectTrust::Trusted;
+
+        let fixture = Fixture::new();
+        let mut paths = fixture.paths();
+        let explicit = fixture.dir.path().join("explicit.toml");
+
+        fixture.write(
+            &paths.user,
+            "[agent.compaction]\nthreshold_percent = 80\n\
+             [agent.compaction.models]\n\
+             \"opencode-go:deepseek/deepseek-v4.1-flash\" = 70\n\
+             \"openrouter:vendor/listed\" = 40\n",
+        );
+        fixture.write(
+            &paths.project,
+            "[agent.compaction]\nthreshold_percent = 90\n\
+             [agent.compaction.models]\n\"openrouter:vendor/unlisted\" = 60\n",
+        );
+        fixture.write(
+            &explicit,
+            "[agent.compaction.models]\n\
+             \"opencode-go:deepseek/deepseek-v4.1-flash\" = 65\n",
+        );
+        paths.explicit = Some(explicit);
+
+        let settings =
+            resolve_paths(&fixture, &paths, Trusted).expect("the configured layers resolve");
+        let compaction = &settings.compaction;
+        let go = "deepseek/deepseek-v4.1-flash";
+
+        // The explicit file replaces the user's entry for that one pin; the
+        // global value and the other entries merge independently.
+        assert_eq!(compaction.threshold_for(Some("opencode-go"), go), Some(65));
+        assert_eq!(
+            compaction.threshold_for(Some("openrouter"), "vendor/listed"),
+            Some(40)
+        );
+        assert_eq!(
+            compaction.threshold_for(Some("openrouter"), "vendor/unlisted"),
+            Some(60)
+        );
+        // The trusted project's global value wins over the user's, an exact
+        // entry wins over that global value for its own pin, and a pin no
+        // catalog lists is still a valid key: no catalog was consulted here.
+        assert_eq!(
+            compaction.threshold_for(Some("chatgpt"), "unknown"),
+            Some(90)
+        );
+        // The same id on another route never borrows the exact entry.
+        assert_eq!(
+            compaction.threshold_for(Some("opencode-go"), "vendor/listed"),
+            Some(90)
+        );
+        // Without a known route only the global value applies.
+        assert_eq!(compaction.threshold_for(None, "vendor/listed"), Some(90));
+    }
+
+    #[test]
+    fn compaction_threshold_ignores_restricted_layers_with_a_warning() {
+        use super::ProjectTrust::{Restricted, Trusted};
+
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let restricted = "[agent.compaction]\nthreshold_percent = 95\n\
+                          [agent.compaction.models]\n\
+                          \"opencode-go:user/model\" = 30\n\
+                          \"chatgpt:project/model\" = 50\n";
+
+        fixture.write(
+            &paths.user,
+            "[agent.compaction]\nthreshold_percent = 80\n\
+             [agent.compaction.models]\n\"opencode-go:user/model\" = 70\n",
+        );
+        fixture.write(&paths.project, restricted);
+        fixture.write(
+            &paths.system[0],
+            "[agent.compaction]\nthreshold_percent = 99\n",
+        );
+
+        let settings = resolve_paths(&fixture, &paths, Restricted)
+            .expect("a restricted compaction layer still resolves");
+
+        assert_eq!(
+            settings
+                .compaction
+                .threshold_for(Some("opencode-go"), "user/model"),
+            Some(70),
+            "a restricted layer must not replace an allowed exact entry"
+        );
+        assert_eq!(
+            settings
+                .compaction
+                .threshold_for(Some("chatgpt"), "project/model"),
+            Some(80),
+            "a restricted layer must not add an exact entry"
+        );
+        assert_eq!(
+            settings.compaction.threshold_for(Some("chatgpt"), "other"),
+            Some(80),
+            "a restricted layer must not replace the allowed global value"
+        );
+
+        for scope in ["project", "system"] {
+            assert!(
+                settings
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("agent.compaction") && warning.contains(scope)),
+                "{scope}: {:?}",
+                settings.warnings
+            );
+        }
+
+        // An empty table grants nothing, so it never makes a repository prompt.
+        fixture.write(&paths.project, "[agent.compaction]\n");
+
+        assert!(project_keys(&fixture).expect("keys").is_empty());
+
+        // Either form makes the prompt list the section.
+        for body in [
+            "[agent.compaction]\nthreshold_percent = 90\n",
+            "[agent.compaction.models]\n\"chatgpt:x\" = 50\n",
+        ] {
+            fixture.write(&paths.project, body);
+
+            let keys = project_keys(&fixture).expect("keys");
+
+            assert!(
+                keys.iter().any(|key| key == "agent.compaction"),
+                "{body}: {keys:?}"
+            );
+        }
+
+        // A trusted project applies both forms and warns about neither; the
+        // system layer stays restricted either way, so it is cleared here.
+        fixture.write(&paths.project, restricted);
+        fixture.write(&paths.system[0], "");
+
+        let trusted = resolve_paths(&fixture, &paths, Trusted).expect("settings");
+
+        assert_eq!(
+            trusted.compaction.threshold_for(Some("chatgpt"), "other"),
+            Some(95)
+        );
+        assert_eq!(
+            trusted
+                .compaction
+                .threshold_for(Some("chatgpt"), "project/model"),
+            Some(50)
+        );
+        assert!(
+            !trusted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("agent.compaction")),
+            "{:?}",
+            trusted.warnings
+        );
+    }
+
+    #[test]
+    fn compaction_threshold_rejects_out_of_range_values_and_noncanonical_pins() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let range = "must be between 1 and 100";
+
+        for (contents, expected) in [
+            (
+                "[agent.compaction]\nthreshold_percent = 0\n",
+                &["agent.compaction.threshold_percent", range][..],
+            ),
+            (
+                "[agent.compaction]\nthreshold_percent = 101\n",
+                &["agent.compaction.threshold_percent", range][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"openrouter:vendor/model\" = 0\n",
+                &["agent.compaction.models", "vendor/model", range][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"openrouter:vendor/model\" = 101\n",
+                &["agent.compaction.models", "vendor/model", range][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"vendor/model\" = 70\n",
+                &["agent.compaction.models", "route:model-id"][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"opencode:vendor/model\" = 70\n",
+                &["agent.compaction.models", "unsupported billing route"][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"openrouter:vendor/model \" = 70\n",
+                &["agent.compaction.models", "not a canonical pin"][..],
+            ),
+            (
+                "[agent.compaction.models]\n\"openrouter: vendor/model\" = 70\n",
+                &["agent.compaction.models", "not a canonical pin"][..],
+            ),
+        ] {
+            fixture.write(&paths.project, contents);
+
+            let error = resolve_paths(&fixture, &paths, super::ProjectTrust::Trusted)
+                .expect_err("the value is refused");
+            let message = error.to_string();
+
+            for expected in expected {
+                assert!(message.contains(expected), "{contents}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_threshold_accepts_the_range_endpoints() {
+        let settings = agent_settings(
+            "[agent.compaction]\nthreshold_percent = 1\n\
+             [agent.compaction.models]\n\"chatgpt:unknown-model\" = 100\n",
+        );
+
+        assert_eq!(settings.compaction.threshold_for(None, "anything"), Some(1));
+        assert_eq!(
+            settings
+                .compaction
+                .threshold_for(Some("chatgpt"), "unknown-model"),
+            Some(100)
+        );
     }
 }

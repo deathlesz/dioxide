@@ -5,7 +5,7 @@ mod tools;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dx_core::agent::{Agent, AgentConfig};
+use dx_core::agent::{Agent, AgentConfig, AgentModelProfile, SystemPrompts};
 use dx_core::context::{Projection, resolve_output_budget};
 use dx_core::message::Conversation;
 use dx_core::policy::{Mode, Policy};
@@ -67,6 +67,9 @@ pub struct Session {
     pub model_catalog: Vec<ModelInfo>,
     /// Per-model reasoning overrides from configuration.
     pub reasoning_models: std::collections::BTreeMap<String, crate::config::ModelReasoningSection>,
+    /// The configured automatic-compaction percentages, re-resolved for every
+    /// model change instead of being persisted with the session.
+    pub(crate) compaction: crate::config::CompactionSettings,
     /// Resolved idle session-warming settings for interactive TUI sessions.
     pub warming: crate::config::WarmingSettings,
     pub mode: Mode,
@@ -403,13 +406,20 @@ impl Session {
             .route_cell
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = route;
-        let capability_warning = self.agent.set_model_profile(
-            selected_model.clone(),
-            context_limit,
-            resolved.max_output_tokens,
-            resolved.supports_images,
-            resolved.supports_reasoning,
-        );
+        // The percentage is resolved for the model now in use, so a switch to a
+        // model with no entry returns to the global value instead of keeping the
+        // one it left.
+        let profile = AgentModelProfile {
+            model: selected_model.clone(),
+            context_limit: Some(context_limit),
+            max_output_tokens: Some(resolved.max_output_tokens),
+            compaction_threshold_percent: self
+                .compaction
+                .threshold_for(Some(route.id()), &selected_model),
+            supports_images: resolved.supports_images,
+            supports_reasoning: resolved.supports_reasoning,
+        };
+        let capability_warning = self.agent.set_model_profile(profile);
 
         let mut warning = capability_warning;
         let clamp_warning = self.agent.set_reasoning_profile(resolved.reasoning_profile);
@@ -565,7 +575,7 @@ async fn build_with(
     // settles.
     let prompts = Prompts::render(settings, instructions, &tools.skills, &tools.registry);
 
-    let mut config = agent_config(settings, journal.as_ref(), mode, &model, limits, &prompts);
+    let mut config = agent_config(settings, journal.as_ref(), &model, route, limits, &prompts);
 
     // Child agents need the registry, the tools, and the session state, all of
     // which exist by now. The spawn tools are registered only when enabled, so a
@@ -639,6 +649,7 @@ async fn build_with(
         journal,
         model_catalog: Vec::new(),
         reasoning_models: settings.reasoning_models.clone(),
+        compaction: settings.compaction.clone(),
         warming: settings.warming.clone(),
         mode,
         sandbox_available,
@@ -731,13 +742,6 @@ impl Prompts {
             plan: system_prompt(settings, instructions, skills, Mode::Plan, tools),
         }
     }
-
-    fn initial(&self, mode: Mode) -> String {
-        match mode {
-            Mode::Coding => self.coding.clone(),
-            Mode::Plan => self.plan.clone(),
-        }
-    }
 }
 
 /// The context every tool of this session is dispatched with.
@@ -796,20 +800,27 @@ fn tool_context(
 fn agent_config(
     settings: &Settings,
     journal: Option<&Arc<SessionJournal>>,
-    mode: Mode,
     model: &str,
+    route: Route,
     limits: StartingLimits,
     prompts: &Prompts,
 ) -> AgentConfig {
-    let mut config = AgentConfig::new(model.to_owned(), prompts.initial(mode));
+    let mut config = AgentConfig::new(model.to_owned(), prompts.coding.clone());
 
-    config.system_coding = Some(prompts.coding.clone());
-    config.system_plan = Some(prompts.plan.clone());
+    config.system_prompts = SystemPrompts::ByMode {
+        coding: prompts.coding.clone(),
+        plan: prompts.plan.clone(),
+    };
     config.max_steps = settings.max_steps;
-    config.max_output_tokens = Some(limits.max_output_tokens);
-    config.context_limit = Some(limits.context_limit);
-    // Unknown until the catalog resolves.
-    config.supports_images = None;
+    // Unknown image and reasoning capabilities until the catalog resolves.
+    config.model = AgentModelProfile {
+        model: model.to_owned(),
+        context_limit: Some(limits.context_limit),
+        max_output_tokens: Some(limits.max_output_tokens),
+        compaction_threshold_percent: settings.compaction.threshold_for(Some(route.id()), model),
+        supports_images: None,
+        supports_reasoning: None,
+    };
     config.agent_id = "root".to_owned();
     config.session_id = journal
         .map(|journal| journal.id().to_string())
@@ -839,7 +850,7 @@ struct AgentParts<'a> {
     route_cell: RouteCell,
 }
 
-/// Build the root agent and wire the journal, the compactor, and the profile.
+/// Build the root agent with its journal, compactor, and profile already wired.
 fn assemble_agent(parts: AgentParts<'_>) -> Agent {
     let AgentParts {
         provider,
@@ -854,33 +865,30 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
         route_cell,
     } = parts;
 
-    let mut agent = Agent::new(provider, tools, Policy::new(mode), config, context);
-
-    agent.set_codemode_runner(Arc::new(crate::codemode::ProcessRunner));
-    agent.set_codemode_timeout(settings.codemode_timeout);
-    agent.set_projection(projection);
-    agent.set_reasoning_effort(settings.reasoning_effort);
     // Configuration alone can narrow the levels before any catalog arrives, so
     // apply it here; a later catalog application refreshes the same profile.
-    agent.set_reasoning_profile(crate::model_select::reasoning_profile(
+    let reasoning_profile = crate::model_select::reasoning_profile(
         &[],
         &settings.reasoning_models,
-        agent.model(),
-    ));
-
-    if let Some(journal) = &journal {
-        agent.set_journal(Arc::clone(journal) as Arc<dyn dx_core::journal::AgentJournal>);
-    }
-
+        &config.model.model,
+    );
     let compactor = Arc::new(ModelCompactor::new(RouteSelector::snapshot(
         routing,
         &route_cell,
     )));
 
-    compactor.set_session_id(journal.map(|journal| journal.id().to_string()));
-    agent.set_compactor(compactor);
+    compactor.set_session_id(journal.as_ref().map(|journal| journal.id().to_string()));
 
-    agent
+    Agent::builder(provider, tools, Policy::new(mode), config, context)
+        .codemode(
+            Arc::new(crate::codemode::ProcessRunner),
+            settings.codemode_timeout,
+        )
+        .projection(projection)
+        .reasoning(settings.reasoning_effort, reasoning_profile)
+        .journal(journal.map(|journal| journal as Arc<dyn dx_core::journal::AgentJournal>))
+        .compactor(compactor)
+        .build()
 }
 
 /// Fetch the provider catalog with a metadata-only deadline.
@@ -1150,12 +1158,17 @@ pub(crate) mod tests {
     }
 
     async fn built_session_for(settings: &Settings, model: &str) -> Session {
+        built_session_pin(settings, &format!("openrouter:{model}")).await
+    }
+
+    /// A session built from an exact `route:model-id` pin.
+    async fn built_session_pin(settings: &Settings, pin: &str) -> Session {
         build(
             super::SessionInputs {
                 settings,
                 instructions: &Instructions::default(),
                 questions: None,
-                model: Some(format!("openrouter:{model}")),
+                model: Some(pin.to_owned()),
                 mode: Mode::Coding,
                 conversation: Conversation::new(),
                 projection: None,
@@ -1201,6 +1214,7 @@ pub(crate) mod tests {
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
             warming: crate::config::WarmingSettings::default(),
+            compaction: crate::config::CompactionSettings::default(),
             root: RootInfo {
                 path: PathBuf::from("/work/project"),
                 source: RootSource::Git,
@@ -1258,8 +1272,8 @@ pub(crate) mod tests {
         let session = built_session(&settings).await;
 
         assert!(!session.agent.tool_names().contains(&"bash"));
-        assert!(!session.agent.config().system.contains("- bash:"));
-        assert!(session.agent.config().system.contains("- recall:"));
+        assert!(!session.agent.system_prompt().contains("- bash:"));
+        assert!(session.agent.system_prompt().contains("- recall:"));
     }
 
     #[tokio::test]
@@ -1271,7 +1285,7 @@ pub(crate) mod tests {
         let session = built_session(&settings).await;
 
         assert!(!session.agent.tool_names().contains(&"recall"));
-        assert!(!session.agent.config().system.contains("- recall:"));
+        assert!(!session.agent.system_prompt().contains("- recall:"));
     }
 
     #[tokio::test]
@@ -1289,7 +1303,7 @@ pub(crate) mod tests {
         ] {
             assert!(!names.contains(&absent), "{absent} must not be registered");
             assert!(
-                !session.agent.config().system.contains(absent),
+                !session.agent.system_prompt().contains(absent),
                 "{absent} must not reach the system prompt"
             );
         }
@@ -1348,8 +1362,7 @@ pub(crate) mod tests {
         assert!(
             session
                 .agent
-                .config()
-                .system
+                .system_prompt()
                 .contains("- review: Review a change."),
             "skills reach the initial system prompt"
         );
@@ -1364,10 +1377,13 @@ pub(crate) mod tests {
 
         assert!(session.catalog_pending());
         assert!(session.model_catalog.is_empty());
-        assert_eq!(config.context_limit, Some(DEFAULT_CONTEXT_LIMIT_FALLBACK));
-        assert_eq!(config.max_output_tokens, Some(expected_output));
-        assert_eq!(config.supports_images, None);
-        assert_eq!(config.supports_reasoning, None);
+        assert_eq!(
+            config.model.context_limit,
+            Some(DEFAULT_CONTEXT_LIMIT_FALLBACK)
+        );
+        assert_eq!(config.model.max_output_tokens, Some(expected_output));
+        assert_eq!(config.model.supports_images, None);
+        assert_eq!(config.model.supports_reasoning, None);
         assert_eq!(session.agent.reasoning_effort(), ReasoningEffort::Default);
     }
 
@@ -1544,20 +1560,23 @@ pub(crate) mod tests {
             let config = session.agent.config();
 
             assert_eq!(session.selected_route(), Route::OpenRouter);
-            assert_eq!(config.model, "vendor/model");
+            assert_eq!(config.model.model, "vendor/model");
             assert!(!session.catalog_pending());
 
             if read_fails {
                 assert!(warning.is_some_and(|warning| warning.contains("was not found")));
-                assert_eq!(config.context_limit, Some(settings.context_limit_fallback));
-                assert_eq!(config.supports_images, None);
-                assert_eq!(config.supports_reasoning, None);
+                assert_eq!(
+                    config.model.context_limit,
+                    Some(settings.context_limit_fallback)
+                );
+                assert_eq!(config.model.supports_images, None);
+                assert_eq!(config.model.supports_reasoning, None);
             } else {
                 assert!(warning.is_none(), "{warning:?}");
-                assert_eq!(config.context_limit, Some(64_000));
-                assert_eq!(config.max_output_tokens, Some(4_096));
-                assert_eq!(config.supports_images, Some(true));
-                assert_eq!(config.supports_reasoning, Some(true));
+                assert_eq!(config.model.context_limit, Some(64_000));
+                assert_eq!(config.model.max_output_tokens, Some(4_096));
+                assert_eq!(config.model.supports_images, Some(true));
+                assert_eq!(config.model.supports_reasoning, Some(true));
             }
         }
     }
@@ -1573,10 +1592,145 @@ pub(crate) mod tests {
         let config = session.agent.config();
 
         assert!(!session.catalog_pending());
-        assert_eq!(config.context_limit, Some(64_000));
-        assert_eq!(config.max_output_tokens, Some(4_096));
-        assert_eq!(config.supports_images, Some(true));
-        assert_eq!(config.supports_reasoning, Some(true));
+        assert_eq!(config.model.context_limit, Some(64_000));
+        assert_eq!(config.model.max_output_tokens, Some(4_096));
+        assert_eq!(config.model.supports_images, Some(true));
+        assert_eq!(config.model.supports_reasoning, Some(true));
+    }
+
+    /// The startup pin alone decides which entry applies: the same model id on
+    /// two routes holds two independent values, and a route without an entry of
+    /// its own takes the merged global value.
+    #[tokio::test]
+    async fn compaction_threshold_reads_the_startup_pin() {
+        let mut settings = settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("openrouter:vendor/model".to_owned(), 70);
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+
+        let openrouter = built_session_pin(&settings, "openrouter:vendor/model").await;
+        assert_eq!(
+            openrouter.agent.config().model.compaction_threshold_percent,
+            Some(70)
+        );
+
+        let go = built_session_pin(&settings, "opencode-go:vendor/model").await;
+        assert_eq!(
+            go.agent.config().model.compaction_threshold_percent,
+            Some(40)
+        );
+
+        let chatgpt = built_session_pin(&settings, "chatgpt:vendor/model").await;
+        assert_eq!(
+            chatgpt.agent.config().model.compaction_threshold_percent,
+            Some(80)
+        );
+    }
+
+    /// A model switch re-resolves the percentage for the model now in use. A
+    /// switch to a model with no entry must not keep the one it left.
+    #[tokio::test]
+    async fn compaction_threshold_follows_a_model_switch() {
+        let mut settings = settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+
+        let mut session = built_session_pin(&settings, "openrouter:vendor/model").await;
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            Some(80)
+        );
+
+        session
+            .select_model_from_row("vendor/model", Some("opencode-go"))
+            .expect("the go row is valid");
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            Some(40)
+        );
+
+        session
+            .select_model_from_row("vendor/model", Some("openrouter"))
+            .expect("the openrouter row is valid");
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            Some(80),
+            "the previous model's entry must not carry forward"
+        );
+    }
+
+    /// Without a global value a switch back to an unconfigured model returns to
+    /// the plain reserve trigger.
+    #[tokio::test]
+    async fn compaction_threshold_falls_back_to_the_legacy_trigger() {
+        let mut settings = settings();
+
+        settings
+            .compaction
+            .models
+            .insert("opencode-go:vendor/model".to_owned(), 40);
+
+        let mut session = built_session_pin(&settings, "opencode-go:vendor/model").await;
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            Some(40)
+        );
+
+        session
+            .select_model_from_row("vendor/model", Some("openrouter"))
+            .expect("the openrouter row is valid");
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            None,
+            "no global value leaves the reserve trigger alone"
+        );
+    }
+
+    /// An exact pin applies to a model the catalog does not list, and the
+    /// fallback window is what that threshold is a share of.
+    #[tokio::test]
+    async fn compaction_threshold_for_an_unlisted_pin() {
+        let mut settings = settings();
+
+        settings.compaction.threshold_percent = Some(80);
+        settings
+            .compaction
+            .models
+            .insert("chatgpt:vendor/unlisted".to_owned(), 55);
+
+        let mut session = built_session_pin(&settings, "openrouter:vendor/model").await;
+
+        session
+            .apply_catalog(Ok(catalog_of(vec![model_info()])))
+            .expect("catalog");
+
+        let warning = session
+            .select_model("chatgpt:vendor/unlisted")
+            .expect("an exact pin is valid without a catalog row");
+
+        assert!(
+            warning.is_some_and(|warning| warning.contains("was not found")),
+            "an unknown id still warns"
+        );
+        assert_eq!(
+            session.agent.config().model.compaction_threshold_percent,
+            Some(55)
+        );
+        assert_eq!(
+            session.agent.config().model.context_limit,
+            Some(DEFAULT_CONTEXT_LIMIT_FALLBACK)
+        );
     }
 
     #[tokio::test]
@@ -1666,10 +1820,10 @@ pub(crate) mod tests {
         let config = session.agent.config();
         let expected_output = resolve_output_budget(None, 400_000, None).expect("budget");
 
-        assert_eq!(config.context_limit, Some(400_000));
-        assert_eq!(config.max_output_tokens, Some(expected_output));
-        assert_eq!(config.supports_images, Some(true));
-        assert_eq!(config.supports_reasoning, Some(true));
+        assert_eq!(config.model.context_limit, Some(400_000));
+        assert_eq!(config.model.max_output_tokens, Some(expected_output));
+        assert_eq!(config.model.supports_images, Some(true));
+        assert_eq!(config.model.supports_reasoning, Some(true));
         assert_eq!(
             session.agent.reasoning_profile().levels(),
             [
@@ -1703,7 +1857,7 @@ pub(crate) mod tests {
             .select_model_from_row("vendor/model", Some("chatgpt"))
             .expect("select the subscription row");
 
-        assert_eq!(session.agent.config().context_limit, Some(128_000));
+        assert_eq!(session.agent.config().model.context_limit, Some(128_000));
     }
 
     #[tokio::test]
@@ -1752,7 +1906,10 @@ pub(crate) mod tests {
 
         assert!(!session.catalog_pending());
         assert!(session.model_catalog.is_empty());
-        assert_eq!(config.context_limit, Some(DEFAULT_CONTEXT_LIMIT_FALLBACK));
+        assert_eq!(
+            config.model.context_limit,
+            Some(DEFAULT_CONTEXT_LIMIT_FALLBACK)
+        );
     }
 
     #[tokio::test]
@@ -1850,7 +2007,7 @@ pub(crate) mod tests {
         assert!(warning.is_some());
         assert_eq!(session.agent.model(), "manual/model");
         assert_eq!(
-            session.agent.config().context_limit,
+            session.agent.config().model.context_limit,
             Some(settings.context_limit_fallback)
         );
     }
@@ -1875,7 +2032,7 @@ pub(crate) mod tests {
         assert!(warning.contains("context_limit"), "{warning}");
         assert!(warning.contains("/model"), "{warning}");
         assert_eq!(
-            session.agent.config().context_limit,
+            session.agent.config().model.context_limit,
             Some(DEFAULT_CONTEXT_LIMIT_FALLBACK)
         );
     }
@@ -1893,7 +2050,7 @@ pub(crate) mod tests {
             .expect("catalog applies");
 
         assert!(warning.is_none());
-        assert_eq!(session.agent.config().context_limit, Some(128_000));
+        assert_eq!(session.agent.config().model.context_limit, Some(128_000));
     }
 
     /// `bash` from `PATH`, because the fake server is a script and a Nix build
@@ -1956,7 +2113,7 @@ pub(crate) mod tests {
             "{:?}",
             session.agent.tool_names()
         );
-        assert!(!session.agent.config().system.contains("<mcp>"));
+        assert!(!session.agent.system_prompt().contains("<mcp>"));
 
         let startup = session
             .deferred_mcp
@@ -2000,7 +2157,7 @@ pub(crate) mod tests {
             "an MCP tool named in tools.disabled stayed registered: {names:?}"
         );
 
-        let system = session.agent.config().system.clone();
+        let system = session.agent.system_prompt().to_owned();
 
         assert!(!system.contains("mcp__fake__echo"), "{system}");
         assert!(!system.contains("mcp__fake__fail"), "{system}");
@@ -2192,14 +2349,17 @@ mod routing_tests {
                 route,
                 "{pin} changed the billing route"
             );
-            assert_eq!(config.model, id, "{pin} changed the requested model id");
             assert_eq!(
-                config.context_limit,
+                config.model.model, id,
+                "{pin} changed the requested model id"
+            );
+            assert_eq!(
+                config.model.context_limit,
                 Some(DEFAULT_CONTEXT_LIMIT_FALLBACK),
                 "{pin} adopted another row's context window"
             );
             assert_eq!(
-                config.max_output_tokens,
+                config.model.max_output_tokens,
                 Some(
                     resolve_output_budget(None, DEFAULT_CONTEXT_LIMIT_FALLBACK, None)
                         .expect("budget")
@@ -2207,11 +2367,11 @@ mod routing_tests {
                 "{pin} adopted another row's output limit"
             );
             assert_eq!(
-                config.supports_images, None,
+                config.model.supports_images, None,
                 "{pin} adopted another row's image support"
             );
             assert_eq!(
-                config.supports_reasoning, None,
+                config.model.supports_reasoning, None,
                 "{pin} adopted another row's reasoning support"
             );
             assert!(

@@ -56,6 +56,13 @@ let
   homeSettings = {
     provider.model = "openrouter:test/model";
     agent.reasoning_effort = "high";
+    agent.compaction = {
+      threshold_percent = 80;
+      models = {
+        "opencode-go:deepseek-v4.1-flash" = 70;
+        "openrouter:deepseek/deepseek-v4.1-flash" = 100;
+      };
+    };
     tools.lazy_mcp = false;
     network.proxy = "socks5h://127.0.0.1:1080";
     agents.roles = {
@@ -235,6 +242,14 @@ let
     {
       failed = !systemRejects { warming.enabled = true; };
       message = "NixOS: warming is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { agent.compaction.threshold_percent = 80; };
+      message = "NixOS: agent.compaction is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { agent.compaction.models."openrouter:test/model" = 70; };
+      message = "NixOS: agent.compaction.models is accepted in the system scope";
     }
   ];
 

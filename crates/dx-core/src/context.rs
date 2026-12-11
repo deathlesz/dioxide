@@ -127,6 +127,33 @@ impl ContextBudget {
             && estimated_tokens.saturating_add(self.reserve_tokens) >= self.context_limit
     }
 
+    /// Compaction starts at the earlier of the reserve crossing and the
+    /// configured share of the whole window.
+    ///
+    /// `percent` is the configured `1..=100` share of the window. The percentage
+    /// only moves the trigger earlier: the reserve crossing still fires first
+    /// when the output budget leaves less room, and the window, output headroom,
+    /// and retained suffix are untouched.
+    pub fn should_compact_at(&self, estimated_tokens: u64, percent: Option<u8>) -> bool {
+        if !self.can_compact() {
+            return false;
+        }
+
+        if self.should_compact(estimated_tokens) {
+            return true;
+        }
+
+        let Some(percent) = percent else {
+            return false;
+        };
+
+        // Widened because `context_limit * percent` overflows `u64` for a window
+        // near `u64::MAX`; the crossing rounds up so it is never reached early.
+        let crossing = (u128::from(self.context_limit) * u128::from(percent)).div_ceil(100);
+
+        u128::from(estimated_tokens) >= crossing
+    }
+
     /// Choose the boundary between the summarized prefix and the kept suffix.
     ///
     /// Walk backward until the recent suffix reaches the retention budget, then
@@ -493,6 +520,62 @@ mod tests {
         assert_eq!(budget.keep_recent_tokens, COMPACTION_KEEP_RECENT_TOKENS);
         assert!(!budget.should_compact(100_000 - COMPACTION_RESERVE_TOKENS - 1));
         assert!(budget.should_compact(100_000 - COMPACTION_RESERVE_TOKENS));
+    }
+
+    /// A configured percentage is an earlier trigger, never a replacement: the
+    /// reserve-based crossing stays the safety cap and an unset or 100% value
+    /// leaves the legacy trigger alone.
+    #[test]
+    fn compaction_threshold_starts_at_the_earlier_of_the_percentage_and_the_reserve() {
+        let budget = ContextBudget::new(100_000, None);
+
+        assert_eq!(budget.reserve_tokens, COMPACTION_RESERVE_TOKENS);
+
+        // 70% of a 100,000 token window is 70,000.
+        assert!(!budget.should_compact_at(69_999, Some(70)));
+        assert!(budget.should_compact_at(70_000, Some(70)));
+
+        // Unset and 100% share the reserve crossing at 83,616.
+        for percent in [None, Some(100)] {
+            assert!(!budget.should_compact_at(83_615, percent), "{percent:?}");
+            assert!(budget.should_compact_at(83_616, percent), "{percent:?}");
+        }
+
+        // A window with no room to compact refuses the percentage too.
+        assert!(!ContextBudget::new(1, None).should_compact_at(u64::MAX, Some(1)));
+    }
+
+    /// A window that does not divide evenly rounds the configured crossing up,
+    /// and the largest window must not overflow the multiplication.
+    #[test]
+    fn a_configured_compaction_threshold_rounds_up_without_overflow() {
+        let budget = ContextBudget::new(100_003, None);
+
+        // 100,003 is not divisible by 100, so 70% is 70,002.1 and the crossing
+        // must wait for the next whole token.
+        assert!(!budget.should_compact_at(70_002, Some(70)));
+        assert!(budget.should_compact_at(70_003, Some(70)));
+
+        // 70% of u64::MAX does not fit the u64 product the naive arithmetic
+        // would compute, so this pins the widened estimate.
+        let extreme = ContextBudget::new(u64::MAX, None);
+
+        assert_eq!(extreme.reserve_tokens, COMPACTION_RESERVE_TOKENS);
+        assert!(!extreme.should_compact_at(12_912_720_851_596_686_130, Some(70)));
+        assert!(extreme.should_compact_at(12_912_720_851_596_686_131, Some(70)));
+    }
+
+    /// A large output reserve can cross before the configured percentage, and
+    /// the reserve crossing is then the trigger.
+    #[test]
+    fn a_larger_output_budget_still_triggers_before_the_configured_compaction_threshold() {
+        let budget = ContextBudget::new(100_000, Some(40_000));
+
+        assert_eq!(budget.reserve_tokens, 40_000);
+
+        // The reserve crossing is at 60,000; the requested 90% is at 90,000.
+        assert!(!budget.should_compact_at(59_999, Some(90)));
+        assert!(budget.should_compact_at(60_000, Some(90)));
     }
 
     #[test]

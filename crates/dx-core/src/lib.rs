@@ -38,7 +38,8 @@ pub mod usage;
 pub mod worktree;
 
 pub use agent::{
-    Agent, AgentConfig, ConversationSnapshot, Steering, TurnFinish, TurnFinishReason, TurnOutcome,
+    Agent, AgentBuilder, AgentConfig, AgentModelProfile, ConversationSnapshot, Steering,
+    SystemPrompts, TurnFinish, TurnFinishReason, TurnOutcome,
 };
 pub use board::{
     Addressee, BOARD_NOTICE_POST_BYTES, Board, Mentioned, Post, Recipients, mentions,

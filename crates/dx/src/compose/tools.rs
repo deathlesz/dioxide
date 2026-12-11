@@ -73,11 +73,12 @@ impl ToolSet {
                 .and_then(|journal| crate::session::SessionId::parse(journal.id().as_str()).ok()),
         );
 
-        let mut registry: ToolRegistry = builtin_registry(
+        let mut registry = builtin_registry(
             Arc::clone(&processes),
             skill_library,
             Arc::clone(&attachments) as Arc<dyn dx_tools::AttachmentStore>,
-        );
+        )
+        .with_lazy_mcp(settings.lazy_mcp);
 
         // The cell exists even when recall itself is withheld: the driver keeps it
         // pointing at the live session regardless of which tools are registered.
@@ -90,7 +91,6 @@ impl ToolSet {
             ));
         }
 
-        registry.set_lazy_mcp(settings.lazy_mcp);
         super::withhold_tools(&mut registry, settings);
 
         Self {
