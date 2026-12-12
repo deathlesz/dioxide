@@ -88,7 +88,8 @@ pub trait AgentJournal: Send + Sync {
 
     async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError>;
 
-    /// Durability barrier for a codemode dispatch or result.
+    /// Durability barrier for all nested dispatches and results appended so far.
+    /// A shared barrier does not make the records an atomic transaction.
     async fn sync_nested(&self) -> Result<(), JournalError> {
         self.sync().await
     }

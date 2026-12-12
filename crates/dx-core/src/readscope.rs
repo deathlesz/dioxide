@@ -14,19 +14,19 @@ pub struct ReadScope {
 
 impl ReadScope {
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        let mut canonical = Vec::new();
+        // Compare raw spellings: Path equality ignores a trailing slash,
+        // but resolving "file/" can fail even when "file" is valid.
+        let mut raw: Vec<_> = roots.into_iter().map(PathBuf::into_os_string).collect();
+        raw.sort_unstable();
+        raw.dedup();
 
-        for root in roots {
-            let Ok(path) = std::fs::canonicalize(&root) else {
-                continue;
-            };
+        let mut canonical: Vec<_> = raw
+            .into_iter()
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .collect();
 
-            if !canonical.contains(&path) {
-                canonical.push(path);
-            }
-        }
-
-        canonical.sort();
+        canonical.sort_unstable();
+        canonical.dedup();
 
         Self { roots: canonical }
     }
@@ -68,6 +68,36 @@ mod tests {
         assert!(scope.permits(&inside));
         assert!(!scope.permits(&outside));
         assert!(!scope.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_roots_keep_distinct_spellings_and_resolve_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let file = base.join("file");
+        let root = base.join("root");
+        let alias = base.join("alias");
+        let escape = root.join("escape");
+
+        std::fs::write(&file, "ok").unwrap();
+        std::fs::create_dir(&root).unwrap();
+        symlink(&root, &alias).unwrap();
+        symlink(&base, &escape).unwrap();
+
+        let scope = ReadScope::new([
+            root.clone(),
+            alias,
+            root.clone(),
+            base.join("missing"),
+            base.join("file/"),
+            file.clone(),
+        ]);
+
+        assert_eq!(scope.roots(), &[file, root]);
+        assert!(!scope.permits(&escape));
     }
 
     #[test]

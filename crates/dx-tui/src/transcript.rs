@@ -114,14 +114,9 @@ pub(crate) fn render_transcript(
     }
 
     let start = end.saturating_sub(height);
-    let visible = layout.visible_lines(start, end);
+    let (lines, bands): (Vec<_>, Vec<_>) = layout.visible_lines(start, end).into_iter().unzip();
 
     view.transcript.start = start;
-
-    let lines = visible
-        .iter()
-        .map(|(line, _)| line.clone())
-        .collect::<Vec<_>>();
 
     frame.render_widget(
         Paragraph::new(lines),
@@ -182,7 +177,7 @@ pub(crate) fn render_transcript(
 
     // Paint inset message and tool bands after the text so both styled and
     // padding cells share the color, then reverse the selection on top.
-    for (offset, (_, band)) in visible.iter().enumerate() {
+    for (offset, band) in bands.into_iter().enumerate() {
         let y = area.y + offset as u16;
         let line_index = start + offset;
 
@@ -192,7 +187,7 @@ pub(crate) fn render_transcript(
                 if let Some(cell) = frame.buffer_mut().cell_mut((x, y))
                     && (cell.bg == Color::Reset || Some(cell.bg) == view.theme.bg)
                 {
-                    cell.set_bg(*bg);
+                    cell.set_bg(bg);
                 }
             }
         }
@@ -3943,6 +3938,59 @@ héllo → wörld supercalifragilisticexpialidocious\n";
     }
 
     #[test]
+    fn streamed_paragraph_rebuilds_for_a_new_width_and_theme() {
+        let doc = "line **bold** and `code` with enough words to wrap\n".repeat(8);
+        let mut state = state(Vec::new());
+        let mut layout = TranscriptLayout::default();
+
+        state.apply_event(AgentEvent::TextDelta { text: doc });
+        layout.sync_root(&mut state, 40);
+
+        let narrow = plain(&layout);
+
+        layout.sync_root(&mut state, 72);
+
+        let wide = plain(&layout);
+
+        assert_ne!(
+            narrow, wide,
+            "a width change did not reflow the live paragraph"
+        );
+
+        let mut theme = crate::theme::Theme::fixed();
+
+        theme.fg = ratatui::style::Color::Rgb(1, 2, 3);
+        theme.warning = ratatui::style::Color::Rgb(4, 5, 6);
+        theme.success = ratatui::style::Color::Rgb(7, 8, 9);
+        state.theme = theme;
+        layout.sync_root(&mut state, 72);
+
+        let colors = layout
+            .visible_lines(0, layout.total_lines())
+            .into_iter()
+            .flat_map(|(line, _)| line.spans)
+            .filter_map(|span| span.style.fg)
+            .collect::<Vec<_>>();
+
+        assert!(colors.contains(&theme.fg), "{colors:?}");
+        assert!(
+            colors.contains(&theme.warning),
+            "bold did not use the new theme: {colors:?}"
+        );
+        assert!(
+            colors.contains(&theme.success),
+            "code did not use the new theme: {colors:?}"
+        );
+
+        let streamed = plain(&layout);
+
+        state.flush_streaming();
+        layout.sync_root(&mut state, 72);
+
+        assert_eq!(streamed, plain(&layout));
+    }
+
+    #[test]
     fn streamed_reasoning_renders_like_the_committed_entry() {
         let doc = "## plan\n\n- **bold** step with `code`\n\nmore text here\n";
         let mut state = state(Vec::new());
@@ -4320,6 +4368,39 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         assert_eq!(visible[1].1, Some(state.theme.raised));
         assert_eq!(visible[2].1, Some(state.theme.raised));
         assert!(visible[3..].iter().all(|(_, band)| band.is_none()));
+    }
+
+    #[test]
+    fn selection_crosses_the_last_banded_row() {
+        let mut state = state(vec![
+            Entry::User("hello".to_owned(), dx_core::policy::Mode::Coding),
+            Entry::Info("note".to_owned()),
+        ]);
+        state.transcript.selection = Some(crate::state::Selection {
+            anchor: super::Point::new(2, 10),
+            focus: super::Point::new(3, 10),
+            dragging: true,
+            click_ms: 0,
+            clicks: 1,
+        });
+
+        let mut layout = TranscriptLayout::default();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8))
+            .expect("test terminal");
+        let frame = terminal
+            .draw(|frame| {
+                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout, false)
+            })
+            .expect("draw transcript");
+
+        for (x, y, selected) in [(9, 2, false), (10, 2, true), (9, 3, true), (10, 3, false)] {
+            let cell = &frame.buffer[(x, y)];
+            assert_eq!(cell.bg == state.theme.raised, y == 2);
+            assert_eq!(
+                cell.modifier.contains(ratatui::style::Modifier::REVERSED),
+                selected
+            );
+        }
     }
 
     fn patch(body: &str) -> Entry {

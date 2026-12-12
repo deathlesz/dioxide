@@ -29,6 +29,10 @@ pub enum SseError {
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buffer: Vec<u8>,
+    // First unchecked byte, or a trailing CR awaiting a possible LF.
+    scan: usize,
+    #[cfg(test)]
+    inspected: usize,
     data_lines: Vec<String>,
     event: Option<String>,
     frame_bytes: usize,
@@ -81,6 +85,7 @@ impl SseDecoder {
 
     fn reset(&mut self) {
         self.buffer.clear();
+        self.scan = 0;
         self.data_lines.clear();
         self.event = None;
         self.frame_bytes = 0;
@@ -89,14 +94,16 @@ impl SseDecoder {
     fn take_lines(&mut self, end_of_stream: bool) -> Vec<String> {
         let mut lines = Vec::new();
         let mut start = 0;
-        let mut consumed = 0;
-        let mut index = 0;
+        let mut index = self.scan;
         let buffer = &self.buffer;
 
-        // One forward scan: the previous version searched from index zero for
-        // every line and drained once per line, which is quadratic in the
-        // number of frames a chunk holds.
+        // Scan each byte once across pushes, except for an unresolved CR.
         while index < buffer.len() {
+            #[cfg(test)]
+            {
+                self.inspected += 1;
+            }
+
             let byte = buffer[index];
 
             if byte != b'\n' && byte != b'\r' {
@@ -119,11 +126,11 @@ impl SseDecoder {
             lines.push(String::from_utf8_lossy(&buffer[start..index]).into_owned());
 
             start = next;
-            consumed = next;
             index = next;
         }
 
-        self.buffer.drain(..consumed);
+        self.buffer.drain(..start);
+        self.scan = if end_of_stream { 0 } else { index - start };
 
         if end_of_stream && !self.buffer.is_empty() {
             let remainder = std::mem::take(&mut self.buffer);
@@ -249,11 +256,27 @@ mod tests {
 
     #[test]
     fn decodes_one_byte_at_a_time() {
-        let payload = b"data: alpha\n\ndata: beta\n\n";
+        let payload = "data: alpha\r\n\r\ndata: βeta\r\rdata: 雪".as_bytes();
         let chunks = payload.chunks(1).collect::<Vec<_>>();
         let events = decode_in_chunks(&chunks);
 
-        assert_eq!(events, vec!["alpha", "beta"]);
+        assert_eq!(events, vec!["alpha", "βeta", "雪"]);
+        assert_eq!(events, decode_in_chunks(&[payload]));
+    }
+
+    #[test]
+    fn fragmented_line_scan_is_linear_and_finish_allows_reuse() {
+        let mut decoder = SseDecoder::new();
+        let data = "x".repeat(1024);
+        let line = format!("data: {data}");
+
+        for chunk in line.as_bytes().chunks(1) {
+            assert!(decoder.push(chunk).unwrap().is_empty());
+        }
+
+        assert_eq!(decoder.finish().unwrap()[0].data, data);
+        assert!(decoder.inspected <= line.len());
+        assert_eq!(decoder.push(b"data: next\n\n").unwrap()[0].data, "next");
     }
 
     #[test]
@@ -283,17 +306,22 @@ mod tests {
     #[test]
     fn an_overlong_line_is_rejected_and_clears_the_decoder() {
         let mut decoder = SseDecoder::new();
-        let payload = format!("data: {}\n\n", "a".repeat(MAX_SSE_LINE_BYTES + 1));
-        let error = decoder.push(payload.as_bytes()).expect_err("line limit");
+        let payload = "a".repeat(MAX_SSE_LINE_BYTES);
 
-        assert!(matches!(error, SseError::LineTooLong { .. }), "{error}");
+        for suffix in ["\n\n", ""] {
+            decoder.push(b"data: partial").expect("partial line");
+            let chunk = format!("{payload}{suffix}");
+            let error = decoder.push(chunk.as_bytes()).expect_err("line limit");
 
-        let events = decoder
-            .push(b"data: ok\n\n")
-            .expect("decoder state was reset");
+            assert!(matches!(error, SseError::LineTooLong { .. }), "{error}");
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].data, "ok");
+            let events = decoder
+                .push(b"data: ok\n\n")
+                .expect("decoder state was reset");
+
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, "ok");
+        }
     }
 
     #[test]
