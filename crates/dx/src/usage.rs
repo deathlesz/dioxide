@@ -569,8 +569,8 @@ pub fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, String> {
                         .map(|usage| entry_from_record(&session, usage)),
                 );
             }
-            Err(error) => {
-                tracing::warn!(target: "dx::usage", "skipping session {id}: {error}");
+            Err(_error) => {
+                tracing::warn!(target: "dx::usage", "skipping unreadable session");
             }
         }
     }

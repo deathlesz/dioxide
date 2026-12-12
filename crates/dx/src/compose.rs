@@ -171,7 +171,7 @@ impl Session {
         events: Option<&dx_core::event::EventEmitter>,
     ) {
         for warning in warnings {
-            tracing::warn!(target: "dx::mcp", "{warning}");
+            tracing::warn!(target: "dx::mcp", "MCP startup warning");
 
             if let Some(events) = events {
                 events.send(dx_core::event::AgentEvent::Warning {
@@ -192,7 +192,7 @@ impl Session {
                 let message =
                     format!("`tools.disabled` names `{name}`, which no running MCP server offers");
 
-                tracing::warn!(target: "dx::mcp", "{message}");
+                tracing::warn!(target: "dx::mcp", "disabled MCP tool unavailable");
 
                 if let Some(events) = events {
                     events.send(dx_core::event::AgentEvent::Warning { message });

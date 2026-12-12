@@ -127,35 +127,64 @@ async fn rejection(response: reqwest::Response) -> ProviderError {
     let status = response.status().as_u16();
     let body = bounded_error_body(response).await;
     let error: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    let message = subscription_error(error["error"]["code"].as_str()).unwrap_or(match status {
-        401 => "ChatGPT credentials rejected; reconnect with `dx login chatgpt`",
-        403 => "ChatGPT plan use denied; check account and workspace permissions",
-        404 => "Model not found on the ChatGPT subscription route",
-        429 => "ChatGPT plan limit reached; check ChatGPT Settings → Usage",
-        _ => "ChatGPT subscription request failed",
-    });
+    let message = subscription_error(error["error"]["code"].as_str())
+        .map(|(_, message)| message)
+        .unwrap_or(match status {
+            401 => "ChatGPT credentials rejected; reconnect with `dx login chatgpt`",
+            403 => "ChatGPT plan use denied; check account and workspace permissions",
+            404 => "Model not found on the ChatGPT subscription route",
+            429 => "ChatGPT plan limit reached; check ChatGPT Settings → Usage",
+            _ => "ChatGPT subscription request failed",
+        });
     status_error(status, message.into(), None)
         .classified(dx_openai::error::structured_failure(&error["error"]))
 }
 
-fn subscription_error(code: Option<&str>) -> Option<&'static str> {
+fn subscription_error(code: Option<&str>) -> Option<(&'static str, &'static str)> {
+    // Only fixed strings may cross the diagnostics boundary. Even the code
+    // itself can contain arbitrary server-supplied data.
     Some(match code? {
-        "subscription_sharing_user_not_eligible" => {
-            "This ChatGPT account or workspace is not eligible for plan use"
-        }
-        "subscription_sharing_usage_limit_exceeded" => {
-            "ChatGPT plan limit reached; check ChatGPT Settings → Usage"
-        }
-        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => {
-            "ChatGPT plan usage is temporarily unavailable"
-        }
-        "subscription_sharing_invalid_user" => {
-            "ChatGPT account credentials rejected; reconnect with `dx login chatgpt`"
-        }
+        "rate_limit_exceeded" => (
+            "rate_limited",
+            "ChatGPT rate limit reached (rate_limit_exceeded); try again later",
+        ),
+        "server_error" => (
+            "server_error",
+            "ChatGPT server error (server_error); try again later",
+        ),
+        "insufficient_quota" => (
+            "insufficient_quota",
+            "ChatGPT quota exhausted (insufficient_quota); check account usage",
+        ),
+        "context_length_exceeded" => (
+            "context_length_exceeded",
+            "ChatGPT context limit reached (context_length_exceeded); compact the session",
+        ),
+        "content_policy_violation" | "content_filter" => (
+            "content_filter",
+            "ChatGPT blocked this request under its content policy",
+        ),
+        "subscription_sharing_user_not_eligible" => (
+            "plan_ineligible",
+            "This ChatGPT account or workspace is not eligible for plan use",
+        ),
+        "subscription_sharing_usage_limit_exceeded" => (
+            "plan_limit",
+            "ChatGPT plan limit reached; check ChatGPT Settings → Usage",
+        ),
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => (
+            "plan_unavailable",
+            "ChatGPT plan usage is temporarily unavailable",
+        ),
+        "subscription_sharing_invalid_user" => (
+            "invalid_credentials",
+            "ChatGPT account credentials rejected; reconnect with `dx login chatgpt`",
+        ),
         "subscription_sharing_unsupported_capability"
-        | "subscription_sharing_route_not_supported" => {
-            "ChatGPT plan does not support this request or capability"
-        }
+        | "subscription_sharing_route_not_supported" => (
+            "unsupported_capability",
+            "ChatGPT plan does not support this request or capability",
+        ),
         _ => return None,
     })
 }
@@ -554,6 +583,41 @@ mod tests {
         assert_eq!(records[0].method, "GET");
         assert_eq!(records[0].path, "/v1/models");
         assert_eq!(records[0].authorization.as_deref(), Some("Bearer test-key"));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_distinguish_terminal_failures_without_echoing_provider_data() {
+        let server = FakeServer::start(vec![
+            sse(&[json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":"private"}})]),
+            sse(&[json!({"type":"response.cancelled"})]),
+            sse(&[json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"private"}}})]),
+            sse(&[json!({"type":"error","code":"rate_limit_exceeded"})]),
+            Reply::status(429, r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#),
+            sse(&[json!({"type":"error","error":{"code":"private_code"}})]),
+            sse(&[json!({"type":"response.failed","response":{"error":{"message":"private"}}})]),
+        ]).await;
+        let client = client(&server);
+
+        for expected in [
+            "content policy",
+            "cancelled",
+            "server_error",
+            "rate_limit_exceeded",
+            "rate_limit_exceeded",
+            "stream error",
+            "response.failed",
+        ] {
+            let events: Vec<_> = client.stream(request()).collect().await;
+            let [Err(error)] = events.as_slice() else {
+                panic!("expected terminal failure")
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains(expected) && !message.contains("private"),
+                "{message}"
+            );
+            assert!(!message.contains("failed or was cancelled"));
+        }
     }
 
     #[tokio::test]

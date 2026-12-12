@@ -93,6 +93,24 @@ In the TUI:
 | `/login`, `/logout` | Manage credentials |
 | `↑` / `↓` | Recall earlier prompts |
 
+## Diagnostics
+
+By default dx logs warnings and failures. The TUI writes privately to
+`$XDG_STATE_HOME/dx/logs/dx.log` (normally `~/.local/state/dx/logs/dx.log`)
+starting with the first record. Headless diagnostics go to stderr, not the
+JSON event stream on stdout.
+
+```sh
+dx --log info                     # startup, turns and completion
+DX_LOG=debug dx                   # include provider, tool and journal timings
+dx --log 'warn,dx_core=debug'     # focus on agent steps
+```
+
+Look for the same `request_id` across a model request and its tool calls.
+A failed request includes a category and `elapsed_ms`. Step diagnostics omit
+conversation text, tool arguments, results, credentials and provider bodies.
+Filters apply to dx targets only, not dependency wire logs.
+
 ## Safety
 
 - **Coding mode is autonomous.** No approval prompts and no sandbox: tools run with your privileges. Your safeguards are the mode you pick and where you launch dx.

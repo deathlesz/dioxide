@@ -319,7 +319,17 @@ impl RoutingProvider {
                 let publication = Arc::clone(&publication);
 
                 async move {
+                    let started = std::time::Instant::now();
                     let result = fetch(client, deadline, route.id()).await;
+                    if let Some(catalog) = &result {
+                        tracing::debug!(
+                            route = route.id(),
+                            elapsed_ms = started.elapsed().as_millis(),
+                            success = catalog.is_ok(),
+                            "catalog discovery finished"
+                        );
+                    }
+
                     let result = match (result, scope) {
                         (Some(Ok(models)), Some(path)) => tokio::task::spawn_blocking(move || {
                             // Serialize publication with credential changes, but
@@ -377,6 +387,11 @@ impl RoutingProvider {
             .get(&chosen)
             .cloned();
 
+        tracing::debug!(
+            route = chosen.id(),
+            available = provider.is_some(),
+            "provider selected"
+        );
         match provider {
             Some(provider) => provider.stream(request),
             None => error_stream(unavailable(chosen)),

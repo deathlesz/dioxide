@@ -22,6 +22,7 @@ static SLOTS: Semaphore = Semaphore::const_new(4);
 #[async_trait]
 impl Runner for ProcessRunner {
     async fn start(&self, deadline: Instant) -> Result<Box<dyn Worker>, String> {
+        let started = Instant::now();
         let slot = SLOTS
             .acquire()
             .await
@@ -80,6 +81,11 @@ impl Runner for ProcessRunner {
             let _slot = slot;
             reap(&mut child, &manage, deadline).await;
         });
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "codemode worker launched"
+        );
+
         Ok(Box::new(ProcessWorker {
             stop,
             received,

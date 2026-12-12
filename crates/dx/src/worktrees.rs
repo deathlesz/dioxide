@@ -244,6 +244,7 @@ impl GitWorktrees {
         base_commit: &str,
         ignored_paths: Vec<String>,
     ) -> Result<Worktree, WorktreeError> {
+        let started = std::time::Instant::now();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 WorktreeError::Failed(format!(
@@ -277,6 +278,11 @@ impl GitWorktrees {
                 WorktreeError::Failed(format!("cannot run git worktree add: {error}"))
             })?;
 
+        tracing::debug!(
+            success = output.status.success(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "git worktree add finished"
+        );
         if !output.status.success() {
             return Err(WorktreeError::Failed(format!(
                 "git worktree add failed: {}",
@@ -302,12 +308,12 @@ impl Worktrees for GitWorktrees {
         // path or branch, so a listing that fails cannot clobber anything.
         match self.directory_agents() {
             Ok(found) => agents.extend(found),
-            Err(error) => tracing::debug!(target: "dx::agents", "{error}"),
+            Err(_error) => tracing::debug!(target: "dx::agents", "worktree directory scan failed"),
         }
 
         match self.branch_agents().await {
             Ok(found) => agents.extend(found),
-            Err(error) => tracing::debug!(target: "dx::agents", "{error}"),
+            Err(_error) => tracing::debug!(target: "dx::agents", "worktree branch scan failed"),
         }
 
         agents
@@ -353,8 +359,8 @@ impl Worktrees for GitWorktrees {
             // it is best effort: a status that fails must not refuse the join.
             let ignored_paths = match self.tree_status().await {
                 Ok(status) => status.ignored,
-                Err(error) => {
-                    tracing::debug!(target: "dx::agents", "{error}");
+                Err(_error) => {
+                    tracing::debug!(target: "dx::agents", "worktree status unavailable");
 
                     Vec::new()
                 }
@@ -646,18 +652,18 @@ impl SessionWorktrees {
 
             let probed = match probed {
                 Ok(Ok(trees)) => trees,
-                Ok(Err(error)) => {
+                Ok(Err(_)) => {
                     tracing::debug!(
                         target: "dx::agents",
-                        "worktree isolation is unavailable: {error}"
+                        "worktree isolation is unavailable"
                     );
 
                     return;
                 }
-                Err(error) => {
+                Err(_error) => {
                     tracing::debug!(
                         target: "dx::agents",
-                        "worktree discovery task failed: {error}"
+                        "worktree discovery task failed"
                     );
 
                     return;

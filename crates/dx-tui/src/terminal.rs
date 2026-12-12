@@ -44,7 +44,7 @@ impl TerminalGuard {
                         // interface the user is looking at.
                         tracing::error!(
                             target: "dx::tui",
-                            "panic outside the interface thread: {info}"
+                            "panic outside the interface thread"
                         );
 
                         return;

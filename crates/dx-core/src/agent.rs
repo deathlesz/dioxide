@@ -4,11 +4,13 @@ mod codemode_broker;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::compaction::{
     CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor,
@@ -1288,6 +1290,10 @@ impl Agent {
 
         events.send(AgentEvent::TurnStarted { turn });
 
+        let started = Instant::now();
+        let namespace = self.config.request_namespace.as_str();
+        tracing::info!(namespace, turn, "turn started");
+
         let outcome = self.run_inner(conversation, events, cancel, turn).await;
         let outcome = self.settle_turn(outcome).await;
         let reason = match &outcome {
@@ -1302,6 +1308,13 @@ impl Agent {
             }
         };
 
+        tracing::info!(
+            namespace,
+            turn,
+            reason = reason.as_str(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "turn finished"
+        );
         events.send(AgentEvent::TurnFinished { turn, reason });
         outcome
     }
@@ -1382,14 +1395,40 @@ impl Agent {
             let system_for_estimate = format!("{}{}", self.system_prompt(), conditional);
 
             if self.should_compact(conversation, &tool_specs, &system_for_estimate) {
-                self.compact(
-                    conversation,
-                    &tool_specs,
-                    &system_for_estimate,
-                    events,
-                    cancel,
-                )
-                .await?;
+                let started = Instant::now();
+                let namespace = self.config.request_namespace.as_str();
+                tracing::info!(namespace, turn, step, "compaction started");
+                let result = self
+                    .compact(
+                        conversation,
+                        &tool_specs,
+                        &system_for_estimate,
+                        events,
+                        cancel,
+                    )
+                    .await;
+                let elapsed_ms = started.elapsed().as_millis();
+                match &result {
+                    Err(error) if !matches!(error, AgentError::Cancelled | AgentError::Stopped) => {
+                        tracing::warn!(
+                            namespace,
+                            turn,
+                            step,
+                            elapsed_ms,
+                            category = error.diagnostic(),
+                            "compaction failed"
+                        );
+                    }
+                    _ => tracing::info!(
+                        namespace,
+                        turn,
+                        step,
+                        elapsed_ms,
+                        completed = result.is_ok(),
+                        "compaction finished"
+                    ),
+                }
+                result?;
             }
 
             let projection = self.projection();
@@ -1452,9 +1491,29 @@ impl Agent {
                 cache_policy: CachePolicy::Default,
             };
 
-            let step_output = self
+            let started = Instant::now();
+            let span = tracing::warn_span!("step", %request_id);
+            tracing::debug!(parent: &span, messages = attempt.message_count, tools = tool_specs.len(), "model request started");
+            let result = self
                 .stream_step(request, &request_id, events, cancel)
-                .await?;
+                .instrument(span.clone())
+                .await;
+            let elapsed_ms = started.elapsed().as_millis();
+            let step_output = match result {
+                Ok(output) => output,
+                Err(error) => {
+                    if !matches!(error, AgentError::Cancelled | AgentError::Stopped) {
+                        tracing::warn!(
+                            parent: &span,
+                            elapsed_ms,
+                            status = error.upstream_status(),
+                            category = error.diagnostic(),
+                            "model request failed"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             let StepOutput {
                 text,
                 calls,
@@ -1466,10 +1525,13 @@ impl Agent {
             if !calls.is_empty()
                 && let Some(message) = invalid_batch(&calls, Some(&finish), &mut known_ids)
             {
+                tracing::warn!(parent: &span, elapsed_ms, category = "invalid_tool_batch", "model request failed");
                 return Err(AgentError::Provider(ProviderError::MalformedStream(
                     message,
                 )));
             }
+
+            tracing::debug!(parent: &span, elapsed_ms, calls = calls.len(), "model request completed");
 
             if !text.is_empty() || !calls.is_empty() || continuation.is_some() {
                 let mut content = Vec::new();
@@ -1535,7 +1597,10 @@ impl Agent {
                 });
             }
 
-            let batch = self.dispatch_batch(&calls, events, cancel).await;
+            let batch = self
+                .dispatch_batch(&calls, events, cancel)
+                .instrument(span)
+                .await;
 
             if let Some(finish) = self.close_batch(batch, conversation, events).await? {
                 return Ok(TurnOutcome {
@@ -1612,6 +1677,7 @@ impl Agent {
             let tool = match authorized {
                 Ok(tool) => tool,
                 Err(reason) => {
+                    tracing::warn!(index, "tool dispatch denied");
                     let result = ToolResult::denied(call, reason);
                     if let Err(error) = self
                         .journal_result(result, None, &calls[index + 1..], &mut results, events)
@@ -1630,6 +1696,23 @@ impl Agent {
                 outcome = outcome.escalate(BatchOutcome::Journal(error));
                 break;
             }
+
+            // Registry entries can come from external servers.
+            let name = match call.name.as_str() {
+                name @ ("bash"
+                | "read_file"
+                | "write_file"
+                | "edit_file"
+                | "apply_patch"
+                | "spawn_agents"
+                | "ask_user_question"
+                | crate::codemode::NAME
+                | tool_search::NAME) => name,
+                name if crate::mcp_name::is_mcp_name(name) => "mcp",
+                _ => "other",
+            };
+            let started = Instant::now();
+            tracing::debug!(index, tool = name, "tool dispatch started");
 
             let invocation = if call.name == crate::codemode::NAME {
                 // The broker itself observes cancellation and mode changes.
@@ -1665,6 +1748,21 @@ impl Agent {
                 process_id,
                 metadata: selected,
             } = invocation;
+
+            let elapsed_ms = started.elapsed().as_millis();
+            if result.status == ToolStatus::Indeterminate {
+                tracing::info!(
+                    index,
+                    tool = name,
+                    elapsed_ms,
+                    "tool dispatch cancelled; outcome unknown"
+                );
+            } else if result.status == ToolStatus::Error {
+                tracing::warn!(index, tool = name, status = ?result.status, elapsed_ms, "tool dispatch failed");
+            } else {
+                tracing::debug!(index, tool = name, status = ?result.status, elapsed_ms, "tool dispatch finished");
+            }
+
             if result.status == ToolStatus::InputRequired {
                 outcome = outcome.escalate(BatchOutcome::InputRequired);
             }

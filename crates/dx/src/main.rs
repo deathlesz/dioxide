@@ -82,6 +82,13 @@ fn main() -> std::process::ExitCode {
     };
 
     init_tracing(cli.log.as_deref(), cli.command.is_none(), &paths);
+    let started = std::time::Instant::now();
+    let interface = match &cli.command {
+        None => "tui",
+        Some(Command::Run(_)) => "headless",
+        _ => "cli",
+    };
+    tracing::info!(interface, "dx started");
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -103,6 +110,12 @@ fn main() -> std::process::ExitCode {
         eprintln!("dx: a credential refresh did not finish before exit");
     }
 
+    tracing::info!(
+        interface,
+        code,
+        elapsed_ms = started.elapsed().as_millis(),
+        "dx finished"
+    );
     std::process::ExitCode::from(code as u8)
 }
 
@@ -229,16 +242,26 @@ fn install_diagnostics<W>(writer: W, filter: EnvFilter, ansi: Option<bool>)
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    let builder = tracing_subscriber::fmt()
+    use tracing_subscriber::prelude::*;
+
+    // Dependency trace events may contain wire data, URLs and headers.
+    let local = tracing_subscriber::filter::filter_fn(|meta| {
+        let target = meta.target().split("::").next().unwrap_or_default();
+        target == "dx" || target.starts_with("dx_")
+    });
+    let builder = tracing_subscriber::fmt::layer()
         .with_writer(writer)
-        .with_env_filter(filter)
         .with_target(false);
     let builder = match ansi {
         Some(ansi) => builder.with_ansi(ansi),
         None => builder,
     };
 
-    let _ = builder.try_init();
+    let _ = tracing_subscriber::registry()
+        .with(local)
+        .with(filter)
+        .with(builder)
+        .try_init();
 }
 
 /// Diagnostic sink for the full-screen interface.
@@ -348,9 +371,7 @@ impl Startup {
             eprintln!("dx: warning: {warning}");
         }
 
-        for source in &settings.config_sources {
-            tracing::debug!(target: "dx::config", path = %source.display(), "loaded configuration");
-        }
+        tracing::debug!(target: "dx::config", sources = settings.config_sources.len(), "loaded configuration");
 
         Ok(settings)
     }
@@ -399,7 +420,7 @@ fn startup_instructions(settings: &Settings) -> Result<instructions::Instruction
     })?;
 
     for warning in &snapshot.warnings {
-        tracing::warn!(target: "dx::instructions", "{warning}");
+        tracing::warn!(target: "dx::instructions", "instruction loading warning");
         eprintln!("dx: warning: {warning}");
     }
 

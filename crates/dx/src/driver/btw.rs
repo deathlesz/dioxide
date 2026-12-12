@@ -88,8 +88,8 @@ impl SideQuestions {
 
             // Do not tear down or rebind the session before the task has
             // dropped the provider stream and accounted for observed usage.
-            if let Err(error) = side.task.await {
-                tracing::warn!("side request task failed: {error}");
+            if let Err(_error) = side.task.await {
+                tracing::warn!("side request task failed");
             }
         }
     }
