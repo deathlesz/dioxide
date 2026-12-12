@@ -289,7 +289,7 @@ impl Fixture {
 
         env.insert(
             "PATH".to_owned(),
-            std::env::var("PATH").unwrap_or_else(|_| "/nix/store".to_owned()),
+            std::env::var("PATH").expect("sandbox tests require PATH"),
         );
         env.insert("LANG".to_owned(), "C.UTF-8".to_owned());
         env.insert("HOME".to_owned(), self.home().display().to_string());
@@ -300,8 +300,8 @@ impl Fixture {
             args: vec!["-c".to_owned(), script.to_owned()],
             cwd: self.project.path().to_path_buf(),
             env,
+            // The host is already read-only. Only restore fixtures hidden by scratch tmpfs.
             read_only_paths: vec![
-                PathBuf::from("/nix/store"),
                 self.project.path().to_path_buf(),
                 self.extra.path().to_path_buf(),
             ],
@@ -368,10 +368,10 @@ async fn the_whole_host_is_readable_but_writes_are_refused() {
     let Some(output) = fixture
         .run(
             "head -1 /etc/passwd; cat \"$HOME/notes.txt\"; \
-             ls \"$(command -v bash)\" >/dev/null && echo store-readable; \
+             test -r \"$BASH\" && echo bash-readable; \
              echo nope > \"$HOME/notes.txt\" 2>&1 || echo home-read-only; \
              echo nope > /etc/passwd 2>&1 || echo etc-read-only; \
-             echo nope > /nix/store/dx-probe 2>&1 || echo store-read-only; \
+             mktemp \"${BASH%/*}/dx-probe.XXXXXX\" 2>&1 || echo bin-read-only; \
              echo nope > /var/dx-probe 2>&1 || echo var-read-only; \
              touch /tmp/dx-probe && echo scratch-writable",
         )
@@ -386,10 +386,10 @@ async fn the_whole_host_is_readable_but_writes_are_refused() {
         "the host passwd is readable: {text}"
     );
     assert!(text.contains("home-contents"), "{text}");
-    assert!(text.contains("store-readable"), "{text}");
+    assert!(text.contains("bash-readable"), "{text}");
     assert!(text.contains("home-read-only"), "{text}");
     assert!(text.contains("etc-read-only"), "{text}");
-    assert!(text.contains("store-read-only"), "{text}");
+    assert!(text.contains("bin-read-only"), "{text}");
     assert!(text.contains("var-read-only"), "{text}");
     assert!(text.contains("scratch-writable"), "{text}");
     assert_eq!(
