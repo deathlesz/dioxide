@@ -69,6 +69,24 @@ fn rows(rendered: Vec<RenderedLine>) -> Vec<StreamRow> {
         .collect()
 }
 
+/// Finished rows and wrapping state of a growing plain paragraph.
+///
+/// The source prefix is owned so an append can be checked against the text the
+/// rows were built from; the writer is owned (its theme is copied) so the
+/// yielded rows keep no borrow. Only one checkpoint exists per renderer, never
+/// one per delta, and it is dropped as soon as the paragraph stops being an
+/// ordinary append-only paragraph.
+#[derive(Debug)]
+struct ParagraphCheckpoint {
+    /// Bytes from the stable boundary already folded into `writer` and `rows`.
+    source: String,
+    /// Absolute row index in the renderer after the last committed line; the
+    /// rows before it are reusable.
+    reusable_rows: usize,
+    /// Wrapping state between two source lines, before any soft break.
+    writer: Writer,
+}
+
 /// A markdown document rendered while it is still arriving.
 ///
 /// Finished top-level blocks are rendered once and kept; only the incomplete
@@ -90,6 +108,11 @@ pub struct StreamingRenderer {
     /// A link-reference definition can retarget a link in an earlier block, so
     /// a document with one is always rendered in full.
     reference_links: bool,
+    /// The plain paragraph currently growing after the stable boundary.
+    paragraph: Option<ParagraphCheckpoint>,
+    /// Markdown source bytes handed to a parser, for the streaming work bound.
+    #[cfg(test)]
+    parsed_bytes: usize,
 }
 
 impl StreamingRenderer {
@@ -101,6 +124,9 @@ impl StreamingRenderer {
             rows: Vec::new(),
             stable_rows: 0,
             reference_links: false,
+            paragraph: None,
+            #[cfg(test)]
+            parsed_bytes: 0,
         }
     }
 
@@ -123,10 +149,24 @@ impl StreamingRenderer {
             self.rendered.clear();
             self.rows.clear();
             self.stable_rows = 0;
+            self.paragraph = None;
         }
+
+        // An eligible paragraph cannot contain a reference definition. Check
+        // only its new lines before resorting to the whole-tail scan.
+        if !self.reference_links && self.try_paragraph(text) {
+            return self.rows();
+        }
+
+        self.paragraph = None;
 
         if self.reference_links || defines_references(&text[self.rendered.len()..]) {
             self.reference_links = true;
+            self.paragraph = None;
+            #[cfg(test)]
+            {
+                self.parsed_bytes += text.len();
+            }
             self.rows = rows(render(text, width, &self.theme));
             self.rendered.clear();
             self.rendered.push_str(text);
@@ -140,6 +180,10 @@ impl StreamingRenderer {
         if stable > self.rendered.len() {
             let chunk = &text[self.rendered.len()..stable];
 
+            #[cfg(test)]
+            {
+                self.parsed_bytes += chunk.len();
+            }
             self.rows.truncate(self.stable_rows);
             self.rows
                 .extend(rows(render_prefix(chunk, width, &self.theme)));
@@ -151,10 +195,89 @@ impl StreamingRenderer {
 
         let tail = &text[self.rendered.len()..];
 
+        #[cfg(test)]
+        {
+            self.parsed_bytes += tail.len();
+        }
         self.rows
             .extend(rows(render_tail(tail, width, &self.theme)));
 
         self.rows()
+    }
+
+    /// Reuse the finished rows of a growing plain paragraph.
+    ///
+    /// Returns false — after clearing speculative state — when the suffix is
+    /// not an append-only ordinary paragraph; `render` then uses the canonical
+    /// path. Only complete safe lines are folded into the checkpoint; the
+    /// unfinished last line is parsed again from the checkpoint on every call.
+    fn try_paragraph(&mut self, text: &str) -> bool {
+        let tail = &text[self.rendered.len()..];
+        let mut checkpoint = match self.paragraph.take() {
+            Some(checkpoint) => checkpoint,
+            None => ParagraphCheckpoint {
+                source: String::new(),
+                reusable_rows: self.stable_rows,
+                writer: Writer::new(self.width, &self.theme),
+            },
+        };
+
+        // A replacement anywhere after the stable boundary invalidates every
+        // reused row, even when the renderer's stable prefix still matches.
+        if !tail.starts_with(&checkpoint.source) {
+            return false;
+        }
+
+        let added = &tail[checkpoint.source.len()..];
+        let complete_end = added.rfind('\n').map_or(0, |index| index + 1);
+        let (complete, partial) = added.split_at(complete_end);
+
+        // Reject new blocks before feeding any spans. In particular a delta
+        // containing a full paragraph and blank line should not render twice.
+        if !complete.lines().all(plain_paragraph_line)
+            || (!partial.is_empty() && !plain_paragraph_line(partial))
+        {
+            return false;
+        }
+
+        let mut renderer = Renderer::new(self.width, &self.theme);
+        renderer.writer = checkpoint.writer;
+        let mut soft_break = !checkpoint.source.is_empty();
+
+        for line in complete.lines() {
+            #[cfg(test)]
+            {
+                self.parsed_bytes += line.len();
+            }
+
+            if !feed_paragraph_line(line, &mut renderer, soft_break) {
+                return false;
+            }
+            soft_break = true;
+        }
+
+        self.rows.truncate(checkpoint.reusable_rows);
+        self.rows.extend(rows(renderer.writer.take_lines()));
+        checkpoint.reusable_rows = self.rows.len();
+        checkpoint.writer = renderer.writer.clone();
+        checkpoint.source.push_str(complete);
+
+        if !partial.is_empty() {
+            #[cfg(test)]
+            {
+                self.parsed_bytes += partial.len();
+            }
+
+            if !feed_paragraph_line(partial, &mut renderer, soft_break) {
+                return false;
+            }
+        }
+
+        renderer.writer.finish();
+        self.rows.extend(rows(renderer.writer.take_lines()));
+
+        self.paragraph = Some(checkpoint);
+        true
     }
 }
 
@@ -168,6 +291,79 @@ fn defines_references(text: &str) -> bool {
                 .split_once("]:")
                 .is_some_and(|(label, _)| label.len() > 1)
     })
+}
+
+/// Whether a line that sits inside an ordinary paragraph can still be parsed
+/// on its own without changing meaning.
+///
+/// Any first character that can open a block, a table pipe, or trailing
+/// whitespace that can mean a hard break is ambiguous: a later line could
+/// reinterpret the text, so the fast path declines and the canonical renderer
+/// decides.
+fn plain_paragraph_line(line: &str) -> bool {
+    if line.is_empty()
+        || line.starts_with(' ')
+        || line.starts_with('\t')
+        || line.ends_with(' ')
+        || line.ends_with('\t')
+        || line.ends_with('\\')
+        || line.contains('|')
+    {
+        return false;
+    }
+
+    let first = line.chars().next().expect("a non-empty line");
+
+    if matches!(
+        first,
+        '#' | '>' | '-' | '*' | '+' | '=' | '_' | '~' | '`' | '<' | '[' | '!' | ':'
+    ) {
+        return false;
+    }
+
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+
+    if digits > 0 && digits <= 9 && matches!(line.chars().nth(digits), Some('.') | Some(')')) {
+        return false;
+    }
+
+    true
+}
+
+fn ambiguous_inline_character(character: char) -> bool {
+    matches!(
+        character,
+        '*' | '_' | '`' | '~' | '[' | ']' | '<' | '>' | '&' | '!' | '|' | '\\' | '\t' | '\r'
+    )
+}
+
+/// Render a single line only if its inline syntax is self-contained. The
+/// paragraph wrapper is intentionally skipped: the line is not a block.
+fn feed_paragraph_line(line: &str, renderer: &mut Renderer<'_>, soft_break: bool) -> bool {
+    let mut parser = Parser::new_ext(line, parser_options());
+
+    if !matches!(parser.next(), Some(Event::Start(Tag::Paragraph))) {
+        return false;
+    }
+
+    if soft_break {
+        renderer.event(Event::SoftBreak);
+    }
+
+    for event in parser.by_ref() {
+        match &event {
+            Event::End(TagEnd::Paragraph) => return parser.next().is_none(),
+            Event::Text(text) if !text.chars().any(ambiguous_inline_character) => {}
+            Event::Code(_)
+            | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {}
+            _ => return false,
+        }
+
+        renderer.event(event);
+    }
+
+    false
 }
 
 /// Byte offset just past the last top-level block that no later text can
@@ -337,7 +533,7 @@ fn plain_code(language: &str, body: &str, width: usize, theme: &Theme) -> Vec<Re
 struct Renderer<'a> {
     width: usize,
     theme: &'a Theme,
-    writer: Writer<'a>,
+    writer: Writer,
     emphasis: usize,
     strong: usize,
     strike: usize,
@@ -991,7 +1187,8 @@ fn wrap_cell(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-struct Writer<'a> {
+#[derive(Debug, Clone)]
+struct Writer {
     width: usize,
     lines: Vec<RenderedLine>,
     current: Vec<Span<'static>>,
@@ -1011,11 +1208,11 @@ struct Writer<'a> {
     prefix_used: bool,
     current_prefix_width: usize,
     content_started: bool,
-    theme: &'a Theme,
+    theme: Theme,
 }
 
-impl<'a> Writer<'a> {
-    fn new(width: usize, theme: &'a Theme) -> Self {
+impl Writer {
+    fn new(width: usize, theme: &Theme) -> Self {
         Self {
             width,
             lines: Vec::new(),
@@ -1032,8 +1229,13 @@ impl<'a> Writer<'a> {
             prefix_used: false,
             current_prefix_width: 0,
             content_started: false,
-            theme,
+            theme: *theme,
         }
+    }
+
+    /// Take the rows finished so far, leaving the wrapping state in place.
+    fn take_lines(&mut self) -> Vec<RenderedLine> {
+        std::mem::take(&mut self.lines)
     }
 
     fn clear_prefix(&mut self) {
@@ -1897,6 +2099,132 @@ Unicode: héllo → wörld\n";
         }
 
         assert_eq!(stream.render(CORPUS), expected(CORPUS, 60));
+    }
+
+    #[test]
+    fn streaming_paragraph_reuses_rows_and_matches_render() {
+        let line = "line **bold** and `code`\n";
+        let batch = line.repeat(24);
+        let width = 60;
+        let mut stream = StreamingRenderer::new(width, Theme::fixed());
+        let mut doc = String::new();
+
+        for append in 0..48 {
+            doc.push_str(&batch);
+
+            let before = stream.parsed_bytes;
+
+            assert_eq!(
+                stream.render(&doc),
+                expected(&doc, width),
+                "append {append}"
+            );
+
+            let parsed = stream.parsed_bytes - before;
+
+            assert!(
+                parsed <= batch.len(),
+                "append {append} parsed {parsed} bytes for a {} byte append: earlier lines were re-read",
+                batch.len()
+            );
+        }
+
+        doc.push_str("bench-done");
+
+        assert_eq!(stream.render(&doc), expected(&doc, width));
+
+        let parsed = stream.parsed_bytes;
+
+        assert!(
+            parsed <= doc.len() + batch.len(),
+            "parsed {parsed} bytes for a {} byte document",
+            doc.len()
+        );
+    }
+
+    #[test]
+    fn streaming_paragraph_invalidates_on_ambiguity() {
+        let cases = [
+            (
+                "styled soft gaps",
+                "one **bold** and `code`\ntwo *italic* and ~~struck~~\n",
+            ),
+            ("unicode", "héllo → wörld\nnaïve café\n"),
+            ("unicode spaces", "\u{a0}\nkept\u{a0} space\n"),
+            (
+                "hard breaks",
+                "soft line  \nhard break after two spaces\nbackslash\\\nafter backslash\n",
+            ),
+            (
+                "split delimiters",
+                "begin **strong\ncontinues** end\nnext `code\nspan` done\n",
+            ),
+            ("late heading", "plain line\n===\n"),
+            ("late table", "a | b\n--- | ---\n1 | 2\n"),
+            (
+                "late reference",
+                "see [docs] for the rules\n\n[docs]: https://example.test\n",
+            ),
+            (
+                "list quote blank",
+                "plain line\n- item one\n> quoted\n\nsecond paragraph\n",
+            ),
+        ];
+
+        for (name, doc) in cases {
+            for width in [8, 20, 60] {
+                let mut stream = StreamingRenderer::new(width, Theme::fixed());
+
+                for end in 0..=doc.len() {
+                    if !doc.is_char_boundary(end) {
+                        continue;
+                    }
+
+                    assert_eq!(
+                        stream.render(&doc[..end]),
+                        expected(&doc[..end], width),
+                        "{name} width {width} prefix {end}"
+                    );
+                }
+            }
+        }
+
+        // A replacement that diverges after the stable boundary must rebuild
+        // instead of reusing rows checkpointed from the previous text.
+        let width = 40;
+        let mut stream = StreamingRenderer::new(width, Theme::fixed());
+
+        stream.render("first **bold** line and `code`\nsecond line\n");
+
+        for replacement in [
+            "first plain replacement\n",
+            "first **bold** line and `code`\nsecond\n",
+            "first **bold** line and `code`\nsecond line\nthird line\n",
+            "first **bold** line and `code`\nsecond line changed",
+        ] {
+            assert_eq!(
+                stream.render(replacement),
+                expected(replacement, width),
+                "replacement {replacement:?}"
+            );
+        }
+
+        // A replacement inside the unfinished last line is re-parsed from the
+        // checkpoint instead of reusing the previous preview.
+        let mut stream = StreamingRenderer::new(width, Theme::fixed());
+
+        stream.render("first **bold** line and `code`\nsecond li");
+
+        for replacement in [
+            "first **bold** line and `code`\nsecond line changed\n",
+            "first **bold** line and `code`\nsecond\n",
+        ] {
+            assert_eq!(
+                stream.render(replacement),
+                expected(replacement, width),
+                "partial replacement {replacement:?}"
+            );
+        }
     }
 
     #[test]

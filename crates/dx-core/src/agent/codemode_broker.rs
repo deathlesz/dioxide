@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::ready;
 
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep_until};
@@ -170,6 +170,18 @@ struct Active {
     /// nested `tool_search` activates exactly what it could see.
     search_scope: Option<SearchScope>,
 }
+struct Outcome {
+    audit: AuditCall,
+    event: AgentEvent,
+}
+
+struct StagedReply {
+    id: u32,
+    outcome: Outcome,
+    reply: Reply,
+    search_scope: Option<SearchScope>,
+}
+
 type Completion<'a> = BoxFuture<'a, (u32, Invocation)>;
 
 struct Broker<'a> {
@@ -202,26 +214,27 @@ impl<'a> Broker<'a> {
                             return Ok(Stop::Failed("invalid codemode request sequence"));
                         }
                         self.expected_id += 1;
-                        self.admit(id, request)
+                        self.admit(id, request).map(|reply| reply.into_iter().collect::<Vec<_>>())
                     }
                     Ok(WorkerEvent::Finished(Ok(content))) if !self.pending() && content.len() <= OUTPUT_LIMIT => return Ok(Stop::Complete(content)),
                     Ok(WorkerEvent::Finished(_)) if self.pending() => return Ok(Stop::Failed("codemode stopped with pending calls")),
                     Ok(WorkerEvent::Finished(_)) => return Ok(Stop::Failed("codemode JavaScript failed or returned an unsupported or oversized value")),
                     Err(_) => return Ok(Stop::Failed("codemode worker stopped or sent invalid IPC")),
                 },
-                () = ready(()), if can_start => Ok(self.start_front().await?),
+                () = ready(()), if can_start => Ok(self.start_ready().await?),
                 Some((id, invocation)) = self.running.next(), if !self.running.is_empty() => {
-                    Ok(Some((id, self.complete(id, invocation).await?)))
+                    Ok(self.complete_ready(id, invocation).await?)
                 }
             };
-            match event {
+            let replies = match event {
                 Err(stop) => return Ok(stop),
-                Ok(Some((id, reply))) => {
-                    if worker.reply(id, reply).is_err() {
-                        return Ok(Stop::Failed("codemode reply could not be sent"));
-                    }
+                Ok(replies) => replies,
+            };
+
+            for (id, reply) in replies {
+                if worker.reply(id, reply).is_err() {
+                    return Ok(Stop::Failed("codemode reply could not be sent"));
                 }
-                Ok(None) => {}
             }
         }
     }
@@ -318,76 +331,95 @@ impl<'a> Broker<'a> {
         })
     }
 
-    async fn start_front(&mut self) -> Result<Option<(u32, Reply)>, AgentError> {
-        let work = self.queued.pop_front().expect("scheduled a queued call");
-        let id = work.id;
-        let started = Arc::new(AtomicBool::new(false));
-        self.active.insert(
-            id,
-            Active {
-                work,
-                started: Arc::clone(&started),
-                search_scope: None,
-            },
-        );
-        let call = &self.active[&id].work.call;
-        let agent = self.agent;
-        if agent.has_pending_mode_request()
+    fn admission_stopped(&self) -> bool {
+        self.agent.has_pending_mode_request()
             || self.cancel.is_cancelled()
             || Instant::now() >= self.deadline
-        {
-            return Ok(None);
+    }
+
+    async fn start_ready(&mut self) -> Result<Vec<(u32, Reply)>, AgentError> {
+        let mut prepared = Vec::new();
+        let mut denied = Vec::new();
+
+        // The queue is already populated by drive's biased worker receive.
+        // Never wait for another request or cross an exclusive call to fill slots.
+        while !self.admission_stopped() && self.can_start() {
+            let work = self.queued.pop_front().expect("scheduled a queued call");
+            let id = work.id;
+            self.active.insert(
+                id,
+                Active {
+                    work,
+                    started: Arc::new(AtomicBool::new(false)),
+                    search_scope: None,
+                },
+            );
+
+            match self.authorize(&self.active[&id].work.call) {
+                Ok((tool, search_scope)) => {
+                    self.agent
+                        .journal
+                        .record_nested_dispatch(self.parent, &self.active[&id].work.call)
+                        .await
+                        .map_err(|error| AgentError::Journal(error.0))?;
+                    prepared.push((id, tool, search_scope));
+                }
+                Err(reason) => denied.push((id, reason)),
+            }
         }
-        let tool = agent.authorize_tool(call, &self.caller).and_then(|tool| {
-            if agent.codemode_eligible(&call.name, tool.as_ref(), &self.caller) {
-                Ok(tool)
-            } else {
-                Err("tool is not an eligible codemode target".to_owned())
+
+        if !prepared.is_empty() {
+            self.sync_nested().await?;
+        }
+
+        if !self.admission_stopped() {
+            for (id, tool, search_scope) in prepared {
+                self.start(id, tool, search_scope);
             }
-        });
-        let tool = match tool {
-            Ok(tool) => tool,
-            Err(reason) => {
-                return Ok(Some((
-                    id,
-                    self.complete(id, Invocation::plain(ToolResult::denied(call, reason)))
-                        .await?,
-                )));
-            }
-        };
+        }
+
+        let mut replies = Vec::new();
+        for (id, reason) in denied {
+            let call = &self.active[&id].work.call;
+            let invocation = Invocation::plain(ToolResult::denied(call, reason));
+            replies.push((id, self.complete(id, invocation).await?));
+        }
+
+        Ok(replies)
+    }
+
+    fn authorize(&self, call: &ToolCall) -> Result<(Arc<dyn Tool>, Option<SearchScope>), String> {
+        let tool = self.agent.authorize_tool(call, &self.caller)?;
+        if !self
+            .agent
+            .codemode_eligible(&call.name, tool.as_ref(), &self.caller)
+        {
+            return Err("tool is not an eligible codemode target".to_owned());
+        }
 
         // A nested search sees exactly what a direct one would: the caller's
         // deferred, enabled, mode-eligible schemas.
-        let search_scope = if call.name == tool_search::NAME {
-            match agent.search_scope(&self.caller) {
-                Some(scope) => Some(scope),
-                None => {
-                    return Ok(Some((
-                        id,
-                        self.complete(
-                            id,
-                            Invocation::plain(ToolResult::denied(
-                                call,
-                                "no eligible deferred tools are available for search",
-                            )),
-                        )
-                        .await?,
-                    )));
-                }
-            }
-        } else {
-            None
-        };
+        let search_scope =
+            if call.name == tool_search::NAME {
+                Some(self.agent.search_scope(&self.caller).ok_or_else(|| {
+                    "no eligible deferred tools are available for search".to_owned()
+                })?)
+            } else {
+                None
+            };
 
-        agent.sync_intent(call, Some(self.parent)).await?;
+        Ok((tool, search_scope))
+    }
 
+    fn start(&mut self, id: u32, tool: Arc<dyn Tool>, search_scope: Option<SearchScope>) {
+        let active = self.active.get_mut(&id).expect("starting an active call");
+        let call = &active.work.call;
+        let started = Arc::clone(&active.started);
+        let agent = self.agent;
         let call = call.clone();
         let mut context = agent.tool_context_for(&call, self.events, Some(OUTPUT_LIMIT));
         context.search_scope = search_scope.clone();
-        self.active
-            .get_mut(&id)
-            .expect("the call being started is active")
-            .search_scope = search_scope;
+        active.search_scope = search_scope;
         let cancel = self.cancel;
         let deadline = self.deadline;
         let caller = self.caller.clone();
@@ -408,10 +440,39 @@ impl<'a> Broker<'a> {
             };
             (id, invocation)
         }));
-        Ok(None)
     }
 
     async fn complete(&mut self, id: u32, invocation: Invocation) -> Result<Reply, AgentError> {
+        let staged = self.stage_reply(id, invocation);
+        self.append_outcome(&staged.outcome).await?;
+        self.sync_nested().await?;
+        Ok(self.publish_reply(staged).1)
+    }
+
+    async fn complete_ready(
+        &mut self,
+        id: u32,
+        invocation: Invocation,
+    ) -> Result<Vec<(u32, Reply)>, AgentError> {
+        let mut staged = vec![self.stage_reply(id, invocation)];
+
+        // A pending poll ends the group; a slow sibling never holds a reply.
+        while let Some(Some((id, invocation))) = self.running.next().now_or_never() {
+            staged.push(self.stage_reply(id, invocation));
+        }
+
+        for reply in &staged {
+            self.append_outcome(&reply.outcome).await?;
+        }
+        self.sync_nested().await?;
+
+        Ok(staged
+            .into_iter()
+            .map(|reply| self.publish_reply(reply))
+            .collect())
+    }
+
+    fn stage_reply(&mut self, id: u32, invocation: Invocation) -> StagedReply {
         let Invocation {
             mut result,
             process_id,
@@ -437,12 +498,35 @@ impl<'a> Broker<'a> {
         let metadata = metadata.filter(|value| {
             serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= OUTPUT_LIMIT)
         });
-        self.persist(active.work, result.clone(), process_id)
-            .await?;
-        // Activation follows the journal, exactly like a direct search: a
-        // search that could not be recorded offers nothing to the next request.
-        if result.status == ToolStatus::Ok
-            && let (Some(scope), Some(selected)) = (active.search_scope.as_ref(), &metadata)
+        let reply = Reply::Tool {
+            status: result.status,
+            content: result.content.clone(),
+            truncated: result.truncated,
+            images,
+            metadata,
+        };
+
+        StagedReply {
+            id,
+            outcome: self.outcome(active.work, result, process_id),
+            reply,
+            search_scope: active.search_scope,
+        }
+    }
+
+    fn publish_reply(&mut self, staged: StagedReply) -> (u32, Reply) {
+        self.publish_outcome(staged.outcome);
+
+        // Activation follows the journal: an unrecorded search offers
+        // nothing to the next request.
+        if let (
+            Some(scope),
+            Reply::Tool {
+                status: ToolStatus::Ok,
+                metadata: Some(selected),
+                ..
+            },
+        ) = (staged.search_scope, &staged.reply)
         {
             let mut activation = self
                 .agent
@@ -451,21 +535,11 @@ impl<'a> Broker<'a> {
                 .unwrap_or_else(|poison| poison.into_inner());
             scope.apply(&mut activation, selected);
         }
-        Ok(Reply::Tool {
-            status: result.status,
-            content: result.content,
-            truncated: result.truncated,
-            images,
-            metadata,
-        })
+
+        (staged.id, staged.reply)
     }
 
-    async fn persist(
-        &mut self,
-        work: Work,
-        result: ToolResult,
-        process_id: Option<String>,
-    ) -> Result<(), AgentError> {
+    fn outcome(&self, work: Work, result: ToolResult, process_id: Option<String>) -> Outcome {
         let mut event = tool_result_event(&result, process_id);
         if let AgentEvent::ToolResult {
             parent_call_id,
@@ -476,23 +550,50 @@ impl<'a> Broker<'a> {
             *parent_call_id = Some(self.parent.as_str().to_owned());
             *nested_arguments = Some(work.call.arguments.clone());
         }
-        self.effects.push((work.call.name.clone(), result.status));
-        self.agent
-            .journal
-            .record_nested_result(&AuditCall {
+
+        Outcome {
+            audit: AuditCall {
                 parent_call_id: self.parent.clone(),
                 pending: false,
                 call: work.call,
                 result,
-            })
+            },
+            event,
+        }
+    }
+
+    async fn append_outcome(&mut self, outcome: &Outcome) -> Result<(), AgentError> {
+        self.agent
+            .journal
+            .record_nested_result(&outcome.audit)
             .await
-            .map_err(|error| AgentError::Journal(error.0))?;
+            .map_err(|error| AgentError::Journal(error.0))
+    }
+
+    async fn sync_nested(&mut self) -> Result<(), AgentError> {
         self.agent
             .journal
             .sync_nested()
             .await
-            .map_err(|error| AgentError::Journal(error.0))?;
-        self.events.send(event);
+            .map_err(|error| AgentError::Journal(error.0))
+    }
+
+    fn publish_outcome(&mut self, outcome: Outcome) {
+        self.effects
+            .push((outcome.audit.call.name, outcome.audit.result.status));
+        self.events.send(outcome.event);
+    }
+
+    async fn persist(
+        &mut self,
+        work: Work,
+        result: ToolResult,
+        process_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        let outcome = self.outcome(work, result, process_id);
+        self.append_outcome(&outcome).await?;
+        self.sync_nested().await?;
+        self.publish_outcome(outcome);
         Ok(())
     }
 

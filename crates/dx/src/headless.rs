@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dx_core::event::SequencedEvent;
 use dx_core::tool::ToolStatus;
-use serde_json::json;
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -218,13 +218,21 @@ impl<W: Write> Renderer<W> {
     }
 
     fn write_json(&mut self, event: &SequencedEvent) -> io::Result<()> {
-        let line = json!({
-            "v": JSONL_SCHEMA_VERSION,
-            "seq": event.seq,
-            "event": event.event,
-        });
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            v: u64,
+            seq: u64,
+            event: &'a dx_core::event::AgentEvent,
+        }
 
-        writeln!(self.out, "{line}")?;
+        let line = Envelope {
+            v: JSONL_SCHEMA_VERSION,
+            seq: event.seq,
+            event: &event.event,
+        };
+
+        serde_json::to_writer(&mut self.out, &line)?;
+        self.out.write_all(b"\n")?;
         self.out.flush()
     }
 
@@ -634,6 +642,22 @@ mod writer_tests {
             event: AgentEvent::Warning {
                 message: format!("warning {seq}"),
             },
+        }
+    }
+
+    #[test]
+    fn json_preserves_write_errors_inside_and_after_serialization() {
+        for size in [1, 64 * 1024] {
+            let mut renderer = Renderer::with_writer(OutputFormat::Json, Broken);
+            let event = SequencedEvent {
+                seq: 1,
+                event: AgentEvent::TextDelta {
+                    text: "x".repeat(size),
+                },
+            };
+
+            let error = renderer.write(&event).expect_err("closed pipe");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         }
     }
 
@@ -1337,7 +1361,7 @@ mod tests {
     fn json_output_writes_one_versioned_object_per_event() {
         let events = [
             AgentEvent::TextDelta {
-                text: "hi".to_owned(),
+                text: "hi\n\"雪\"\\🌲".to_owned(),
             },
             AgentEvent::Error {
                 message: "boom".to_owned(),

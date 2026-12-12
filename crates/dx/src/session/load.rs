@@ -1282,6 +1282,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codemode_group_prefix_never_replays() {
+        use dx_core::tool::ToolStatus;
+
+        let assistant = r#"{"v":1,"at":3,"kind":"message","message":{"role":"assistant","content":[{"kind":"tool_call","id":"outer","name":"codemode","arguments":{"code":"return 1"}}]}}"#;
+        let outer = r#"{"v":1,"at":4,"kind":"dispatch","call":{"id":"outer","name":"codemode","arguments":{"code":"return 1"}}}"#;
+        let records = [
+            r#"{"v":1,"at":5,"kind":"dispatch","parent_call_id":"outer","call":{"id":"a","name":"read_file","arguments":{"path":"a"}}}"#,
+            r#"{"v":1,"at":6,"kind":"dispatch","parent_call_id":"outer","call":{"id":"b","name":"read_file","arguments":{"path":"b"}}}"#,
+            r#"{"v":1,"at":7,"kind":"tool_result","parent_call_id":"outer","result":{"call_id":"a","name":"read_file","status":"ok","content":"contents a","truncated":false}}"#,
+            r#"{"v":1,"at":8,"kind":"tool_result","parent_call_id":"outer","result":{"call_id":"b","name":"read_file","status":"ok","content":"contents b","truncated":false}}"#,
+        ];
+
+        for end in 0..=records.len() {
+            let journal = [HEADER, USER, assistant, outer]
+                .into_iter()
+                .chain(records[..end].iter().copied())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let resumed = load_from_bytes(journal.as_bytes(), None).unwrap();
+            let results = resumed
+                .conversation
+                .messages()
+                .iter()
+                .flat_map(dx_core::Message::results)
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].call_id.as_str(), "outer");
+            assert_eq!(results[0].status, ToolStatus::Indeterminate);
+            let audits = resumed.nested_audit;
+            assert_eq!(audits.len(), end.min(2));
+            for (index, audit) in audits.iter().enumerate() {
+                assert_eq!(audit.call.id.as_str(), ["a", "b"][index]);
+                assert_eq!(audit.parent_call_id.as_str(), "outer");
+                assert!(!audit.pending);
+                if end > index + 2 {
+                    assert_eq!(audit.result.status, ToolStatus::Ok);
+                    assert_eq!(audit.result.content, ["contents a", "contents b"][index]);
+                } else {
+                    assert_eq!(audit.result.status, ToolStatus::Indeterminate);
+                }
+            }
+        }
+    }
+
     /// Opening a member replays its whole journal, so the cost of that replay is
     /// measured here on a journal of the size a long member run leaves behind
     /// (80 calls, roughly half a megabyte). The timing is printed, never

@@ -783,7 +783,30 @@ struct AuditJournal {
     intents: Mutex<Vec<ToolCall>>,
     results: Mutex<Vec<AuditCall>>,
     fail_sync: bool,
+    fail_intent_at: Option<usize>,
     fail_result: bool,
+    fail_result_at: Option<usize>,
+    gate: Option<SyncGate>,
+}
+
+struct SyncGate {
+    at: usize,
+    fail: bool,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl SyncGate {
+    fn new(at: usize) -> Self {
+        Self {
+            at,
+            fail: false,
+            calls: Default::default(),
+            entered: Default::default(),
+            release: Default::default(),
+        }
+    }
 }
 
 #[async_trait]
@@ -821,22 +844,43 @@ impl AgentJournal for AuditJournal {
         call: &ToolCall,
     ) -> Result<(), crate::journal::JournalError> {
         assert_eq!(parent.as_str(), "outer");
-        self.intents.lock().unwrap().push(call.clone());
+        let mut intents = self.intents.lock().unwrap();
+        if self.fail_intent_at == Some(intents.len() + 1) {
+            return Err(crate::journal::JournalError::new(
+                "injected intent append failure",
+            ));
+        }
+        intents.push(call.clone());
         Ok(())
     }
     async fn record_nested_result(
         &self,
         audit: &AuditCall,
     ) -> Result<(), crate::journal::JournalError> {
-        if self.fail_result && audit.result.status == ToolStatus::Ok {
+        let mut results = self.results.lock().unwrap();
+        if audit.result.status == ToolStatus::Ok
+            && (self.fail_result || self.fail_result_at == Some(results.len() + 1))
+        {
             return Err(crate::journal::JournalError::new(
                 "injected result append failure",
             ));
         }
-        self.results.lock().unwrap().push(audit.clone());
+        results.push(audit.clone());
         Ok(())
     }
     async fn sync(&self) -> Result<(), crate::journal::JournalError> {
+        if let Some(gate) = &self.gate
+            && gate.calls.fetch_add(1, Ordering::Relaxed) + 1 == gate.at
+        {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            if gate.fail {
+                return Err(crate::journal::JournalError::new(
+                    "injected group sync failure",
+                ));
+            }
+        }
+
         if self.fail_sync {
             Err(crate::journal::JournalError::new("injected sync failure"))
         } else {
@@ -951,6 +995,291 @@ async fn returning_with_pending_calls_closes_without_dispatching_the_queue() {
     let audit = journal.results.lock().unwrap();
     assert_eq!(audit[0].result.status, ToolStatus::NotExecuted);
     assert_eq!(audit[0].call.arguments["token"], "queued");
+}
+
+#[tokio::test]
+async fn ready_reads_share_intent_barrier() {
+    assert_shared_barrier(1).await;
+}
+
+#[tokio::test]
+async fn ready_results_share_barrier_before_publication() {
+    assert_shared_barrier(2).await;
+}
+
+async fn assert_shared_barrier(at: usize) {
+    let Fixture {
+        mut agent,
+        log,
+        replies,
+        ..
+    } = fixture(
+        Mode::Coding,
+        (0..8)
+            .map(|id| call("read_file", &id.to_string()))
+            .collect(),
+    );
+    let journal = Arc::new(AuditJournal {
+        gate: Some(SyncGate::new(at)),
+        ..AuditJournal::default()
+    });
+    agent.set_journal(journal.clone());
+
+    let (events, mut receiver) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let parent = parent();
+    let observe = async {
+        let gate = journal.gate.as_ref().unwrap();
+        gate.entered.notified().await;
+        let intents = journal.intents.lock().unwrap();
+        assert_eq!(intents.len(), 8);
+        assert_eq!(
+            intents
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            8
+        );
+        assert!(replies.lock().unwrap().is_empty());
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event.event, AgentEvent::ToolResult { .. }));
+        }
+        if at == 1 {
+            assert!(log.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(journal.results.lock().unwrap().len(), 8);
+        }
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(agent.run_codemode(&parent, &events, &cancel), observe)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().status, ToolStatus::Ok);
+    assert_eq!(replies.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn cancellation_during_shared_intent_barrier_prevents_dispatch() {
+    let Fixture {
+        mut agent,
+        log,
+        replies,
+        ..
+    } = fixture(
+        Mode::Coding,
+        vec![call("read_file", "a"), call("read_file", "b")],
+    );
+    let journal = Arc::new(AuditJournal {
+        gate: Some(SyncGate::new(1)),
+        ..AuditJournal::default()
+    });
+    agent.set_journal(journal.clone());
+
+    let (events, _) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let parent = parent();
+    let stop = async {
+        let gate = journal.gate.as_ref().unwrap();
+        gate.entered.notified().await;
+        assert_eq!(journal.intents.lock().unwrap().len(), 2);
+        assert!(log.lock().unwrap().is_empty());
+        cancel.cancel();
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(agent.run_codemode(&parent, &events, &cancel), stop)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result.unwrap().status, ToolStatus::Indeterminate);
+    assert!(replies.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().is_empty());
+    let results = journal.results.lock().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|audit| audit.result.status == ToolStatus::NotExecuted)
+    );
+}
+
+#[tokio::test]
+async fn a_denied_read_has_no_intent_in_a_group() {
+    let Fixture { mut agent, log, .. } = fixture(
+        Mode::Coding,
+        vec![
+            call("read_file", "a"),
+            call("agent_wait", "denied"),
+            call("read_file", "b"),
+        ],
+    );
+    let journal = Arc::new(AuditJournal::default());
+    agent.set_journal(journal.clone());
+    let (events, _) = EventEmitter::channel();
+
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.status, ToolStatus::Ok);
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.contains("denied"))
+    );
+    let intents = journal.intents.lock().unwrap();
+    assert_eq!(intents.len(), 2);
+    assert!(intents.iter().all(|call| call.name == "read_file"));
+    let outcomes = journal.results.lock().unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(
+        outcomes
+            .iter()
+            .any(|audit| audit.call.name == "agent_wait"
+                && audit.result.status == ToolStatus::Denied)
+    );
+}
+
+#[tokio::test]
+async fn partial_intent_group_failure_starts_nothing() {
+    let Fixture {
+        mut agent,
+        log,
+        replies,
+        ..
+    } = fixture(
+        Mode::Coding,
+        vec![call("read_file", "a"), call("read_file", "b")],
+    );
+    let journal = Arc::new(AuditJournal {
+        fail_intent_at: Some(2),
+        ..AuditJournal::default()
+    });
+    agent.set_journal(journal.clone());
+    let (events, _) = EventEmitter::channel();
+
+    let result = agent
+        .run_codemode(&parent(), &events, &CancellationToken::new())
+        .await;
+    assert!(matches!(result, Err(AgentError::Journal(_))));
+    assert!(log.lock().unwrap().is_empty());
+    assert!(replies.lock().unwrap().is_empty());
+    assert_eq!(journal.intents.lock().unwrap().len(), 1);
+    let outcomes = journal.results.lock().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|audit| audit.result.status == ToolStatus::NotExecuted)
+    );
+}
+
+#[tokio::test]
+async fn blocked_sibling_does_not_delay_reply() {
+    let Fixture {
+        agent,
+        log,
+        replies,
+        controls,
+    } = fixture(
+        Mode::Coding,
+        vec![call("read_file", "hold"), call("read_file", "fast")],
+    );
+    let (events, _) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let parent = parent();
+    let release = async {
+        controls.entered.notified().await;
+        while replies.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            &*log.lock().unwrap(),
+            &["start hold", "start fast", "end fast"]
+        );
+        controls.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(agent.run_codemode(&parent, &events, &cancel), release)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result.unwrap().status, ToolStatus::Ok);
+    assert_eq!(replies.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn partial_group_failure_does_not_publish() {
+    for fail_sync in [false, true] {
+        let Fixture {
+            mut agent,
+            log,
+            replies,
+            ..
+        } = fixture(
+            Mode::Coding,
+            vec![
+                call("read_file", "a"),
+                call("read_file", "b"),
+                call("edit_file", "later"),
+            ],
+        );
+        let journal = Arc::new(AuditJournal {
+            fail_result_at: (!fail_sync).then_some(2),
+            gate: fail_sync.then(|| SyncGate {
+                fail: true,
+                ..SyncGate::new(2)
+            }),
+            ..AuditJournal::default()
+        });
+        agent.set_journal(journal.clone());
+
+        let (events, mut receiver) = EventEmitter::channel();
+        let cancel = CancellationToken::new();
+        let parent = parent();
+        let release = async {
+            if let Some(gate) = &journal.gate {
+                gate.entered.notified().await;
+                gate.release.notify_one();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(agent.run_codemode(&parent, &events, &cancel), release)
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(AgentError::Journal(_))));
+        assert!(replies.lock().unwrap().is_empty());
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.contains("later"))
+        );
+        while let Ok(event) = receiver.try_recv() {
+            if let AgentEvent::ToolResult { tool, .. } = event.event {
+                assert_eq!(tool, "edit_file"); // Only the never-started exclusive call.
+            }
+        }
+        let results = journal.results.lock().unwrap();
+        let successful = results
+            .iter()
+            .filter(|audit| audit.result.status == ToolStatus::Ok)
+            .count();
+        assert_eq!(successful, if fail_sync { 2 } else { 1 });
+        assert_eq!(results.len(), successful + 1);
+        assert_eq!(
+            results.last().unwrap().result.status,
+            ToolStatus::NotExecuted
+        );
+    }
 }
 
 #[tokio::test]
