@@ -144,8 +144,8 @@ impl SwarmLanding for SessionLanding {
         let to = vec![dx_core::board::COORDINATOR.to_owned()];
         let post = match self.swarm.post_to(&address, to, announcement, false).await {
             Ok(posted) => Some(posted.post.id),
-            Err(error) => {
-                tracing::warn!(target: "dx::swarm", "cannot post the landing: {error}");
+            Err(_error) => {
+                tracing::warn!(target: "dx::swarm", "cannot post the landing");
 
                 None
             }

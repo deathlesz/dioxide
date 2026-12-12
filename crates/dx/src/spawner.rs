@@ -170,7 +170,7 @@ impl SpawnerState {
             recorded += 1;
 
             if let Some(journal) = &journal
-                && let Err(error) = journal
+                && let Err(_error) = journal
                     .append(crate::session::JournalRecord::MemberState {
                         agent: id.to_string(),
                         status: ChildStatus::Paused,
@@ -180,7 +180,7 @@ impl SpawnerState {
                 tracing::warn!(
                     target: "dx::agents",
                     agent = %id,
-                    "cannot journal the pause: {error}"
+                    "cannot journal the pause"
                 );
             }
 
@@ -308,12 +308,12 @@ impl SpawnerState {
         // the user's money should buy.
         let to = vec![dx_core::board::USER.to_owned()];
 
-        if let Err(error) = self
+        if let Err(_error) = self
             .swarm
             .note_to(dx_core::board::DX, to, summary.clone())
             .await
         {
-            tracing::warn!(target: "dx::swarm", "cannot post the swarm summary: {error}");
+            tracing::warn!(target: "dx::swarm", "cannot post the swarm summary");
         }
 
         // Finishing retires the swarm, so the roster is read first: after it,
@@ -330,8 +330,8 @@ impl SpawnerState {
                     removed.len()
                 );
             }
-            Err(error) => {
-                tracing::warn!(target: "dx::swarm", "cannot remove the swarm's members: {error}");
+            Err(_error) => {
+                tracing::warn!(target: "dx::swarm", "cannot remove the swarm's members");
             }
         }
 
@@ -370,7 +370,7 @@ impl SpawnerState {
 
         for id in &removed {
             if let Some(journal) = self.runtime.journal()
-                && let Err(error) = journal
+                && let Err(_error) = journal
                     .append(crate::session::JournalRecord::MemberRemoved {
                         agent: id.to_string(),
                     })
@@ -379,7 +379,7 @@ impl SpawnerState {
                 tracing::warn!(
                     target: "dx::agents",
                     agent = %id,
-                    "cannot journal the removal: {error}"
+                    "cannot journal the removal"
                 );
             }
 
@@ -815,7 +815,7 @@ impl AgentSpawner for SessionSpawner {
         // so the journal order is the order the member lived. A failure to
         // append must not strand the member: its own journal is authoritative.
         if let Some(journal) = state.runtime.journal()
-            && let Err(error) = journal
+            && let Err(_error) = journal
                 .append(crate::session::JournalRecord::MemberAdded {
                     request: Box::new(request.clone()),
                 })
@@ -824,7 +824,7 @@ impl AgentSpawner for SessionSpawner {
             tracing::warn!(
                 target: "dx::agents",
                 agent = %request.id,
-                "cannot journal the spawn: {error}"
+                "cannot journal the spawn"
             );
         }
 
@@ -846,11 +846,11 @@ impl AgentSpawner for SessionSpawner {
         // A member that joined a swarm owes the board its brief. It is posted
         // from the coordinator and marked read for the member, whose first turn
         // already carries the prompt, so no extra turn is spent on it.
-        if let Err(error) = state.swarm.member_joined(&request).await {
+        if let Err(_error) = state.swarm.member_joined(&request).await {
             tracing::warn!(
                 target: "dx::swarm",
                 agent = %request.id,
-                "cannot post the member's brief: {error}"
+                "cannot post the member's brief"
             );
         }
 
@@ -909,7 +909,7 @@ impl AgentSpawner for SessionSpawner {
                 .pop()
         {
             if let Some(journal) = state.runtime.journal()
-                && let Err(error) = journal
+                && let Err(_error) = journal
                     .append(crate::session::JournalRecord::MemberState {
                         agent: agent.to_string(),
                         status: ChildStatus::Sleeping,
@@ -919,7 +919,7 @@ impl AgentSpawner for SessionSpawner {
                 tracing::warn!(
                     target: "dx::agents",
                     agent = %agent,
-                    "cannot journal the queued wake: {error}"
+                    "cannot journal the queued wake"
                 );
             }
 
@@ -965,7 +965,7 @@ impl AgentSpawner for SessionSpawner {
         // loop yet, and the roster has to remember the change for the resume
         // that follows.
         if let Some(journal) = state.runtime.journal()
-            && let Err(error) = journal
+            && let Err(_error) = journal
                 .append(crate::session::JournalRecord::MemberModel {
                     agent: agent.to_string(),
                     profile: profile.clone(),
@@ -975,7 +975,7 @@ impl AgentSpawner for SessionSpawner {
             tracing::warn!(
                 target: "dx::agents",
                 agent = %agent,
-                "cannot journal the member's model: {error}"
+                "cannot journal the member's model"
             );
         }
 
@@ -1022,14 +1022,14 @@ pub fn spawn_task_writer() -> tokio::sync::mpsc::UnboundedSender<TaskWrite> {
                 }
             };
 
-            if let Err(error) = journal
+            if let Err(_error) = journal
                 .append(crate::session::JournalRecord::Task(record))
                 .await
             {
                 tracing::warn!(
                     target: "dx::tasks",
                     session = %journal.id(),
-                    "cannot journal a task change: {error}"
+                    "cannot journal a task change"
                 );
             }
         }

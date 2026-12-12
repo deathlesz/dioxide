@@ -798,9 +798,20 @@ impl SessionJournal {
         let writer = Arc::clone(&self.writer);
         let params = Arc::clone(&self.params);
 
-        tokio::task::spawn_blocking(move || writer.sync(&params))
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || writer.sync(&params))
             .await
-            .map_err(|error| SessionError::Io(std::io::Error::other(error)))??;
+            .map_err(|error| SessionError::Io(std::io::Error::other(error)))
+            .and_then(|result| result);
+
+        let session = self.id().as_str();
+        let elapsed_ms = started.elapsed().as_millis();
+        if result.is_err() {
+            tracing::warn!(session, elapsed_ms, "journal sync failed");
+        } else {
+            tracing::debug!(session, elapsed_ms, "journal synced");
+        }
+        result?;
 
         // The ledger is a projection of the journals, so it rides the same
         // barrier: a ledger that cannot be flushed is rebuilt from them.
@@ -849,7 +860,9 @@ impl SessionJournal {
             })
         })
         .await
-        .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+        .map_err(|error| SessionError::Io(std::io::Error::other(error)))
+        .and_then(|result| result)
+        .inspect_err(|_| tracing::warn!(session = self.id().as_str(), "journal write failed"))
     }
 
     pub async fn record_settings(

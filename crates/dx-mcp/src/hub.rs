@@ -569,6 +569,7 @@ async fn start_one(
     mut cancel: Option<watch::Receiver<()>>,
     proxy: &ProxyPolicy,
 ) -> (StartOutcome, Option<String>) {
+    let started = std::time::Instant::now();
     let mut child = None;
     let mut client = None;
     let discover = async {
@@ -609,6 +610,12 @@ async fn start_one(
         }
         result = discover => result,
     };
+
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        success = outcome.is_ok(),
+        "MCP discovery finished"
+    );
 
     match outcome {
         Ok(definitions) => {

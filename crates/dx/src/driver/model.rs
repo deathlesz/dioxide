@@ -181,7 +181,7 @@ fn publish_catalog(
             // A provider whose catalog failed is reported and its models are
             // simply absent; the other provider's models still work.
             for warning in &catalog.warnings {
-                tracing::warn!(target: "dx::driver", "{warning}");
+                tracing::warn!(target: "dx::driver", "provider catalog unavailable");
                 events.send(AgentEvent::Warning {
                     message: warning.clone(),
                 });
@@ -189,14 +189,14 @@ fn publish_catalog(
 
             match session.apply_catalog(Ok(catalog)) {
                 Ok(Some(message)) => {
-                    tracing::warn!(target: "dx::driver", "{message}");
+                    tracing::warn!(target: "dx::driver", "model metadata warning");
                     events.send(AgentEvent::Warning { message });
                 }
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
                         target: "dx::driver",
-                        "model metadata was loaded but could not be applied: {error}"
+                        "model metadata was loaded but could not be applied"
                     );
                     events.send(AgentEvent::Warning {
                         message: format!(
@@ -224,7 +224,7 @@ fn publish_catalog(
             let _ = session.apply_catalog(Err(message.clone()));
             tracing::warn!(
                 target: "dx::driver",
-                "could not load model metadata; using configured fallback limits: {message}"
+                "could not load model metadata; using configured fallback limits"
             );
             let _ = catalog_tx.send(CatalogSnapshot::Failed { message });
         }

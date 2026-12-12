@@ -433,18 +433,18 @@ impl AgentJournal for ChildJournal {
         if let Some(ledger) = &self.ledger {
             match crate::session::SessionId::from_generated(&self.session) {
                 Ok(id) => {
-                    if let Err(error) = ledger.append(&id, usage).await {
+                    if let Err(_error) = ledger.append(&id, usage).await {
                         tracing::warn!(
                             target: "dx::usage",
                             agent = %self.agent,
-                            "could not append the usage ledger for a child agent: {error}"
+                            "could not append the usage ledger for a child agent"
                         );
                     }
                 }
-                Err(error) => tracing::warn!(
+                Err(_error) => tracing::warn!(
                     target: "dx::usage",
                     agent = %self.agent,
-                    "session id is not usable as a ledger key: {error}"
+                    "session id is not usable as a ledger key"
                 ),
             }
         }

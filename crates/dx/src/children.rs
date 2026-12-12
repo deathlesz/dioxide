@@ -731,11 +731,11 @@ pub async fn run_member(
                         false => dx_core::message::Message::user_text(text.clone()),
                     };
 
-                    if let Err(error) = child.journal.record_message(&message).await {
+                    if let Err(_error) = child.journal.record_message(&message).await {
                         tracing::warn!(
                             target: "dx::agents",
                             agent = %request.id,
-                            "cannot journal the turn input: {error}"
+                            "cannot journal the turn input"
                         );
                     }
 
@@ -916,6 +916,7 @@ pub(crate) async fn finish_turn(
     report: AgentReport,
     status: ChildStatus,
 ) {
+    tracing::info!(session = %request.session_id, agent = %request.id, ?status, steps = report.steps, elapsed_ms = report.elapsed_ms, "subagent turn finished");
     runtime.events.send(AgentEvent::AgentFinished {
         agent: report.agent.to_string(),
         role: report.role.clone(),
@@ -941,7 +942,7 @@ pub(crate) async fn finish_turn(
     }
 
     if let Some(journal) = runtime.journal()
-        && let Err(error) = journal
+        && let Err(_error) = journal
             .append(crate::session::JournalRecord::AgentFinished {
                 agent: report.agent.to_string(),
                 status: report.status.as_str().to_owned(),
@@ -958,7 +959,7 @@ pub(crate) async fn finish_turn(
         tracing::warn!(
             target: "dx::agents",
             agent = %report.agent,
-            "cannot journal the end of the turn: {error}"
+            "cannot journal the end of the turn"
         );
     }
 
@@ -977,7 +978,7 @@ async fn record_state(runtime: &ChildRuntime, request: &SpawnRequest, status: Ch
     }
 
     if let Some(journal) = runtime.journal()
-        && let Err(error) = journal
+        && let Err(_error) = journal
             .append(crate::session::JournalRecord::MemberState {
                 agent: request.id.to_string(),
                 status,
@@ -987,7 +988,7 @@ async fn record_state(runtime: &ChildRuntime, request: &SpawnRequest, status: Ch
         tracing::warn!(
             target: "dx::agents",
             agent = %request.id,
-            "cannot journal the member state: {error}"
+            "cannot journal the member state"
         );
     }
 

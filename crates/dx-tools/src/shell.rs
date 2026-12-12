@@ -206,12 +206,22 @@ async fn run_plan(
         read_only_paths: mounts,
     };
 
+    let started = std::time::Instant::now();
     let mut process = sandbox.spawn(command).await.map_err(|error| {
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "planning sandbox launch failed"
+        );
         ToolError::Failed(format!(
             "the planning sandbox could not start the command ({error}); no command was run on \
              the host"
         ))
     })?;
+
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "planning sandbox launched"
+    );
 
     let timeout = args
         .timeout_ms

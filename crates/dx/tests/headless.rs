@@ -130,6 +130,66 @@ impl Project {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diagnostics_correlate_requests_without_logging_content() {
+    for (debug, fail) in [(false, false), (true, false), (false, true)] {
+        let reply = if fail {
+            Reply::sse(chunked(b"data: not-json\n\n".to_vec(), 8))
+        } else {
+            Reply::sse(chunked(text_stream("private-reply"), 8))
+        };
+        let server = FakeServer::start(vec![
+            Reply::body(tool_stream(
+                "private-call",
+                "read_file",
+                &json!({"path":"private-path"}),
+            )),
+            reply,
+        ])
+        .await;
+        let project = Project::new(&server);
+        project.write("private-path", "private-content");
+        let mut command = project.command();
+        command.env_remove("RUST_LOG").env_remove("DX_LOG");
+        if debug {
+            command.env("DX_LOG", "debug");
+        }
+
+        let output = command
+            .args(["run", "private-prompt", "--format", "json"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), !fail, "{log}");
+        assert!(
+            !log.contains("private-") && !log.contains("test-key"),
+            "{log}"
+        );
+        if !debug && !fail {
+            assert!(log.is_empty(), "{log}");
+        }
+        assert_eq!(log.contains("model request started"), debug, "{log}");
+        assert_eq!(log.contains("tool dispatch finished"), debug, "{log}");
+        assert!(!log.contains("127.0.0.1"), "{log}");
+        if debug || fail {
+            let event = if fail {
+                "model request failed"
+            } else {
+                "model request completed"
+            };
+            let line = log
+                .lines()
+                .find(|line| line.contains(event))
+                .unwrap_or_else(|| panic!("{log}"));
+            assert!(
+                line.contains("request_id") && line.contains("elapsed_ms"),
+                "{line}"
+            );
+        }
+        assert!(!json_lines(&output.stdout).is_empty());
+    }
+}
+
 fn json_lines(stdout: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(stdout)
         .lines()

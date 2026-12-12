@@ -1437,8 +1437,8 @@ impl SwarmHub {
             return;
         };
 
-        if let Err(error) = journal.append(record).await {
-            tracing::warn!(target: "dx::swarm", "cannot journal a swarm record: {error}");
+        if let Err(_error) = journal.append(record).await {
+            tracing::warn!(target: "dx::swarm", "cannot journal a swarm record");
         }
     }
 }

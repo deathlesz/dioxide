@@ -150,8 +150,8 @@ impl Warming {
 
         match (&mut active.task).await {
             Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!("warming task failed: {error}");
+            Err(_error) => {
+                tracing::warn!("warming task failed");
 
                 WarmingOutcome::Failed
             }
@@ -174,8 +174,8 @@ impl Warming {
         if let Some(active) = self.active.take() {
             active.cancel.cancel();
 
-            if let Err(error) = active.task.await {
-                tracing::warn!("warming task failed during stop: {error}");
+            if let Err(_error) = active.task.await {
+                tracing::warn!("warming task failed during stop");
             }
         }
     }
@@ -236,14 +236,14 @@ fn spawn_warming(
         }
 
         if let Some(journal) = &journal {
-            if let Err(error) = journal.record_model_attempt(&attempt).await {
-                tracing::warn!("warming attempt could not be journaled: {error}");
+            if let Err(_error) = journal.record_model_attempt(&attempt).await {
+                tracing::warn!("warming attempt could not be journaled");
 
                 return WarmingOutcome::Failed;
             }
 
-            if let Err(error) = journal.sync().await {
-                tracing::warn!("warming attempt could not be synced: {error}");
+            if let Err(_error) = journal.sync().await {
+                tracing::warn!("warming attempt could not be synced");
 
                 return WarmingOutcome::Failed;
             }
@@ -253,6 +253,7 @@ fn spawn_warming(
             return WarmingOutcome::Cancelled;
         }
 
+        let started = Instant::now();
         let mut stream = provider.stream(request);
         let mut last_usage: Option<Usage> = None;
         let mut stream_error = None;
@@ -289,9 +290,9 @@ fn spawn_warming(
             };
 
             if let Some(journal) = &journal
-                && let Err(error) = journal.record_usage(&record).await
+                && let Err(_error) = journal.record_usage(&record).await
             {
-                tracing::warn!("could not record warming usage: {error}");
+                tracing::warn!("could not record warming usage");
             } else {
                 events.send(usage_event(&record));
             }
@@ -302,7 +303,11 @@ fn spawn_warming(
         }
 
         if let Some(error) = stream_error {
-            tracing::warn!("session warming request failed: {error}");
+            tracing::warn!(
+                category = dx_core::AgentError::Provider(error).diagnostic(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "session warming request failed"
+            );
 
             return WarmingOutcome::Failed;
         }

@@ -58,6 +58,14 @@ pub enum ProviderError {
     #[error("provider stream ended before completion: {0}")]
     IncompleteStream(String),
 
+    /// A remote terminal failure, not a local cancellation. Only static,
+    /// provider-mapped descriptions are safe for diagnostics.
+    #[error("{message}")]
+    StreamFailure {
+        kind: &'static str,
+        message: &'static str,
+    },
+
     #[error("provider request cancelled")]
     Cancelled,
 
@@ -116,4 +124,44 @@ pub enum AgentError {
 
     #[error("input required: {0}")]
     InputRequired(String),
+}
+
+impl AgentError {
+    pub(crate) fn upstream_status(&self) -> Option<u16> {
+        if let Self::Provider(error) = self
+            && let ProviderError::Upstream { status, .. } = error.unclassified()
+        {
+            return Some(*status);
+        }
+
+        None
+    }
+
+    // Never use Display or Debug here: errors can include arbitrary remote
+    // text, tool arguments, paths or prompt fragments.
+    pub fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Provider(error) => match error.unclassified() {
+                ProviderError::MissingCredentials => "missing_credentials",
+                ProviderError::Auth(_) => "authentication",
+                ProviderError::UnsupportedModel(_) => "unsupported_model",
+                ProviderError::RateLimited { .. } => "rate_limited",
+                ProviderError::PaymentRequired { .. } => "payment_required",
+                ProviderError::Upstream { .. } => "upstream",
+                ProviderError::Transport(_) => "transport",
+                ProviderError::MalformedStream(_) => "malformed_stream",
+                ProviderError::MalformedToolCall { .. } => "malformed_tool_call",
+                ProviderError::IncompleteStream(_) => "incomplete_stream",
+                ProviderError::StreamFailure { kind, .. } => kind,
+                ProviderError::Cancelled => "provider_cancelled",
+                ProviderError::Other(_) | ProviderError::Classified(..) => "provider",
+            },
+            Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
+            Self::EventSinkClosed => "event_sink_closed",
+            Self::Journal(_) => "journal",
+            Self::Compaction(_) => "compaction",
+            Self::InputRequired(_) => "input_required",
+        }
+    }
 }

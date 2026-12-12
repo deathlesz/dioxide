@@ -125,24 +125,37 @@ impl Assembler {
             }
             "response.incomplete" if value["response"]["status"] == "incomplete" => {
                 let response = &value["response"];
-                if response["incomplete_details"]["reason"] != "max_output_tokens" {
+                let reason = response["incomplete_details"]["reason"].as_str();
+                if let Some((kind, message)) = crate::subscription_error(reason)
+                    && kind == "content_filter"
+                {
+                    return Err(ProviderError::StreamFailure { kind, message });
+                }
+                if reason != Some("max_output_tokens") {
                     return Err(malformed("response was incomplete"));
                 }
                 return Ok((finish(response, FinishReason::Length), true));
             }
-            "error" | "response.failed" | "response.cancelled" => {
+            kind @ ("error" | "response.failed" | "response.cancelled") => {
                 let code = value["response"]["error"]["code"]
                     .as_str()
                     .or_else(|| value["error"]["code"].as_str())
                     .or_else(|| value["code"].as_str());
                 let category =
                     dx_openai::error::structured_failure(&serde_json::json!({"code": code}));
-                return Err(ProviderError::Other(
-                    crate::subscription_error(code)
-                        .unwrap_or("ChatGPT subscription response failed or was cancelled")
-                        .into(),
-                )
-                .classified(category));
+                let (kind, message) = crate::subscription_error(code).unwrap_or(match kind {
+                    "response.cancelled" => (
+                        "provider_cancelled",
+                        "ChatGPT cancelled the response (response.cancelled)",
+                    ),
+                    "response.failed" => (
+                        "generation_failed",
+                        "ChatGPT generation failed (response.failed)",
+                    ),
+                    _ => ("stream_error", "ChatGPT stream error"),
+                });
+
+                return Err(ProviderError::StreamFailure { kind, message }.classified(category));
             }
             "response.completed" | "response.incomplete" => {
                 return Err(malformed("invalid terminal status"));
