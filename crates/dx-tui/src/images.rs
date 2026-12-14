@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ratatui::layout::Size;
 use ratatui_image::Resize;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 
@@ -22,6 +23,7 @@ pub const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const WORKERS: usize = 2;
+const PROBE_TIMEOUT_MS: i32 = 100;
 
 /// Identity of one preview: the session-owned file and the cell rectangle it
 /// was encoded for. A resize creates a new key rather than mutating a protocol
@@ -86,12 +88,33 @@ impl ImageEnv {
     }
 }
 
+/// Probe after entering raw mode, before starting the keyboard event reader.
+pub(crate) fn picker_from_terminal() -> Picker {
+    picker_with_probe(&ImageEnv::from_environment(), || {
+        Picker::from_query_stdio_with_options(QueryStdioOptions {
+            timeout_ms: PROBE_TIMEOUT_MS,
+            ..QueryStdioOptions::default()
+        })
+        .ok()
+    })
+}
+
+fn picker_with_probe(env: &ImageEnv, probe: impl FnOnce() -> Option<Picker>) -> Picker {
+    if env.protocol.is_none()
+        && (!env.tmux || tmux_wraps_graphics(env))
+        && let Some(picker) = probe()
+        && picker.protocol_type() != ProtocolType::Halfblocks
+    {
+        return picker;
+    }
+
+    picker_for(env)
+}
+
 /// Pick a graphics protocol from the environment instead of querying stdin.
 ///
-/// The upstream query blocks a raw stdin read in a detached thread; when a
-/// terminal does not answer, that thread keeps competing with the event reader
-/// after the timeout. Environment detection is bounded by construction and
-/// falls back to halfblocks.
+/// Environment detection avoids reading terminal input or waiting for a
+/// capability response at startup. Unknown terminals fall back to halfblocks.
 pub fn picker_from_environment() -> Picker {
     picker_for(&ImageEnv::from_environment())
 }
@@ -109,6 +132,10 @@ pub fn picker_for(env: &ImageEnv) -> Picker {
     picker
 }
 
+fn tmux_wraps_graphics(env: &ImageEnv) -> bool {
+    env.term.starts_with("tmux") || env.term_program == "tmux"
+}
+
 /// The pure protocol decision.
 fn protocol_for(env: &ImageEnv) -> ProtocolType {
     if let Some(value) = env.protocol.as_deref() {
@@ -124,9 +151,7 @@ fn protocol_for(env: &ImageEnv) -> ProtocolType {
     // exactly this predicate. Enabling graphics while tmux is present but the
     // predicate does not hold would emit an unwrapped kitty/sixel sequence and
     // garble the screen, so the two decisions must stay in sync.
-    let tmux_wrap = env.term.starts_with("tmux") || env.term_program == "tmux";
-
-    if env.tmux && !tmux_wrap {
+    if env.tmux && !tmux_wraps_graphics(env) {
         return ProtocolType::Halfblocks;
     }
 
@@ -498,6 +523,66 @@ mod tests {
 
     fn protocol_for(env: &ImageEnv) -> ProtocolType {
         super::protocol_for(env)
+    }
+
+    #[test]
+    fn terminal_picker_honors_overrides_without_probing() {
+        for (requested, expected) in [
+            (" Kitty ", ProtocolType::Kitty),
+            ("unknown", ProtocolType::Halfblocks),
+        ] {
+            let env = ImageEnv {
+                protocol: Some(requested.to_owned()),
+                ..image_env()
+            };
+            let picker = super::picker_with_probe(&env, || panic!("override must skip probing"));
+            assert_eq!(picker.protocol_type(), expected);
+        }
+    }
+
+    #[test]
+    fn terminal_picker_uses_detected_graphics_and_cell_size() {
+        let env = ImageEnv {
+            term: "xterm-kitty".to_owned(),
+            ..image_env()
+        };
+
+        // The query is the production constructor for measured dimensions;
+        // construct the terminal's reply directly so this test needs no tty.
+        #[allow(deprecated)]
+        let mut detected = Picker::from_fontsize((7, 17).into());
+        detected.set_protocol_type(ProtocolType::Sixel);
+
+        let picker = super::picker_with_probe(&env, || Some(detected));
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        assert_eq!(
+            (picker.font_size().width, picker.font_size().height),
+            (7, 17)
+        );
+    }
+
+    #[test]
+    fn terminal_picker_falls_back_when_probing_finds_no_graphics() {
+        let env = ImageEnv {
+            term: "xterm-kitty".to_owned(),
+            ..image_env()
+        };
+
+        for result in [None, Some(Picker::halfblocks())] {
+            let picker = super::picker_with_probe(&env, || result);
+            assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
+        }
+    }
+
+    #[test]
+    fn terminal_picker_skips_unwrapped_tmux() {
+        let env = ImageEnv {
+            term: "xterm-kitty".to_owned(),
+            tmux: true,
+            ..image_env()
+        };
+        let picker = super::picker_with_probe(&env, || panic!("tmux is not wrapping escapes"));
+        assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
     }
 
     fn key(name: &str) -> PreviewKey {

@@ -708,6 +708,26 @@ impl Session {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_terminal_probe_keeps_keyboard_working() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("received probe test"))]).await;
+    let fixture = TuiFixture::new(&server);
+    let mut command = fixture.command();
+    command.env_remove("DX_IMAGE_PROTOCOL");
+    let mut session = Session::start_command(command);
+
+    assert!(
+        session.wait_for_raw("\x1b[5n", Duration::from_secs(5)),
+        "TUI did not query the terminal: {:?}",
+        session.screen
+    );
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+    session.send(b"check input after probing\r");
+    assert!(session.wait_for("received probe test", Duration::from_secs(20)));
+    let (success, screen) = session.quit();
+    assert!(success, "dx did not exit cleanly: {screen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tui_streams_a_turn_in_the_alternate_screen_and_restores_the_terminal() {
     let server = FakeServer::start(vec![Reply::body(text_stream("hello from the agent"))]).await;
     let fixture = TuiFixture::new(&server);

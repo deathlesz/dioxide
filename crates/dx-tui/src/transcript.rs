@@ -603,11 +603,10 @@ impl TranscriptLayout {
         self.previews.has_pending()
     }
 
-    /// Select a graphics protocol from the environment. This never reads
-    /// stdin, so it cannot race the terminal event reader.
+    /// Select a graphics protocol before the event reader starts reading stdin.
     pub fn detect_picker(&mut self) {
         self.previews
-            .set_picker(crate::images::picker_from_environment());
+            .set_picker(crate::images::picker_from_terminal());
     }
 
     /// Append one committed entry's layout. Its position in the transcript is

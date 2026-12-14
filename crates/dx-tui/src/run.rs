@@ -147,9 +147,8 @@ pub async fn run_with_services(
     let mut terminal = TerminalGuard::enter(config.mouse)?;
     let mut layout = TranscriptLayout::default();
 
-    // Query once, after entering the alternate screen and before terminal
-    // events are read. The fallback is halfblocks, so a terminal that does not
-    // answer cannot hold up startup.
+    // Probe once in raw mode, before the event reader can consume the reply.
+    // Use environment detection if the terminal doesn't answer in time.
     layout.detect_picker();
 
     run_interface(
