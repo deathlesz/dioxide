@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dx_core::ids::{CallId, GenerationId};
+use dx_core::metrics::ChargeSource;
 use dx_core::provider::{FinishReason, ProviderEvent};
 use dx_core::tool::ToolCall;
 use dx_core::usage::{Decimal, Usage};
@@ -572,6 +573,8 @@ impl UsagePayload {
     /// that sends both spellings cannot be double-counted; a provider charge
     /// replaces only an absent or zero standard cost, never a non-zero one.
     fn into_usage(self, hooks: WireHooks) -> Result<Usage, dx_core::ProviderError> {
+        let standard_cost = self.cost.or(self.total_cost);
+        let has_standard_cost = standard_cost.is_some();
         let mut usage = Usage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
@@ -588,7 +591,8 @@ impl UsagePayload {
             reasoning_tokens: self
                 .completion_tokens_details
                 .and_then(|details| details.reasoning_tokens),
-            cost_usd: self.cost.or(self.total_cost).map(|cost| cost.to_string()),
+            cost_usd: standard_cost.map(|cost| cost.to_string()),
+            charge_source: has_standard_cost.then_some(ChargeSource::ReportedUsd),
             generation_id: self.generation_id.map(GenerationId::from),
         };
 
@@ -603,6 +607,11 @@ impl UsagePayload {
                 && usage.cost_usd.as_deref().is_none_or(carries_no_charge)
             {
                 usage.cost_usd.clone_from(&reported.cost_usd);
+                usage.charge_source = Some(
+                    reported
+                        .charge_source
+                        .unwrap_or(ChargeSource::LegacyUnknown),
+                );
             }
 
             usage.fill_from(&reported);
@@ -637,6 +646,8 @@ mod tests {
     use dx_core::error::ProviderError;
     use dx_core::provider::ProviderEvent;
     use dx_core::usage::{Decimal, Usage};
+
+    use dx_core::metrics::ChargeSource;
 
     use super::{Assembler, UsagePayload};
     use crate::sse::SseEvent;
@@ -1321,6 +1332,7 @@ mod tests {
                 .and_then(|value| value.as_str())
                 .map(|cost| Usage {
                     cost_usd: Some(cost.to_owned()),
+                    charge_source: Some(ChargeSource::GoAllowance),
                     ..Usage::default()
                 }))
         }
@@ -1330,37 +1342,47 @@ mod tests {
             ..WireHooks::default()
         };
 
-        type Case = (serde_json::Value, Option<&'static str>, &'static str);
+        type Case = (
+            serde_json::Value,
+            Option<&'static str>,
+            ChargeSource,
+            &'static str,
+        );
 
         let cases: [Case; 5] = [
             (
                 serde_json::json!({ "cost": 0, "block": "0.00002" }),
                 Some("0.00002"),
+                ChargeSource::GoAllowance,
                 "a zero standard cost hides the charge the provider's block reports",
             ),
             (
                 serde_json::json!({ "block": "0.00002" }),
                 Some("0.00002"),
+                ChargeSource::GoAllowance,
                 "an absent standard cost is filled from the provider's block",
             ),
             (
                 serde_json::json!({ "cost": 0.5, "block": "0.00002" }),
                 Some("0.5"),
+                ChargeSource::ReportedUsd,
                 "a pay-as-you-go charge in the standard field wins",
             ),
             (
                 serde_json::json!({ "cost": 0 }),
                 Some("0"),
+                ChargeSource::ReportedUsd,
                 "a reported zero with no other charge stays a reported zero",
             ),
             (
                 serde_json::json!({ "prompt_tokens": 3 }),
                 None,
+                ChargeSource::Unavailable,
                 "no cost at all stays unknown",
             ),
         ];
 
-        for (payload, expected, label) in cases {
+        for (payload, expected, expected_source, label) in cases {
             let parsed: UsagePayload = serde_json::from_value(payload.clone()).expect("a payload");
             let usage = parsed.into_usage(hooks).expect("usage");
 
@@ -1371,6 +1393,11 @@ mod tests {
             let expected = expected.map(|cost| Decimal::parse(cost).expect("a decimal cost"));
 
             assert_eq!(reported, expected, "{label}: {payload}");
+            assert_eq!(
+                usage.effective_charge_source(),
+                expected_source,
+                "{label}: {payload}"
+            );
         }
     }
 }

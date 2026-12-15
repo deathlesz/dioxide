@@ -891,6 +891,7 @@ impl AppState {
                     cache_write_tokens: *cache_write_tokens,
                     reasoning_tokens: *reasoning_tokens,
                     cost_usd: cost_usd.clone(),
+                    charge_source: None,
                     generation_id: generation_id.clone().map(dx_core::GenerationId::new),
                 },
             }),

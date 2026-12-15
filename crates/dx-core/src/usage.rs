@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::GenerationId;
+use crate::metrics::ChargeSource;
 
 /// Provider-reported usage for one generation.
 ///
@@ -33,6 +34,11 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<String>,
 
+    /// Where the reported cost came from. Records written before provenance
+    /// existed deserialize to `None` and are read as legacy/unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_source: Option<ChargeSource>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<GenerationId>,
 }
@@ -45,6 +51,7 @@ impl Usage {
             && self.cache_write_tokens.is_none()
             && self.reasoning_tokens.is_none()
             && self.cost_usd.is_none()
+            && self.charge_source.is_none()
             && self.generation_id.is_none()
     }
 
@@ -66,6 +73,21 @@ impl Usage {
         let input = self.input_tokens?;
 
         Some(input.saturating_add(self.output_tokens.unwrap_or(0)))
+    }
+
+    /// Parse the exact decimal charge when the provider reported one.
+    pub fn charge(&self) -> Option<Decimal> {
+        self.cost_usd.as_deref().and_then(Decimal::parse)
+    }
+
+    /// The effective provenance of this record's charge.
+    ///
+    /// A cost without provenance, or carrying a contradictory `Unavailable`
+    /// source, is a legacy record and is never treated as a reported cash
+    /// charge. A record with no cost at all is unavailable (for example
+    /// ChatGPT, which has no API cost).
+    pub fn effective_charge_source(&self) -> ChargeSource {
+        crate::metrics::effective_charge_source(self.cost_usd.as_deref(), self.charge_source)
     }
 
     /// Fill in fields this record does not know, keeping known values intact.
@@ -92,6 +114,10 @@ impl Usage {
 
         if self.cost_usd.is_none() {
             self.cost_usd.clone_from(&other.cost_usd);
+        }
+
+        if self.charge_source.is_none() {
+            self.charge_source = other.charge_source;
         }
 
         if self.generation_id.is_none() {
@@ -239,6 +265,26 @@ impl std::fmt::Display for Decimal {
     }
 }
 
+impl Serialize for Decimal {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+
+        Decimal::parse(&text).ok_or_else(|| serde::de::Error::custom("invalid exact decimal"))
+    }
+}
+
 /// A value a [`Total`] can accumulate.
 ///
 /// Addition saturates: an overflowed total must not read as a small one.
@@ -267,15 +313,34 @@ impl Countable for Decimal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Total<T> {
     value: Option<T>,
-    partial: bool,
+    known: u64,
+    eligible: u64,
 }
 
 impl<T> Default for Total<T> {
     fn default() -> Self {
         Self {
             value: None,
-            partial: false,
+            known: 0,
+            eligible: 0,
         }
+    }
+}
+
+impl<T> Total<T> {
+    /// Whether a reading this total should have counted was unknown.
+    pub fn is_partial(&self) -> bool {
+        self.known < self.eligible
+    }
+
+    /// How many readings contributed a known value.
+    pub fn known(&self) -> u64 {
+        self.known
+    }
+
+    /// How many readings were offered, including unknown ones.
+    pub fn eligible(&self) -> u64 {
+        self.eligible
     }
 }
 
@@ -284,26 +349,32 @@ impl<T: Copy> Total<T> {
     pub fn value(&self) -> Option<T> {
         self.value
     }
-
-    /// Whether a reading this total should have counted was unknown.
-    pub fn is_partial(&self) -> bool {
-        self.partial
-    }
 }
 
 impl<T: Countable> Total<T> {
     /// Record one reading; `None` marks the total partial instead of adding
     /// zero.
     pub fn record(&mut self, value: Option<T>) {
-        match value {
-            Some(value) => {
-                self.value = Some(match self.value {
-                    Some(total) => total.plus(value),
-                    None => value,
-                });
-            }
-            None => self.partial = true,
+        self.eligible = self.eligible.saturating_add(1);
+
+        if let Some(value) = value {
+            self.known = self.known.saturating_add(1);
+            self.value = Some(match self.value {
+                Some(total) => total.plus(value),
+                None => value,
+            });
         }
+    }
+
+    /// Add another total's known subtotal and coverage counts.
+    pub fn merge(&mut self, other: &Self) {
+        self.value = match (self.value, other.value) {
+            (None, None) => None,
+            (Some(left), None) | (None, Some(left)) => Some(left),
+            (Some(left), Some(right)) => Some(left.plus(right)),
+        };
+        self.known = self.known.saturating_add(other.known);
+        self.eligible = self.eligible.saturating_add(other.eligible);
     }
 }
 
@@ -311,8 +382,73 @@ impl<T> From<T> for Total<T> {
     fn from(value: T) -> Self {
         Self {
             value: Some(value),
-            partial: false,
+            known: 1,
+            eligible: 1,
         }
+    }
+}
+
+impl<T: Serialize> Serialize for Total<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a, T: Serialize> {
+            value: Option<&'a T>,
+            partial: bool,
+            known: u64,
+            eligible: u64,
+        }
+
+        Wire {
+            value: self.value.as_ref(),
+            partial: self.is_partial(),
+            known: self.known,
+            eligible: self.eligible,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Total<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire<T> {
+            value: Option<T>,
+            partial: bool,
+            known: u64,
+            eligible: u64,
+        }
+
+        let wire = Wire::<T>::deserialize(deserializer)?;
+
+        if wire.known > wire.eligible {
+            return Err(serde::de::Error::custom(
+                "total known count cannot exceed eligible count",
+            ));
+        }
+
+        if wire.partial != (wire.known < wire.eligible) {
+            return Err(serde::de::Error::custom(
+                "total partial flag does not match known/eligible counts",
+            ));
+        }
+
+        if wire.value.is_some() != (wire.known > 0) {
+            return Err(serde::de::Error::custom(
+                "total value presence does not match known count",
+            ));
+        }
+
+        Ok(Self {
+            value: wire.value,
+            known: wire.known,
+            eligible: wire.eligible,
+        })
     }
 }
 
@@ -320,6 +456,48 @@ impl<T> From<T> for Total<T> {
 mod tests {
     use super::{Decimal, Total, Usage};
     use crate::ids::GenerationId;
+
+    #[test]
+    fn a_total_round_trips_and_rejects_inconsistent_counts() {
+        let mut total = Total::default();
+
+        total.record(Some(4_u64));
+        total.record(None);
+
+        let encoded = serde_json::to_value(total).expect("serialize total");
+
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "value": 4,
+                "partial": true,
+                "known": 1,
+                "eligible": 2
+            })
+        );
+
+        let decoded: Total<u64> = serde_json::from_value(encoded).expect("decode total");
+
+        assert_eq!(decoded, total);
+        assert_eq!(decoded.known(), 1);
+        assert_eq!(decoded.eligible(), 2);
+
+        for invalid in [
+            serde_json::json!({"value": 4, "partial": false}),
+            serde_json::json!({"value": 4, "partial": false, "known": 1}),
+            serde_json::json!({"value": 4, "partial": false, "eligible": 1}),
+            serde_json::json!({"value": 4, "partial": false, "known": 1, "eligible": 2}),
+            serde_json::json!({"value": 4, "partial": true, "known": 1, "eligible": 1}),
+            serde_json::json!({"value": 4, "partial": false, "known": 2, "eligible": 1}),
+            serde_json::json!({"value": null, "partial": false, "known": 1, "eligible": 1}),
+            serde_json::json!({"value": 4, "partial": false, "known": 0, "eligible": 0}),
+        ] {
+            assert!(
+                serde_json::from_value::<Total<u64>>(invalid.clone()).is_err(),
+                "inconsistent total was accepted: {invalid}"
+            );
+        }
+    }
 
     #[test]
     fn decimal_arithmetic_is_exact() {
@@ -379,6 +557,12 @@ mod tests {
 
             assert_eq!(total.value(), value, "{readings:?}");
             assert_eq!(total.is_partial(), partial, "{readings:?}");
+            assert_eq!(
+                total.known(),
+                readings.iter().filter(|reading| reading.is_some()).count() as u64,
+                "{readings:?}"
+            );
+            assert_eq!(total.eligible(), readings.len() as u64, "{readings:?}");
         }
     }
 
@@ -547,6 +731,7 @@ mod tests {
             cache_write_tokens: Some(4),
             reasoning_tokens: Some(5),
             cost_usd: Some("2.0".to_owned()),
+            charge_source: None,
             generation_id: Some(generation.clone()),
         };
 
@@ -561,6 +746,7 @@ mod tests {
                 cache_write_tokens: Some(4),
                 reasoning_tokens: Some(5),
                 cost_usd: Some("1.5".to_owned()),
+                charge_source: None,
                 generation_id: Some(generation),
             }
         );
