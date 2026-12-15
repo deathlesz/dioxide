@@ -110,29 +110,48 @@ impl HistoryScan {
     }
 }
 
+fn roots_for_scope(paths: &StatePaths, scope: &UsageScope) -> Result<Vec<String>, String> {
+    match scope {
+        UsageScope::AllTime => Ok(root_session_ids(paths)?
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>()),
+        UsageScope::Session { session_id } => {
+            SessionId::parse(session_id).map_err(|error| error.to_string())?;
+
+            Ok(vec![session_id.clone()])
+        }
+    }
+}
+
 /// Scan the roots in `scope` and the shared usage ledger.
 pub(crate) fn scan_for_scope(
     paths: &StatePaths,
     scope: &UsageScope,
 ) -> Result<HistoryScan, String> {
-    let roots = match scope {
-        UsageScope::AllTime => root_session_ids(paths)?
-            .into_iter()
-            .map(|id| id.as_str().to_owned())
-            .collect::<Vec<_>>(),
-        UsageScope::Session { session_id } => {
-            SessionId::parse(session_id).map_err(|error| error.to_string())?;
-
-            vec![session_id.clone()]
-        }
-    };
+    let roots = roots_for_scope(paths, scope)?;
     let mut scan = HistoryScan::default();
 
     for root in &roots {
-        scan_root(&mut scan, paths, root);
+        scan_root(&mut scan, paths, root, true);
     }
 
     scan_ledger(&mut scan, paths);
+
+    Ok(scan)
+}
+
+/// Scan only journals, without reading sidecars or the existing ledger.
+///
+/// Ledger rebuild already holds the writer lock, so it must not scan files the
+/// projection does not use.
+pub(crate) fn scan_journals(paths: &StatePaths) -> Result<HistoryScan, String> {
+    let roots = roots_for_scope(paths, &UsageScope::AllTime)?;
+    let mut scan = HistoryScan::default();
+
+    for root in &roots {
+        scan_root(&mut scan, paths, root, false);
+    }
 
     Ok(scan)
 }
@@ -143,7 +162,7 @@ pub(crate) fn scan_for_scope(
 /// unlinked child journal does not silently drop historical billing records
 /// from a rebuild.
 pub(crate) fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, String> {
-    let scan = scan_for_scope(paths, &UsageScope::AllTime)?;
+    let scan = scan_journals(paths)?;
     let recorded_at = now_seconds();
     let mut entries = Vec::with_capacity(scan.journal_usages.len());
 
@@ -162,7 +181,7 @@ pub(crate) fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, St
     Ok(entries)
 }
 
-fn scan_root(scan: &mut HistoryScan, paths: &StatePaths, root: &str) {
+fn scan_root(scan: &mut HistoryScan, paths: &StatePaths, root: &str, include_measurements: bool) {
     let directory = paths.session_dir(root);
 
     match std::fs::symlink_metadata(&directory) {
@@ -182,7 +201,11 @@ fn scan_root(scan: &mut HistoryScan, paths: &StatePaths, root: &str) {
 
     scan.root_sessions.insert(root.to_owned());
     scan_journal(scan, &paths.journal_path(root), root, "root", false);
-    scan_metrics(scan, &directory.join(METRICS_FILE), root);
+
+    if include_measurements {
+        scan_metrics(scan, &directory.join(METRICS_FILE), root);
+    }
+
     scan_children(scan, paths, root);
 }
 
@@ -435,7 +458,7 @@ fn decode_journal_line(
 }
 
 fn decode_usage(raw: &[u8]) -> Result<ScannedUsageRecord, GapReason> {
-    #[derive(Deserialize, Default)]
+    #[derive(Deserialize)]
     struct RawUsage {
         #[serde(default)]
         request_id: String,
@@ -451,12 +474,11 @@ fn decode_usage(raw: &[u8]) -> Result<ScannedUsageRecord, GapReason> {
 
     #[derive(Deserialize)]
     struct UsageLine {
-        #[serde(default)]
-        record: Option<RawUsage>,
+        record: RawUsage,
     }
 
     let line = serde_json::from_slice::<UsageLine>(raw).map_err(|_| GapReason::MalformedTail)?;
-    let record = line.record.unwrap_or_default();
+    let record = line.record;
 
     Ok(ScannedUsageRecord {
         request_id: record.request_id,
@@ -517,7 +539,6 @@ fn decode_result(raw: &[u8], child_envelope: bool) -> Result<ToolFact, GapReason
         call_id: String,
         #[serde(default)]
         name: String,
-        #[serde(default)]
         status: String,
         #[serde(default)]
         truncated: bool,
@@ -551,6 +572,10 @@ fn decode_result(raw: &[u8], child_envelope: bool) -> Result<ToolFact, GapReason
             line.parent_call_id,
         )
     };
+
+    if result.status.trim().is_empty() {
+        return Err(GapReason::MalformedTail);
+    }
 
     Ok(ToolFact::Result {
         call_id: result.call_id,

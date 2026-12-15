@@ -24,8 +24,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+divan.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "metrics"
+harness = false
 
 [lints]
 workspace = true

@@ -48,7 +48,7 @@ action.
 - **Local correlation identities.** Ids are local keys shared with the
   journal and ledger, never timestamps. A request key is
   `(session_id, request_id)`. A provider `generation_id` is the existing
-  billing-deduplication identity and is separate from physical transport
+  billing-deduplication identity and is separate from pump-visible transport
   attempts. For child-agent work, the ledger join uses the owning parent/root
   session id that holds the child journal and ledger entry, not the provider
   wire session id (`<session>-<agent>`); `agent` distinguishes the member.
@@ -60,7 +60,7 @@ Do not substitute one for another:
 | Count | Identity | Meaning |
 | --- | --- | --- |
 | Logical request | `(session_id, request_id)` | One merged request identity in the journal/ledger, regardless of transport retries. |
-| Physical transport attempt | `request_id` plus attempt ordinal counted in `attempts` | One actual send attempt in the transport. `retries = max(attempts - 1, 0)` for a logical request. |
+| Pump-visible transport attempt | `request_id` plus attempt ordinal counted in `attempts` | One send attempt observed at dx's streaming response boundary, including each retry pass dx starts. `retries = max(attempts - 1, 0)` for a logical request. |
 | Billable provider generation | non-empty `generation_id` | One provider-reported generation identity, counted separately by distinct id. |
 | Tool call | `(session_id, call_id)` plus optional `parent_call_id` | One model tool call observation; direct when no parent, nested when a parent call exists, and blocked when `dispatched` is false. |
 
@@ -69,7 +69,13 @@ Billing keeps the existing `usage::summarize` merge rule: records merge by
 requests even when the provider gives them the same `generation_id`; the
 collision is surfaced as a duplicate generation, never by dropping a request.
 A repeated record for the same request identity adds nothing. Generation
-identities are counted separately from requests and physical attempts.
+identities are counted separately from requests and pump-visible attempts.
+
+`attempts` is counted at dx's streaming response boundary, after request-body
+and credential preflight. Redirects or implicit resends performed inside the
+HTTP client (for example a proxied client following a redirect or retrying a
+transport error) happen below that boundary and are not counted as separate
+attempts.
 
 A failed attempt that is retried is not a terminal request failure. A missing
 terminal record is `unresolved`, never a success.
@@ -153,7 +159,7 @@ retries. It correlates with the journal and ledger through
 | Field | Type | Nullable | Units / meaning |
 | --- | --- | --- | --- |
 | `request_id` | string | no | Local logical request id shared with the journal and ledger. |
-| `attempts` | integer | no | Physical transport attempts made for this logical request (`0` if none were sent). |
+| `attempts` | integer | no | Pump-visible transport attempts made for this logical request (`0` if none were sent). |
 | `generation_id` | string | yes | Provider generation identity for billing deduplication, when reported. |
 | `route` | string | yes | Billing route id when known (`openrouter`, `opencode-go`, `chatgpt`). |
 | `model` | string | no | Model id the request named. |
@@ -190,7 +196,10 @@ window.
 A dispatched call with no terminal result is recorded as `outcome:
 "unresolved"` (or synthesized during reduction from journal evidence), never
 as `ok`. Cancelled, failed, denied, and unresolved calls retain distinct
-outcomes. A `bash` invocation is one tool call, not its subprocesses.
+outcomes. A blocked, denied, or otherwise not-executed call never started, so
+its `timestamp` and `elapsed_ms` are absent rather than stamped with
+cancellation or finalization time. A `bash` invocation is one tool call, not
+its subprocesses.
 
 ### `gap` measurement
 
@@ -202,7 +211,7 @@ outcomes. A `bash` invocation is one tool call, not its subprocesses.
 | --- | --- | --- | --- |
 | `metric` | string | no | `request`, `tool`, `context`, `usage`, or `all`. |
 | `reason` | string | no | `overflow`, `flush_failed`, `truncated_tail`, `malformed_tail`, `missing_metrics`, or `other`. |
-| `dropped` | integer | no | Number of known affected records (at least `1`). |
+| `dropped` | integer | no | Number of affected records. A `flush_failed` marker can have `0` when the batch was retained and no loss is known. Each marker contributes at least one gap to the affected coverage counters and makes `complete` false; gap counts are not counts of lost requests. |
 
 Gaps describe incomplete measurement coverage; they are not requests and add
 nothing to request/token/charge totals. `outcome` is `unresolved` because the
@@ -322,11 +331,19 @@ summed into user wall time.
 
 `method` identifies the estimator (`serialized_utf8_bytes_v1` in v1) and
 `version` versions that method; a future tokenizer must use a distinct method
-or version. Bucket counts are summed across covered requests before dividing,
-never averaged from per-request percentages. Excluded bytes are outside the
-denominator; when covered bytes are zero every non-excluded percent is null.
-The labels are **estimated context share by serialized text size, not billed
-tokens**, and are never converted to dollars.
+or version. In v1, text fields (message text, instructions, names,
+descriptions, and tool-call arguments) count their raw UTF-8 byte length, not
+JSON-escaped wire bytes, while tool schema `parameters` count their compact
+serialized JSON byte length. Structural framing — message roles, part types,
+call ids, tool wrapper flags, provider control fields such as model, stream,
+reasoning, and caching keys, and ChatGPT namespace metadata — is omitted from
+every bucket and is not added to `excluded`. `excluded` counts unsupported
+media or non-text parts and unrecognized structures, such as images measured by
+data-URL byte length without scanning base64. Bucket counts are summed across
+covered requests before dividing, never averaged from per-request percentages.
+Excluded bytes are outside the denominator; when covered bytes are zero every
+non-excluded percent is null. The labels are **estimated context share by
+serialized text size, not billed tokens**, and are never converted to dollars.
 
 ### `Trends`
 

@@ -5165,11 +5165,12 @@ async fn metrics_direct_tool_bounds_once_and_blocked_proposals() {
     assert_eq!(tools[0].result_bytes, Some("tool ran".len() as u64));
     assert_eq!(tools[0].truncated, Some(false));
     assert!(tools[0].envelope.elapsed_ms.is_some());
+    assert!(tools[0].envelope.timestamp.is_some());
     let rendered = serde_json::to_string(&*sink.events.lock().unwrap()).unwrap();
     assert!(!rendered.contains("CANARY_ARG"));
 
     let denied_calls = Arc::new(AtomicUsize::new(0));
-    let mut harness = harness(
+    let mut plan_harness = harness(
         ScriptedProvider::new(vec![
             ScriptedProvider::tool_step(vec![call("denied", "write_file")]),
             ScriptedProvider::text_step("done"),
@@ -5184,14 +5185,72 @@ async fn metrics_direct_tool_bounds_once_and_blocked_proposals() {
         events: Mutex::new(Vec::new()),
     });
 
-    harness.agent.set_mode(Mode::Plan);
-    harness.agent.set_metrics_sink(Some(sink.clone()));
-    harness.agent.set_owning_session_id("session-metrics");
-    harness.run().await.expect("plan turn");
+    plan_harness.agent.set_mode(Mode::Plan);
+    plan_harness.agent.set_metrics_sink(Some(sink.clone()));
+    plan_harness.agent.set_owning_session_id("session-metrics");
+    plan_harness.run().await.expect("plan turn");
     assert_eq!(denied_calls.load(Ordering::SeqCst), 0);
     let tools = measured_tools(&sink);
     assert_eq!(tools.len(), 1);
     assert!(!tools[0].dispatched, "a blocked proposal is not dispatched");
     assert_eq!(tools[0].envelope.outcome, Outcome::Denied);
     assert_eq!(tools[0].result_bytes, None);
+    assert_eq!(
+        tools[0].envelope.timestamp, None,
+        "a blocked proposal has no start timestamp"
+    );
+
+    // A call cancelled while running leaves the unreached batch call unstarted,
+    // so only the started call carries a start timestamp.
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let quick_calls = Arc::new(AtomicUsize::new(0));
+    let mut batch_harness = harness(
+        ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![
+            call("gated-call", "gated"),
+            call("unreached-call", "quick"),
+        ])]),
+        vec![
+            Box::new(GateTool {
+                started: Arc::clone(&started),
+                release,
+            }),
+            Box::new(CountingTool::new(
+                "quick",
+                ToolEffect::ReadOnly,
+                Arc::clone(&quick_calls),
+            )),
+        ],
+    );
+    let sink = Arc::new(RecordingMetricsSink {
+        events: Mutex::new(Vec::new()),
+    });
+    batch_harness.agent.set_metrics_sink(Some(sink.clone()));
+    batch_harness.agent.set_owning_session_id("session-metrics");
+    let canceller = batch_harness.cancel.clone();
+    let cancel = async {
+        started.notified().await;
+        canceller.cancel();
+    };
+    let (result, ()) = tokio::join!(batch_harness.run(), cancel);
+    assert!(matches!(result, Err(AgentError::Cancelled)));
+    assert_eq!(quick_calls.load(Ordering::SeqCst), 0);
+    let tools = measured_tools(&sink);
+    assert_eq!(tools.len(), 2, "{tools:?}");
+    let cancelled = tools
+        .iter()
+        .find(|tool| tool.name == "gated")
+        .expect("started call");
+    assert!(cancelled.dispatched);
+    assert_eq!(cancelled.envelope.outcome, Outcome::Cancelled);
+    assert!(cancelled.envelope.elapsed_ms.is_some());
+    assert!(cancelled.envelope.timestamp.is_some());
+    let unreached = tools
+        .iter()
+        .find(|tool| tool.name == "quick")
+        .expect("unreached call");
+    assert!(!unreached.dispatched);
+    assert_eq!(unreached.envelope.outcome, Outcome::NotExecuted);
+    assert_eq!(unreached.envelope.elapsed_ms, None);
+    assert_eq!(unreached.envelope.timestamp, None);
 }

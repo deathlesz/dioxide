@@ -16,7 +16,8 @@ use super::{MenuPanel, elide};
 
 /// Build the visible rows and control hint for the open usage panel.
 pub(super) fn panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
-    let width = width as usize;
+    // panel_frame reserves a left rail when more than one cell is available.
+    let width = usize::from(width.saturating_sub(u16::from(width > 1)));
     let theme = state.theme;
     let (full_body, section_offsets) = {
         let panel = &state.overlays.usage;
@@ -762,6 +763,21 @@ fn push_context(
         elide(&meta, width),
         Style::default().fg(theme.fg),
     ));
+
+    let notice = "Estimated context share by serialized text size, not billed tokens";
+    let style = Style::default().fg(theme.dim);
+
+    if width >= notice.len() {
+        lines.push(Line::styled(notice, style));
+    } else {
+        for part in [
+            "Estimated context share",
+            "by serialized text size,",
+            "not billed tokens",
+        ] {
+            lines.push(Line::styled(elide(part, width), style));
+        }
+    }
 
     if context.shares.is_empty() {
         lines.push(Line::styled(

@@ -6280,6 +6280,44 @@ mod tests {
         );
         assert_eq!(all_snapshot.totals.input_tokens.value(), Some(42));
 
+        // At this cutoff the panel, offline JSON export and saved document
+        // must agree, including the provenance of the legacy charge.
+        {
+            use crate::metrics::report::{ReportLayoutV1, publish_report, render_report};
+
+            let export = crate::metrics::load_snapshot(&paths, UsageScope::AllTime).unwrap();
+            let json = serde_json::to_string_pretty(&export).unwrap();
+            let decoded: dx_core::metrics::UsageSnapshotV1 = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.totals, all_snapshot.totals);
+
+            let layout = ReportLayoutV1::parse(
+                r#"{
+                "schema_version":1,"palette":"ink","sections":[
+                    {"id":"summary","chart":"table","grouping":"none"},
+                    {"id":"totals","chart":"table","grouping":"none"},
+                    {"id":"coverage","chart":"table","grouping":"none"}
+                ]
+            }"#,
+            )
+            .unwrap();
+            let html = render_report(&all_snapshot, &layout).unwrap();
+            let path =
+                publish_report(&paths, &html, &tokio_util::sync::CancellationToken::new()).unwrap();
+            let saved = std::fs::read_to_string(path).unwrap();
+
+            for (label, expected) in [
+                ("Logical requests", "1"),
+                ("Input tokens", "42"),
+                ("Output tokens", "5"),
+                ("Legacy unknown", "0.25"),
+            ] {
+                assert!(
+                    saved.contains(&format!(r#"{label}</th><td class="num">{expected}</td>"#)),
+                    "{label}"
+                );
+            }
+        }
+
         // The UI opens on Session, switches All time -> Session, and receives
         // the older all-time answer late. The session view must stay put.
         let (commands, mut received) = tokio::sync::mpsc::unbounded_channel();

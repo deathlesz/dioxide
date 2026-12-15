@@ -1045,7 +1045,7 @@ fn push_optional_u64(html: &mut String, value: Option<u64>) {
         Some(value) => {
             write!(html, "{value}").expect("writing to a String cannot fail");
         }
-        None => html.push_str("—"),
+        None => html.push('—'),
     }
 }
 

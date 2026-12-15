@@ -90,6 +90,8 @@ impl ChatGptClient {
         if sender.is_closed() {
             return Err(ProviderError::Cancelled);
         }
+        request.set_context_with(|| dx_core::metrics::context::chatgpt(&body));
+
         request.begin_transport_attempt();
         let response = tokio::time::timeout(
             idle,
@@ -980,6 +982,10 @@ mod tests {
                 measurement.attempts, 0,
                 "token refresh is not a generation attempt"
             );
+            assert_eq!(
+                measurement.context, None,
+                "a failed token refresh must not classify context"
+            );
             assert_eq!(measurement.route.as_deref(), Some(crate::PROVIDER_ID));
         }
 
@@ -1009,6 +1015,15 @@ mod tests {
                 panic!("request measurement");
             };
             assert_eq!(measurement.attempts, 1);
+            let expected_context = dx_core::metrics::ContextBucketCounts {
+                instructions: "instructions".len() as u64,
+                tool_definitions: ("read_file".len() + "Read".len() + r#"{"type":"object"}"#.len())
+                    as u64,
+                conversation: "go".len() as u64,
+                ..dx_core::metrics::ContextBucketCounts::default()
+            };
+
+            assert_eq!(measurement.context, Some(expected_context));
             assert_eq!(measurement.route.as_deref(), Some(crate::PROVIDER_ID));
             assert!(measurement.first_delta_ms.is_some());
         }

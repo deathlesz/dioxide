@@ -13,6 +13,7 @@ pub mod context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,9 @@ use crate::usage::{Decimal, Total, Usage};
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Estimator method used for v1 context composition.
+///
+/// It counts raw UTF-8 text bytes and compact JSON schema bytes, omitting
+/// structural wire framing.
 pub const CONTEXT_METHOD_SERIALIZED_UTF8_BYTES_V1: &str = "serialized_utf8_bytes_v1";
 
 /// Version of the v1 context estimator method.
@@ -279,11 +283,14 @@ impl From<Usage> for MeasuredUsage {
     }
 }
 
-/// Serialized UTF-8 byte counts by context bucket for one logical submission.
+/// Context byte estimates by bucket for one logical submission.
 ///
-/// These are relative size estimates, not provider token counts. `excluded`
-/// counts unsupported media or framing that is kept out of the share
-/// denominator.
+/// These are relative size estimates, not provider token counts. Text fields
+/// count their raw (unescaped) UTF-8 byte length and tool schema parameters
+/// count their compact serialized JSON byte length. Structural wire framing is
+/// omitted from every bucket rather than counted in `excluded`. `excluded`
+/// counts unsupported media or non-text parts and unrecognized structures and
+/// is kept out of the share denominator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBucketCounts {
     #[serde(default)]
@@ -407,16 +414,16 @@ impl RequestKey {
 /// One request measurement.
 ///
 /// One record describes one logical request; `attempts` is the number of
-/// physical transport attempts made for it, so a retried request still has one
-/// logical request. `generation_id` is the provider's billable generation
-/// identity used by existing deduplication, separate from physical attempts.
+/// pump-visible transport attempts made for it, so a retried request still has
+/// one logical request. `generation_id` is the provider's billable generation
+/// identity used by existing deduplication, separate from transport attempts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestMeasurement {
     #[serde(flatten)]
     pub envelope: MeasurementEnvelope,
     /// Local request identity shared with journals and the usage ledger.
     pub request_id: String,
-    /// Physical transport attempts made for this logical request (0 if none).
+    /// Pump-visible transport attempts made for this logical request (0 if none).
     #[serde(default)]
     pub attempts: u32,
     /// Provider generation identity when reported.
@@ -619,23 +626,12 @@ fn elapsed_ms(duration: std::time::Duration) -> u64 {
 /// provider wire session id: child agents send `<root>-<agent>` on the wire but
 /// their measurements belong to the root session that holds the journal and
 /// ledger. The same context starts report requests as well as turn requests.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MeasurementContext {
     sink: Option<Arc<dyn MetricsSink>>,
     session_id: String,
     root_session_id: Option<String>,
     agent: String,
-}
-
-impl Default for MeasurementContext {
-    fn default() -> Self {
-        Self {
-            sink: None,
-            session_id: String::new(),
-            root_session_id: None,
-            agent: String::new(),
-        }
-    }
 }
 
 impl MeasurementContext {
@@ -745,11 +741,15 @@ struct RequestState {
 /// Live observation of one logical model request.
 ///
 /// Shared between the consumer (which knows the terminal outcome and provider
-/// usage) and the transport (which counts actual POST attempts and observes the
-/// first nonempty generated delta). Finishing is idempotent; a tracker dropped
-/// without a terminal outcome records `unresolved`, never success.
+/// usage) and the transport (which counts pump-visible send attempts and
+/// observes the first nonempty generated delta). Finishing is idempotent; a
+/// tracker dropped without a terminal outcome records `unresolved`, never
+/// success.
 pub struct RequestTracker {
     state: Mutex<RequestState>,
+    /// Set once the first delta is recorded or the tracker finishes so later
+    /// duplicate observations skip the state mutex.
+    first_delta_seen: AtomicBool,
 }
 
 impl fmt::Debug for RequestTracker {
@@ -794,6 +794,7 @@ impl RequestTracker {
                 attempts: 0,
                 finished: false,
             }),
+            first_delta_seen: AtomicBool::new(false),
         }
     }
 
@@ -820,9 +821,10 @@ impl RequestTracker {
     }
 
     /// Observe a generated delta; only the first nonempty one fixes the start
-    /// of the generation window.
+    /// of the generation window. Both the transport and the consumer observe
+    /// each delta, so repeats after the first take an atomic fast path.
     pub fn observe_delta(&self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || self.first_delta_seen.load(Ordering::Relaxed) {
             return;
         }
 
@@ -834,6 +836,8 @@ impl RequestTracker {
         if !state.finished && state.first_delta_at.is_none() {
             state.first_delta_at = Some(Instant::now());
         }
+
+        self.first_delta_seen.store(true, Ordering::Relaxed);
     }
 
     /// Record the billing route that actually served this request.
@@ -882,10 +886,13 @@ impl RequestTracker {
                 .unwrap_or_else(|poison| poison.into_inner());
 
             if state.finished {
+                self.first_delta_seen.store(true, Ordering::Relaxed);
+
                 return;
             }
 
             state.finished = true;
+            self.first_delta_seen.store(true, Ordering::Relaxed);
 
             let now = Instant::now();
             let elapsed = elapsed_ms(now.saturating_duration_since(state.started_at));
@@ -1234,7 +1241,7 @@ pub struct Performance {
     pub cache_samples: u64,
 }
 
-/// A disjoint bucket of estimated serialized context size.
+/// A disjoint bucket of estimated context size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextBucket {
@@ -1274,11 +1281,12 @@ impl ContextBucket {
     }
 }
 
-/// One context bucket's byte count and share of covered text bytes.
+/// One context bucket's byte estimate and share of covered bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextShare {
     pub bucket: ContextBucket,
-    /// Summed serialized UTF-8 bytes in this bucket.
+    /// Summed estimated bytes in this bucket (raw text lengths, not escaped
+    /// wire bytes).
     #[serde(default)]
     pub bytes: u64,
     /// Percentage of covered bytes in 0..=100; null for an empty denominator
@@ -1288,9 +1296,12 @@ pub struct ContextShare {
 }
 
 /// Estimated context composition over the covered requests.
+///
+/// This is a relative text-size breakdown, not a provider token count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextEstimate {
-    /// Estimator method, for example `serialized_utf8_bytes_v1`.
+    /// Estimator method, for example `serialized_utf8_bytes_v1` (raw UTF-8 text
+    /// bytes and compact serialized JSON schema bytes).
     pub method: String,
     /// Estimator method version.
     pub version: u32,
@@ -1829,6 +1840,106 @@ mod tests {
         assert_eq!(request.usage.charge_usd.as_deref(), Some("0.25"));
         assert_eq!(request.generation_id.as_deref(), Some("gen-1"));
         assert_eq!(request.context.expect("context").conversation, 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metrics_request_tracker_duplicate_delta_keeps_first_delta() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let context = super::MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+        let tracker = context.start_request(
+            "req-duplicate",
+            "vendor/model",
+            super::Purpose::Turn,
+            None,
+            None,
+        );
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tracker.observe_delta("first");
+        assert!(
+            tracker
+                .first_delta_seen
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the first delta arms the duplicate fast path"
+        );
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tracker.observe_delta("first");
+        tracker.observe_delta("later");
+        tokio::time::advance(Duration::from_millis(30)).await;
+        tracker.finish(super::Outcome::Ok, None);
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let MeasurementV1::Request(request) = &events[0] else {
+            panic!("expected request measurement");
+        };
+        assert_eq!(request.first_delta_ms, Some(10));
+        assert_eq!(request.generation_ms, Some(50));
+        assert_eq!(request.envelope.elapsed_ms, Some(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metrics_request_tracker_drop_records_unresolved_once() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let context = super::MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+
+        {
+            let tracker = context.start_request(
+                "req-dropped",
+                "vendor/model",
+                super::Purpose::Turn,
+                None,
+                None,
+            );
+            tracker.attempt_started();
+            tokio::time::advance(Duration::from_millis(7)).await;
+        }
+
+        let finished = context.start_request(
+            "req-finished",
+            "vendor/model",
+            super::Purpose::Turn,
+            None,
+            None,
+        );
+        finished.finish(super::Outcome::Ok, None);
+        drop(finished);
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 2, "finish then drop records nothing new");
+        let MeasurementV1::Request(dropped) = &events[0] else {
+            panic!("expected dropped request measurement");
+        };
+        assert_eq!(dropped.envelope.outcome, super::Outcome::Unresolved);
+        assert_eq!(dropped.envelope.elapsed_ms, Some(7));
+        assert_eq!(dropped.attempts, 1);
+        assert_eq!(dropped.first_delta_ms, None);
+        assert_eq!(dropped.generation_ms, None);
+        assert_eq!(dropped.usage, super::MeasuredUsage::default());
+        let MeasurementV1::Request(finished) = &events[1] else {
+            panic!("expected finished request measurement");
+        };
+        assert_eq!(finished.envelope.outcome, super::Outcome::Ok);
     }
 
     #[test]

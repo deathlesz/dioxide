@@ -2,9 +2,14 @@
 //!
 //! The estimators read the model-visible fields of a finished wire body without
 //! changing it, retaining its content, or allocating a second serialized body.
-//! Text fields contribute their UTF-8 byte length, while JSON schema fields
-//! contribute their compact serialized JSON byte length. Unsupported media and
-//! non-text parts go to `excluded`, which stays outside the share denominator.
+//! Text fields contribute their raw (unescaped) UTF-8 byte length rather than
+//! their JSON-escaped wire byte length, while JSON schema fields contribute
+//! their compact serialized JSON byte length. Structural framing (message
+//! roles, part types, call ids, tool wrapper flags, provider control fields
+//! such as model, stream, reasoning, and caching keys, and ChatGPT namespace
+//! metadata) is omitted from every bucket and is not added to `excluded`.
+//! `excluded` counts unsupported media or non-text parts and unrecognized
+//! structures, and stays outside the share denominator.
 
 use std::io;
 
@@ -18,7 +23,7 @@ const EARLIER_SUMMARY_MARKER: &str = "[earlier conversation summary]\n";
 /// Prefix of a post-compaction summary carried as its own system message.
 const PREVIOUS_SUMMARY_PREFIX: &str = "Previous conversation summary:\n";
 
-/// Count serialized context buckets for a finished OpenAI chat-completions body.
+/// Estimate context buckets for a finished OpenAI chat-completions body.
 pub fn openai(body: &Value) -> ContextBucketCounts {
     let mut counts = ContextBucketCounts::default();
 
@@ -35,7 +40,7 @@ pub fn openai(body: &Value) -> ContextBucketCounts {
     counts
 }
 
-/// Count serialized context buckets for a finished ChatGPT Responses body.
+/// Estimate context buckets for a finished ChatGPT Responses body.
 pub fn chatgpt(body: &Value) -> ContextBucketCounts {
     let mut counts = ContextBucketCounts::default();
 

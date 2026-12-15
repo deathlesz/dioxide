@@ -56,6 +56,11 @@ pub async fn pump_stream(
     }
     let idle = stream.idle;
     let body = (stream.body)(stream.request)?;
+
+    stream
+        .request
+        .set_context_with(|| dx_core::metrics::context::openai(&body));
+
     let response = send(&stream, &body, sender).await?;
 
     let mut decoder = SseDecoder::new();
@@ -424,7 +429,7 @@ mod tests {
         let tracker = context.start_request("req-1", "vendor/model", Purpose::Turn, Some(1), None);
         let request = ProviderRequest {
             model: "vendor/model".into(),
-            system: String::new(),
+            system: "Keep it short.".into(),
             messages: Vec::new().into(),
             tools: Vec::new(),
             max_output_tokens: None,
@@ -468,6 +473,12 @@ mod tests {
             unreachable!()
         };
         assert_eq!(request.attempts, 2);
+        let expected_context = dx_core::metrics::ContextBucketCounts {
+            instructions: "Keep it short.".len() as u64,
+            ..dx_core::metrics::ContextBucketCounts::default()
+        };
+
+        assert_eq!(request.context, Some(expected_context));
         assert_eq!(request.route.as_deref(), Some("openrouter"));
         assert!(request.first_delta_ms.is_some());
         assert_eq!(request.envelope.agent, "root");

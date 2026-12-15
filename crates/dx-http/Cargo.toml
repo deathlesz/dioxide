@@ -20,7 +20,7 @@ rustls.workspace = true
 serde_json.workspace = true
 webpki-roots.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync"] }
+tokio = { workspace = true, features = ["net"] }
 
 [features]
 # The loopback fake server shared by provider test suites. Off by default so a

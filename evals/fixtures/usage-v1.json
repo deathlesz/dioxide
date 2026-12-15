@@ -8,7 +8,7 @@
     "sessions": 2,
     "earliest_at": 1797206400,
     "latest_at": 1797206500,
-    "complete": true,
+    "complete": false,
     "unknown_timestamps": 3,
     "unknown_agents": 0,
     "metrics": {
