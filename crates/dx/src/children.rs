@@ -485,7 +485,7 @@ impl ChildFactory for SessionChildFactory {
         config.request_namespace = format!(
             "{}-{}-{}",
             request.session_id,
-            std::process::id(),
+            uuid::Uuid::new_v4(),
             request.id.as_str()
         );
         // The child's own registry decides which tools are conditional, so the
@@ -3594,6 +3594,24 @@ mod member_tests {
     /// A restored member continues from the summary its journal committed: the
     /// conversation stays whole and in order, and the projection only marks the
     /// prefix the summary covers.
+    #[tokio::test]
+    async fn metrics_restored_member_gets_a_new_request_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_at(dir.path(), super::tests::registry(&["read_file"]));
+        let factory = SessionChildFactory::new(runtime, AgentId::root());
+        let request = request(Isolation::Shared, None);
+        let first = factory
+            .build(&request)
+            .await
+            .unwrap()
+            .agent
+            .config()
+            .request_namespace
+            .clone();
+        let restored = factory.build(&request).await.unwrap();
+        assert_ne!(first, restored.agent.config().request_namespace);
+    }
+
     #[tokio::test]
     async fn a_restored_member_continues_from_its_journaled_summary() {
         let dir = tempfile::tempdir().expect("state dir");

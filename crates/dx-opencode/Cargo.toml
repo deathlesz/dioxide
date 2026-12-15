@@ -17,6 +17,7 @@ dx-openai.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 dx-openai = { workspace = true, features = ["test-support"] }

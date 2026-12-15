@@ -263,7 +263,12 @@ fn chat_route() -> ChatRoute<'static> {
 }
 
 fn chat_headers(request: &ProviderRequest) -> Vec<(String, String)> {
-    let session = session_header(request.session_id.as_deref());
+    // Reports have no conversation. Go still requires a session header.
+    let session = if !request.automatic_retries && request.session_id.is_none() {
+        format!("ses_{}", uuid::Uuid::new_v4())
+    } else {
+        session_header(request.session_id.as_deref())
+    };
 
     vec![
         ("User-Agent".to_owned(), USER_AGENT.to_owned()),
@@ -444,6 +449,47 @@ mod tests {
         );
 
         Reply::sse(vec![payload.into_bytes()])
+    }
+
+    #[tokio::test]
+    async fn metrics_single_send_requests_refuse_redirects_and_do_not_share_session_headers() {
+        let target = FakeServer::start(vec![text_stream(), text_stream()]).await;
+        let origin = FakeServer::start(
+            [307, 308]
+                .into_iter()
+                .map(|status| {
+                    Reply::status(status, "")
+                        .with_header("Location", &format!("{}/chat", target.base_url()))
+                })
+                .collect(),
+        )
+        .await;
+        let client = OpenCodeGoClient::with_base_url(origin.base_url(), "test-key").unwrap();
+        for _ in 0..2 {
+            let request = ProviderRequest {
+                model: "vendor/model".into(),
+                system: String::new(),
+                messages: Vec::new().into(),
+                tools: Vec::new(),
+                max_output_tokens: None,
+                reasoning: Default::default(),
+                reasoning_value: None,
+                session_id: None,
+                cache_policy: dx_core::CachePolicy::Disable,
+                measurement: None,
+                automatic_retries: false,
+            };
+            let events: Vec<_> = client.stream(request).collect().await;
+            assert!(events.iter().any(Result::is_err));
+        }
+        assert!(target.requests().is_empty());
+        let requests = origin.requests();
+        assert_eq!(requests.len(), 2);
+        let headers = requests
+            .iter()
+            .map(|r| r.header(SESSION_HEADER).unwrap())
+            .collect::<Vec<_>>();
+        assert_ne!(headers[0], headers[1]);
     }
 
     #[tokio::test]
