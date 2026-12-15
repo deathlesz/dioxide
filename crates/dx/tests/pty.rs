@@ -1616,16 +1616,22 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
         "the wide layout never rendered: {}",
         session.text()
     );
-    session.send(b"?activity\r");
+    session.send(b"?agents\r");
     assert!(
-        session.wait_for_visible("Activity · [Subagents]", timeout),
-        "the activity overlay never rendered: {}",
+        session.wait_for_visible("No subagents", timeout),
+        "{}",
         session.text()
     );
-    session.send(b"\x1b[C");
+    session.send(b"\x1b");
     assert!(
-        session.wait_for_visible("[Processes]", timeout),
-        "the process tab never rendered: {}",
+        session.wait_for_gone("No subagents", timeout),
+        "{}",
+        session.text()
+    );
+    session.send(b"?process\r");
+    assert!(
+        session.wait_for_visible("No processes", timeout),
+        "{}",
         session.text()
     );
     session.resize(68, 16);
@@ -1636,14 +1642,14 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
     );
     assert!(session.wait_for_visible("Coding · ", timeout));
     assert!(
-        session.wait_for_visible("[Processes]", timeout),
+        session.wait_for_visible("No processes", timeout),
         "{}",
         session.text()
     );
     session.send(b"\x1b");
     assert!(
-        session.wait_for_gone("[Processes]", timeout),
-        "the activity overlay did not close: {}",
+        session.wait_for_gone("No processes", timeout),
+        "the process drawer did not close: {}",
         session.text()
     );
     session
@@ -5512,7 +5518,7 @@ async fn the_session_picker_lists_titles_and_resumes_the_chosen_session() {
         second.screen
     );
     assert!(
-        second.wait_for("filter: all sessions", Duration::from_secs(20)),
+        second.wait_for("Search: ▏", Duration::from_secs(20)),
         "{:?}",
         second.screen
     );

@@ -27,7 +27,8 @@ pub struct Reasoning {
     /// not overwrite a model-specific list.
     pub source: ReasoningSource,
     pub effort: ReasoningEffort,
-    /// Index into [`Reasoning::levels`] while choosing an effort.
+    pub(crate) filter: crate::edit::Editor,
+    /// Position among the currently matching levels.
     pub picker: Option<usize>,
 }
 
@@ -40,6 +41,7 @@ impl Default for Reasoning {
             source: ReasoningSource::Default,
             effort: ReasoningEffort::Default,
             picker: None,
+            filter: crate::edit::Editor::new(),
         }
     }
 }
@@ -80,13 +82,11 @@ impl AppState {
         self.reasoning.effort = clamp_effort(&self.reasoning.levels, self.reasoning.effort);
 
         if self.reasoning.picker.is_some() {
+            let rows = self.reasoning_rows();
             let kept = highlighted.and_then(|effort| {
-                self.reasoning
-                    .levels
-                    .iter()
-                    .position(|level| *level == effort)
+                rows.iter()
+                    .position(|&i| self.reasoning.levels[i] == effort)
             });
-
             self.reasoning.picker = Some(kept.unwrap_or_else(|| self.reasoning_index()));
         }
     }
@@ -97,29 +97,39 @@ impl AppState {
     }
 
     pub fn move_reasoning_picker(&mut self, down: bool) {
-        let Some(current) = self.reasoning.picker else {
-            return;
-        };
+        if let Some(index) = self.reasoning.picker {
+            self.reasoning.picker = Some(super::picker_position(
+                index,
+                self.reasoning_rows().len(),
+                down,
+            ));
+        }
+    }
 
-        let last = self.reasoning.levels.len().saturating_sub(1);
-        self.reasoning.picker = Some(if down {
-            (current + 1).min(last)
-        } else {
-            current.saturating_sub(1)
-        });
+    pub(crate) fn reasoning_rows(&self) -> Vec<usize> {
+        let labels: Vec<_> = self
+            .reasoning
+            .levels
+            .iter()
+            .map(|level| [level.label()])
+            .collect();
+        let fields: Vec<_> = labels.iter().map(|row| row.as_slice()).collect();
+        super::overlays::ranked_indices(self.reasoning.filter.as_str(), &fields)
     }
 
     /// The effort at one picker index.
     pub fn reasoning_at(&self, index: usize) -> Option<ReasoningEffort> {
-        self.reasoning.levels.get(index).copied()
+        self.reasoning
+            .levels
+            .get(*self.reasoning_rows().get(index)?)
+            .copied()
     }
 
     /// Index of the current effort, when the model offers it.
     pub fn reasoning_index(&self) -> usize {
-        self.reasoning
-            .levels
+        self.reasoning_rows()
             .iter()
-            .position(|level| *level == self.reasoning.effort)
+            .position(|&i| self.reasoning.levels[i] == self.reasoning.effort)
             .unwrap_or(0)
     }
 }

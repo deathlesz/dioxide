@@ -45,14 +45,13 @@ pub(super) fn run_command(
     match command {
         "/plan" => set_mode(state, commands, Mode::Plan),
         "/code" | "/coding" => set_mode(state, commands, Mode::Coding),
-        "/agents" => open_down_view(state, commands, down_view(state)),
+        "/agents" => open_down_view(state, commands, DownView::Agents),
         "/tasks" => report_tasks(state),
         "/mcp" => report_mcp(state),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
-        "/activity" => open_down_view(state, commands, down_view(state)),
         "/sidebar" if argument.is_empty() => state.sidebar_visible = !state.sidebar_visible,
         "/latest" if argument.is_empty() => state.jump_to_latest(),
         "/model" => select_model(state, commands, argument),
@@ -73,11 +72,6 @@ pub(super) fn run_command(
 }
 
 /// Switch the coding mode, which the driver applies at the next turn boundary.
-/// Which drawer a command opens, with the activity menu as the containing case.
-fn down_view(state: &AppState) -> DownView {
-    state.down_view().unwrap_or(DownView::Activity)
-}
-
 fn set_mode(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, mode: Mode) {
     // A live swarm locks the mode in the driver; the interface does not ask.
     if let Some(message) = state.swarm_mode_lock() {
@@ -153,7 +147,19 @@ fn write_handoff(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComma
     }
 }
 
-fn log_in(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, argument: &str) {
+pub(super) fn log_in(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+    argument: &str,
+) {
+    if argument.is_empty() {
+        if state.busy || state.login.modal.is_some() {
+            state.push_info("Sign-in requires an idle session");
+        } else {
+            state.login.picker = Some(Default::default());
+        }
+        return;
+    }
     if let Some(provider) = route::resolve(argument) {
         if state.busy || state.login.modal.is_some() {
             state.push_info(if provider == route::CHATGPT {
@@ -194,8 +200,6 @@ fn log_out(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, a
 
 /// Open the drawer `↓` opens for the state on screen.
 ///
-/// `/agents`, `/activity`, and the `↓` press are one door: a live or done swarm
-/// shows its board, and otherwise the small agents-and-processes menu does.
 pub(super) fn open_down_view(
     state: &mut AppState,
     commands: &mpsc::UnboundedSender<TuiCommand>,
@@ -203,12 +207,12 @@ pub(super) fn open_down_view(
 ) {
     match view {
         DownView::Board => crate::board::open_board(state),
-        // An explicit command opens the drawer even when it is empty: the empty
-        // tab says why nothing is listed, which a status flash cannot.
-        DownView::Activity => crate::activity::Activity::open(state),
+        DownView::Agents => crate::activity::Activity::open(state, false),
+        DownView::Processes => {
+            crate::activity::Activity::open(state, true);
+            let _ = commands.send(TuiCommand::ProcessList);
+        }
     }
-
-    let _ = commands.send(TuiCommand::ProcessList);
 }
 
 fn select_model(
@@ -395,7 +399,10 @@ fn swarm_command(
     };
 
     match parsed {
-        SwarmCommand::Board => crate::board::open_board(state),
+        SwarmCommand::Board => {
+            state.board.pane = crate::board::Pane::Feed;
+            crate::board::open_board(state);
+        }
         SwarmCommand::Status => report_swarm(state),
         SwarmCommand::Start { task, budget_usd } => {
             start_swarm(state, commands, task, budget_usd.as_deref())
@@ -521,7 +528,8 @@ fn process_command(
         .unwrap_or((argument, ""));
 
     match action {
-        "" | "list" => {
+        "" => open_down_view(state, commands, DownView::Processes),
+        "list" => {
             if state.processes_loaded() {
                 state
                     .transcript
@@ -1165,7 +1173,7 @@ mod tests {
 
         let mut state = empty;
         state.apply_processes(crate::bridge::Versioned::new(0, running));
-        run_command(&mut state, &commands, "/process");
+        run_command(&mut state, &commands, "/process list");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
 
         let Entry::Info(report) = state.transcript.entries.last().expect("report") else {

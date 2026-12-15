@@ -471,7 +471,6 @@ async fn run_interface<S: Screen>(
             Some(reply) = bridge.process_detail_rx.recv() => {
                 if let crate::bridge::ProcessReply::Stop { id, state: stopped, error } = &reply {
                     state.process_stop_replied(id, *stopped, error.as_deref());
-                    state.board.accept(&reply);
                 }
                 state.activity.accept(reply);
                 dirty = true;
@@ -622,6 +621,9 @@ fn handle_input_event(
         Event::Paste(value)
             if state.overlays.question.is_none()
                 && !state.help
+                && state.login.picker.is_none()
+                && state.sessions.picker.is_none()
+                && state.reasoning.picker.is_none()
                 && state.catalog.picker.is_none()
                 && !state.activity.open
                 && !state.board.shown() =>
@@ -629,7 +631,7 @@ fn handle_input_event(
             state.paste_input(&value);
             Handled::Redraw
         }
-        Event::Mouse(mouse) if state.login.modal.is_none() => {
+        Event::Mouse(mouse) if state.login.modal.is_none() && state.login.picker.is_none() => {
             handle_mouse(state, mouse, layout, &mut |text| {
                 copies.enqueue(text);
             });

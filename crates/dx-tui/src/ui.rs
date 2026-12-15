@@ -22,6 +22,7 @@ use crate::transcript::{
 
 pub use crate::transcript::{TranscriptLayout, WrapCache, wrap_ranges};
 
+mod tabs;
 mod usage;
 
 pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLayout) {
@@ -87,7 +88,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let compact_drawer =
         area.height <= 16 && (state.board.open || state.activity.open) && !menu_open;
     let mut status_rows = swarm_status_rows(state, row_width);
-    if compact_drawer && state.board.open {
+    if compact_drawer {
         status_rows.truncate(1);
     }
     // A rejected command or refused composer send is the only feedback it
@@ -342,6 +343,36 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
 
     if state.help && !menu_open {
         render_help(frame, area, state);
+    }
+
+    if !menu_open && let Some(picker) = &state.login.picker {
+        let rows = picker.rows();
+        let popup = picker_popup(area, rows.len(), 5);
+        render_picker_panel(
+            frame,
+            &state.theme,
+            popup,
+            Picker {
+                title: "Sign in",
+                search: Some(picker.search.as_str()),
+                hint: "↑↓ choose · Enter sign in · Esc close",
+                total: rows.len(),
+                selected: picker.selected,
+            },
+            |window, width, _| {
+                if rows.is_empty() {
+                    return vec![hint_line(&state.theme, "No matches")];
+                }
+                window
+                    .map(|i| {
+                        Line::styled(
+                            elide(rows[i].1, width),
+                            row_style(&state.theme, i == picker.selected),
+                        )
+                    })
+                    .collect()
+            },
+        );
     }
 
     if !menu_open && let Some(login) = &state.login.modal {
@@ -646,8 +677,36 @@ fn render_member_banner(frame: &mut Frame, area: Rect, state: &AppState) {
     );
 }
 
-/// The swarm board drawer: header, roster, posts feed, and the selected post in
-/// full.
+fn padded_cell(text: &str, width: usize) -> String {
+    let mut cell = elide(text, width);
+    let padding = width.saturating_sub(Span::raw(&cell).width());
+    cell.push_str(&" ".repeat(padding));
+    cell
+}
+
+fn drawer_row(
+    width: usize,
+    name: &str,
+    status: &str,
+    elapsed: Option<u128>,
+    detail: &str,
+) -> String {
+    let name_width = (width / 3).clamp(14, 26);
+    let status_width = if width >= 56 { 18 } else { 9 };
+    let gap = if width >= 56 { "   " } else { " " };
+    let time = elapsed
+        .map(crate::state::format_elapsed)
+        .unwrap_or_default();
+    elide(
+        &format!(
+            "{}{gap}{}{gap}{time:>6}{gap}{detail}",
+            padded_cell(name, name_width),
+            padded_cell(status, status_width)
+        ),
+        width,
+    )
+}
+
 fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     let theme = &state.theme;
     let width = width.saturating_sub(1).max(1) as usize;
@@ -704,232 +763,92 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
         .clipped(max_rows, theme);
     }
 
-    let roster = crate::board::Board::roster(state);
-    let processes = crate::board::Board::processes(state);
-    let posts = state.board.posts(swarm);
-    let confirm = state.board.confirm.clone();
-    let pane = state.board.pane;
-    let filter = state.board.filter.clone();
-    let filtering = state.board.filtering;
-    let has_processes = !processes.is_empty();
-
-    // Header, the two list headings, the hint, plus a third heading when the
-    // process section exists and a row for a pending stop prompt. Reserving them
-    // all is what keeps each pane's window the height its keys act on.
-    let fixed = 4 + usize::from(has_processes) + usize::from(confirm.is_some());
-    let available = max_rows.saturating_sub(fixed);
-    if available < 2 + usize::from(has_processes) {
-        use crate::board::Pane;
-
-        let heading = if filtering {
-            format!("posts · filter {filter}▏")
-        } else if let Some(id) = &confirm {
-            format!("Stop {id}?")
-        } else {
-            pane.label().to_owned()
-        };
-        let mut body = vec![pane_heading(&heading, true, theme, width)];
-        let limit = max_rows.saturating_sub(2);
-
-        match pane {
-            Pane::Roster | Pane::Processes => {
-                let (rows, selected) = if pane == Pane::Roster {
-                    (&roster, state.board.roster_index(&roster))
+    use crate::board::{Board, Pane};
+    let board = &state.board;
+    if max_rows >= 10 {
+        body.push(Line::default());
+    }
+    body.push(tabs::strip(
+        theme,
+        &["Posts", "Members"],
+        usize::from(board.pane == Pane::Roster),
+        width,
+    ));
+    if max_rows >= 7 {
+        body.push(Line::default());
+    }
+    let height = max_rows.saturating_sub(body.len() + 1);
+    let hint = match board.pane {
+        Pane::Roster => {
+            let rows = Board::roster(state);
+            let selected = board.roster_index(&rows);
+            let first = (selected + 1).saturating_sub(height);
+            for (i, row) in rows.iter().enumerate().skip(first).take(height) {
+                body.push(Line::styled(
+                    drawer_row(
+                        width,
+                        &format!("{} {}", row.glyph(), row.label()),
+                        &row.status,
+                        row.elapsed_ms,
+                        &row.model,
+                    ),
+                    row_style(theme, i == selected),
+                ));
+            }
+            fitted_hint(
+                width,
+                "↑↓ move   Enter open   Tab posts   Esc close",
+                "Enter open · Tab · Esc close",
+            )
+            .to_owned()
+        }
+        Pane::Feed => {
+            let posts = board.posts(swarm);
+            let selected = board.post_index(&posts);
+            let first = selected.map_or(0, |i| (i + 1).saturating_sub(height));
+            if posts.is_empty() {
+                body.push(hint_line(theme, "No posts"));
+            }
+            for (i, post) in posts.iter().enumerate().skip(first).take(height) {
+                let sender = format!("#{} {}", post.id, post.sender());
+                let row = if width < 45 {
+                    format!("{sender} · {}", post.summary())
                 } else {
-                    (&processes, state.board.process_index(&processes))
+                    format!(
+                        "{}   {}   {}",
+                        padded_cell(&sender, (width / 3).min(26)),
+                        post.clock(),
+                        post.summary()
+                    )
                 };
-
-                if rows.is_empty() {
-                    body.push(hint_line(theme, "No processes"));
-                }
-                for index in picker_window(rows.len(), selected, limit) {
-                    let row = &rows[index];
-                    body.push(Line::styled(
-                        elide(&format!("{} {}", row.glyph(), row.line()), width),
-                        row_style(theme, index == selected),
-                    ));
-                }
+                body.push(Line::styled(
+                    elide(&row, width),
+                    row_style(theme, Some(i) == selected),
+                ));
             }
-            Pane::Feed => {
-                let selected = state.board.post_index(&posts);
-                if posts.is_empty() {
-                    body.push(hint_line(
-                        theme,
-                        if filter.is_empty() {
-                            "No posts yet"
-                        } else {
-                            "No matching posts"
-                        },
-                    ));
-                }
-                for index in picker_window(posts.len(), selected.unwrap_or(0), limit) {
-                    let post = posts[index];
-                    body.push(Line::styled(
-                        elide(
-                            &format!("#{} {} · {}", post.id, post.sender(), post.summary()),
-                            width,
-                        ),
-                        row_style(theme, Some(index) == selected),
-                    ));
-                }
-            }
-        }
-
-        let hint = if filtering {
-            "Enter keep · Esc clear"
-        } else if confirm.is_some() {
-            "Enter stop · Esc cancel"
-        } else {
-            match pane {
-                Pane::Feed => "Esc close · Tab panes · Enter read",
-                Pane::Roster => "Esc close · Tab panes · Enter open",
-                Pane::Processes => "Esc close · Tab panes · s stop",
-            }
-        };
-
-        return MenuPanel {
-            body,
-            hint: hint_line(theme, hint),
-            cursor: None,
-        };
-    }
-
-    let process_height = if has_processes {
-        processes.len().min((available / 3).max(1)).min(available)
-    } else {
-        0
-    };
-    let roster_height = roster
-        .len()
-        .min(available.saturating_sub(process_height))
-        .min((available / 3).max(2));
-    let feed_height = available.saturating_sub(roster_height + process_height);
-
-    if let Some(id) = &confirm {
-        body.push(Line::styled(
-            elide(&format!("Stop {id}?"), width),
-            Style::default().fg(theme.warning),
-        ));
-    }
-
-    let selected_row = state.board.roster_index(&roster);
-    let first = selected_row.saturating_sub(roster_height.saturating_sub(1));
-
-    body.push(pane_heading(
-        "roster",
-        pane == crate::board::Pane::Roster,
-        theme,
-        width,
-    ));
-    for (index, row) in roster.iter().enumerate().skip(first).take(roster_height) {
-        let selected = index == selected_row;
-        body.push(Line::styled(
-            elide(&format!("{} {}", row.glyph(), row.line()), width),
-            row_style(theme, selected),
-        ));
-    }
-
-    body.push(pane_heading(
-        &if filter.is_empty() {
-            "posts".to_owned()
-        } else {
-            format!("posts · filter {filter}")
-        },
-        pane == crate::board::Pane::Feed,
-        theme,
-        width,
-    ));
-    let selected_post = state.board.post_index(&posts);
-    let first_post = selected_post.map_or(0, |index| {
-        index.saturating_add(1).saturating_sub(feed_height)
-    });
-
-    for (index, post) in posts.iter().enumerate().skip(first_post).take(feed_height) {
-        let row = format!(
-            "#{} {} · {} · {}",
-            post.id,
-            post.sender(),
-            post.clock(),
-            post.summary()
-        );
-
-        body.push(Line::styled(
-            elide(&row, width),
-            row_style(theme, Some(index) == selected_post),
-        ));
-    }
-
-    if has_processes {
-        let selected_process = state.board.process_index(&processes);
-        let first_process = selected_process.saturating_sub(process_height.saturating_sub(1));
-
-        body.push(pane_heading(
-            "Processes",
-            pane == crate::board::Pane::Processes,
-            theme,
-            width,
-        ));
-        for (index, row) in processes
-            .iter()
-            .enumerate()
-            .skip(first_process)
-            .take(process_height)
-        {
-            body.push(Line::styled(
-                elide(&format!("{} {}", row.glyph(), row.line()), width),
-                row_style(theme, index == selected_process),
-            ));
-        }
-    }
-
-    let hint = if filtering {
-        format!("filter: {}▏ · enter keep · esc clear", state.board.filter)
-    } else if confirm.is_some() {
-        "enter stop · esc cancel".to_owned()
-    } else if pane == crate::board::Pane::Processes {
-        "processes · j/k move · tab panes · s stop · esc close".to_owned()
-    } else {
-        format!(
-            "{} · j/k move · tab panes · enter {} · f follow · p filter · esc close",
-            pane.label(),
-            if pane == crate::board::Pane::Feed {
-                "read"
+            if board.filtering {
+                format!("filter: {}▏ · Enter keep · Esc clear", board.filter)
+            } else if !board.filter.is_empty() {
+                format!("filter: {} · Esc clear · Enter read", board.filter)
             } else {
-                "open"
+                fitted_hint(
+                    width,
+                    "Enter read   Tab members   f follow   p filter   Esc close",
+                    "Enter read · Tab · Esc close",
+                )
+                .to_owned()
             }
-        )
+        }
     };
-
-    let hint = fitted_hint(
-        width,
-        &hint,
-        if filtering {
-            "Enter keep · Esc clear"
-        } else if confirm.is_some() {
-            "Enter stop · Esc cancel"
-        } else {
-            "Esc close · Tab panes · ↑↓ Move"
-        },
-    );
-
+    if max_rows >= 7 && body.len() + 1 < max_rows {
+        body.push(Line::default());
+    }
     MenuPanel {
         body,
-        hint: hint_line(theme, hint),
+        hint: hint_line(theme, &hint),
         cursor: None,
     }
     .clipped(max_rows, theme)
-}
-
-/// Which pane the movement keys act in, marked when it has focus.
-fn pane_heading(label: &str, focused: bool, theme: &Theme, width: usize) -> Line<'static> {
-    let marker = if focused { "▸ " } else { "  " };
-    let style = if focused {
-        Style::default().fg(theme.accent).bold()
-    } else {
-        Style::default().fg(theme.dim)
-    };
-
-    Line::styled(elide(&format!("{marker}{label}"), width), style)
 }
 
 fn row_style(theme: &Theme, selected: bool) -> Style {
@@ -1011,12 +930,16 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
     let width = width.saturating_sub(1) as usize;
     let mut body = vec![Line::styled(
         if drawer.processes {
-            "Activity · Subagents | [Processes]"
+            "Processes"
         } else {
-            "Activity · [Subagents] | Processes"
+            "Subagents"
         },
         Style::default().fg(theme.title).bold(),
     )];
+    let listing = drawer.detail.is_none() && drawer.output.is_none() && drawer.confirm.is_none();
+    if listing && max_rows >= 6 {
+        body.push(Line::default());
+    }
     let hint = if let Some(id) = &drawer.confirm {
         body.push(Line::from(format!("Stop {id}?")));
         "Enter stop · Esc cancel"
@@ -1037,29 +960,33 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
         let rows = drawer.rows(state);
         let selected = drawer.selected(&rows);
         let message = drawer
-            .pending
-            .as_ref()
-            .map(|id| format!("Stopping {id}…"))
-            .or_else(|| drawer.stop_message.clone());
-        let limit = max_rows.saturating_sub(2 + usize::from(message.is_some()));
+            .processes
+            .then(|| {
+                drawer
+                    .pending
+                    .as_ref()
+                    .map(|id| format!("Stopping {id}…"))
+                    .or_else(|| drawer.stop_message.clone())
+            })
+            .flatten();
+        let limit = max_rows.saturating_sub(body.len() + 1 + usize::from(message.is_some()));
         let first = selected.saturating_sub(limit.saturating_sub(1));
         if rows.is_empty() {
-            body.push(Line::from("No activity in this tab"));
+            body.push(Line::from(if drawer.processes {
+                "No processes"
+            } else {
+                "No subagents"
+            }));
         }
         for (index, row) in rows.iter().enumerate().skip(first).take(limit) {
-            let style = if index == selected {
-                Style::default().bg(theme.element).bold()
-            } else {
-                Style::default()
-            };
-            let line = format!(
-                "{} · {} · {:.1}s · {}",
+            let line = drawer_row(
+                width,
                 row.id,
                 row.status,
-                row.elapsed_ms as f64 / 1000.0,
-                row.description
+                Some(row.elapsed_ms),
+                &row.description,
             );
-            body.push(Line::styled(elide(&line, width), style));
+            body.push(Line::styled(line, row_style(theme, index == selected)));
         }
         if let Some(message) = message {
             body.push(Line::styled(
@@ -1068,11 +995,14 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
             ));
         }
         if drawer.processes {
-            "↑↓ select · ←→ tabs · Enter details · s stop · Esc close"
+            "↑↓ select · Enter details · s stop · Esc close"
         } else {
-            "↑↓ select · ←→ tabs · Enter open · m steer · Esc close"
+            "↑↓ select · Enter open · m steer · Esc close"
         }
     };
+    if max_rows >= 6 && body.len() + 1 < max_rows {
+        body.push(Line::default());
+    }
     MenuPanel {
         body,
         hint: hint_line(
@@ -1083,9 +1013,9 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
                 if drawer.detail.is_some() || drawer.output.is_some() || drawer.confirm.is_some() {
                     hint
                 } else if drawer.processes {
-                    "Esc close · ←→ Tabs · s stop"
+                    "Enter view · s stop · Esc"
                 } else {
-                    "Esc close · ←→ Tabs · Enter open"
+                    "Enter open · m steer · Esc"
                 },
             ),
         ),
@@ -1119,7 +1049,7 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 struct Picker<'a> {
     title: &'a str,
-    filter: Option<String>,
+    search: Option<&'a str>,
     hint: &'a str,
     total: usize,
     selected: usize,
@@ -1133,7 +1063,11 @@ fn render_picker_panel(
     rows: impl FnOnce(std::ops::Range<usize>, usize, usize) -> Vec<Line<'static>>,
 ) {
     frame.render_widget(ratatui::widgets::Clear, popup);
-    let inner = panel_frame(frame, popup, theme, theme.raised);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.raised).fg(theme.fg)),
+        popup,
+    );
+    let inner = popup;
     let margin = ratatui::layout::Margin {
         horizontal: u16::from(inner.width >= 4),
         vertical: u16::from(inner.height >= 8),
@@ -1142,19 +1076,24 @@ fn render_picker_panel(
     let width = inner.width as usize;
     let height = inner.height as usize;
     let dim = Style::default().fg(theme.dim);
-    let filter = picker.filter.filter(|_| height >= 4);
+    let filter = picker.search.filter(|_| height >= 4);
     let header = usize::from(height >= 3);
     let capacity = height.saturating_sub(header + usize::from(filter.is_some()) + 1);
     let mut lines = Vec::new();
 
     if header != 0 {
-        lines.push(Line::styled(
-            elide(picker.title, width),
-            Style::default().fg(theme.title).bold(),
-        ));
+        let title = elide(picker.title, width.saturating_sub(5));
+        let gap = width.saturating_sub(Span::raw(&title).width() + 3);
+        lines.push(Line::from(vec![
+            Span::styled(title, Style::default().fg(theme.title).bold()),
+            Span::styled(format!("{:gap$}Esc", ""), dim),
+        ]));
     }
     if let Some(filter) = filter {
-        lines.push(Line::styled(elide(&filter, width), dim));
+        lines.push(Line::styled(
+            elide(&format!("Search: {filter}▏"), width),
+            dim,
+        ));
     }
 
     let window = picker_window(picker.total, picker.selected, capacity);
@@ -1165,8 +1104,8 @@ fn render_picker_panel(
 
 fn render_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = &state.theme;
-    let results: Vec<_> = crate::commands::palette_rows(&state.palette_filter).collect();
-    let popup = centered(area, area.width.saturating_sub(4).clamp(20, 78), 24);
+    let results: Vec<_> = crate::commands::palette_rows(state.palette_filter.as_str()).collect();
+    let popup = picker_popup(area, results.len() + 5, 5);
 
     render_picker_panel(
         frame,
@@ -1174,14 +1113,14 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState) {
         popup,
         Picker {
             title: "Command palette",
-            filter: Some(format!("Search: {}▏", state.palette_filter)),
+            search: Some(state.palette_filter.as_str()),
             hint: "Esc close · Enter activate · ↑↓ choose",
             total: results.len(),
             selected: state.palette_index,
         },
         |window, width, capacity| {
             if results.is_empty() {
-                return vec![hint_line(theme, "No matching commands")];
+                return vec![hint_line(theme, "No matches")];
             }
 
             // Budget headings before drawing. Compact panes show the active group
@@ -1250,14 +1189,6 @@ fn picker_popup(area: Rect, rows: usize, chrome: usize) -> Rect {
     centered(area, width, height.min(available))
 }
 
-fn picker_row_style(theme: &Theme, chosen: bool) -> Style {
-    if chosen {
-        Style::default().fg(theme.accent).bold()
-    } else {
-        Style::default().fg(theme.fg)
-    }
-}
-
 fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
     let theme = &state.theme;
     let rows = state.picker_rows();
@@ -1275,11 +1206,7 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usiz
         popup,
         Picker {
             title: "model picker",
-            filter: Some(if filter.is_empty() {
-                "filter: all models".to_owned()
-            } else {
-                format!("filter: {filter}")
-            }),
+            search: Some(filter),
             hint,
             total: rows.len(),
             selected,
@@ -1291,7 +1218,7 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usiz
                 } else if state.catalog.models.is_empty() {
                     "no models discovered"
                 } else {
-                    "no matching models"
+                    "No matches"
                 };
 
                 return vec![hint_line(theme, placeholder)];
@@ -1301,8 +1228,19 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usiz
                 .map(|position| {
                     let model = &state.catalog.models[rows[position]];
                     let chosen = position == selected;
-                    let marker = if chosen { "> " } else { "  " };
-                    let style = picker_row_style(theme, chosen);
+                    let applied = model.id == state.header.model
+                        && model
+                            .provider
+                            .as_deref()
+                            .is_none_or(|route| Some(route) == state.catalog.model_route);
+                    let marker = if applied {
+                        "✓ "
+                    } else if chosen {
+                        "> "
+                    } else {
+                        "  "
+                    };
+                    let style = row_style(theme, chosen);
                     let source = model
                         .provider
                         .as_deref()
@@ -1316,6 +1254,7 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usiz
                         Span::styled(elide_model_id(&model.id, room), style),
                         Span::styled(suffix, Style::default().fg(theme.dim)),
                     ])
+                    .style(style)
                 })
                 .collect()
         },
@@ -1356,11 +1295,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
         popup,
         Picker {
             title: "resume session",
-            filter: Some(if filter.is_empty() {
-                "filter: all sessions".to_owned()
-            } else {
-                format!("filter: {filter}")
-            }),
+            search: Some(filter),
             hint: if popup.width >= 56 {
                 "type to filter · ↑↓ choose · Enter resume · Esc close"
             } else {
@@ -1376,7 +1311,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
                 } else if state.resumable_sessions().next().is_none() {
                     "no saved sessions"
                 } else {
-                    "no matching sessions"
+                    "No matches"
                 };
 
                 return vec![hint_line(theme, placeholder)];
@@ -1409,13 +1344,14 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
                     let padding = title_width.saturating_sub(Span::raw(&title).width()) + 2;
 
                     Line::from(vec![
-                        Span::styled(marker, picker_row_style(theme, chosen)),
-                        Span::styled(title, picker_row_style(theme, chosen)),
+                        Span::styled(marker, row_style(theme, chosen)),
+                        Span::styled(title, row_style(theme, chosen)),
                         Span::styled(
                             format!("{:padding$}{age:>age_width$}", ""),
                             Style::default().fg(theme.dim),
                         ),
                     ])
+                    .style(row_style(theme, chosen))
                 })
                 .collect()
         },
@@ -1424,9 +1360,10 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
 
 fn render_reasoning_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usize) {
     let theme = &state.theme;
-    let levels = state.reasoning_options();
-    let unsupported = levels.len() <= 2 && state.reasoning.supports == Some(false);
-    let popup = picker_popup(area, levels.len(), 4 + usize::from(unsupported));
+    let levels = state.reasoning_rows();
+    let unsupported =
+        state.reasoning_options().len() <= 2 && state.reasoning.supports == Some(false);
+    let popup = picker_popup(area, levels.len(), 5 + usize::from(unsupported));
 
     render_picker_panel(
         frame,
@@ -1434,7 +1371,7 @@ fn render_reasoning_picker(frame: &mut Frame, area: Rect, state: &AppState, sele
         popup,
         Picker {
             title: "reasoning level",
-            filter: None,
+            search: Some(state.reasoning.filter.as_str()),
             hint: "Esc close · Enter apply · ↑↓ choose",
             total: levels.len(),
             selected,
@@ -1442,21 +1379,24 @@ fn render_reasoning_picker(frame: &mut Frame, area: Rect, state: &AppState, sele
         |window, width, capacity| {
             let mut rows: Vec<_> = window
                 .map(|index| {
-                    let effort = levels[index];
+                    let effort = state.reasoning_options()[levels[index]];
                     let chosen = index == selected;
                     let marker = if chosen { "> " } else { "  " };
                     let note = if effort == state.reasoning.effort {
-                        "  · current"
+                        " ✓"
                     } else {
                         ""
                     };
 
                     Line::styled(
                         elide(&format!("{marker}{}{note}", effort.label()), width),
-                        picker_row_style(theme, chosen),
+                        row_style(theme, chosen),
                     )
                 })
                 .collect();
+            if levels.is_empty() {
+                rows.push(hint_line(theme, "No matches"));
+            }
             if unsupported && rows.len() < capacity {
                 rows.push(Line::styled(
                     elide("this model does not advertise reasoning", width),
@@ -2614,6 +2554,7 @@ fn render_composer_text(
         composer,
         state,
         state.login.modal.is_none()
+            && state.login.picker.is_none()
             && !state.help
             && state.catalog.picker.is_none()
             && state.sessions.picker.is_none()
@@ -3232,7 +3173,7 @@ mod tests {
         composer_layout, composer_lines, composer_rows, composer_text_column, composer_text_width,
         cursor_offset, cursor_offset_at, swarm_status_rows,
     };
-    use crate::bridge::{AgentView, ProcessView, TuiCommand};
+    use crate::bridge::{AgentView, ProcessView};
     use crate::state::{AppState, Header, PostView, SwarmView};
     use crate::transcript::TranscriptLayout;
 
@@ -3563,6 +3504,83 @@ mod tests {
     }
 
     #[test]
+    fn board_drawer_roster_shows_member_details() {
+        let mut state = state();
+        state.agents.views = vec![member("a1", "verifier", ChildStatus::Working, 12000)];
+        crate::board::open_board(&mut state);
+        state.board.pane = crate::board::Pane::Roster;
+        let screen = draw_board(&mut state, 100, 40);
+        let member = screen
+            .lines()
+            .find(|line| line.contains("◇ @verifier") || line.contains("● @verifier"))
+            .expect("member row");
+        assert!(
+            member.contains("working")
+                && member.contains("12.0s")
+                && member.contains("vendor/model"),
+            "{screen}"
+        );
+        assert!(
+            screen.lines().any(|line| line.contains("@coordinator")
+                && line.contains("idle")
+                && !line.contains("0.0s")),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn drawer_lists_align_and_keep_selection_after_resize() {
+        use crate::activity::Activity;
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = state();
+        state.set_input("draft");
+        for i in 0..21 {
+            let id = if i == 19 {
+                "x".into()
+            } else {
+                format!("item-{i}")
+            };
+            state.processes.views.push(process(&id, "check"));
+            state
+                .agents
+                .views
+                .push(member(&id, &id, ChildStatus::Working, 12000));
+        }
+        for processes in [false, true] {
+            Activity::open(&mut state, processes);
+            for _ in 0..20 {
+                Activity::key(&mut state, KeyCode::Down, &commands);
+            }
+            for (width, height) in [(100, 42), (32, 14)] {
+                let screen = draw_board(&mut state, width, height);
+                assert!(
+                    screen.contains("draft")
+                        && screen.contains("item-20")
+                        && screen.contains(if processes { "s stop" } else { "Enter open" }),
+                    "{screen}"
+                );
+                let positions: Vec<_> = screen
+                    .lines()
+                    .filter_map(|line| line.find(if processes { "running" } else { "working" }))
+                    .collect();
+                assert!(
+                    positions.len() >= 2 && positions.windows(2).all(|p| p[0] == p[1]),
+                    "{screen}"
+                );
+            }
+            if processes {
+                Activity::key(&mut state, KeyCode::Char('s'), &commands);
+                let screen = draw_board(&mut state, 32, 14);
+                assert!(
+                    screen.contains("Stop item-20?") && screen.contains("Esc cancel"),
+                    "{screen}"
+                );
+            }
+            Activity::key(&mut state, KeyCode::Esc, &commands);
+        }
+    }
+
+    #[test]
     fn compact_board_renders_the_focused_pane() {
         use crate::board::Pane;
 
@@ -3572,11 +3590,7 @@ mod tests {
         state.swarm.as_mut().unwrap().posts = vec![post(1, "Review the layout")];
         crate::board::open_board(&mut state);
 
-        for (pane, item) in [
-            (Pane::Roster, "coordinator"),
-            (Pane::Feed, "#1 @parser"),
-            (Pane::Processes, "process-1"),
-        ] {
+        for (pane, item) in [(Pane::Roster, "coordinator"), (Pane::Feed, "#1 @parser")] {
             state.board.pane = pane;
             let screen = draw_board(&mut state, 48, 14);
             let area = state.board.area.unwrap();
@@ -3901,16 +3915,16 @@ mod tests {
         // The rect is exactly the block on screen: the drawer header is its first
         // row and its hint the last.
         assert!(drawer[0].contains("swarm auth-fix · live"), "{screen}");
-        assert!(drawer[drawer.len() - 1].contains("j/k move"), "{screen}");
+        assert!(drawer[drawer.len() - 1].contains("Enter read"), "{screen}");
         assert!(state.board.shown(), "the drawn drawer took no keys");
 
         crate::board::Board::key(&mut state, KeyCode::Tab, &commands);
 
-        // The focus marker moved to the roster pane, which is the key the frame
-        // published the rect for.
         let screen = draw_board(&mut state, 100, 40);
-        assert!(screen.contains("▸ roster"), "{screen}");
-        assert!(!screen.contains("▸ posts"), "{screen}");
+        assert!(
+            screen.contains("@coordinator") && !screen.contains("own the parser"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -4046,56 +4060,44 @@ mod tests {
     /// Managed processes have their own labeled section and selection, reached
     /// with Tab; stopping one still asks before it sends the command.
     #[test]
-    fn board_processes_have_their_own_pane_and_confirm_stop() {
-        let mut state = state();
-        let (commands, mut received) = tokio::sync::mpsc::unbounded_channel();
-
-        state.processes.views = vec![process("p1", "cargo test"), process("p2", "cargo build")];
-        state.swarm.as_mut().expect("a swarm").posts = vec![post(1, "own the parser")];
-        crate::board::open_board(&mut state);
-
-        assert!(
-            crate::board::Board::roster(&state)
-                .iter()
-                .all(|row| !row.process),
-            "a process is still listed among the people"
-        );
-
-        let screen = draw_board(&mut state, 100, 40);
-        let heading = screen
-            .lines()
-            .position(|line| line.contains("Processes"))
-            .unwrap_or_else(|| panic!("the process section has no label: {screen}"));
-        let process_row = screen
-            .lines()
-            .position(|line| line.contains("cargo test"))
-            .unwrap_or_else(|| panic!("the process row is missing: {screen}"));
-
-        assert!(
-            process_row > heading,
-            "the process row is outside the processes section: {screen}"
-        );
-
-        // Tab reaches the roster, then the process pane; `j` reaches p2.
-        for _ in 0..2 {
-            crate::board::Board::key(&mut state, KeyCode::Tab, &commands);
+    fn board_tabs_only_show_the_selected_body() {
+        for width in [32, 100] {
+            let mut state = state();
+            let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            state.processes.views = vec![process("proc-id", "cargo test")];
+            state.swarm.as_mut().unwrap().posts = vec![post(1, "TOKEN")];
+            crate::board::open_board(&mut state);
+            for key in [
+                KeyCode::Char('p'),
+                KeyCode::Right,
+                KeyCode::Esc,
+                KeyCode::Enter,
+                KeyCode::Tab,
+                KeyCode::Esc,
+            ] {
+                crate::board::Board::key(&mut state, key, &commands);
+            }
+            for key in [KeyCode::Tab, KeyCode::Left] {
+                let posts = draw_board(&mut state, width, 40);
+                assert!(
+                    posts.contains("TOKEN")
+                        && !posts.contains("@coordinator")
+                        && !posts.contains("proc-id"),
+                    "{posts}"
+                );
+                crate::board::Board::key(&mut state, key, &commands);
+                let members = draw_board(&mut state, width, 40);
+                assert!(
+                    !members.contains("TOKEN")
+                        && members.contains("@coordinator")
+                        && !members.contains("proc-id"),
+                    "{members}"
+                );
+                crate::board::Board::key(&mut state, KeyCode::Char('s'), &commands);
+                crate::board::Board::key(&mut state, KeyCode::Right, &commands);
+            }
+            assert!(rx.try_recv().is_err());
         }
-
-        crate::board::Board::key(&mut state, KeyCode::Char('j'), &commands);
-        crate::board::Board::key(&mut state, KeyCode::Char('s'), &commands);
-
-        assert_eq!(state.board.confirm.as_deref(), Some("p2"));
-        assert!(
-            received.try_recv().is_err(),
-            "the stop was dispatched before confirmation"
-        );
-
-        crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
-
-        assert!(matches!(
-            received.try_recv(),
-            Ok(TuiCommand::ProcessStop(id)) if id == "p2"
-        ));
     }
 
     #[test]

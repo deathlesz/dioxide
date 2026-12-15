@@ -1,20 +1,15 @@
 //! The swarm board drawer: its roster, its posts feed, and the keys that move
 //! through them.
 //!
-//! The drawer sits in the panel slot above the composer, where the activity
-//! drawer lives, and is drawn by [`crate::ui`]. It owns only display state:
-//! posts, budget, and phase come from [`crate::state::SwarmView`], rows come
-//! from the agent and process snapshots the driver publishes.
-
-use dx_core::event::ProcessState;
+//! The drawer owns display state only. Swarm and agent snapshots supply the rows.
 use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 
-use crate::bridge::{ProcessReply, TuiCommand};
-use crate::state::{AppState, PostView, SwarmView, format_elapsed};
+use crate::bridge::TuiCommand;
+use crate::state::{AppState, PostView, SwarmView};
 use crate::theme::Theme;
 
 /// Rows one mouse wheel notch scrolls the reader, matching the transcript's
@@ -27,39 +22,6 @@ pub enum Pane {
     Roster,
     #[default]
     Feed,
-    Processes,
-}
-
-impl Pane {
-    /// The next pane Tab reaches. The process pane is skipped while there is
-    /// no process to show.
-    fn next(self, processes: bool) -> Self {
-        match (self, processes) {
-            (Self::Feed, _) => Self::Roster,
-            (Self::Roster, true) => Self::Processes,
-            (Self::Roster, false) => Self::Feed,
-            (Self::Processes, _) => Self::Feed,
-        }
-    }
-
-    /// The previous pane Shift-Tab reaches.
-    fn previous(self, processes: bool) -> Self {
-        match (self, processes) {
-            (Self::Feed, true) => Self::Processes,
-            (Self::Feed, false) => Self::Roster,
-            (Self::Roster, _) => Self::Feed,
-            (Self::Processes, _) => Self::Roster,
-        }
-    }
-
-    /// The pane name the hint line prints.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Roster => "roster",
-            Self::Feed => "feed",
-            Self::Processes => "processes",
-        }
-    }
 }
 
 /// The roster's grouping, in the order the pane shows it.
@@ -72,15 +34,11 @@ pub enum Group {
     Failed,
     Removed,
     Subagent,
-    Process,
 }
 
-/// One roster row: the coordinator, a swarm member, a plain subagent, or a
-/// managed process.
+/// One coordinator, member or subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterRow {
-    /// What addressing this row uses: the member name, an agent id, the keyword
-    /// `coordinator`, or a process id.
     pub key: String,
     /// The registry id behind an agent row, which is how the driver finds the
     /// member whose journal the member view shows.
@@ -88,21 +46,13 @@ pub struct RosterRow {
     pub group: Group,
     /// The status word, with `(queued)` for a member waiting for a slot.
     pub status: String,
-    /// The row can be stopped (a running process) or opened (an agent).
-    pub process: bool,
     pub elapsed_ms: Option<u128>,
     pub model: String,
-    /// The member's role, or the process command.
-    pub description: String,
 }
 
 impl RosterRow {
     /// The glyph a row leads with: the state at a glance, before its word.
     pub fn glyph(&self) -> &'static str {
-        if self.process {
-            return "▪";
-        }
-
         match self.group {
             Group::Coordinator => "◆",
             Group::Working => "●",
@@ -111,37 +61,11 @@ impl RosterRow {
             Group::Failed => "✗",
             Group::Removed => "✕",
             Group::Subagent => "◇",
-            Group::Process => "▪",
         }
     }
 
-    /// The address the row shows: `@name` for an agent, the bare id otherwise.
     pub fn label(&self) -> String {
-        if self.process {
-            self.key.clone()
-        } else {
-            format!("@{}", self.key)
-        }
-    }
-
-    /// One roster line: status, address, elapsed, model.
-    ///
-    /// A process has no model, so its command takes that column: it is what
-    /// tells two processes apart.
-    pub fn line(&self) -> String {
-        let mut parts = vec![self.status.clone(), self.label()];
-
-        if let Some(elapsed) = self.elapsed_ms {
-            parts.push(format_elapsed(elapsed));
-        }
-
-        if !self.model.is_empty() {
-            parts.push(self.model.clone());
-        } else if self.process {
-            parts.push(self.description.clone());
-        }
-
-        parts.join(" · ")
+        format!("@{}", self.key)
     }
 }
 
@@ -156,8 +80,6 @@ pub struct Board {
     pub filter: String,
     /// Typed characters extend the filter instead of acting as keys.
     pub filtering: bool,
-    /// A process stop waiting for confirmation.
-    pub confirm: Option<String>,
     /// The focused reader's post ID. While it is set the post owns the drawer
     /// body instead of the roster and feed, and a live post cannot replace it.
     pub reader: Option<u64>,
@@ -174,8 +96,6 @@ pub struct Board {
     pub area: Option<Rect>,
     /// Selected roster address.
     selected: Option<String>,
-    /// Selected process ID, separate from the roster's selection.
-    process: Option<String>,
     /// Selected post number.
     post: Option<u64>,
     /// The reader's post markdown, kept between frames.
@@ -236,7 +156,6 @@ impl Board {
         self.open = false;
         self.filtering = false;
         self.filter.clear();
-        self.confirm = None;
         self.reader = None;
         self.reader_offset = 0;
         self.reader_rows = 0;
@@ -244,7 +163,6 @@ impl Board {
 
     /// The roster rows, grouped coordinator → working → sleeping → paused →
     /// failed → removed → plain subagents, in registry order within a group.
-    /// Processes live in their own section, never here.
     pub fn roster(state: &AppState) -> Vec<RosterRow> {
         let swarm = state.swarm.as_ref();
         let mut rows = vec![RosterRow {
@@ -252,10 +170,8 @@ impl Board {
             agent: None,
             group: Group::Coordinator,
             status: if state.busy { "working" } else { "idle" }.to_owned(),
-            process: false,
             elapsed_ms: None,
             model: state.header.model.clone(),
-            description: "coordinator".to_owned(),
         }];
 
         for agent in &state.agents.views {
@@ -280,36 +196,14 @@ impl Board {
                     Group::Subagent
                 },
                 status: agent.status_label().to_owned(),
-                process: false,
                 elapsed_ms: Some(state.agent_elapsed(agent).as_millis()),
                 model: agent.model.clone(),
-                description: agent.role.clone(),
             });
         }
 
         // A stable sort keeps each group in registry order.
         rows.sort_by_key(|row| row.group);
         rows
-    }
-
-    /// The managed processes, in registry order. They have their own board
-    /// section and selection, so they are never mixed into the people rows.
-    pub fn processes(state: &AppState) -> Vec<RosterRow> {
-        state
-            .processes
-            .views
-            .iter()
-            .map(|process| RosterRow {
-                key: process.id.clone(),
-                agent: None,
-                group: Group::Process,
-                status: process.state.as_str().to_owned(),
-                process: true,
-                elapsed_ms: Some(process.elapsed_ms),
-                model: String::new(),
-                description: process.command.clone(),
-            })
-            .collect()
     }
 
     /// The feed: newest last, narrowed by the filter.
@@ -393,18 +287,6 @@ impl Board {
         rows.get(self.roster_index(rows))
     }
 
-    /// The index of the selected process row.
-    pub fn process_index(&self, rows: &[RosterRow]) -> usize {
-        rows.iter()
-            .position(|row| Some(&row.key) == self.process.as_ref())
-            .unwrap_or(0)
-    }
-
-    /// The selected process row.
-    pub fn selected_process<'a>(&self, rows: &'a [RosterRow]) -> Option<&'a RosterRow> {
-        rows.get(self.process_index(rows))
-    }
-
     /// Record the rows the frame actually gave the reader and clamp its offset
     /// to the new last page. The panel's own layout and a terminal resize can
     /// disagree by a row, and a page key must move by what was drawn.
@@ -422,15 +304,6 @@ impl Board {
             .map_or(0, |cache| cache.lines.len().saturating_sub(rows.max(1)));
 
         self.reader_offset = self.reader_offset.min(last);
-    }
-
-    /// A stop request's outcome, so the drawer does not keep asking.
-    pub fn accept(&mut self, reply: &ProcessReply) {
-        if let ProcessReply::Stop { id, .. } = reply
-            && self.confirm.as_deref() == Some(id.as_str())
-        {
-            self.confirm = None;
-        }
     }
 
     /// Apply one key press while the drawer is open.
@@ -505,29 +378,6 @@ impl Board {
             return;
         }
 
-        if let Some(id) = self.confirm.clone() {
-            match key {
-                KeyCode::Enter => {
-                    self.confirm = None;
-                    let running =
-                        state.processes.views.iter().any(|process| {
-                            process.id == id && process.state == ProcessState::Running
-                        });
-
-                    if running {
-                        state.expect_process_stop(id.clone());
-                        let _ = commands.send(TuiCommand::ProcessStop(id));
-                    } else {
-                        self.confirm = None;
-                    }
-                }
-                KeyCode::Esc => self.confirm = None,
-                _ => {}
-            }
-
-            return;
-        }
-
         if self.reader.is_some() {
             match key {
                 // Enter and Escape both close the reader and leave the feed on
@@ -546,14 +396,13 @@ impl Board {
             return;
         }
 
-        // Processes vanished while their pane was focused (a session change or a
-        // finished process): the roster is the nearest people view.
-        if self.pane == Pane::Processes && state.processes.views.is_empty() {
-            self.pane = Pane::Roster;
+        if crate::state::tab_step(key).is_some() {
+            self.pane = match self.pane {
+                Pane::Feed => Pane::Roster,
+                Pane::Roster => Pane::Feed,
+            };
+            return;
         }
-
-        let has_processes = !state.processes.views.is_empty();
-
         match key {
             // A filter is the first thing Escape gives up; `q` closes whatever
             // else is set, because it only ever means "close".
@@ -566,20 +415,19 @@ impl Board {
                 }
             }
             KeyCode::Char('q') => self.close(),
-            KeyCode::Char('p') => {
+            KeyCode::Char('p') if self.pane == Pane::Feed => {
                 self.filter.clear();
                 self.filtering = true;
                 self.reader_offset = 0;
             }
-            KeyCode::Char('f') => self.follow = !self.follow,
-            KeyCode::Tab => self.pane = self.pane.next(has_processes),
-            KeyCode::BackTab => self.pane = self.pane.previous(has_processes),
+            KeyCode::Char('f') if self.pane == Pane::Feed => self.follow = !self.follow,
+
             KeyCode::Char('j') | KeyCode::Down => self.move_by(state, 1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(state, -1),
             KeyCode::Char('g') => self.select_first(state),
             KeyCode::Char('G') => self.select_last(state),
             KeyCode::Enter => self.enter(state, commands),
-            KeyCode::Char('s') => self.stop(state),
+
             _ => {}
         }
     }
@@ -614,18 +462,6 @@ impl Board {
                 // Moving by hand leaves follow mode; only the newest row keeps it.
                 self.follow = next == posts.len() - 1;
             }
-            Pane::Processes => {
-                let rows = Self::processes(state);
-                let last = rows.len().saturating_sub(1);
-                let next = self
-                    .process_index(&rows)
-                    .saturating_add_signed(delta)
-                    .min(last);
-
-                if let Some(row) = rows.get(next) {
-                    self.process = Some(row.key.clone());
-                }
-            }
         }
     }
 
@@ -644,11 +480,6 @@ impl Board {
                     self.follow = false;
                 }
             }
-            Pane::Processes => {
-                if let Some(row) = Self::processes(state).first() {
-                    self.process = Some(row.key.clone());
-                }
-            }
         }
     }
 
@@ -660,11 +491,6 @@ impl Board {
                 }
             }
             Pane::Feed => self.follow = true,
-            Pane::Processes => {
-                if let Some(row) = Self::processes(state).last() {
-                    self.process = Some(row.key.clone());
-                }
-            }
         }
     }
 
@@ -734,29 +560,6 @@ impl Board {
                 state.show_member(&agent, commands);
             }
             Pane::Feed => self.open_reader(state),
-            Pane::Processes => {}
-        }
-    }
-
-    /// `s`: ask before stopping the selected process.
-    fn stop(&mut self, state: &AppState) {
-        if self.pane != Pane::Processes {
-            return;
-        }
-
-        let rows = Self::processes(state);
-        let Some(row) = self.selected_process(&rows) else {
-            return;
-        };
-
-        let running = state
-            .processes
-            .views
-            .iter()
-            .any(|process| process.id == row.key && process.state == ProcessState::Running);
-
-        if running {
-            self.confirm = Some(row.key.clone());
         }
     }
 }
@@ -880,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn the_roster_groups_the_coordinator_members_subagents_and_processes() {
+    fn the_roster_groups_members_and_subagents() {
         let mut state = swarm_state();
         state
             .agents
@@ -922,26 +725,6 @@ mod tests {
                 (Group::Subagent, "bystander"),
             ],
             "{order:?}"
-        );
-        assert!(
-            Board::roster(&state).iter().all(|row| !row.process),
-            "a process was still in the roster"
-        );
-        assert_eq!(Board::processes(&state)[0].key, "p1");
-    }
-
-    #[test]
-    fn a_roster_row_shows_status_address_elapsed_and_model() {
-        let state = swarm_state();
-        let rows = Board::roster(&state);
-
-        assert_eq!(rows[1].line(), "working · @verifier · 12.0s · vendor/model");
-        // The coordinator has no start time of its own to measure.
-        assert_eq!(rows[0].line(), "idle · @coordinator · vendor/model");
-        // A process has no model, so its command takes that column.
-        assert_eq!(
-            Board::processes(&state)[0].line(),
-            "running · p1 · 3.0s · cargo test"
         );
     }
 
@@ -1275,35 +1058,6 @@ mod tests {
         assert!(matches!(
             received.try_recv(),
             Ok(TuiCommand::OpenMember { agent }) if agent == "a2"
-        ));
-    }
-
-    #[test]
-    fn s_asks_before_stopping_a_process() {
-        let mut state = swarm_state();
-        let (commands, mut received) = mpsc::unbounded_channel();
-
-        // Feed → roster → processes; `G` reaches the last process.
-        press(&mut state, &commands, KeyCode::Tab);
-        press(&mut state, &commands, KeyCode::Tab);
-        press(&mut state, &commands, KeyCode::Char('G'));
-
-        assert_eq!(
-            state
-                .board
-                .selected_process(&Board::processes(&state))
-                .map(|row| row.key.clone()),
-            Some("p1".to_owned())
-        );
-
-        press(&mut state, &commands, KeyCode::Char('s'));
-        assert_eq!(state.board.confirm.as_deref(), Some("p1"));
-
-        press(&mut state, &commands, KeyCode::Enter);
-        assert!(state.board.confirm.is_none());
-        assert!(matches!(
-            received.try_recv(),
-            Ok(TuiCommand::ProcessStop(id)) if id == "p1"
         ));
     }
 

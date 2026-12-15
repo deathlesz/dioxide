@@ -663,6 +663,9 @@ pub struct Settings {
     /// OpenCode Go credential, from `OPENCODE_GO_API_KEY` or `/login`.
     pub opencode_go_api_key: Option<String>,
     pub chatgpt_auth_path: Option<PathBuf>,
+    /// Dedicated backend authorization, never used for inference.
+    pub chatgpt_usage_token: Option<dx_core::Secret>,
+    pub chatgpt_account_id: Option<dx_core::Secret>,
     /// Provider a bare, unresolvable model id defaults to.
     pub mode: Mode,
     pub reasoning_effort: ReasoningEffort,
@@ -1960,6 +1963,8 @@ pub fn resolve(
         proxy,
         openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")),
         opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")),
+        chatgpt_usage_token: non_empty(env.get("DX_CHATGPT_USAGE_TOKEN")).map(dx_core::Secret::new),
+        chatgpt_account_id: non_empty(env.get("DX_CHATGPT_ACCOUNT_ID")).map(dx_core::Secret::new),
         chatgpt_auth_path: None,
         catalog_cache_root: env
             .xdg_home("XDG_CACHE_HOME", ".cache")

@@ -110,12 +110,6 @@ impl AppState {
         self.sessions.filter.as_str()
     }
 
-    /// Apply one editing command to the session filter.
-    pub fn edit_session_filter(&mut self, edit: crate::edit::Edit) {
-        self.sessions.filter.apply(edit);
-        self.reselect_session();
-    }
-
     pub fn selected_session(&self) -> Option<SessionSummary> {
         let rows = self.session_picker_rows();
 
@@ -131,17 +125,6 @@ impl AppState {
     pub fn close_session_picker(&mut self) {
         self.sessions.picker = None;
         self.sessions.filter.clear();
-    }
-
-    pub fn move_session_picker(&mut self, down: bool) {
-        let last = self.session_picker_rows().len().saturating_sub(1);
-        let position = self.sessions.picker.unwrap_or(0);
-
-        self.sessions.picker = Some(if down {
-            (position + 1).min(last)
-        } else {
-            position.saturating_sub(1)
-        });
     }
 
     /// Narrow the picker, keeping the selected session when it still matches.

@@ -1229,6 +1229,8 @@ pub(crate) mod tests {
             openrouter_api_key: Some("key".to_owned()),
             opencode_go_api_key: None,
             chatgpt_auth_path: None,
+            chatgpt_usage_token: None,
+            chatgpt_account_id: None,
             catalog_cache_root: None,
             mode: dx_core::policy::Mode::Coding,
             reasoning_effort: ReasoningEffort::Default,

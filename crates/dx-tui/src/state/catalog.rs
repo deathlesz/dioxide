@@ -120,23 +120,6 @@ impl AppState {
         self.catalog.filter.as_str()
     }
 
-    /// Apply one editing command to the model filter.
-    pub fn edit_picker_filter(&mut self, edit: crate::edit::Edit) {
-        self.catalog.filter.apply(edit);
-        self.catalog.picker = Some(0);
-    }
-
-    pub fn move_picker(&mut self, down: bool) {
-        let last = self.picker_rows().len().saturating_sub(1);
-        let position = self.catalog.picker.unwrap_or(0);
-
-        self.catalog.picker = Some(if down {
-            (position + 1).min(last)
-        } else {
-            position.saturating_sub(1)
-        });
-    }
-
     /// Edit the model filter. Any edit restarts the selection at the top row.
     pub fn picker_push_char(&mut self, character: char) {
         self.catalog.filter.insert(character);

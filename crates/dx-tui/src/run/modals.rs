@@ -12,6 +12,33 @@ use crate::state::AppState;
 
 use super::commands::run_command;
 
+enum PickerInput {
+    Close,
+    Confirm,
+    Move(bool),
+    Edited,
+    Ignore,
+}
+
+fn picker_input(key: KeyEvent, search: Option<&mut crate::edit::Editor>) -> PickerInput {
+    match key.code {
+        KeyCode::Esc => PickerInput::Close,
+        KeyCode::Enter => PickerInput::Confirm,
+        KeyCode::Up | KeyCode::Down => PickerInput::Move(key.code == KeyCode::Down),
+        _ => {
+            if let Some(search) = search
+                && let Some(edit) = crate::edit::binding(&key)
+                && edit != crate::edit::Edit::Newline
+                && search.apply(edit)
+            {
+                PickerInput::Edited
+            } else {
+                PickerInput::Ignore
+            }
+        }
+    }
+}
+
 pub(super) fn open_palette(state: &mut AppState) {
     state.help = true;
     state.palette_filter.clear();
@@ -23,40 +50,60 @@ pub(super) fn handle_palette_key(
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
-    match key.code {
-        KeyCode::Esc => state.help = false,
-        KeyCode::Up => state.palette_index = state.palette_index.saturating_sub(1),
-        KeyCode::Down => {
-            let count = crate::commands::palette_rows(&state.palette_filter).count();
-            state.palette_index = (state.palette_index + 1).min(count.saturating_sub(1));
+    match picker_input(key, Some(&mut state.palette_filter)) {
+        PickerInput::Close => {
+            state.help = false;
+            state.palette_filter.clear();
         }
-        KeyCode::Enter => {
-            let Some(spec) =
-                crate::commands::palette_rows(&state.palette_filter).nth(state.palette_index)
+        PickerInput::Move(down) => {
+            state.palette_index = crate::state::picker_position(
+                state.palette_index,
+                crate::commands::palette_rows(state.palette_filter.as_str()).count(),
+                down,
+            )
+        }
+        PickerInput::Confirm => {
+            let Some(spec) = crate::commands::palette_rows(state.palette_filter.as_str())
+                .nth(state.palette_index)
             else {
                 return;
             };
             state.help = false;
+            state.palette_filter.clear();
             if spec.requires_prefix() {
                 state.set_input(format!("{} ", spec.name));
             } else {
                 run_command(state, commands, spec.name);
             }
         }
-        KeyCode::Backspace => {
-            state.palette_filter.pop();
-            state.palette_index = 0;
+        PickerInput::Edited => state.palette_index = 0,
+        PickerInput::Ignore => {}
+    }
+}
+
+pub(super) fn handle_provider_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    let Some(picker) = state.login.picker.as_mut() else {
+        return;
+    };
+    match picker_input(key, Some(&mut picker.search)) {
+        PickerInput::Close => state.login.picker = None,
+        PickerInput::Move(down) => {
+            picker.selected =
+                crate::state::picker_position(picker.selected, picker.rows().len(), down)
         }
-        KeyCode::Char(ch)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && state.palette_filter.len() + ch.len_utf8() <= 256 =>
-        {
-            state.palette_filter.push(ch);
-            state.palette_index = 0;
+        PickerInput::Edited => picker.selected = 0,
+        PickerInput::Confirm => {
+            let Some(&(provider, _)) = picker.rows().get(picker.selected) else {
+                return;
+            };
+            state.login.picker = None;
+            super::commands::log_in(state, commands, provider);
         }
-        _ => {}
+        PickerInput::Ignore => {}
     }
 }
 
@@ -212,27 +259,27 @@ pub(super) fn handle_picker_key(
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
-    match key.code {
-        KeyCode::Esc => {
+    match picker_input(key, Some(&mut state.catalog.filter)) {
+        PickerInput::Close => {
             state.close_picker();
             state.set_status("model picker closed".to_owned());
         }
-        KeyCode::Up => state.move_picker(false),
-        KeyCode::Down => state.move_picker(true),
-        KeyCode::Enter => {
+        PickerInput::Move(down) => {
+            state.catalog.picker = Some(crate::state::picker_position(
+                state.catalog.picker.unwrap_or_default(),
+                state.picker_rows().len(),
+                down,
+            ))
+        }
+        PickerInput::Confirm => {
             if let Some(model) = state.selected_model() {
                 let _ = commands.send(TuiCommand::SelectModel(model));
                 state.close_picker();
                 state.set_status("model change queued for the next turn boundary".to_owned());
             }
         }
-        _ => {
-            if let Some(edit) = crate::edit::binding(&key)
-                && edit != crate::edit::Edit::Newline
-            {
-                state.edit_picker_filter(edit);
-            }
-        }
+        PickerInput::Edited => state.catalog.picker = Some(0),
+        PickerInput::Ignore => {}
     }
 }
 
@@ -241,14 +288,19 @@ pub(super) fn handle_session_picker_key(
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
-    match key.code {
-        KeyCode::Esc => {
+    match picker_input(key, Some(&mut state.sessions.filter)) {
+        PickerInput::Close => {
             state.close_session_picker();
             state.set_status("session picker closed".to_owned());
         }
-        KeyCode::Up => state.move_session_picker(false),
-        KeyCode::Down => state.move_session_picker(true),
-        KeyCode::Enter => {
+        PickerInput::Move(down) => {
+            state.sessions.picker = Some(crate::state::picker_position(
+                state.sessions.picker.unwrap_or_default(),
+                state.session_picker_rows().len(),
+                down,
+            ))
+        }
+        PickerInput::Confirm => {
             let Some(session) = state.selected_session() else {
                 return;
             };
@@ -257,13 +309,8 @@ pub(super) fn handle_session_picker_key(
             state.close_session_picker();
             state.set_status("switching session…".to_owned());
         }
-        _ => {
-            if let Some(edit) = crate::edit::binding(&key)
-                && edit != crate::edit::Edit::Newline
-            {
-                state.edit_session_filter(edit);
-            }
-        }
+        PickerInput::Edited => state.sessions.picker = Some(0),
+        PickerInput::Ignore => {}
     }
 }
 
@@ -273,22 +320,30 @@ pub(super) fn handle_reasoning_picker_key(
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
-    match key.code {
-        KeyCode::Esc => {
+    match picker_input(key, Some(&mut state.reasoning.filter)) {
+        PickerInput::Close => {
             state.reasoning.picker = None;
+            state.reasoning.filter.clear();
             state.set_status("reasoning picker closed".to_owned());
         }
-        KeyCode::Up => state.move_reasoning_picker(false),
-        KeyCode::Down => state.move_reasoning_picker(true),
-        KeyCode::Enter => {
+        PickerInput::Move(down) => state.move_reasoning_picker(down),
+        PickerInput::Confirm => {
             let Some(effort) = state.reasoning_at(selected) else {
                 return;
             };
 
             state.reasoning.picker = None;
+            state.reasoning.filter.clear();
             set_reasoning_effort(state, commands, effort);
         }
-        _ => {}
+        PickerInput::Edited => {
+            state.reasoning.picker = Some(if state.reasoning.filter.as_str().is_empty() {
+                state.reasoning_index()
+            } else {
+                0
+            })
+        }
+        PickerInput::Ignore => {}
     }
 }
 
@@ -608,7 +663,7 @@ mod tests {
         press(&mut state, &commands, KeyCode::Esc);
         assert!(state.overlays.question.is_none());
         assert!(state.help);
-        assert_eq!(state.palette_filter, "m");
+        assert_eq!(state.palette_filter.as_str(), "m");
         press(&mut state, &commands, KeyCode::Esc);
         assert!(!state.help);
         assert_eq!(state.input(), "original draft\nsecond line");
@@ -617,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_keeps_selection_by_id_and_ignores_stale_detail_replies() {
+    fn drawer_process_actions() {
         use crate::bridge::{ProcessDetail, ProcessReply, ProcessView};
 
         let mut state = state();
@@ -637,7 +692,7 @@ mod tests {
                 cleanup_error: None,
             })
             .collect();
-        run_command(&mut state, &commands, "/activity");
+        run_command(&mut state, &commands, "/process");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
         press(&mut state, &commands, KeyCode::Down);
         state.processes.views.reverse();
@@ -664,21 +719,24 @@ mod tests {
         press(&mut state, &commands, KeyCode::Esc);
         assert!(received.try_recv().is_err());
         press(&mut state, &commands, KeyCode::Char('s'));
-        state.processes.views.reverse();
+        state.processes.views.remove(0);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(received.try_recv().is_err());
+        press(&mut state, &commands, KeyCode::Char('s'));
         press(&mut state, &commands, KeyCode::Enter);
         assert!(
-            matches!(received.try_recv(), Ok(TuiCommand::ProcessStop(stopped)) if stopped == id)
+            matches!(received.try_recv(), Ok(TuiCommand::ProcessStop(stopped)) if stopped == "process-1")
         );
         press(&mut state, &commands, KeyCode::Char('s'));
         assert!(received.try_recv().is_err());
     }
 
     #[test]
-    fn activity_opens_without_overwriting_the_draft() {
+    fn drawer_routes_preserve_draft() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
         state.set_input("keep this draft");
-        run_command(&mut state, &commands, "/activity");
+        run_command(&mut state, &commands, "/process");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
         press(&mut state, &commands, KeyCode::Esc);
         assert_eq!(state.input(), "keep this draft");
@@ -698,6 +756,67 @@ mod tests {
         assert!(!state.help);
         assert_eq!(state.input(), "keep this draft");
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn login_picker_isolates_search_and_only_starts_on_confirmation() {
+        for (query, provider) in [
+            ("ocg", Some("opencode-go")),
+            ("opencode_go", Some("opencode-go")),
+            ("or", Some("openrouter")),
+            ("chat", None),
+        ] {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+            state.set_input("draft");
+            run_command(&mut state, &commands, "/login");
+            for ch in query.chars() {
+                press(&mut state, &commands, KeyCode::Char(ch));
+            }
+            assert!(received.try_recv().is_err() && state.login.modal.is_none());
+            press(&mut state, &commands, KeyCode::Enter);
+            let modal = state.login.modal.as_ref().expect("confirmed provider");
+            assert_eq!(modal.api_key_provider, provider);
+            assert!(modal.buffer.expose().is_empty());
+            if provider.is_none() {
+                assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
+            }
+            assert!(received.try_recv().is_err());
+            assert_eq!(state.input(), "draft");
+        }
+    }
+
+    #[test]
+    fn login_picker_empty_clear_cancel_and_busy() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        run_command(&mut state, &commands, "/login");
+        for key in [KeyCode::Char('z'), KeyCode::Char('z'), KeyCode::Enter] {
+            press(&mut state, &commands, key);
+        }
+        assert!(state.login.modal.is_none());
+        for key in [KeyCode::Backspace, KeyCode::Backspace, KeyCode::Enter] {
+            press(&mut state, &commands, key);
+        }
+        assert_eq!(
+            state.login.modal.take().unwrap().api_key_provider,
+            Some("openrouter")
+        );
+        run_command(&mut state, &commands, "/login");
+        press(&mut state, &commands, KeyCode::Char('z'));
+        press(&mut state, &commands, KeyCode::Esc);
+        run_command(&mut state, &commands, "/login");
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state.login.modal.take().unwrap().api_key_provider,
+            Some("opencode-go")
+        );
+        state.busy = true;
+        run_command(&mut state, &commands, "/login");
+        run_command(&mut state, &commands, "/login chatgpt");
+        assert!(state.login.modal.is_none() && received.try_recv().is_err());
+        assert!(state.input().is_empty());
     }
 
     #[test]
@@ -730,11 +849,9 @@ mod tests {
     fn chatgpt_login_keeps_the_callback_out_of_the_composer() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
-        for command in ["/login", "/login openai"] {
-            run_command(&mut state, &commands, command);
-            assert!(state.login.modal.is_none());
-            assert!(received.try_recv().is_err());
-        }
+        run_command(&mut state, &commands, "/login openai");
+        assert!(state.login.modal.is_none());
+        assert!(received.try_recv().is_err());
 
         run_command(&mut state, &commands, "/login chatgpt");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
@@ -931,6 +1048,48 @@ mod tests {
         assert_eq!(
             state.selected_model().map(|model| model.id),
             Some("vendor/small".to_owned())
+        );
+    }
+
+    #[test]
+    fn picker_reasoning_search() {
+        use ReasoningEffort::{High, Low, Medium};
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.reasoning.levels = vec![Medium, High];
+        state.reasoning.effort = Medium;
+        run_command(&mut state, &commands, "/reasoning");
+        for ch in "hg".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::SetReasoningEffort(ReasoningEffort::High))
+        ));
+        run_command(&mut state, &commands, "/reasoning");
+        for ch in "hg".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        state.apply_reasoning(crate::bridge::Versioned::new(
+            0,
+            crate::bridge::ReasoningSnapshot::Loaded {
+                levels: vec![Low, Medium],
+            },
+        ));
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(received.try_recv().is_err());
+        press(&mut state, &commands, KeyCode::Esc);
+        run_command(&mut state, &commands, "/reasoning");
+        for key in [KeyCode::Char('z'), KeyCode::Char('z'), KeyCode::Enter] {
+            press(&mut state, &commands, key);
+        }
+        assert!(received.try_recv().is_err());
+        for key in [KeyCode::Backspace, KeyCode::Backspace, KeyCode::Enter] {
+            press(&mut state, &commands, key);
+        }
+        assert!(
+            matches!(received.try_recv(),Ok(TuiCommand::SetReasoningEffort(e)) if e==state.reasoning.effort)
         );
     }
 

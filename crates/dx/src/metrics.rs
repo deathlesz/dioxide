@@ -10,7 +10,6 @@ pub(crate) mod history;
 pub(crate) mod reduce;
 
 pub(crate) mod limits;
-pub(crate) mod report;
 pub(crate) mod sink;
 
 pub(crate) use sink::SessionMetricsSink;

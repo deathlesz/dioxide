@@ -1,6 +1,8 @@
 //! ChatGPT subscription inference using the public Responses API.
 mod request;
 mod response;
+mod usage;
+pub use usage::UsageWindow;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -26,17 +28,6 @@ type Sender = tokio::sync::mpsc::Sender<Result<ProviderEvent, ProviderError>>;
 #[async_trait]
 pub trait SubscriptionCredentials: Send + Sync {
     async fn access_token(&self) -> Result<Secret, ProviderError>;
-}
-
-/// What the ChatGPT subscription can report for current usage limits.
-///
-/// The public documentation exposes ChatGPT plan usage only in the ChatGPT
-/// usage dashboard and Codex `/status`; there is no documented read-only quota
-/// endpoint for this subscription. dx reports that explicitly instead of
-/// probing private endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubscriptionLimits {
-    Unavailable,
 }
 
 #[derive(Clone)]
@@ -71,14 +62,6 @@ impl ChatGptClient {
             origin: origin.into(),
             credentials,
         })
-    }
-
-    /// Report the subscription limits capability without touching the network.
-    ///
-    /// ChatGPT plan limits have no documented API, so this never probes an
-    /// undocumented endpoint and never issues a generation.
-    pub async fn subscription_limits(&self) -> Result<SubscriptionLimits, ProviderError> {
-        Ok(SubscriptionLimits::Unavailable)
     }
 
     async fn pump(&self, request: ProviderRequest, sender: &Sender) -> Result<(), ProviderError> {
@@ -343,7 +326,7 @@ mod tests {
         ChatGptClient::with_credentials(
             &server.base_url(),
             std::sync::Arc::new(FakeCredentials),
-            &ProxyPolicy::default(),
+            &ProxyPolicy::direct(),
         )
         .unwrap()
     }
@@ -697,20 +680,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_limits_chatgpt_is_unavailable_without_a_request() {
-        let server = FakeServer::start(vec![Reply::json(r#"{"usage":{}}"#)]).await;
-        let client = client(&server);
-
-        let limits = client
-            .subscription_limits()
+    async fn metrics_limits_chatgpt_reads_only_reported_windows() {
+        let server = FakeServer::start(vec![Reply::json(r#"{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_at":1900000000},"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}"#)]).await;
+        let windows = client(&server)
+            .read_limits(
+                &server.base_url(),
+                &dx_core::Secret::new("usage-only"),
+                Some("workspace"),
+            )
             .await
-            .expect("subscription limits capability");
-
-        assert_eq!(limits, crate::SubscriptionLimits::Unavailable);
-        assert!(
-            server.requests().is_empty(),
-            "ChatGPT has no documented quota endpoint to probe"
+            .unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            (
+                windows[0].name,
+                windows[0].percent_used,
+                windows[0].reset_at
+            ),
+            ("rolling", 30, Some(1900000000))
         );
+        assert_eq!(
+            (
+                windows[1].name,
+                windows[1].percent_used,
+                windows[1].reset_at
+            ),
+            ("weekly", 0, None)
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/backend-api/wham/usage");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer usage-only")
+        );
+        assert_eq!(requests[0].header("chatgpt-account-id"), Some("workspace"));
+    }
+
+    #[tokio::test]
+    async fn metrics_limits_chatgpt_monthly_and_backoff() {
+        let server = FakeServer::start(vec![
+            Reply::json(r#"{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":2592000},"secondary_window":null}}"#),
+            Reply::status(429, "private").with_header("Retry-After","7"),
+        ]).await;
+        let token = dx_core::Secret::new("usage-only");
+        let client = client(&server);
+        let windows = client
+            .read_limits(&server.base_url(), &token, None)
+            .await
+            .unwrap();
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].limited && windows[0].name == "monthly");
+        assert!(matches!(
+            client.read_limits(&server.base_url(), &token, None).await,
+            Err(dx_core::ProviderError::RateLimited {
+                retry_after_ms: Some(7000),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn metrics_limits_chatgpt_rejects_bad_data_and_redirects() {
+        for reply in [
+            Reply::json("{}"),
+            Reply::json(
+                r#"{"rate_limit":{"primary_window":{"used_percent":101,"limit_window_seconds":18000}}}"#,
+            ),
+            Reply::status(307, "private").with_header("Location", "/other"),
+            Reply::status(403, "private"),
+        ] {
+            let server = FakeServer::start(vec![reply, Reply::json("{}")]).await;
+            let error = client(&server)
+                .read_limits(
+                    &server.base_url(),
+                    &dx_core::Secret::new("usage-only"),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("private"));
+            assert_eq!(server.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

@@ -44,8 +44,8 @@ use history::PromptHistory;
 pub use login::{Login, LoginModal};
 pub use member::MemberView;
 pub use mention::{ComposerRoute, PromptRoute, route_composer, route_prompt};
-pub(crate) use overlays::UsagePanelData;
 pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
+pub(crate) use overlays::{UsagePanelData, picker_position, tab_step};
 use processes::Processes;
 use queue::Queue;
 pub use reasoning::{Reasoning, ReasoningSource};
@@ -60,8 +60,8 @@ use turn::TurnState;
 /// What a `↓` press opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownView {
-    /// The small agents-and-processes menu.
-    Activity,
+    Agents,
+    Processes,
     /// The swarm board drawer.
     Board,
 }
@@ -502,7 +502,7 @@ pub struct AppState {
     pub input: Editor,
     /// The keyboard and command overlay is open.
     pub help: bool,
-    pub(crate) palette_filter: String,
+    pub(crate) palette_filter: Editor,
     pub(crate) palette_index: usize,
     pub(crate) activity: crate::activity::Activity,
     /// The swarm board drawer, and the rows it draws.
@@ -559,7 +559,7 @@ impl AppState {
             streams: Streams::default(),
             input: Editor::new(),
             help: false,
-            palette_filter: String::new(),
+            palette_filter: Editor::new(),
             palette_index: 0,
             activity: Default::default(),
             board: Default::default(),
@@ -609,7 +609,7 @@ impl AppState {
     }
 
     /// The drawer `↓` opens for the state on screen: the board while a swarm is
-    /// live or done, the activity menu when anything ran or is running, and
+    /// live or done, subagents when anything ran or is running, and
     /// nothing at all otherwise.
     pub fn down_view(&self) -> Option<DownView> {
         if self.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
@@ -620,7 +620,7 @@ impl AppState {
             || !self.processes.views.is_empty()
             || !self.processes.lines.is_empty();
 
-        something.then_some(DownView::Activity)
+        something.then_some(DownView::Agents)
     }
 
     /// The lock status a live swarm gives a mode change, if one is active.
@@ -1089,14 +1089,6 @@ impl AppState {
                 result,
             } => {
                 self.apply_usage_snapshot(panel_generation, request_generation, scope, result);
-            }
-            UiControl::UsageReport {
-                panel_generation,
-                request_generation,
-                scope,
-                state,
-            } => {
-                self.apply_usage_report(panel_generation, request_generation, scope, state);
             }
             UiControl::SwarmCard { name, task } => {
                 self.transcript.entries.push(Entry::MemberCard {

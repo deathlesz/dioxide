@@ -32,7 +32,7 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub(crate) fn requires_prefix(self) -> bool {
-        matches!(self.name, "/login" | "/logout" | "/attach" | "/btw")
+        matches!(self.name, "/logout" | "/attach" | "/btw")
     }
 
     pub(crate) fn group(self) -> &'static str {
@@ -40,9 +40,7 @@ impl CommandSpec {
             "/model" | "/reasoning" | "/show-reasoning" | "/plan" | "/code" | "/new"
             | "/sessions" | "/resume" => "Session / model",
             "/skill" | "/attach" | "/btw" | "/handoff" | "/latest" => "Prompt",
-            "/agents" | "/tasks" | "/process" | "/mcp" | "/activity" | "/usage" | "/swarm" => {
-                "Activity"
-            }
+            "/agents" | "/tasks" | "/process" | "/mcp" | "/usage" | "/swarm" => "Activity",
             _ => "App",
         }
     }
@@ -127,13 +125,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         values: &[],
     },
     CommandSpec {
-        name: "/activity",
-        usage: "/activity",
-        hint: "",
-        description: "inspect subagents and processes",
-        values: &[],
-    },
-    CommandSpec {
         name: "/swarm",
         usage: "/swarm [--budget <usd>] <task> | /swarm <board|budget <usd>|finish|status>",
         hint: "[--budget <usd>] <task>",
@@ -156,7 +147,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/login",
-        usage: "/login <provider>",
+        usage: "/login [provider]",
         hint: "<provider>",
         description: "sign in to a provider",
         values: PROVIDERS,
@@ -207,7 +198,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "/agents",
         usage: "/agents",
         hint: "",
-        description: "open the agent and process drawer",
+        description: "browse subagents",
         values: &[],
     },
     CommandSpec {
@@ -485,7 +476,7 @@ pub fn parse_swarm(argument: &str) -> Result<SwarmCommand, String> {
     let argument = argument.trim();
 
     if argument.is_empty() {
-        return Err(USAGE.to_owned());
+        return Ok(SwarmCommand::Board);
     }
 
     let (action, rest) = argument
@@ -836,6 +827,11 @@ mod tests {
             .into_iter()
             .filter_map(|completion| completion.spec().map(|spec| spec.name))
             .collect()
+    }
+
+    #[test]
+    fn drawer_routes_exclude_activity_from_completion() {
+        assert!(!names("/").contains(&"/activity"));
     }
 
     #[test]
@@ -1293,6 +1289,7 @@ mod tests {
                 "start --budget 2.50 audit it",
                 Ok(budgeted("audit it", "2.50")),
             ),
+            ("", Ok(SwarmCommand::Board)),
             ("board", Ok(SwarmCommand::Board)),
             (
                 "budget 2.50",
@@ -1309,7 +1306,6 @@ mod tests {
         }
 
         for (argument, expected) in [
-            ("", "usage: /swarm"),
             ("start", "usage: /swarm [--budget <usd>] <task>"),
             ("--budget", "usage: /swarm [--budget <usd>] <task>"),
             ("--budget 3", "usage: /swarm [--budget <usd>] <task>"),

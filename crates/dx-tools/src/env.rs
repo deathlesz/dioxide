@@ -73,6 +73,8 @@ mod tests {
 
         assert!(filter.denies(std::ffi::OsStr::new("OPENROUTER_API_KEY")));
         assert!(filter.denies(std::ffi::OsStr::new("OPENCODE_GO_API_KEY")));
+        assert!(filter.denies(std::ffi::OsStr::new("DX_CHATGPT_USAGE_TOKEN")));
+        assert!(filter.denies(std::ffi::OsStr::new("DX_CHATGPT_ACCOUNT_ID")));
         assert!(!filter.denies(std::ffi::OsStr::new("PATH")));
     }
 
@@ -91,6 +93,8 @@ mod tests {
                 "OPENROUTER_API_KEY".to_owned(),
                 "OPENCODE_GO_API_KEY".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
+                "DX_CHATGPT_USAGE_TOKEN".to_owned(),
+                "DX_CHATGPT_ACCOUNT_ID".to_owned(),
                 "GITHUB_TOKEN".to_owned()
             ]
         );

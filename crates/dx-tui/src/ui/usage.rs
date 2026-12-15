@@ -3,44 +3,79 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use dx_core::metrics::{
-    ContextBucket, Coverage, Purpose, ToolBreakdown, UsageSnapshotV1, UsageTotalsV1,
-};
+use dx_core::metrics::{ContextBucket, Purpose, ToolBreakdown, UsageSnapshotV1, UsageTotalsV1};
 use dx_core::usage::{Decimal, Total};
 
-use crate::bridge::{LimitStatus, LimitsView, UsageReportState};
+use crate::bridge::{LimitStatus, LimitsView};
 use crate::state::{AppState, UsagePanelData, UsagePanelScope, UsageSection};
 use crate::theme::Theme;
 
 use super::{MenuPanel, elide};
+
+mod history;
 
 /// Build the visible rows and control hint for the open usage panel.
 pub(super) fn panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     // panel_frame reserves a left rail when more than one cell is available.
     let width = usize::from(width.saturating_sub(u16::from(width > 1)));
     let theme = state.theme;
-    let (full_body, section_offsets) = {
-        let panel = &state.overlays.usage;
-
-        build_body(panel, theme, width)
-    };
-
-    let max_rows = max_rows.max(1);
-    let budget = max_rows.saturating_sub(1);
+    let panel = &state.overlays.usage;
+    let full_body = build_body(panel, theme, width);
+    let mut body = Vec::new();
+    let scopes = [UsagePanelScope::Session, UsagePanelScope::AllTime];
+    let mut header = Line::styled(
+        "Usage   ",
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+    );
+    header.spans.extend(
+        super::tabs::strip(
+            &theme,
+            &scopes.map(|s| s.label()),
+            usize::from(panel.scope == UsagePanelScope::AllTime),
+            width.saturating_sub(8),
+        )
+        .spans,
+    );
+    body.push(header);
+    if max_rows >= 12 {
+        body.push(Line::default());
+    }
+    body.push(super::tabs::strip(
+        &theme,
+        &UsageSection::ALL.map(UsageSection::label),
+        panel.section.index(),
+        width,
+    ));
+    if max_rows >= 8 {
+        body.push(Line::default());
+    }
+    let budget = max_rows.saturating_sub(body.len() + 1);
     let page_rows = budget.max(1);
     let total_lines = full_body.len();
     let max_scroll = total_lines.saturating_sub(budget);
 
     let panel = &mut state.overlays.usage;
 
-    panel.section_offsets = section_offsets;
     panel.page_rows = page_rows;
     panel.total_lines = total_lines;
     panel.scroll = panel.scroll.min(max_scroll);
 
     let scroll = panel.scroll;
-    let body = full_body.into_iter().skip(scroll).take(budget).collect();
-    let hint = hint_line(width, total_lines, scroll, budget);
+    body.extend(full_body.into_iter().skip(scroll).take(budget));
+    if max_rows >= 10 && body.len() + 1 < max_rows {
+        body.push(Line::default());
+    }
+    let hint = if panel.section == UsageSection::History && panel.scope == UsagePanelScope::AllTime
+    {
+        match width {
+            72.. => "[ previous week · ] next week · t today · s scope · ↑↓ scroll · Esc close",
+            43.. => "[ ] week · t today · s scope · ↑↓ · Esc",
+            _ => "[ ] week · t today · Esc",
+        }
+        .to_owned()
+    } else {
+        hint_line(width, total_lines, scroll, budget)
+    };
     let hint_style = Style::default().fg(theme.dim);
 
     MenuPanel {
@@ -60,11 +95,9 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
     }
 
     parts.extend([
-        "Tab scope".to_owned(),
-        "←→ section".to_owned(),
+        "Tab/←→ page".to_owned(),
+        "s scope".to_owned(),
         "↑↓ scroll".to_owned(),
-        "PgUp/PgDn page".to_owned(),
-        "Home/End".to_owned(),
         "Esc close".to_owned(),
     ]);
 
@@ -74,13 +107,13 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
         return full;
     }
 
-    let medium = "Tab scope · ←→ · ↑↓ scroll · Esc close";
+    let medium = "s scope · Tab/←→ · ↑↓ scroll · Esc close";
 
     if Span::raw(medium).width() <= width {
         return medium.to_owned();
     }
 
-    let short = "Tab scope · ↑↓ · Esc close";
+    let short = "s scope · ↑↓ · Esc close";
 
     if Span::raw(short).width() <= width {
         return short.to_owned();
@@ -89,17 +122,14 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
     "Esc close".to_owned()
 }
 
-fn build_body(
-    panel: &crate::state::UsagePanel,
-    theme: Theme,
-    width: usize,
-) -> (Vec<Line<'static>>, [usize; UsageSection::ALL.len()]) {
+fn build_body(panel: &crate::state::UsagePanel, theme: Theme, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut offsets = [0; UsageSection::ALL.len()];
-
-    push_header(&mut lines, panel, theme);
-    push_limits(&mut lines, panel, theme, width);
-    push_report_status(&mut lines, panel, theme, width);
+    if panel.section == UsageSection::Overview {
+        push_limits(&mut lines, panel, theme, width);
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+    }
 
     match &panel.data {
         UsagePanelData::Loading => {
@@ -115,83 +145,20 @@ fn build_body(
             ));
         }
         UsagePanelData::Ready(snapshot) => {
-            push_snapshot(&mut lines, snapshot, panel, theme, width, &mut offsets);
+            push_snapshot(&mut lines, snapshot, panel, theme, width);
         }
     }
 
-    (lines, offsets)
+    lines
 }
 
-fn push_header(lines: &mut Vec<Line<'static>>, panel: &crate::state::UsagePanel, theme: Theme) {
-    let mut spans = vec![Span::styled(
-        "Usage",
-        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-    )];
-
-    for scope in [UsagePanelScope::Session, UsagePanelScope::AllTime] {
-        spans.push(Span::raw("   "));
-
-        let selected = panel.scope == scope;
-
-        spans.push(Span::styled(
-            if selected {
-                format!("[{}]", scope.label())
-            } else {
-                scope.label().to_owned()
-            },
-            if selected {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.dim)
-            },
-        ));
-    }
-
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(
-        "[R] Save HTML",
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    lines.push(Line::from(spans));
-}
-
-fn push_report_status(
-    lines: &mut Vec<Line<'static>>,
-    panel: &crate::state::UsagePanel,
-    theme: Theme,
-    width: usize,
-) {
-    lines.push(Line::styled(
-        elide(
-            "Save HTML (R) sends aggregate usage data to the active model and may incur usage.",
-            width,
-        ),
-        Style::default().fg(theme.dim),
-    ));
-
-    match &panel.report {
-        Some(UsageReportState::Generating) => lines.push(Line::styled(
-            elide("Generating HTML report… Esc closes and cancels.", width),
-            Style::default().fg(theme.warning),
-        )),
-        Some(UsageReportState::Saved { path }) => lines.push(Line::styled(
-            elide(&format!("Saved report: {path}"), width),
-            Style::default().fg(theme.accent),
-        )),
-        Some(UsageReportState::Failed { message }) => lines.push(Line::styled(
-            elide(&format!("Report failed: {message}"), width),
-            Style::default().fg(theme.error),
-        )),
-        Some(UsageReportState::Cancelled) => lines.push(Line::styled(
-            elide("Report generation cancelled.", width),
-            Style::default().fg(theme.warning),
-        )),
-        None => {}
+fn reset_label(at: u64, now: u64) -> String {
+    let minutes = at.saturating_sub(now).div_ceil(60);
+    match minutes {
+        0 => "reset due".into(),
+        1..60 => format!("resets in {minutes}m"),
+        60..1440 => format!("resets in {}h {}m", minutes / 60, minutes % 60),
+        _ => format!("resets in {}d {}h", minutes / 1440, minutes / 60 % 24),
     }
 }
 
@@ -202,89 +169,90 @@ fn push_limits(
     width: usize,
 ) {
     let limits = &panel.limits;
-    let route = limits
-        .route
-        .as_deref()
-        .map(|route| format!(" ({route})"))
-        .unwrap_or_default();
-    let (text, style) = if limits.panel_generation != panel.generation {
-        (
-            format!("Active provider limits: refreshing…{route}"),
-            Style::default().fg(theme.dim),
-        )
+    let provider = match limits.route.as_deref() {
+        Some("openrouter") => return,
+        Some("opencode-go") => "OpenCode Go",
+        Some("chatgpt") => "ChatGPT",
+        _ => "Subscription",
+    };
+    let view = if limits.panel_generation == panel.generation {
+        &limits.view
     } else {
-        match &limits.view {
-            LimitsView::Loading => (
-                format!("Active provider limits: refreshing…{route}"),
-                Style::default().fg(theme.dim),
-            ),
-            LimitsView::Available { windows } => {
-                let prefix = format!("Active provider limits:{route}");
-                let style = Style::default().fg(theme.fg);
-
-                if windows.is_empty() {
-                    lines.push(Line::styled(
-                        elide(&format!("{prefix} no windows reported"), width),
-                        style,
-                    ));
-
-                    return;
-                }
-
-                let fields = windows
-                    .iter()
-                    .map(|window| {
-                        let amount = match (window.remaining_percent, window.used_percent) {
-                            (Some(remaining), _) => {
-                                format!("{remaining}{} left", window.unit.suffix())
-                            }
-                            (None, Some(used)) => format!("{used}{} used", window.unit.suffix()),
-                            (None, None) => "—".to_owned(),
-                        };
-                        let status = match window.status {
-                            LimitStatus::Ok => String::new(),
-                            LimitStatus::RateLimited => " rate limited".to_owned(),
-                            LimitStatus::Unknown => " unknown".to_owned(),
-                        };
-                        let reset = window
-                            .reset_at
-                            .map(|at| format!(" (resets {})", format_utc(at)))
-                            .unwrap_or_default();
-
-                        format!("{} {amount}{status}{reset}", window.name)
-                    })
-                    .collect::<Vec<_>>();
-
-                let mut current = prefix;
-
-                for field in fields {
-                    if Span::raw(&current).width() + 1 + Span::raw(&field).width() <= width
-                        || current.ends_with(':')
-                    {
-                        current.push(' ');
-                        current.push_str(&field);
-                    } else {
-                        lines.push(Line::styled(elide(&current, width), style));
-                        current = format!("  {field}");
-                    }
-                }
-
-                lines.push(Line::styled(elide(&current, width), style));
-
+        &LimitsView::Loading
+    };
+    let (text, color) = match view {
+        LimitsView::Loading => ("Active provider limits: refreshing…".to_owned(), theme.dim),
+        LimitsView::Unavailable { reason } => (
+            format!("Provider usage unavailable — {reason}"),
+            theme.warning,
+        ),
+        LimitsView::Failed { message } => (
+            format!("Active provider limits: failed — {message}"),
+            theme.error,
+        ),
+        LimitsView::Available { windows } => {
+            if windows.is_empty() {
                 return;
             }
-            LimitsView::Unavailable { reason } => (
-                format!("Active provider limits: unavailable{route} — {reason}"),
-                Style::default().fg(theme.warning),
-            ),
-            LimitsView::Failed { message } => (
-                format!("Active provider limits: failed{route} — {message}"),
-                Style::default().fg(theme.error),
-            ),
+            lines.push(Line::styled(
+                elide(&format!("Provider usage · {provider}"), width),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::default());
+            let now = crate::state::now_seconds();
+            // Keep percentages in one column, even if only one window has a warning.
+            let show_bars = width >= 36
+                && windows.iter().all(|w| match w.status {
+                    LimitStatus::RateLimited => width >= 50,
+                    LimitStatus::Unknown => width >= 45,
+                    LimitStatus::Ok => true,
+                });
+            for window in windows {
+                let name = match window.name.as_str() {
+                    "rolling" => "5h",
+                    "weekly" => "Weekly",
+                    "monthly" => "Monthly",
+                    other => other,
+                };
+                let used = window
+                    .used_percent
+                    .or_else(|| 100u8.checked_sub(window.remaining_percent?));
+                let amount = used
+                    .map(|p| format!("{p:>3}% used"))
+                    .unwrap_or_else(|| "  —".into());
+                let warning = match window.status {
+                    LimitStatus::RateLimited => "  rate limited",
+                    LimitStatus::Unknown => "  unknown",
+                    LimitStatus::Ok => "",
+                };
+                let mut row = format!("{name:<7}  ");
+                if show_bars && let Some(percent) = used {
+                    row.push_str(&meter(percent.into(), 100));
+                    row.push_str("  ");
+                }
+                row.push_str(&amount);
+                row.push_str(warning);
+                let color = if warning.is_empty() {
+                    theme.fg
+                } else {
+                    theme.warning
+                };
+                let reset = window.reset_at.map(|at| reset_label(at, now));
+                if let Some(reset) = reset
+                    && Span::raw(&row).width() + 2 + reset.len() <= width
+                {
+                    row.push_str("  ");
+                    row.push_str(&reset);
+                }
+                lines.push(Line::styled(elide(&row, width), Style::default().fg(color)));
+            }
+            return;
         }
     };
-
-    lines.push(Line::styled(elide(&text, width), style));
+    lines.push(Line::styled(
+        elide(&text, width),
+        Style::default().fg(color),
+    ));
 }
 
 fn push_snapshot(
@@ -293,63 +261,69 @@ fn push_snapshot(
     panel: &crate::state::UsagePanel,
     theme: Theme,
     width: usize,
-    offsets: &mut [usize; UsageSection::ALL.len()],
 ) {
-    let coverage_state = if snapshot.coverage.complete {
-        "complete coverage"
-    } else {
-        "incomplete coverage"
-    };
-    let coverage_style = if snapshot.coverage.complete {
-        Style::default().fg(theme.dim)
-    } else {
-        Style::default().fg(theme.warning)
-    };
-    let coverage_line = format!(
-        "Snapshot {} · {coverage_state} · {} session(s)",
-        format_utc(snapshot.coverage.generated_at),
-        snapshot.coverage.sessions
-    );
-
-    lines.push(Line::styled(elide(&coverage_line, width), coverage_style));
-
-    if let Some(details) = coverage_details(&snapshot.coverage) {
-        lines.push(Line::styled(
-            elide(&format!("Coverage details: {details}"), width),
-            Style::default().fg(theme.dim),
-        ));
-    }
-
-    if snapshot_is_empty(snapshot) {
+    if !matches!(
+        panel.section,
+        UsageSection::Performance | UsageSection::History
+    ) && snapshot_is_empty(snapshot)
+    {
         lines.push(Line::styled(
             elide("No usage recorded in this scope yet.", width),
             Style::default().fg(theme.dim),
         ));
+        return;
     }
 
-    push_totals_summary(lines, theme, width, &snapshot.totals);
-    push_section_nav(lines, panel.section, theme, width);
+    match panel.section {
+        UsageSection::Overview => push_totals_summary(lines, theme, width, &snapshot.totals),
+        UsageSection::Models => push_table(
+            lines,
+            theme,
+            width,
+            "Model",
+            snapshot.by_model.iter().map(|r| {
+                let name = match r.route.as_deref() {
+                    Some(route) if !route.is_empty() => format!("{route}:{}", r.model),
+                    _ => r.model.clone(),
+                };
+                (name, &r.totals)
+            }),
+        ),
+        UsageSection::Agents => {
+            push_agents(lines, theme, width, snapshot);
+            lines.push(Line::default());
+            push_table(
+                lines,
+                theme,
+                width,
+                "Purpose",
+                snapshot
+                    .by_purpose
+                    .iter()
+                    .map(|row| (purpose_label(row.purpose).into(), &row.totals)),
+            );
+        }
+        UsageSection::Tools => push_tools(lines, theme, width, snapshot),
+        UsageSection::History => history::push(lines, panel, snapshot, theme, width),
+        UsageSection::Performance => {
+            push_performance(lines, theme, width, snapshot);
+            if snapshot.context_estimates.covered_requests > 0
+                || !snapshot.context_estimates.shares.is_empty()
+            {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+                push_context(lines, theme, width, snapshot);
+            }
 
-    push_section_heading(lines, offsets, UsageSection::Models, panel, theme);
-    push_models(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Agents, panel, theme);
-    push_agents(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Purpose, panel, theme);
-    push_purposes(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Tools, panel, theme);
-    push_tools(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Performance, panel, theme);
-    push_performance(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Context, panel, theme);
-    push_context(lines, theme, width, snapshot);
-
-    push_section_heading(lines, offsets, UsageSection::Trends, panel, theme);
-    push_trends(lines, theme, width, snapshot);
+            if lines.is_empty() {
+                lines.push(Line::styled(
+                    "No usage recorded in this scope yet.",
+                    Style::default().fg(theme.dim),
+                ));
+            }
+        }
+    }
 }
 
 fn snapshot_is_empty(snapshot: &UsageSnapshotV1) -> bool {
@@ -360,162 +334,74 @@ fn snapshot_is_empty(snapshot: &UsageSnapshotV1) -> bool {
         && snapshot.tools.is_empty()
 }
 
-fn coverage_details(coverage: &Coverage) -> Option<String> {
-    let mut parts = Vec::new();
-
-    if coverage.unknown_timestamps > 0 {
-        parts.push(format!("unknown dates {}", coverage.unknown_timestamps));
-    }
-
-    if coverage.unknown_agents > 0 {
-        parts.push(format!("unknown agents {}", coverage.unknown_agents));
-    }
-
-    for (name, metric) in &coverage.metrics {
-        if metric.known < metric.eligible || metric.gaps > 0 {
-            parts.push(format!(
-                "{name} {}/{} ({} gaps)",
-                metric.known, metric.eligible, metric.gaps
-            ));
-        }
-    }
-
-    if parts.is_empty() && !coverage.complete {
-        parts.push("some sources were read only partially".to_owned());
-    }
-
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
 fn push_totals_summary(
     lines: &mut Vec<Line<'static>>,
     theme: Theme,
     width: usize,
     totals: &UsageTotalsV1,
 ) {
-    let charges = &totals.charges;
     let fields = [
-        format!("Requests {}", totals.logical_requests),
-        format!("Input {}", total_count(&totals.input_tokens)),
-        format!("Output {}", total_count(&totals.output_tokens)),
-        format!("Reported USD {}", total_money(&charges.reported_usd)),
-        format!("Cache read {}", total_count(&totals.cache_read_tokens)),
-        format!("Cache write {}", total_count(&totals.cache_write_tokens)),
-        format!("Reasoning {}", total_count(&totals.reasoning_tokens)),
-        format!("Go allowance {}", total_money(&charges.go_allowance)),
-        format!(
-            "Go list cost {}",
-            total_money(&charges.go_list_cost_fallback)
-        ),
-        format!("Legacy cost {}", total_money(&charges.legacy_unknown)),
-        format!("Unavailable {}", unavailable_count(&charges.unavailable)),
+        ("Requests", compact_count(totals.logical_requests)),
+        ("Input", total_count(&totals.input_tokens)),
+        ("Output", total_count(&totals.output_tokens)),
+        ("Cache read", total_count(&totals.cache_read_tokens)),
+        ("Cache write", total_count(&totals.cache_write_tokens)),
+        ("Reasoning", total_count(&totals.reasoning_tokens)),
     ];
-
-    pack_fields(lines, width, &fields, Style::default().fg(theme.fg));
+    let value_width = fields
+        .iter()
+        .map(|(_, value)| Span::raw(value).width())
+        .max()
+        .unwrap_or_default();
+    let cell = (13 + value_width).min(width);
+    let columns = ((width + 3) / (cell + 3)).clamp(1, 3);
+    let style = Style::default().fg(theme.fg);
+    for row in fields.chunks(columns) {
+        let cells = row
+            .iter()
+            .map(|(name, value)| {
+                let label_width = cell.saturating_sub(Span::raw(value).width() + 1);
+                let name = elide(name, label_width);
+                format!("{name:<label_width$} {value}")
+            })
+            .collect::<Vec<_>>();
+        lines.push(Line::styled(cells.join("   "), style));
+    }
+    let reported = &totals.charges.reported_usd;
+    if reported.value().is_some() {
+        lines.push(Line::styled(
+            format!("Reported USD {:>value_width$}", total_money(reported)),
+            style,
+        ));
+    }
 }
 
-fn push_section_nav(
-    lines: &mut Vec<Line<'static>>,
-    selected: UsageSection,
-    theme: Theme,
-    width: usize,
-) {
-    let mut spans = Vec::new();
+fn compact_count(value: u64) -> String {
+    compact_amount(value.into())
+}
 
-    for (index, section) in UsageSection::ALL.into_iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(theme.dim)));
+fn compact_amount(value: u128) -> String {
+    for (base, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
+        // Promote 999.95K to 1M rather than displaying 1000K (likewise for M).
+        if value >= base - base / 20_000 {
+            let tenths = value * 10;
+            let rounded = (tenths + base / 2) / base;
+            return if rounded.is_multiple_of(10) {
+                format!("{}{suffix}", rounded / 10)
+            } else {
+                format!("{}.{}{suffix}", rounded / 10, rounded % 10)
+            };
         }
-
-        let active = section == selected;
-
-        spans.push(Span::styled(
-            if active {
-                format!("[{}]", section.label())
-            } else {
-                section.label().to_owned()
-            },
-            if active {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.dim)
-            },
-        ));
     }
-
-    let plain = UsageSection::ALL
-        .into_iter()
-        .map(|section| {
-            if section == selected {
-                format!("[{}]", section.label())
-            } else {
-                section.label().to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" · ");
-
-    if Span::raw(&plain).width() > width {
-        lines.push(Line::styled(
-            elide(&plain, width),
-            Style::default().fg(theme.dim),
-        ));
-    } else {
-        lines.push(Line::from(spans));
-    }
+    value.to_string()
 }
 
-fn push_section_heading(
-    lines: &mut Vec<Line<'static>>,
-    offsets: &mut [usize; UsageSection::ALL.len()],
-    section: UsageSection,
-    panel: &crate::state::UsagePanel,
-    theme: Theme,
-) {
-    offsets[section.index()] = lines.len();
-
-    let active = panel.section == section;
-    let style = if active {
-        Style::default()
-            .fg(theme.accent)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(theme.title)
-            .add_modifier(Modifier::BOLD)
-    };
-
-    lines.push(Line::from(vec![
-        Span::styled("▸ ", style),
-        Span::styled(section.label(), style),
-    ]));
-}
-
-fn push_models(
-    lines: &mut Vec<Line<'static>>,
-    theme: Theme,
-    width: usize,
-    snapshot: &UsageSnapshotV1,
-) {
-    if snapshot.by_model.is_empty() {
-        lines.push(Line::styled(
-            "No model records.",
-            Style::default().fg(theme.dim),
-        ));
-
-        return;
-    }
-
-    for row in &snapshot.by_model {
-        let label = match row.route.as_deref() {
-            Some(route) if !route.is_empty() => format!("{route}:{}", row.model),
-            _ => row.model.clone(),
-        };
-
-        push_named_row(lines, theme, width, &label, &totals_detail(&row.totals));
-    }
+fn meter(tokens: u128, total: u128) -> String {
+    // Sixteen cells with three fill steps each, rounded to the nearest step.
+    let units = (tokens * 48 + total / 2).checked_div(total).unwrap_or(0);
+    (0..16)
+        .map(|i| ['░', '▒', '▓', '█'][units.saturating_sub(i * 3).min(3) as usize])
+        .collect()
 }
 
 fn push_agents(
@@ -524,49 +410,128 @@ fn push_agents(
     width: usize,
     snapshot: &UsageSnapshotV1,
 ) {
-    if snapshot.by_agent.is_empty() {
-        lines.push(Line::styled(
-            "No agent records.",
-            Style::default().fg(theme.dim),
-        ));
-
-        return;
-    }
-
+    let mut groups: [Option<UsageTotalsV1>; 3] = Default::default();
     for row in &snapshot.by_agent {
-        let label = row
-            .agent
-            .as_deref()
-            .filter(|agent| !agent.is_empty())
-            .unwrap_or("unknown agent");
-
-        push_named_row(lines, theme, width, label, &totals_detail(&row.totals));
+        let index = match row.agent.as_deref() {
+            Some("root") => 0,
+            None | Some("") => 2,
+            _ => 1,
+        };
+        let group = groups[index].get_or_insert_default();
+        let t = &row.totals;
+        group.logical_requests = group.logical_requests.saturating_add(t.logical_requests);
+        group.input_tokens.merge(&t.input_tokens);
+        group.output_tokens.merge(&t.output_tokens);
+        group.charges.reported_usd.merge(&t.charges.reported_usd);
     }
+    let rows = ["Root", "Subagents", "unknown agent"]
+        .into_iter()
+        .zip(&groups)
+        .filter_map(|(name, t)| Some((name.to_owned(), t.as_ref()?)));
+    push_table(lines, theme, width, "Agent", rows);
 }
 
-fn push_purposes(
+fn push_table<'a>(
     lines: &mut Vec<Line<'static>>,
     theme: Theme,
     width: usize,
-    snapshot: &UsageSnapshotV1,
+    title: &str,
+    rows: impl Iterator<Item = (String, &'a UsageTotalsV1)>,
 ) {
-    if snapshot.by_purpose.is_empty() {
+    let rows: Vec<_> = rows.collect();
+    if rows.is_empty() {
         lines.push(Line::styled(
-            "No purpose records.",
+            format!("No {} records.", title.to_lowercase()),
             Style::default().fg(theme.dim),
         ));
-
         return;
     }
-
-    for row in &snapshot.by_purpose {
-        push_named_row(
-            lines,
-            theme,
-            width,
-            purpose_label(row.purpose),
-            &totals_detail(&row.totals),
-        );
+    let tokens = |t: &UsageTotalsV1| {
+        [t.input_tokens.value(), t.output_tokens.value()]
+            .into_iter()
+            .flatten()
+            .map(u128::from)
+            .sum::<u128>()
+    };
+    let total = rows.iter().map(|(_, t)| tokens(t)).sum();
+    let labels = [
+        if width < 45 { "Req" } else { "Requests" },
+        "Input",
+        "Output",
+        "USD",
+    ];
+    let values: Vec<_> = rows
+        .iter()
+        .map(|(_, t)| {
+            [
+                compact_count(t.logical_requests),
+                total_count(&t.input_tokens),
+                total_count(&t.output_tokens),
+                total_money(&t.charges.reported_usd),
+            ]
+        })
+        .collect();
+    let gap = if width >= 65 { 4 } else { 2 };
+    let mut space = width;
+    let mut columns = Vec::new();
+    for (i, label) in labels.iter().enumerate() {
+        let Some(size) = values
+            .iter()
+            .map(|v| &v[i])
+            .filter(|v| *v != "—")
+            .map(|v| Span::raw(v).width())
+            .max()
+        else {
+            continue;
+        };
+        let cells = size.max(label.len()) + gap;
+        if space < cells + 10 {
+            break;
+        }
+        space -= cells;
+        columns.push((i, cells));
+    }
+    let show_meter = total > 0 && space >= 18 + gap + 16;
+    if show_meter {
+        space -= 16 + gap;
+    }
+    let name_width = space.min(36);
+    let render = |name: &str, fields: &[&str], bar: String, style: Style| {
+        let name = elide(name, name_width);
+        let pad = name_width.saturating_sub(Span::raw(&name).width());
+        let mut spans = vec![Span::styled(name, style)];
+        spans.push(Span::raw(" ".repeat(pad)));
+        for &(i, cells) in &columns {
+            spans.push(Span::styled(format!("{:>cells$}", fields[i]), style));
+        }
+        if show_meter {
+            spans.push(Span::styled(
+                format!("{}{bar}", " ".repeat(gap)),
+                Style::default().fg(theme.accent),
+            ));
+        }
+        Line::from(spans)
+    };
+    lines.push(render(
+        title,
+        &labels,
+        "Usage".into(),
+        Style::default().fg(theme.dim),
+    ));
+    for ((name, t), fields) in rows.into_iter().zip(values) {
+        let bar = if !show_meter {
+            String::new()
+        } else if t.input_tokens.value().is_none() && t.output_tokens.value().is_none() {
+            "—".into()
+        } else {
+            meter(tokens(t), total)
+        };
+        lines.push(render(
+            &name,
+            &fields.each_ref().map(String::as_str),
+            bar,
+            Style::default().fg(theme.fg),
+        ));
     }
 }
 
@@ -576,7 +541,6 @@ fn purpose_label(purpose: Purpose) -> &'static str {
         Purpose::Compaction => "compaction",
         Purpose::Warming => "warming",
         Purpose::Btw => "/btw",
-        Purpose::Report => "report generation",
         Purpose::LegacyUnknown => "unknown legacy purpose",
     }
 }
@@ -597,7 +561,13 @@ fn push_tools(
     }
 
     if width >= 84 {
-        let name_width = width.saturating_sub(54).max(8);
+        let longest = snapshot
+            .tools
+            .iter()
+            .map(|t| Span::raw(&t.name).width())
+            .max()
+            .unwrap_or_default();
+        let name_width = longest.clamp(24, width - 54);
         let header = format!(
             "{:<name_width$} {:>6} {:>6} {:>4} {:>5} {:>5} {:>6} {:>15}",
             "Name", "Direct", "Nested", "OK", "Error", "Other", "p50", "In / Out bytes",
@@ -607,7 +577,7 @@ fn push_tools(
             elide(&header, width),
             Style::default().fg(theme.dim),
         ));
-
+        lines.push(Line::default());
         for tool in &snapshot.tools {
             let other = other_outcomes(tool);
             let name = elide(&tool.name, name_width);
@@ -619,7 +589,14 @@ fn push_tools(
             );
             let row = format!(
                 "{:<name_width$} {:>6} {:>6} {:>4} {:>5} {:>5} {:>6} {:>15}",
-                name, tool.direct, tool.nested, tool.ok, tool.error, other, p50, bytes,
+                name,
+                compact_count(tool.direct),
+                compact_count(tool.nested),
+                compact_count(tool.ok),
+                compact_count(tool.error),
+                compact_count(other),
+                p50,
+                bytes,
             );
 
             lines.push(Line::styled(
@@ -635,7 +612,10 @@ fn push_tools(
             }
         }
     } else {
-        for tool in &snapshot.tools {
+        for (i, tool) in snapshot.tools.iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
             lines.push(Line::styled(
                 elide(&tool.name, width),
                 Style::default().fg(theme.fg),
@@ -644,11 +624,11 @@ fn push_tools(
             let other = other_outcomes(tool);
             let detail = format!(
                 "Direct {} · Nested {} · OK {} · Error {} · Other {} · p50 {} · In / Out {} / {}",
-                tool.direct,
-                tool.nested,
-                tool.ok,
-                tool.error,
-                other,
+                compact_count(tool.direct),
+                compact_count(tool.nested),
+                compact_count(tool.ok),
+                compact_count(tool.error),
+                compact_count(other),
                 format_ms(tool.duration.p50_ms),
                 total_count(&tool.argument_bytes),
                 total_count(&tool.result_bytes),
@@ -715,7 +695,7 @@ fn tool_detail(tool: &ToolBreakdown) -> Option<String> {
             text.push_str(&format!(
                 " · p95 {} · {} samples",
                 format_ms(tool.duration.p95_ms),
-                tool.duration.samples
+                compact_count(tool.duration.samples)
             ));
         }
 
@@ -753,37 +733,57 @@ fn push_performance(
         counts,
         format!(
             "Output speed {speed} ({} samples)",
-            performance.output_speed_samples
+            compact_count(performance.output_speed_samples)
         ),
         format!(
             "Failure rate {failure} ({} terminal requests)",
-            performance.terminal_requests
+            compact_count(performance.terminal_requests)
         ),
         format!(
             "Cache read fraction {cache} ({} samples)",
-            performance.cache_samples
+            compact_count(performance.cache_samples)
         ),
         format!(
             "Request p50 {} · p95 {} ({} samples)",
             format_ms(performance.request_duration.p50_ms),
             format_ms(performance.request_duration.p95_ms),
-            performance.request_duration.samples,
+            compact_count(performance.request_duration.samples),
         ),
         format!(
             "Tool p50 {} · p95 {} ({} samples)",
             format_ms(performance.tool_duration.p50_ms),
             format_ms(performance.tool_duration.p95_ms),
-            performance.tool_duration.samples,
+            compact_count(performance.tool_duration.samples),
         ),
         format!(
             "First delta p50 {} · p95 {} ({} samples)",
             format_ms(performance.time_to_first_delta.p50_ms),
             format_ms(performance.time_to_first_delta.p95_ms),
-            performance.time_to_first_delta.samples,
+            compact_count(performance.time_to_first_delta.samples),
         ),
     ];
 
-    for row in rows {
+    let t = &snapshot.totals;
+    let available = [
+        [
+            &t.physical_attempts,
+            &t.retries,
+            &t.failures,
+            &t.billable_generations,
+        ]
+        .iter()
+        .any(|v| v.value().is_some()),
+        performance.output_tokens_per_second.is_some(),
+        performance.failure_rate.is_some(),
+        performance.cache_read_fraction.is_some(),
+        performance.request_duration.samples > 0,
+        performance.tool_duration.samples > 0,
+        performance.time_to_first_delta.samples > 0,
+    ];
+    for (row, show) in rows.into_iter().zip(available) {
+        if !show {
+            continue;
+        }
         lines.push(Line::styled(
             elide(&row, width),
             Style::default().fg(theme.fg),
@@ -798,188 +798,88 @@ fn push_context(
     snapshot: &UsageSnapshotV1,
 ) {
     let context = &snapshot.context_estimates;
-    let meta = format!(
-        "Context estimates · {} v{} · covered {}/{} requests",
-        context.method, context.version, context.covered_requests, context.eligible_requests
-    );
-
+    let shares: Vec<_> = context
+        .shares
+        .iter()
+        .filter(|s| s.bytes > 0 && s.bucket != ContextBucket::Excluded)
+        .filter_map(|s| Some((s, s.percent?)))
+        .collect();
     lines.push(Line::styled(
-        elide(&meta, width),
-        Style::default().fg(theme.fg),
+        "Context estimates",
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
     ));
-
-    let notice = "Estimated context share by serialized text size, not billed tokens";
-    let style = Style::default().fg(theme.dim);
-
-    if width >= notice.len() {
-        lines.push(Line::styled(notice, style));
-    } else {
-        for part in [
-            "Estimated context share",
-            "by serialized text size,",
-            "not billed tokens",
-        ] {
-            lines.push(Line::styled(elide(part, width), style));
-        }
-    }
-
-    if context.shares.is_empty() {
+    if shares.is_empty() {
         lines.push(Line::styled(
             "No context estimates recorded.",
             Style::default().fg(theme.dim),
         ));
-
         return;
     }
+    let colors = [
+        theme.accent,
+        theme.success,
+        theme.warning,
+        theme.tool,
+        theme.title,
+        theme.primary,
+        theme.fg,
+    ];
+    let total: u128 = shares.iter().map(|(s, _)| u128::from(s.bytes)).sum();
+    let mut bar = Line::default();
+    let mut legend = Vec::new();
+    let mut cumulative = 0;
+    let mut start = 0;
+    for (i, (share, percent)) in shares.iter().enumerate() {
+        let glyph = ["█", "▓", "▒", "░"][i % 4];
+        let style = Style::default().fg(colors[i % colors.len()]);
+        // Round cumulative boundaries so the segments always fill the row.
+        cumulative += u128::from(share.bytes);
+        let end = ((cumulative * width as u128 + total / 2) / total) as usize;
+        bar.spans
+            .push(Span::styled(glyph.repeat(end - start), style));
+        start = end;
+        let label_width = width.saturating_sub(20).min(16);
+        let label = elide(context_bucket_label(share.bucket), label_width);
+        let bytes = compact_bytes(share.bytes);
 
-    for share in &context.shares {
-        let percent = share
-            .percent
-            .map(|percent| format!("{percent:.1}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        let row = format!(
-            "  {} {} bytes · {percent}",
-            context_bucket_label(share.bucket),
-            crate::state::grouped_tokens(share.bytes)
-        );
-
-        lines.push(Line::styled(
-            elide(&row, width),
-            Style::default().fg(theme.fg),
-        ));
+        legend.push(Line::from(vec![
+            Span::styled(glyph, style),
+            Span::styled(
+                format!(" {label:<label_width$} {bytes:>9} {percent:>5.1}%"),
+                Style::default().fg(theme.fg),
+            ),
+        ]));
     }
+    lines.push(bar);
+    lines.push(Line::default());
+    lines.extend(legend);
+}
+
+fn compact_bytes(bytes: u64) -> String {
+    for (base, unit) in [
+        (1_000_000_000_000, "TB"),
+        (1_000_000_000, "GB"),
+        (1_000_000, "MB"),
+        (1_000, "KB"),
+    ] {
+        if bytes >= base {
+            let value = format!("{:.1}", bytes as f64 / base as f64);
+            return format!("{} {unit}", value.trim_end_matches(".0"));
+        }
+    }
+    format!("{bytes} B")
 }
 
 fn context_bucket_label(bucket: ContextBucket) -> &'static str {
     match bucket {
-        ContextBucket::Instructions => "instructions",
-        ContextBucket::ToolDefinitions => "tool definitions",
-        ContextBucket::Conversation => "conversation",
-        ContextBucket::ToolCalls => "tool calls",
-        ContextBucket::ToolResults => "tool results",
-        ContextBucket::Summary => "summary",
-        ContextBucket::Other => "other",
-        ContextBucket::Excluded => "excluded",
-    }
-}
-
-fn push_trends(
-    lines: &mut Vec<Line<'static>>,
-    theme: Theme,
-    width: usize,
-    snapshot: &UsageSnapshotV1,
-) {
-    let trends = &snapshot.trends;
-    let timezone = if trends.timezone.is_empty() {
-        "UTC"
-    } else {
-        trends.timezone.as_str()
-    };
-    let coverage_start = trends
-        .coverage_start
-        .map(format_utc)
-        .unwrap_or_else(|| "unknown".to_owned());
-    let meta = format!("Trends ({timezone}) · coverage start {coverage_start}");
-
-    lines.push(Line::styled(
-        elide(&meta, width),
-        Style::default().fg(theme.fg),
-    ));
-
-    if trends.daily.is_empty() && trends.weekly.is_empty() {
-        lines.push(Line::styled(
-            "No dated history recorded.",
-            Style::default().fg(theme.dim),
-        ));
-
-        return;
-    }
-
-    if !trends.daily.is_empty() {
-        lines.push(Line::styled(
-            format!("Daily ({timezone})"),
-            Style::default().fg(theme.dim),
-        ));
-
-        for bucket in &trends.daily {
-            push_named_row(
-                lines,
-                theme,
-                width,
-                &bucket.bucket,
-                &totals_detail(&bucket.totals),
-            );
-        }
-    }
-
-    if !trends.weekly.is_empty() {
-        lines.push(Line::styled(
-            format!("Weekly ({timezone})"),
-            Style::default().fg(theme.dim),
-        ));
-
-        for bucket in &trends.weekly {
-            push_named_row(
-                lines,
-                theme,
-                width,
-                &bucket.bucket,
-                &totals_detail(&bucket.totals),
-            );
-        }
-    }
-}
-
-fn totals_detail(totals: &UsageTotalsV1) -> String {
-    format!(
-        "req {} · in {} · out {} · reported {}",
-        totals.logical_requests,
-        total_count(&totals.input_tokens),
-        total_count(&totals.output_tokens),
-        total_money(&totals.charges.reported_usd),
-    )
-}
-
-fn push_named_row(
-    lines: &mut Vec<Line<'static>>,
-    theme: Theme,
-    width: usize,
-    label: &str,
-    details: &str,
-) {
-    let details_width = Span::raw(details).width();
-    let label_style = Style::default().fg(theme.fg);
-
-    if width > details_width + 4 {
-        let label = elide(label, width - details_width - 2);
-        let row = format!("{label}  {details}");
-
-        lines.push(Line::styled(elide(&row, width), label_style));
-    } else {
-        let row = format!("{label} {details}");
-
-        lines.push(Line::styled(elide(&row, width), label_style));
-    }
-}
-
-fn pack_fields(lines: &mut Vec<Line<'static>>, width: usize, fields: &[String], style: Style) {
-    let width = width.max(1);
-    let mut current = String::new();
-
-    for field in fields {
-        if current.is_empty() {
-            current.push_str(field);
-        } else if Span::raw(&current).width() + 3 + Span::raw(field).width() <= width {
-            current.push_str("   ");
-            current.push_str(field);
-        } else {
-            lines.push(Line::styled(elide(&current, width), style));
-            current = field.clone();
-        }
-    }
-
-    if !current.is_empty() {
-        lines.push(Line::styled(elide(&current, width), style));
+        ContextBucket::Instructions => "Instructions",
+        ContextBucket::ToolDefinitions => "Tool definitions",
+        ContextBucket::Conversation => "Conversation",
+        ContextBucket::ToolCalls => "Tool calls",
+        ContextBucket::ToolResults => "Tool results",
+        ContextBucket::Summary => "Summary",
+        ContextBucket::Other => "Other",
+        ContextBucket::Excluded => "Excluded",
     }
 }
 
@@ -987,7 +887,7 @@ fn total_count(total: &Total<u64>) -> String {
     match total.value() {
         Some(value) => format!(
             "{}{}",
-            crate::state::grouped_tokens(value),
+            compact_count(value),
             if total.is_partial() { "+" } else { "" }
         ),
         None => "—".to_owned(),
@@ -1010,31 +910,12 @@ fn total_money(total: &Total<Decimal>) -> String {
     }
 }
 
-fn unavailable_count(total: &Total<Decimal>) -> String {
-    if total.eligible() > 0 {
-        crate::state::grouped_tokens(total.eligible())
-    } else {
-        "—".to_owned()
-    }
-}
-
 fn format_ms(milliseconds: Option<f64>) -> String {
     match milliseconds {
         None => "—".to_owned(),
         Some(value) if value < 10.0 && value.fract() != 0.0 => format!("{value:.1}ms"),
         Some(value) => format!("{value:.0}ms"),
     }
-}
-
-/// Format Unix seconds as a UTC timestamp, without adding a date dependency.
-fn format_utc(seconds: u64) -> String {
-    let days = (seconds / 86_400) as i64;
-    let remainder = seconds % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = remainder / 3_600;
-    let minute = (remainder % 3_600) / 60;
-
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -1055,17 +936,38 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use ratatui::text::Span;
 
-    use super::{format_utc, hint_line};
+    use super::hint_line;
 
     #[test]
-    fn format_utc_matches_known_dates() {
-        for (seconds, expected) in [
-            (0, "1970-01-01 00:00 UTC"),
-            (951_782_400, "2000-02-29 00:00 UTC"),
-            (1_795_273_200, "2026-11-21 15:00 UTC"),
+    fn usage_reset_times_round_up_and_never_underflow() {
+        for (at, label) in [
+            (0, "reset due"),
+            (101, "resets in 1m"),
+            (8140, "resets in 2h 14m"),
+            (266500, "resets in 3d 2h"),
         ] {
-            assert_eq!(format_utc(seconds), expected, "{seconds}");
+            assert_eq!(super::reset_label(at, 100), label);
         }
+    }
+
+    #[test]
+    fn usage_calendar_matches_known_dates() {
+        for (seconds, expected) in [
+            (0, (1970, 1, 1)),
+            (951_782_400, (2000, 2, 29)),
+            (1_795_273_200, (2026, 11, 21)),
+        ] {
+            assert_eq!(super::civil_from_days(seconds / 86_400), expected);
+        }
+    }
+
+    #[test]
+    fn usage_compact_counts_and_shares() {
+        assert_eq!(super::compact_count(1_400_000_000), "1.4B");
+        assert_eq!(super::compact_count(999_999), "1M");
+        assert_eq!(super::total_count(&Default::default()), "—");
+        assert_eq!(super::meter(0, 100), "░".repeat(16));
+        assert_eq!(super::meter(100, 100), "█".repeat(16));
     }
 
     #[test]

@@ -1,11 +1,38 @@
+use ratatui::crossterm::event::KeyCode;
 use tokio::sync::mpsc;
 
 use dx_core::metrics::{UsageScope, UsageSnapshotV1};
 
-use crate::bridge::{LimitsSnapshot, TuiCommand, UsageReportState};
+use crate::bridge::{LimitsSnapshot, TuiCommand};
 use crate::question::QuestionProgress;
 
 use super::AppState;
+
+pub(crate) fn picker_position(index: usize, count: usize, down: bool) -> usize {
+    if down {
+        index.saturating_add(1).min(count.saturating_sub(1))
+    } else {
+        index.saturating_sub(1)
+    }
+}
+
+pub(crate) fn ranked_indices(query: &str, fields: &[&[&str]]) -> Vec<usize> {
+    let mut matches: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((crate::fuzzy::best(query, row.iter().copied())?, i)))
+        .collect();
+    matches.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+    matches.into_iter().map(|(_, i)| i).collect()
+}
+
+pub(crate) fn tab_step(code: KeyCode) -> Option<isize> {
+    match code {
+        KeyCode::Tab | KeyCode::Right => Some(1),
+        KeyCode::BackTab | KeyCode::Left => Some(-1),
+        _ => None,
+    }
+}
 
 /// The modal offered after `present_plan` succeeds in plan mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,35 +110,32 @@ impl UsagePanelScope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UsageSection {
     #[default]
+    Overview,
     Models,
     Agents,
-    Purpose,
     Tools,
     Performance,
-    Context,
-    Trends,
+    History,
 }
 
 impl UsageSection {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
+        Self::Overview,
         Self::Models,
         Self::Agents,
-        Self::Purpose,
         Self::Tools,
         Self::Performance,
-        Self::Context,
-        Self::Trends,
+        Self::History,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Models => "Models",
             Self::Agents => "Agents",
-            Self::Purpose => "Purpose",
+            Self::Overview => "Overview",
             Self::Tools => "Tools",
             Self::Performance => "Performance",
-            Self::Context => "Context",
-            Self::Trends => "Trends",
+            Self::History => "History",
         }
     }
 
@@ -158,14 +182,12 @@ pub struct UsagePanel {
     pub(crate) scope: UsagePanelScope,
     pub(crate) requested_scope: Option<UsageScope>,
     pub(crate) section: UsageSection,
+    pub(crate) weeks_back: u32,
     pub(crate) scroll: usize,
     pub(crate) page_rows: usize,
     pub(crate) total_lines: usize,
-    pub(crate) section_offsets: [usize; UsageSection::ALL.len()],
     pub(crate) data: UsagePanelData,
     pub(crate) limits: LimitsSnapshot,
-    /// The latest explicit saved-report status for this snapshot, if any.
-    pub(crate) report: Option<UsageReportState>,
     /// A close the run loop still has to send, set when a session switch
     /// drops the panel and there is no command sender here.
     pub(crate) pending_limits_close: Option<u64>,
@@ -179,14 +201,13 @@ impl Default for UsagePanel {
             request_generation: 0,
             scope: UsagePanelScope::Session,
             requested_scope: None,
-            section: UsageSection::Models,
+            section: UsageSection::Overview,
+            weeks_back: 0,
             scroll: 0,
             page_rows: 0,
             total_lines: 0,
-            section_offsets: [0; UsageSection::ALL.len()],
             data: UsagePanelData::Loading,
             limits: LimitsSnapshot::default(),
-            report: None,
             pending_limits_close: None,
         }
     }
@@ -248,14 +269,13 @@ impl AppState {
         panel.generation = UsagePanel::next_generation(panel.generation);
         panel.request_generation = UsagePanel::next_generation(panel.request_generation);
         panel.scope = UsagePanelScope::Session;
-        panel.section = UsageSection::Models;
+        panel.section = UsageSection::Overview;
+        panel.weeks_back = 0;
         panel.scroll = 0;
         panel.page_rows = 0;
         panel.total_lines = 0;
-        panel.section_offsets = [0; UsageSection::ALL.len()];
         panel.data = UsagePanelData::Loading;
         panel.limits = LimitsSnapshot::default();
-        panel.report = None;
 
         let requested_scope = panel.scope.to_scope(&session_id);
         panel.requested_scope = Some(requested_scope.clone());
@@ -273,19 +293,11 @@ impl AppState {
 
     /// Close the open `/usage` panel and release the driver's panel generation.
     pub fn close_usage_panel(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
-        let report_active = matches!(
-            self.overlays.usage.report,
-            Some(UsageReportState::Generating)
-        );
         let Some(panel_generation) = self.close_usage_panel_locally() else {
             return;
         };
 
         let _ = commands.send(TuiCommand::UsageLimitsClosed { panel_generation });
-
-        if report_active {
-            let _ = commands.send(TuiCommand::CancelUsageReport { panel_generation });
-        }
 
         if self.overlays.usage.pending_limits_close == Some(panel_generation) {
             self.overlays.usage.pending_limits_close = None;
@@ -307,12 +319,10 @@ impl AppState {
         panel.open = false;
         panel.data = UsagePanelData::Loading;
         panel.limits = LimitsSnapshot::default();
-        panel.report = None;
         panel.requested_scope = None;
         panel.scroll = 0;
         panel.page_rows = 0;
         panel.total_lines = 0;
-        panel.section_offsets = [0; UsageSection::ALL.len()];
 
         panel_generation
     }
@@ -331,24 +341,18 @@ impl AppState {
 
         let session_id = self.header.session_id.clone();
         let panel = &mut self.overlays.usage;
-        let report_active = matches!(panel.report, Some(UsageReportState::Generating));
 
         panel.scope = panel.scope.toggled();
+        panel.weeks_back = 0;
         panel.request_generation = UsagePanel::next_generation(panel.request_generation);
         panel.data = UsagePanelData::Loading;
-        panel.report = None;
         panel.scroll = 0;
-        panel.section_offsets = [0; UsageSection::ALL.len()];
 
         let requested_scope = panel.scope.to_scope(&session_id);
         panel.requested_scope = Some(requested_scope.clone());
 
         let panel_generation = panel.generation;
         let request_generation = panel.request_generation;
-
-        if report_active {
-            let _ = commands.send(TuiCommand::CancelUsageReport { panel_generation });
-        }
 
         let _ = commands.send(TuiCommand::UsageSnapshot {
             panel_generation,
@@ -394,67 +398,6 @@ impl AppState {
         panel.data = data;
     }
 
-    /// Request one explicit saved HTML report from the open panel's frozen
-    /// snapshot. Only a ready snapshot can generate; repeated presses while a
-    /// request is in flight are ignored.
-    pub fn request_usage_report(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
-        let panel = &mut self.overlays.usage;
-
-        if !panel.open || matches!(panel.report, Some(UsageReportState::Generating)) {
-            return;
-        }
-
-        let UsagePanelData::Ready(snapshot) = &panel.data else {
-            return;
-        };
-        let Some(scope) = panel.requested_scope.clone() else {
-            return;
-        };
-
-        if snapshot.scope != scope {
-            return;
-        }
-
-        panel.report = Some(UsageReportState::Generating);
-
-        let panel_generation = panel.generation;
-        let request_generation = panel.request_generation;
-        let snapshot = snapshot.clone();
-
-        let _ = commands.send(TuiCommand::GenerateUsageReport {
-            panel_generation,
-            request_generation,
-            scope,
-            snapshot,
-        });
-    }
-
-    /// Apply one saved-report status only while the open panel still shows the
-    /// generation, request, and scope it belongs to.
-    pub fn apply_usage_report(
-        &mut self,
-        panel_generation: u64,
-        request_generation: u64,
-        scope: UsageScope,
-        state: UsageReportState,
-    ) {
-        let panel = &mut self.overlays.usage;
-
-        if !panel.open
-            || panel.generation != panel_generation
-            || panel.request_generation != request_generation
-            || panel.requested_scope.as_ref() != Some(&scope)
-        {
-            return;
-        }
-
-        if !matches!(&panel.data, UsagePanelData::Ready(snapshot) if snapshot.scope == scope) {
-            return;
-        }
-
-        panel.report = Some(state);
-    }
-
     pub fn usage_panel_open(&self) -> bool {
         self.overlays.usage.open
     }
@@ -490,7 +433,7 @@ impl AppState {
         self.overlays.usage.scroll
     }
 
-    pub(crate) fn step_usage_section(&mut self, forward: bool) {
+    pub fn step_usage_section(&mut self, forward: bool) {
         let panel = &mut self.overlays.usage;
 
         if !panel.open {
@@ -498,7 +441,21 @@ impl AppState {
         }
 
         panel.section = panel.section.step(forward);
-        panel.scroll = panel.section_offsets[panel.section.index()];
+        panel.scroll = 0;
+        panel.total_lines = 0;
+    }
+
+    pub(crate) fn change_usage_week(&mut self, delta: i32) {
+        let panel = &mut self.overlays.usage;
+        if panel.section != UsageSection::History || panel.scope != UsagePanelScope::AllTime {
+            return;
+        }
+        panel.weeks_back = if delta == 0 {
+            0
+        } else {
+            panel.weeks_back.saturating_add_signed(delta)
+        };
+        panel.scroll = 0;
     }
 
     pub(crate) fn scroll_usage_by(&mut self, delta: isize) {

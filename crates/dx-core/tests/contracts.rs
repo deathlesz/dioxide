@@ -528,7 +528,6 @@ fn typed_kind_fields_keep_the_published_jsonl_schema() {
         (UsageKind::Btw, "btw"),
         (UsageKind::Compaction, "compaction"),
         (UsageKind::Warming, "warming"),
-        (UsageKind::Report, "report"),
         (UsageKind::parse("unheard_of"), "unheard_of"),
         (UsageKind::parse(""), ""),
     ];
@@ -593,7 +592,6 @@ fn every_kind_round_trips_through_its_word() {
         UsageKind::Btw,
         UsageKind::Compaction,
         UsageKind::Warming,
-        UsageKind::Report,
         UsageKind::parse("unheard_of"),
         UsageKind::default(),
     ];

@@ -51,6 +51,11 @@ pub(super) fn handle_key(
         return;
     }
 
+    if state.login.picker.is_some() {
+        super::modals::handle_provider_key(state, key, commands);
+        return;
+    }
+
     // The drawer takes the keyboard only while it is on screen. A drawer the
     // layout clipped away on a short terminal leaves the keys to the dashboard,
     // so `Tab` still reaches the mode switch the user can see it act on.
@@ -303,29 +308,22 @@ pub(super) fn handle_key(
 
 /// Act on one key while the `/usage` panel owns the keyboard.
 ///
-/// The composer and the running turn are left alone: Tab only switches the
-/// panel's scope, arrows scroll or move between sections, and Escape closes the
-/// panel without cancelling anything.
+/// Browse the panel without editing the composer or interrupting the turn.
 fn handle_usage_key(
     state: &mut AppState,
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
-    if let KeyCode::Char(character) = key.code
-        && character.eq_ignore_ascii_case(&'r')
-        && !key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-    {
-        state.request_usage_report(commands);
-
+    if let Some(step) = crate::state::tab_step(key.code) {
+        state.step_usage_section(step > 0);
         return;
     }
-
     match key.code {
         KeyCode::Esc => state.close_usage_panel(commands),
-        KeyCode::Tab => state.toggle_usage_scope(commands),
-        KeyCode::Left => state.step_usage_section(false),
-        KeyCode::Right => state.step_usage_section(true),
+        KeyCode::Char('s') if key.modifiers.is_empty() => state.toggle_usage_scope(commands),
+        KeyCode::Char('[') if key.modifiers.is_empty() => state.change_usage_week(1),
+        KeyCode::Char(']') if key.modifiers.is_empty() => state.change_usage_week(-1),
+        KeyCode::Char('t') if key.modifiers.is_empty() => state.change_usage_week(0),
         KeyCode::Up => state.scroll_usage_by(-1),
         KeyCode::Down => state.scroll_usage_by(1),
         KeyCode::PageUp => state.page_usage(false),
@@ -784,7 +782,33 @@ mod tests {
     }
 
     #[test]
-    fn activity_defaults_to_processes_when_no_agents_exist() {
+    fn login_picker_shows_only_matches_without_consuming_the_draft() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.set_input("/login");
+        press(&mut state, &commands, KeyCode::Enter);
+        let all = draw_screen(&mut state, 54, 16);
+        for label in ["Sign in", "OpenRouter", "OpenCode Go", "ChatGPT"] {
+            assert!(all.contains(label), "{all}");
+        }
+
+        for ch in "ocg".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        let filtered = draw_screen(&mut state, 36, 12);
+        assert!(
+            filtered.contains("OpenCode Go") && !filtered.contains("ChatGPT"),
+            "{filtered}"
+        );
+        press(&mut state, &commands, KeyCode::Char('z'));
+        assert!(draw_screen(&mut state, 36, 12).contains("No matches"));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.input().is_empty());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn drawer_routes_are_independent() {
         let mut state = state();
         let (commands, _) = mpsc::unbounded_channel();
         state.processes.views.push(crate::bridge::ProcessView {
@@ -801,20 +825,25 @@ mod tests {
         });
 
         press(&mut state, &commands, KeyCode::Down);
-        let screen = draw_screen(&mut state, 48, 14);
-        assert!(
-            screen.contains("[Processes]") && screen.contains("process-1"),
-            "{screen}"
-        );
-
-        press(&mut state, &commands, KeyCode::Left);
+        assert!(draw_screen(&mut state, 48, 14).contains("No subagents"));
         press(&mut state, &commands, KeyCode::Esc);
-        press(&mut state, &commands, KeyCode::Down);
-        let screen = draw_screen(&mut state, 48, 14);
-        assert!(
-            screen.contains("[Subagents]") && !screen.contains("process-1"),
-            "{screen}"
-        );
+        sleeping_agent(&mut state);
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        for (command, shown, hidden) in [
+            ("/agents", "worker", "process-1"),
+            ("/process", "process-1", "worker"),
+        ] {
+            run_command(&mut state, &commands, command);
+            press(&mut state, &commands, KeyCode::Right);
+            let screen = draw_screen(&mut state, 80, 20);
+            assert!(
+                screen.contains(shown) && !screen.contains(hidden),
+                "{screen}"
+            );
+            press(&mut state, &commands, KeyCode::Esc);
+        }
+        run_command(&mut state, &commands, "/activity");
+        assert!(state.status.contains("unknown command"));
     }
 
     #[test]
@@ -2362,7 +2391,7 @@ mod tests {
     /// `/swarm` opens the board and the status report from state the TUI holds,
     /// and sends only the commands that change the swarm.
     #[test]
-    fn the_swarm_command_draws_the_board_and_reports_the_status_locally() {
+    fn board_tabs_open_posts_and_report_status_locally() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
 
@@ -2372,6 +2401,12 @@ mod tests {
         state.agents.views.last_mut().expect("the member").swarm = Some("audit".to_owned());
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
 
+        for cmd in ["/swarm", "/swarm board"] {
+            run_command(&mut state, &commands, cmd);
+            assert!(state.board.open && state.board.pane == crate::board::Pane::Feed);
+            press(&mut state, &commands, KeyCode::Tab);
+            press(&mut state, &commands, KeyCode::Esc);
+        }
         run_command(&mut state, &commands, "/swarm board");
 
         assert!(state.board.open, "the board did not open");
@@ -2404,7 +2439,6 @@ mod tests {
         let (commands, mut received) = mpsc::unbounded_channel();
 
         for text in [
-            "/swarm",
             "/swarm start",
             "/swarm budget",
             "/swarm board now",
@@ -2845,7 +2879,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_panel_tab_toggles_scope_and_escape_leaves_the_composer_unchanged() {
+    fn usage_tabs_scope_and_escape_leave_composer_unchanged() {
         use crate::state::UsagePanelScope;
         use dx_core::metrics::UsageScope;
 
@@ -2882,7 +2916,12 @@ mod tests {
             })
             .expect("session snapshot request");
 
-        press(&mut state, &commands, KeyCode::Tab);
+        press(&mut state, &commands, KeyCode::Right);
+        press(&mut state, &commands, KeyCode::Char('s'));
+        assert_eq!(
+            state.usage_panel_section(),
+            Some(crate::state::UsageSection::Models)
+        );
         assert_eq!(state.usage_panel_scope(), Some(UsagePanelScope::AllTime));
         let toggled = drain_usage_commands(&mut received);
         assert_eq!(toggled.len(), 1, "{toggled:?}");
@@ -2900,7 +2939,7 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         };
 
-        press(&mut state, &commands, KeyCode::Tab);
+        press(&mut state, &commands, KeyCode::Char('s'));
         assert_eq!(state.usage_panel_scope(), Some(UsagePanelScope::Session));
         let back = drain_usage_commands(&mut received);
         assert_eq!(back.len(), 1, "{back:?}");
@@ -2936,7 +2975,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_panel_keys_navigate_sections_and_scroll() {
+    fn usage_tabs_navigate_and_scroll() {
         use crate::state::UsageSection;
         use dx_core::metrics::{ContextEstimate, Coverage, Performance, Trends, UsageSnapshotV1};
 
@@ -2959,91 +2998,19 @@ mod tests {
             schema_version: 1,
             scope: scope.clone(),
             coverage: Coverage {
-                generated_at: 1,
+                generated_at: 1_797_206_400,
                 sessions: 1,
                 complete: true,
                 ..Coverage::default()
             },
             totals: Default::default(),
-            by_model: Vec::new(),
-            by_agent: Vec::new(),
-            by_purpose: Vec::new(),
-            tools: Vec::new(),
-            performance: Performance::default(),
-            context_estimates: ContextEstimate::default(),
-            trends: Trends::default(),
-        };
-        state.apply_event(UiControl::UsageSnapshot {
-            panel_generation,
-            request_generation,
-            scope,
-            result: Ok(Box::new(snapshot)),
-        });
-
-        // Draw once so the panel knows its visible rows and section offsets on
-        // this compact terminal.
-        draw(&mut state, 80, 20);
-        assert_eq!(state.usage_panel_section(), Some(UsageSection::Models));
-
-        press(&mut state, &commands, KeyCode::Right);
-        assert_eq!(state.usage_panel_section(), Some(UsageSection::Agents));
-        assert!(
-            state.usage_panel_scroll() > 0,
-            "moving to the next section did not scroll to its heading"
-        );
-        let at_agents = state.usage_panel_scroll();
-
-        press(&mut state, &commands, KeyCode::Down);
-        assert_eq!(state.usage_panel_scroll(), at_agents + 1);
-        press(&mut state, &commands, KeyCode::Up);
-        assert_eq!(state.usage_panel_scroll(), at_agents);
-
-        press(&mut state, &commands, KeyCode::PageDown);
-        assert!(
-            state.usage_panel_scroll() > at_agents,
-            "PageDown did not page through the panel"
-        );
-        press(&mut state, &commands, KeyCode::Home);
-        assert_eq!(state.usage_panel_scroll(), 0);
-        press(&mut state, &commands, KeyCode::End);
-        assert!(state.usage_panel_scroll() > 0, "End did not reach the tail");
-        press(&mut state, &commands, KeyCode::Left);
-        assert_eq!(state.usage_panel_section(), Some(UsageSection::Models));
-        let at_models = state.usage_panel_scroll();
-        press(&mut state, &commands, KeyCode::PageUp);
-        assert!(state.usage_panel_scroll() < at_models);
-    }
-
-    #[test]
-    fn usage_panel_r_generates_for_the_ready_snapshot_and_escape_cancels() {
-        use dx_core::metrics::{ContextEstimate, Coverage, Performance, Trends, UsageSnapshotV1};
-
-        let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
-        state.open_usage_panel(&commands);
-        let opened = drain_usage_commands(&mut received);
-        let (panel_generation, request_generation, scope) = opened
-            .iter()
-            .find_map(|command| match command {
-                TuiCommand::UsageSnapshot {
-                    panel_generation,
-                    request_generation,
-                    scope,
-                } => Some((*panel_generation, *request_generation, scope.clone())),
-                _ => None,
-            })
-            .expect("snapshot request");
-        let snapshot = UsageSnapshotV1 {
-            schema_version: 1,
-            scope: scope.clone(),
-            coverage: Coverage {
-                generated_at: 1,
-                sessions: 1,
-                complete: true,
-                ..Coverage::default()
-            },
-            totals: Default::default(),
-            by_model: Vec::new(),
+            by_model: (0..40)
+                .map(|i| dx_core::metrics::ModelBreakdown {
+                    route: None,
+                    model: format!("old-{i}"),
+                    totals: Default::default(),
+                })
+                .collect(),
             by_agent: Vec::new(),
             by_purpose: Vec::new(),
             tools: Vec::new(),
@@ -3058,79 +3025,71 @@ mod tests {
             result: Ok(Box::new(snapshot.clone())),
         });
 
-        press(&mut state, &commands, KeyCode::Char('R'));
-        let requested = drain_usage_commands(&mut received);
-        assert_eq!(requested.len(), 1, "{requested:?}");
-        match &requested[0] {
-            TuiCommand::GenerateUsageReport {
-                panel_generation: panel,
-                request_generation: request,
-                scope: requested_scope,
-                snapshot: requested_snapshot,
-            } => {
-                assert_eq!(*panel, panel_generation);
-                assert_eq!(*request, request_generation);
-                assert_eq!(requested_scope, &scope);
-                assert_eq!(requested_snapshot.as_ref(), &snapshot);
-            }
-            other => panic!("unexpected command {other:?}"),
+        for (key, section) in [
+            (KeyCode::Left, UsageSection::History),
+            (KeyCode::Tab, UsageSection::Overview),
+            (KeyCode::Right, UsageSection::Models),
+            (KeyCode::BackTab, UsageSection::Overview),
+            (KeyCode::Right, UsageSection::Models),
+        ] {
+            press(&mut state, &commands, key);
+            assert_eq!(state.usage_panel_section(), Some(section));
         }
-
-        // A second R while the request is in flight is ignored.
-        press(&mut state, &commands, KeyCode::Char('r'));
-        assert!(drain_usage_commands(&mut received).is_empty());
-
-        // Toggling scope cancels the in-flight report before requesting the
-        // new snapshot, so no old-scope file appears later.
-        press(&mut state, &commands, KeyCode::Tab);
-        let toggled = drain_usage_commands(&mut received);
+        draw_screen(&mut state, 36, 22);
+        for key in [KeyCode::Down, KeyCode::PageDown, KeyCode::End] {
+            press(&mut state, &commands, key);
+        }
+        let end = draw_screen(&mut state, 36, 22);
         assert!(
-            matches!(
-                toggled.first(),
-                Some(TuiCommand::CancelUsageReport { panel_generation: generation })
-                    if *generation == panel_generation
-            ),
-            "{toggled:?}"
+            end.contains("Models") && end.contains("old-39") && state.usage_panel_scroll() > 0,
+            "{end}"
         );
-        assert!(
-            matches!(toggled.last(), Some(TuiCommand::UsageSnapshot { .. })),
-            "{toggled:?}"
-        );
-
-        // A fresh ready snapshot can start again; closing the panel cancels
-        // the in-flight report without touching the running turn.
-        let all_scope = match toggled.last() {
-            Some(TuiCommand::UsageSnapshot {
-                request_generation: all_generation,
-                scope,
-                ..
-            }) => (*all_generation, scope.clone()),
-            _ => unreachable!(),
+        press(&mut state, &commands, KeyCode::Right);
+        assert_eq!(state.usage_panel_scroll(), 0);
+        press(&mut state, &commands, KeyCode::Left);
+        press(&mut state, &commands, KeyCode::Char('s'));
+        let TuiCommand::UsageSnapshot {
+            scope: new_scope,
+            request_generation: new_generation,
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!()
         };
-        let mut all_snapshot = snapshot;
-        all_snapshot.scope = all_scope.1.clone();
-        state.apply_event(UiControl::UsageSnapshot {
-            panel_generation,
-            request_generation: all_scope.0,
-            scope: all_scope.1.clone(),
-            result: Ok(Box::new(all_snapshot)),
-        });
-        state.busy = true;
-        press(&mut state, &commands, KeyCode::Char('r'));
-        assert!(matches!(
-            drain_usage_commands(&mut received).as_slice(),
-            [TuiCommand::GenerateUsageReport { .. }]
-        ));
-        press(&mut state, &commands, KeyCode::Esc);
-        assert!(!state.usage_panel_open());
-        assert!(state.busy, "closing the panel cancelled the running turn");
-        let closed = drain_usage_commands(&mut received);
-        assert_eq!(
-            closed,
-            vec![
-                TuiCommand::UsageLimitsClosed { panel_generation },
-                TuiCommand::CancelUsageReport { panel_generation },
-            ]
+        let mut current = snapshot.clone();
+        current.scope = new_scope.clone();
+        current.by_model.truncate(1);
+        current.by_model[0].model = "current-model".into();
+        for (scope, request_generation, data) in [
+            (new_scope, new_generation, current),
+            (scope, request_generation, snapshot),
+        ] {
+            state.apply_event(UiControl::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+                result: Ok(Box::new(data)),
+            });
+        }
+        let screen = draw_screen(&mut state, 80, 30);
+        assert!(
+            screen.contains("current-model") && !screen.contains("old-0"),
+            "{screen}"
         );
+        for _ in 0..2 {
+            press(&mut state, &commands, KeyCode::Left);
+        }
+        for (key, range) in [
+            (']', "Dec 14"),
+            ('[', "Dec 7"),
+            ('[', "Nov 30"),
+            (']', "Dec 7"),
+            ('t', "Dec 14"),
+        ] {
+            press(&mut state, &commands, KeyCode::Char(key));
+            let screen = draw_screen(&mut state, 100, 40);
+            assert!(screen.contains(range), "{screen}");
+        }
+        assert!(received.try_recv().is_err());
     }
 }

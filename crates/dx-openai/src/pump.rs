@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(
             server.requests().len(),
             1,
-            "a one-shot report request must not resend after a rejection"
+            "a one-shot request must not resend after a rejection"
         );
     }
 
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(
             server.requests().len(),
             1,
-            "a route-specific retry class must not resend a one-shot report request"
+            "a route-specific retry class must not resend a one-shot request"
         );
     }
 }
