@@ -101,8 +101,8 @@ impl Agent {
             () = sleep_until(deadline) => Err(Stop::Timeout),
             worker = runner.start(deadline) => worker.map_err(|_| Stop::Failed("codemode isolation or worker startup failed; use direct tool calls")),
         };
-        let stop = match started {
-            Err(stop) => Ok(stop),
+        let (stop, stopped_at) = match started {
+            Err(stop) => (Ok(stop), None),
             Ok(mut worker) => {
                 let handshake = tokio::select! {
                     biased;
@@ -120,10 +120,13 @@ impl Agent {
                     other => other,
                 };
                 // No other branch may drop this cleanup future. The runner also
-                // owns the process deadline, even during journal I/O.
+                // owns the process deadline, even during journal I/O. Capture
+                // the stop instant before cleanup so worker shutdown is not
+                // charged to nested call durations.
+                let stopped_at = Instant::now();
                 broker.running.clear();
                 worker.close().await;
-                stopped
+                (stopped, Some(stopped_at))
             }
         };
 
@@ -131,7 +134,7 @@ impl Agent {
             Ok(stop) => stop.kind(),
             Err(_) => StopKind::Failed,
         };
-        let cleanup = broker.finalize(stop_kind).await;
+        let cleanup = broker.finalize(stop_kind, stopped_at).await;
         let stop = stop?;
         cleanup?;
         if let Stop::Complete(content) = stop {
@@ -190,11 +193,15 @@ struct Work {
     parallel: bool,
 }
 
+#[derive(Clone, Copy)]
+struct StartedCall {
+    at: Instant,
+    wall: u64,
+}
+
 struct Active {
     work: Work,
-    started: Arc<AtomicBool>,
-    started_at: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    started_wall: u64,
+    started: Arc<std::sync::Mutex<Option<StartedCall>>>,
     intent_recorded: bool,
     /// The deferred-schema scope this call was dispatched with, so a successful
     /// nested `tool_search` activates exactly what it could see.
@@ -204,7 +211,7 @@ struct ToolMetric {
     dispatched: bool,
     outcome: MetricOutcome,
     elapsed_ms: Option<u64>,
-    timestamp: u64,
+    timestamp: Option<u64>,
     result_bytes: Option<u64>,
     truncated: Option<bool>,
 }
@@ -389,9 +396,7 @@ impl<'a> Broker<'a> {
                 id,
                 Active {
                     work,
-                    started: Arc::new(AtomicBool::new(false)),
-                    started_at: Arc::new(std::sync::Mutex::new(None)),
-                    started_wall: 0,
+                    started: Arc::new(std::sync::Mutex::new(None)),
                     intent_recorded: false,
                     search_scope: None,
                 },
@@ -460,8 +465,6 @@ impl<'a> Broker<'a> {
         let active = self.active.get_mut(&id).expect("starting an active call");
         let call = &active.work.call;
         let started = Arc::clone(&active.started);
-        let started_at = Arc::clone(&active.started_at);
-        active.started_wall = unix_seconds();
         let agent = self.agent;
         let call = call.clone();
         let mut context = agent.tool_context_for(&call, self.events, Some(OUTPUT_LIMIT));
@@ -482,11 +485,10 @@ impl<'a> Broker<'a> {
                     "codemode stopped admission or the target became unavailable",
                 ))
             } else {
-                *started_at
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner()) =
-                    Some(tokio::time::Instant::now());
-                started.store(true, Ordering::Relaxed);
+                *started.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(StartedCall {
+                    at: Instant::now(),
+                    wall: unix_seconds(),
+                });
                 invoke_tool(tool.as_ref(), &call, &context).await
             };
             (id, invocation)
@@ -572,23 +574,11 @@ impl<'a> Broker<'a> {
             images,
             metadata,
         };
-        let started = active.started.load(Ordering::Relaxed);
-        let started_at = *active
-            .started_at
+        let started = *active
+            .started
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let timestamp = if active.started_wall == 0 {
-            unix_seconds()
-        } else {
-            active.started_wall
-        };
-        let metric = live_metric(
-            active.intent_recorded,
-            started,
-            started_at,
-            timestamp,
-            &result,
-        );
+        let metric = live_metric(active.intent_recorded, started, &result);
 
         StagedReply {
             id,
@@ -733,21 +723,20 @@ impl<'a> Broker<'a> {
         Ok(Stop::Mode)
     }
 
-    async fn finalize(&mut self, stop: StopKind) -> Result<(), AgentError> {
+    async fn finalize(
+        &mut self,
+        stop: StopKind,
+        stopped_at: Option<Instant>,
+    ) -> Result<(), AgentError> {
         self.running.clear();
+        let stopped_at = stopped_at.unwrap_or_else(Instant::now);
         let mut failure = None;
         for active in std::mem::take(&mut self.active).into_values() {
-            let started = active.started.load(Ordering::Relaxed);
-            let started_at = *active
-                .started_at
+            let started = *active
+                .started
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let timestamp = if active.started_wall == 0 {
-                unix_seconds()
-            } else {
-                active.started_wall
-            };
-            let result = if started {
+            let result = if started.is_some() {
                 ToolResult::new(
                     &active.work.call,
                     ToolStatus::Indeterminate,
@@ -757,21 +746,23 @@ impl<'a> Broker<'a> {
             } else {
                 ToolResult::not_executed(&active.work.call, "codemode stopped before dispatch")
             };
-            let (outcome, elapsed_ms, dispatched) = if started {
+            let (outcome, elapsed_ms, dispatched, timestamp) = if let Some(started) = started {
                 let outcome = match stop {
                     StopKind::Cancelled => MetricOutcome::Cancelled,
                     StopKind::Timeout | StopKind::Failed | StopKind::Mode => MetricOutcome::Error,
                     StopKind::Complete => MetricOutcome::Unresolved,
                 };
-                let elapsed_ms = started_at
-                    .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                (outcome, elapsed_ms, active.intent_recorded || started)
+                let elapsed_ms = Some(
+                    u64::try_from(stopped_at.saturating_duration_since(started.at).as_millis())
+                        .unwrap_or(u64::MAX),
+                );
+                (outcome, elapsed_ms, true, Some(started.wall))
             } else {
                 let outcome = match stop {
                     StopKind::Cancelled => MetricOutcome::Cancelled,
                     _ => MetricOutcome::NotExecuted,
                 };
-                (outcome, None, active.intent_recorded)
+                (outcome, None, active.intent_recorded, None)
             };
             let metric = ToolMetric {
                 dispatched,
@@ -795,7 +786,7 @@ impl<'a> Broker<'a> {
                 dispatched: false,
                 outcome,
                 elapsed_ms: None,
-                timestamp: unix_seconds(),
+                timestamp: None,
                 result_bytes: None,
                 truncated: None,
             };
@@ -836,9 +827,7 @@ impl<'a> Broker<'a> {
 
 fn live_metric(
     intent_recorded: bool,
-    started: bool,
-    started_at: Option<tokio::time::Instant>,
-    timestamp: u64,
+    started: Option<StartedCall>,
     result: &ToolResult,
 ) -> ToolMetric {
     if result.status == ToolStatus::Denied && !intent_recorded {
@@ -846,7 +835,7 @@ fn live_metric(
             dispatched: false,
             outcome: MetricOutcome::Denied,
             elapsed_ms: None,
-            timestamp,
+            timestamp: None,
             result_bytes: None,
             truncated: None,
         };
@@ -857,7 +846,7 @@ fn live_metric(
             dispatched: intent_recorded,
             outcome: MetricOutcome::NotExecuted,
             elapsed_ms: None,
-            timestamp,
+            timestamp: None,
             result_bytes: None,
             truncated: None,
         };
@@ -867,14 +856,15 @@ fn live_metric(
         result.status,
         ToolStatus::Ok | ToolStatus::Error | ToolStatus::InputRequired
     );
+    let elapsed_ms =
+        started.map(|started| u64::try_from(started.at.elapsed().as_millis()).unwrap_or(u64::MAX));
 
     ToolMetric {
-        dispatched: intent_recorded || started,
+        dispatched: intent_recorded || started.is_some(),
         outcome: super::tool_metric_outcome(result.status),
-        elapsed_ms: started_at
-            .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
-        timestamp,
-        result_bytes: has_output.then(|| result.content.len() as u64),
+        elapsed_ms,
+        timestamp: started.map(|started| started.wall),
+        result_bytes: has_output.then_some(result.content.len() as u64),
         truncated: has_output.then_some(result.truncated),
     }
 }

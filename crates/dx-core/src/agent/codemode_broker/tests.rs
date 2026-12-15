@@ -25,12 +25,14 @@ struct Script {
     requests: Mutex<Option<VecDeque<WorkerEvent>>>,
     n_replies: usize,
     replies: Arc<Mutex<Vec<Reply>>>,
+    close_delay: Duration,
 }
 
 struct ScriptInstance {
     requests: VecDeque<WorkerEvent>,
     n_replies: usize,
     replies: Arc<Mutex<Vec<Reply>>>,
+    close_delay: Duration,
 }
 
 #[async_trait]
@@ -40,6 +42,7 @@ impl Runner for Script {
             requests: self.requests.lock().unwrap().take().unwrap(),
             n_replies: self.n_replies,
             replies: Arc::clone(&self.replies),
+            close_delay: self.close_delay,
         }))
     }
 }
@@ -65,7 +68,11 @@ impl Worker for ScriptInstance {
         Ok(())
     }
 
-    async fn close(self: Box<Self>) {}
+    async fn close(self: Box<Self>) {
+        if !self.close_delay.is_zero() {
+            tokio::time::sleep(self.close_delay).await;
+        }
+    }
 }
 
 struct FileTool {
@@ -307,6 +314,7 @@ fn build_fixture(
                     .collect(),
             )),
             replies: replies.clone(),
+            close_delay: Duration::ZERO,
         })
     });
     let agent = Agent::builder(
@@ -975,6 +983,7 @@ async fn returning_with_pending_calls_closes_without_dispatching_the_queue() {
         ]))),
         n_replies: 0,
         replies: Arc::new(Mutex::new(Vec::new())),
+        close_delay: Duration::ZERO,
     });
     let Fixture { mut agent, log, .. } = build_fixture(
         Mode::Coding,
@@ -1756,6 +1765,10 @@ async fn metrics_nested_outcomes() {
     assert_eq!(direct[0].envelope.outcome, Outcome::Cancelled);
     assert_eq!(nested.len(), 2, "two nested observations: {tools:?}");
     assert!(nested.iter().all(|tool| tool.name == "read_file"));
+    assert!(
+        nested.iter().all(|tool| tool.envelope.timestamp.is_some()),
+        "started nested calls record their start time"
+    );
     let mut nested_outcomes: Vec<_> = nested.iter().map(|tool| tool.envelope.outcome).collect();
     nested_outcomes.sort_by_key(|outcome| outcome.as_str());
     let mut expected = vec![Outcome::Ok, Outcome::Cancelled];
@@ -1815,6 +1828,10 @@ async fn metrics_nested_outcomes() {
         .expect("denied proposal measured");
     assert!(!denied.dispatched);
     assert_eq!(denied.envelope.outcome, Outcome::Denied);
+    assert_eq!(
+        denied.envelope.timestamp, None,
+        "a proposal blocked before dispatch has no start time"
+    );
     assert!(
         tools
             .iter()
@@ -1946,5 +1963,92 @@ async fn metrics_nested_intent_during_cancelled_barrier_stays_dispatched() {
         assert!(tool.dispatched, "an intent was recorded before start");
         assert_eq!(tool.envelope.outcome, Outcome::Cancelled);
         assert!(tool.envelope.elapsed_ms.is_none());
+        assert_eq!(
+            tool.envelope.timestamp, None,
+            "a call that never started has no start time"
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn metrics_nested_timing_excludes_worker_close_and_unstarted_calls() {
+    use crate::metrics::Outcome;
+
+    let runner = Arc::new(Script {
+        requests: Mutex::new(Some(VecDeque::from([
+            WorkerEvent::Request {
+                id: 1,
+                request: call("read_file", "hold"),
+            },
+            WorkerEvent::Request {
+                id: 2,
+                request: call("edit_file", "queued"),
+            },
+        ]))),
+        n_replies: 2,
+        replies: Arc::new(Mutex::new(Vec::new())),
+        close_delay: Duration::from_secs(2),
+    });
+    let Fixture {
+        mut agent,
+        controls,
+        ..
+    } = build_fixture(
+        Mode::Coding,
+        Vec::new(),
+        &[],
+        &[],
+        FixtureOptions {
+            runner: Some(runner),
+            ..FixtureOptions::default()
+        },
+    );
+    let journal = Arc::new(AuditJournal::default());
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    install_metrics(&mut agent, journal, sink.clone());
+
+    let (events, _seen) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let parent = parent();
+    let stop = async {
+        controls.entered.notified().await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(agent.run_codemode(&parent, &events, &cancel), stop)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result.unwrap().status, ToolStatus::Indeterminate);
+    let tools = tool_records(&sink);
+    assert_eq!(tools.len(), 2, "{tools:?}");
+
+    let started = tools
+        .iter()
+        .find(|tool| tool.name == "read_file")
+        .expect("started nested call");
+    assert!(started.dispatched);
+    assert_eq!(started.envelope.outcome, Outcome::Cancelled);
+    assert_eq!(
+        started.envelope.elapsed_ms,
+        Some(0),
+        "worker shutdown is excluded from the started call duration"
+    );
+    assert!(started.envelope.timestamp.is_some());
+    assert!(started.parent_call_id.is_some());
+
+    let queued = tools
+        .iter()
+        .find(|tool| tool.name == "edit_file")
+        .expect("queued nested call");
+    assert!(!queued.dispatched);
+    assert_eq!(queued.envelope.elapsed_ms, None);
+    assert_eq!(
+        queued.envelope.timestamp, None,
+        "a queued call that never started has no start time"
+    );
+    assert!(queued.parent_call_id.is_some());
 }

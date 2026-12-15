@@ -189,6 +189,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         }
     }
 

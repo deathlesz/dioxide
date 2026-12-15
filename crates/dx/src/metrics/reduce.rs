@@ -167,10 +167,7 @@ impl RequestFact {
         }
 
         if self.route.is_none() {
-            self.route = measurement
-                .route
-                .as_deref()
-                .and_then(|route| normalize_text(route));
+            self.route = measurement.route.as_deref().and_then(normalize_text);
         }
 
         match &mut self.measurement {
@@ -199,7 +196,7 @@ fn request_usage(measurement: &RequestMeasurement) -> Usage {
         generation_id: measurement
             .generation_id
             .as_deref()
-            .and_then(|id| normalize_text(id))
+            .and_then(normalize_text)
             .map(GenerationId::new),
     }
 }
@@ -227,10 +224,7 @@ fn meta_from_measurement(measurement: &RequestMeasurement) -> RequestMeta {
         generation_ms: measurement.generation_ms,
         context: measurement.context,
         timestamp: normalize_timestamp(measurement.envelope.timestamp),
-        route: measurement
-            .route
-            .as_deref()
-            .and_then(|route| normalize_text(route)),
+        route: measurement.route.as_deref().and_then(normalize_text),
     }
 }
 
@@ -553,41 +547,77 @@ fn build_requests(
         }
     }
 
-    let mut empty_journal: HashMap<EmptyIdentity, VecDeque<(String, String)>> = HashMap::new();
+    let mut empty_journal: HashMap<EmptyIdentity, (String, String)> = HashMap::new();
 
     for (key, fact) in &facts {
         if fact.request_id.is_empty() {
             empty_journal
                 .entry(EmptyIdentity::from_entry(&fact.billing))
-                .or_default()
-                .push_back(key.clone());
+                .or_insert_with(|| key.clone());
         }
     }
+
+    let mut empty_ledger: HashMap<EmptyIdentity, (String, String)> = HashMap::new();
 
     for entry in &scan.ledger {
         if !included(scope, &entry.session_id) {
             continue;
         }
 
+        let agent = normalize_text(&entry.agent);
+        let usage = entry_usage(entry);
+
         if entry.request_id.is_empty() {
             let identity = EmptyIdentity::from_entry(entry);
 
-            if let Some(keys) = empty_journal.get_mut(&identity)
-                && keys.pop_front().is_some()
+            if let Some(existing) = empty_journal
+                .get(&identity)
+                .and_then(|key| facts.get_mut(key))
             {
+                crate::usage::merge_entry(&mut existing.billing, entry);
+                existing.fill_from_journal_or_ledger(
+                    Some(&usage),
+                    None,
+                    agent,
+                    &entry.model,
+                    &entry.kind,
+                );
+
                 continue;
             }
+
+            if let Some(existing) = empty_ledger
+                .get(&identity)
+                .and_then(|key| facts.get_mut(key))
+            {
+                crate::usage::merge_entry(&mut existing.billing, entry);
+                existing.fill_from_journal_or_ledger(
+                    Some(&usage),
+                    None,
+                    agent,
+                    &entry.model,
+                    &entry.kind,
+                );
+
+                continue;
+            }
+
+            let key = (
+                entry.session_id.clone(),
+                synthetic_key(&mut synthetic, "ledger"),
+            );
+
+            facts.insert(
+                key.clone(),
+                RequestFact::new(entry.clone(), &usage, None, None),
+            );
+            empty_ledger.insert(identity, key);
+
+            continue;
         }
 
-        let request_id = if entry.request_id.is_empty() {
-            synthetic_key(&mut synthetic, "ledger")
-        } else {
-            entry.request_id.clone()
-        };
         let ledger_key = entry.request_key();
-        let key = (ledger_key.session_id, request_id);
-        let agent = normalize_text(&entry.agent);
-        let usage = entry_usage(entry);
+        let key = (ledger_key.session_id, ledger_key.request_id);
 
         match facts.get_mut(&key) {
             Some(existing) => {
@@ -650,7 +680,7 @@ fn entry_usage(entry: &LedgerEntry) -> Usage {
         generation_id: entry
             .generation_id
             .as_deref()
-            .and_then(|id| normalize_text(id))
+            .and_then(normalize_text)
             .map(GenerationId::new),
     }
 }
@@ -776,7 +806,7 @@ fn merge_tool_measurement(
     let parent = measurement
         .parent_call_id
         .as_deref()
-        .and_then(|parent| normalize_text(parent));
+        .and_then(normalize_text);
     let measured_agent = normalize_text(&measurement.envelope.agent);
     let measured_name = normalize_text(&measurement.name);
     let timestamp = normalize_timestamp(measurement.envelope.timestamp);
@@ -1210,7 +1240,7 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
         }
     }
 
-    let complete = !scan.unreadable && all_gaps.is_empty();
+    let complete = !scan.unreadable && all_gaps.is_empty() && collisions == 0;
     let coverage = Coverage {
         generated_at: now_seconds(),
         sessions: sessions.len() as u64,

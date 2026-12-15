@@ -4138,6 +4138,7 @@ fn usage_panel_scope() {
         "Tool p50",
         "First delta",
         "Context estimates",
+        "Estimated context share by serialized text size, not billed tokens",
         "serialized_utf8_bytes_v1",
         "instructions",
         "40.0%",
@@ -4201,6 +4202,15 @@ fn usage_panel_scope() {
     assert!(compact.contains("[Session]"), "{compact}");
     assert!(compact.contains("Active provider limits"), "{compact}");
     assert!(compact.contains("Esc close"), "{compact}");
+
+    let narrow = draw(&mut app, 48, 100);
+    for phrase in [
+        "Estimated context share",
+        "by serialized text size,",
+        "not billed tokens",
+    ] {
+        assert!(narrow.contains(phrase), "{narrow}");
+    }
 
     // A long MCP name elides in the narrow tool row and keeps its outcomes in
     // the row detail below.

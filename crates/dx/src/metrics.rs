@@ -36,7 +36,7 @@ mod sink_tests {
     use async_trait::async_trait;
     use dx_core::agent::AgentConfig;
     use dx_core::event::EventEmitter;
-    use dx_core::metrics::{GapReason, MeasurementV1, Outcome};
+    use dx_core::metrics::{GapMetric, GapReason, MeasurementV1, Outcome};
     use dx_core::policy::Policy;
     use dx_core::provider::{
         FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
@@ -206,10 +206,20 @@ mod sink_tests {
         );
         assert_eq!(tools[0].result_bytes, Some(4));
         assert_eq!(tools[0].truncated, Some(false));
-        assert!(records.iter().any(|record| matches!(
-            record,
-            MeasurementV1::Gap(gap) if gap.reason == GapReason::FlushFailed
-        )));
+        let gaps: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                MeasurementV1::Gap(gap) => Some(gap),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps.len(), 1, "the failed flush is observable once");
+        assert_eq!(gaps[0].reason, GapReason::FlushFailed);
+        assert_eq!(gaps[0].metric, GapMetric::All);
+        assert_eq!(
+            gaps[0].dropped, 0,
+            "the recovered tool observation is retained, not counted dropped"
+        );
         let rendered = serde_json::to_string(&records).unwrap();
         assert!(!rendered.contains("CANARY"));
     }
@@ -327,7 +337,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use dx_core::metrics::{Outcome, UsageScope};
+    use dx_core::metrics::{Outcome, UsageScope, UsageSnapshotV1};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -507,6 +517,11 @@ mod tests {
         paths.root.join(session)
     }
 
+    fn without_generated_at(mut snapshot: UsageSnapshotV1) -> UsageSnapshotV1 {
+        snapshot.coverage.generated_at = 0;
+        snapshot
+    }
+
     #[test]
     fn metrics_export_cache_cold_and_warm_reads_match_and_invalidate() {
         let (_dir, paths) = state();
@@ -524,7 +539,10 @@ mod tests {
 
         let warm = load_snapshot(&paths, UsageScope::AllTime).expect("warm snapshot");
 
-        assert_eq!(cold, warm);
+        assert_eq!(
+            without_generated_at(cold.clone()),
+            without_generated_at(warm)
+        );
 
         // Replace the journal with same-length content at a new inode: the
         // cache must not serve the stale snapshot.
@@ -788,6 +806,284 @@ mod tests {
         assert_eq!(snapshot.totals.input_tokens.value(), Some(10));
         assert!(!snapshot.coverage.complete);
         assert!(snapshot.coverage.metrics["tokens"].gaps > 0);
+    }
+
+    #[test]
+    fn metrics_export_duplicate_empty_request_id_ledger_copies_do_not_double_count() {
+        use dx_core::usage::Decimal;
+
+        let (_dir, paths) = state();
+
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                header("session-a", 1797206400),
+                usage(
+                    "",
+                    "vendor/old",
+                    "root",
+                    4,
+                    1,
+                    Some("0.4"),
+                    Some("reported_usd"),
+                    "gen-journal",
+                    None,
+                ),
+                usage(
+                    "",
+                    "vendor/old",
+                    "root",
+                    5,
+                    2,
+                    Some("0.6"),
+                    Some("reported_usd"),
+                    "gen-journal-2",
+                    None,
+                ),
+            ]),
+        );
+
+        let ledger_entry = |generation: &str, input: u64, output: u64, cost: &str, at: u64| {
+            json!({
+                "v": 1,
+                "session_id": "session-a",
+                "request_id": "",
+                "generation_id": generation,
+                "model": "vendor/old",
+                "agent": "root",
+                "kind": "turn",
+                "input_tokens": input,
+                "output_tokens": output,
+                "cost_usd": cost,
+                "charge_source": "reported_usd",
+                "recorded_at": at
+            })
+        };
+
+        write(
+            &paths.root,
+            "usage/ledger.jsonl",
+            &lines(vec![
+                ledger_entry("gen-journal", 4, 1, "0.4", 1900000000),
+                ledger_entry("gen-journal", 4, 1, "0.4", 1900000001),
+                ledger_entry("gen-journal-2", 5, 2, "0.6", 1900000002),
+                ledger_entry("gen-journal-2", 5, 2, "0.6", 1900000003),
+            ]),
+        );
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert_eq!(snapshot.totals.logical_requests, 2);
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(9));
+        assert_eq!(snapshot.totals.output_tokens.value(), Some(3));
+        assert_eq!(
+            snapshot
+                .totals
+                .charges
+                .reported_usd
+                .value()
+                .map(Decimal::render),
+            Some("1".to_owned())
+        );
+        assert_eq!(snapshot.totals.charges.reported_usd.known(), 2);
+        assert_eq!(snapshot.totals.charges.reported_usd.eligible(), 2);
+    }
+
+    #[test]
+    fn metrics_export_ledger_only_empty_request_id_duplicates_collapse() {
+        use dx_core::usage::Decimal;
+
+        let (_dir, paths) = state();
+        let ledger_entry = |generation: &str, input: u64, output: u64, cost: &str, at: u64| {
+            json!({
+                "v": 1,
+                "session_id": "session-a",
+                "request_id": "",
+                "generation_id": generation,
+                "model": "vendor/old",
+                "agent": "root",
+                "kind": "turn",
+                "input_tokens": input,
+                "output_tokens": output,
+                "cost_usd": cost,
+                "charge_source": "reported_usd",
+                "recorded_at": at
+            })
+        };
+
+        write(
+            &paths.root,
+            "usage/ledger.jsonl",
+            &lines(vec![
+                ledger_entry("gen-only", 7, 2, "0.2", 1900000000),
+                ledger_entry("gen-only", 7, 2, "0.2", 1900000001),
+                ledger_entry("gen-other", 9, 3, "0.3", 1900000002),
+            ]),
+        );
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert_eq!(snapshot.totals.logical_requests, 2);
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(16));
+        assert_eq!(snapshot.totals.output_tokens.value(), Some(5));
+        assert_eq!(
+            snapshot
+                .totals
+                .charges
+                .reported_usd
+                .value()
+                .map(Decimal::render),
+            Some("0.5".to_owned())
+        );
+        assert_eq!(snapshot.totals.charges.reported_usd.known(), 2);
+        assert_eq!(snapshot.coverage.sessions, 1);
+    }
+
+    #[test]
+    fn metrics_export_generation_collision_marks_coverage_incomplete() {
+        let (_dir, paths) = state();
+
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                header("session-a", 1797206400),
+                usage(
+                    "r1",
+                    "vendor/model",
+                    "root",
+                    3,
+                    1,
+                    None,
+                    None,
+                    "gen-shared",
+                    Some(1797206400),
+                ),
+                usage(
+                    "r2",
+                    "vendor/model",
+                    "root",
+                    4,
+                    2,
+                    None,
+                    None,
+                    "gen-shared",
+                    Some(1797206400),
+                ),
+            ]),
+        );
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert_eq!(snapshot.totals.logical_requests, 2);
+        assert_eq!(snapshot.totals.billable_generations.value(), Some(1));
+        assert_eq!(snapshot.coverage.metrics["generation_collisions"].gaps, 1);
+        assert!(!snapshot.coverage.complete);
+    }
+
+    #[test]
+    fn metrics_export_malformed_complete_records_are_gaps_not_fabricated_outcomes() {
+        let (_dir, paths) = state();
+
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                header("session-a", 1797206400),
+                json!({"v": 1, "at": 1797206400, "kind": "usage"}),
+                json!({"v": 1, "at": 1797206400, "kind": "usage", "record": null}),
+                json!({
+                    "v": 1,
+                    "at": 1797206400,
+                    "kind": "tool_result",
+                    "result": {"call_id": "call-bad", "name": "read_file"}
+                }),
+            ]),
+        );
+        write(
+            &paths.root,
+            "sessions/session-a/agents/a1/journal.jsonl",
+            &lines(vec![json!({
+                "v": 1,
+                "at": 1797206400,
+                "kind": "tool_result",
+                "record": {
+                    "result": {"call_id": "child-bad", "name": "read_file"}
+                }
+            })]),
+        );
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert_eq!(snapshot.totals.logical_requests, 0);
+        assert!(snapshot.tools.is_empty());
+        assert!(!snapshot.coverage.complete);
+        assert!(snapshot.coverage.metrics["requests"].gaps >= 4);
+        assert!(snapshot.coverage.metrics["tools"].gaps >= 4);
+    }
+
+    #[test]
+    fn metrics_export_rebuild_scan_reads_journals_only() {
+        let (_dir, paths) = state();
+
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                header("session-a", 1797206400),
+                usage(
+                    "r1",
+                    "vendor/model",
+                    "root",
+                    10,
+                    2,
+                    None,
+                    None,
+                    "gen-1",
+                    Some(1797206400),
+                ),
+            ]),
+        );
+        write(
+            &paths.root,
+            "sessions/session-a/metrics.v1.jsonl",
+            &lines(vec![request_measurement(
+                "session-a",
+                "root",
+                "r1",
+                1,
+                Outcome::Ok,
+                Some(10),
+                None,
+                None,
+                Some(10),
+                Some(2),
+                None,
+            )]),
+        );
+        write(
+            &paths.root,
+            "usage/ledger.jsonl",
+            &lines(vec![json!({
+                "v": 1,
+                "session_id": "session-a",
+                "request_id": "r1",
+                "generation_id": "gen-1",
+                "model": "vendor/model",
+                "agent": "root",
+                "kind": "turn",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "recorded_at": 1900000000
+            })]),
+        );
+
+        let scan = crate::metrics::history::scan_journals(&paths).expect("journal-only scan");
+
+        assert_eq!(scan.journal_usages.len(), 1);
+        assert!(scan.measurements.is_empty());
+        assert!(scan.ledger.is_empty());
     }
 }
 
@@ -1156,6 +1452,9 @@ mod fixture_tests {
     fn metrics_export_fixture_matches_real_reducer() {
         let (_dir, paths) = fixture_paths();
         let mut snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert!(!snapshot.coverage.complete);
+
         let fixture_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/fixtures/usage-v1.json");
 

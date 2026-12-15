@@ -82,11 +82,21 @@ impl ProviderRequest {
         }
     }
 
-    /// Set the finalized submission's context bucket counts once.
-    pub fn set_context(&self, context: ContextBucketCounts) {
-        if let Some(tracker) = &self.measurement {
-            tracker.set_context(context);
+    /// Set the finalized submission's context bucket counts once, running the
+    /// classifier only when this request reports to an installed sink.
+    ///
+    /// Requests without a measurement tracker or sink discard every
+    /// measurement, so they skip the body walk and serialization entirely.
+    pub fn set_context_with(&self, classify: impl FnOnce() -> ContextBucketCounts) {
+        let Some(tracker) = &self.measurement else {
+            return;
+        };
+
+        if tracker.sink().is_none() {
+            return;
         }
+
+        tracker.set_context(classify());
     }
 }
 
@@ -529,6 +539,93 @@ mod reasoning_profile_tests {
                 ReasoningEffort::Low,
                 ReasoningEffort::High
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{CachePolicy, ProviderRequest, ReasoningEffort};
+    use crate::metrics::{
+        ContextBucketCounts, MeasurementContext, MeasurementV1, MetricsSink, Outcome, Purpose,
+        RequestTracker,
+    };
+
+    struct RecordingSink {
+        events: Mutex<Vec<MeasurementV1>>,
+    }
+
+    impl MetricsSink for RecordingSink {
+        fn record(&self, event: MeasurementV1) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn request(measurement: Option<Arc<RequestTracker>>) -> ProviderRequest {
+        ProviderRequest {
+            model: "vendor/model".to_owned(),
+            system: String::new(),
+            messages: Vec::new().into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+            cache_policy: CachePolicy::Default,
+            measurement,
+        }
+    }
+
+    #[test]
+    fn metrics_context_classifier_runs_only_with_a_sink() {
+        let calls = AtomicUsize::new(0);
+        let classify = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+
+            ContextBucketCounts {
+                conversation: 7,
+                ..ContextBucketCounts::default()
+            }
+        };
+
+        request(None).set_context_with(classify);
+
+        let unsunk = MeasurementContext::new(None, "session-a", None, "root");
+        let tracker = unsunk.start_request("req-unsunk", "vendor/model", Purpose::Turn, None, None);
+
+        request(Some(tracker)).set_context_with(classify);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let context = MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+        let tracker = context.start_request("req-sunk", "vendor/model", Purpose::Turn, None, None);
+
+        request(Some(Arc::clone(&tracker))).set_context_with(classify);
+        tracker.finish(Outcome::Ok, None);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let events = sink.events.lock().unwrap();
+        let MeasurementV1::Request(measurement) = &events[0] else {
+            panic!("request measurement");
+        };
+        assert_eq!(
+            measurement.context,
+            Some(ContextBucketCounts {
+                conversation: 7,
+                ..ContextBucketCounts::default()
+            })
         );
     }
 }

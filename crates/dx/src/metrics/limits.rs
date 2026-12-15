@@ -221,13 +221,6 @@ fn finish(
     outcome: FetchOutcome,
     timeout: Duration,
 ) {
-    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-
-    if state.active.as_ref() != Some(token) {
-        return;
-    }
-
-    state.task = None;
     let fetched_at = unix_now();
     let (view, retry_until) = match outcome {
         FetchOutcome::TimedOut => (
@@ -289,17 +282,68 @@ fn finish(
         FetchOutcome::Limits(RouteLimits::Failed(error)) => failed_view(token.route, error),
     };
 
+    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+
+    // A received Retry-After applies to this credential even if its panel
+    // closed before publication. A late reply must not shorten a newer wait.
     if let Some(until) = retry_until {
         state
             .retry_after
-            .insert((token.route, token.auth_generation), until);
+            .entry((token.route, token.auth_generation))
+            .and_modify(|current| *current = (*current).max(until))
+            .or_insert(until);
     }
+
+    if state.active.as_ref() != Some(token) {
+        return;
+    }
+
+    state.task = None;
 
     let _ = sender.send(LimitsSnapshot {
         panel_generation: token.panel_generation,
         route: Some(token.route.id().to_owned()),
         view,
     });
+}
+
+#[tokio::test]
+async fn metrics_limits_close_racing_a_429_preserves_only_the_cooldown() {
+    let (sender, mut receiver) = watch::channel(LimitsSnapshot::default());
+    let controller = LimitsController::new(sender.clone());
+    let mut token = LimitsToken {
+        panel_generation: 1,
+        route: Route::OpencodeGo,
+        auth_generation: 3,
+    };
+    controller.open(token.clone(), None);
+    receiver.borrow_and_update();
+    controller.close(1);
+
+    // The provider already replied, but close won the state lock.
+    finish(
+        &controller.state,
+        &sender,
+        &token,
+        FetchOutcome::Limits(RouteLimits::Failed(ProviderError::RateLimited {
+            message: String::new(),
+            retry_after_ms: Some(60_000),
+        })),
+        LIMITS_TIMEOUT,
+    );
+    assert!(!receiver.has_changed().unwrap());
+
+    token.panel_generation = 2;
+    controller.open(token.clone(), None);
+    assert!(
+        matches!(&receiver.borrow().view, LimitsView::Failed { message } if message.contains("retry after"))
+    );
+
+    token.panel_generation = 3;
+    token.auth_generation += 1;
+    controller.open(token, None);
+    assert!(matches!(receiver.borrow().view, LimitsView::Loading));
+    controller.shutdown();
 }
 
 /// Map a provider failure onto a fixed panel message with no response body or

@@ -1753,7 +1753,7 @@ impl Agent {
                         false,
                         crate::metrics::Outcome::Denied,
                         None,
-                        unix_seconds(),
+                        None,
                         None,
                         None,
                     );
@@ -1778,7 +1778,7 @@ impl Agent {
                         false,
                         crate::metrics::Outcome::NotExecuted,
                         None,
-                        unix_seconds(),
+                        None,
                         None,
                         None,
                     );
@@ -1821,7 +1821,7 @@ impl Agent {
                             true,
                             crate::metrics::Outcome::Unresolved,
                             Some(elapsed_ms),
-                            started_wall,
+                            Some(started_wall),
                             None,
                             None,
                         );
@@ -1832,7 +1832,7 @@ impl Agent {
                                 false,
                                 crate::metrics::Outcome::NotExecuted,
                                 None,
-                                unix_seconds(),
+                                None,
                                 None,
                                 None,
                             );
@@ -1872,7 +1872,7 @@ impl Agent {
                 result.status,
                 ToolStatus::Ok | ToolStatus::Error | ToolStatus::InputRequired
             );
-            let result_bytes = has_tool_output.then(|| result.content.len() as u64);
+            let result_bytes = has_tool_output.then_some(result.content.len() as u64);
             let truncated = has_tool_output.then_some(result.truncated);
             if result.status == ToolStatus::Indeterminate {
                 tracing::info!(
@@ -1921,7 +1921,7 @@ impl Agent {
                     true,
                     crate::metrics::Outcome::Unresolved,
                     Some(elapsed_ms),
-                    started_wall,
+                    Some(started_wall),
                     None,
                     None,
                 );
@@ -1936,7 +1936,7 @@ impl Agent {
                 true,
                 metric_outcome,
                 Some(elapsed_ms),
-                started_wall,
+                Some(started_wall),
                 result_bytes,
                 truncated,
             );
@@ -2063,7 +2063,7 @@ impl Agent {
                     false,
                     crate::metrics::Outcome::NotExecuted,
                     None,
-                    unix_seconds(),
+                    None,
                     None,
                     None,
                 );
@@ -2346,7 +2346,7 @@ impl Agent {
         dispatched: bool,
         outcome: crate::metrics::Outcome,
         elapsed_ms: Option<u64>,
-        timestamp: u64,
+        timestamp: Option<u64>,
         result_bytes: Option<u64>,
         truncated: Option<bool>,
     ) {
@@ -2357,7 +2357,7 @@ impl Agent {
         }
 
         let measurement = ToolMeasurement {
-            envelope: context.envelope(self.current_turn(), outcome, Some(timestamp), elapsed_ms),
+            envelope: context.envelope(self.current_turn(), outcome, timestamp, elapsed_ms),
             call_id: call.id.as_str().to_owned(),
             parent_call_id: parent.map(|parent| parent.as_str().to_owned()),
             name: call.name.clone(),
@@ -2472,7 +2472,7 @@ impl Agent {
                 false,
                 crate::metrics::Outcome::NotExecuted,
                 None,
-                unix_seconds(),
+                None,
                 None,
                 None,
             );

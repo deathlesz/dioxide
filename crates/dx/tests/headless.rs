@@ -2752,12 +2752,33 @@ async fn metrics_export_reconciles_history() {
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(
-        text.contains("3 request(s): input 117 / output 27 tokens, cost $0.75 (partial)"),
+        text.contains(
+            "3 request(s): input 117 / output 27 tokens, cost legacy_unknown $0.75 (partial)"
+        ),
         "{text}"
     );
     assert!(
         text.contains("partial: 0 request(s) with unknown input, 1 with unknown cost"),
         "{text}"
+    );
+
+    let all_time_text = project
+        .command()
+        .args(["usage"])
+        .output()
+        .expect("all-time usage text");
+
+    assert!(all_time_text.status.success());
+    let all_time_text = String::from_utf8_lossy(&all_time_text.stdout);
+    assert!(
+        all_time_text.contains(
+            "5 request(s): input 277 / output 67 tokens, cost reported_usd $0.00052 + legacy_unknown $0.75 (partial)"
+        ),
+        "{all_time_text}"
+    );
+    assert!(
+        all_time_text.contains("partial: 0 request(s) with unknown input, 1 with unknown cost"),
+        "{all_time_text}"
     );
 
     let rebuilt = project

@@ -236,6 +236,7 @@ fn limit_source(payload: &Value) -> Option<String> {
 mod tests {
     use dx_core::error::{ProviderError, ProviderFailure};
     use dx_core::message::Message;
+    use dx_core::metrics::{ContextBucketCounts, context};
     use dx_core::provider::{ProviderRequest, ReasoningEffort};
     use serde_json::json;
 
@@ -325,6 +326,34 @@ mod tests {
         assert_eq!(
             implicit["messages"].as_array().unwrap().last().unwrap()["content"],
             json!("go")
+        );
+    }
+
+    #[test]
+    fn metrics_context_counts_alibaba_cache_control_array_part() {
+        let mut prompt = request();
+
+        prompt.model = "qwen/qwen3-coder-plus:nitro".to_owned();
+        prompt.system = "system prompt".to_owned();
+
+        let body = chat_body(&prompt).unwrap();
+        let last_message = body["messages"].as_array().unwrap().last().unwrap();
+
+        assert_eq!(
+            last_message["content"],
+            json!([{
+                "type": "text",
+                "text": "go",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+        assert_eq!(
+            context::openai(&body),
+            ContextBucketCounts {
+                instructions: "system prompt".len() as u64,
+                conversation: "go".len() as u64,
+                ..ContextBucketCounts::default()
+            }
         );
     }
 

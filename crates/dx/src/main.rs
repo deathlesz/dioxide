@@ -2338,7 +2338,7 @@ fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "{} request(s): input {} / output {} tokens, cost ${}",
+        "{} request(s): input {} / output {} tokens, cost {}",
         totals.logical_requests,
         total_u64_label(&totals.input_tokens),
         total_u64_label(&totals.output_tokens),
@@ -2362,7 +2362,7 @@ fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
         for row in &snapshot.by_model {
             let _ = writeln!(
                 text,
-                "  {}\t{} requests\t{}/{}\t${}",
+                "  {}\t{} requests\t{}/{}\t{}",
                 terminal_safe_line(&row.model),
                 row.totals.logical_requests,
                 total_u64_label(&row.totals.input_tokens),
@@ -2403,7 +2403,7 @@ fn usage_unknown_cost_count(totals: &dx_core::metrics::UsageTotalsV1) -> u64 {
 
 fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
     if totals.logical_requests == 0 {
-        return "0".to_owned();
+        return "$0".to_owned();
     }
 
     let sources = [
@@ -2412,7 +2412,7 @@ fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
         dx_core::metrics::ChargeSource::GoListCostFallback,
         dx_core::metrics::ChargeSource::LegacyUnknown,
     ];
-    let mut label = None;
+    let mut parts = Vec::new();
     let mut partial = false;
 
     for source in sources {
@@ -2422,26 +2422,89 @@ fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
             partial = true;
         }
 
-        if let (None, Some(value)) = (&label, total.value()) {
-            label = Some(value.render());
+        if let Some(value) = total.value() {
+            parts.push(format!("{} ${}", source.as_str(), value.render()));
         }
     }
 
-    let unknown_cost = usage_unknown_cost_count(totals);
-    let Some(label) = label else {
+    if parts.is_empty() {
         return "unknown".to_owned();
-    };
-    let known_count = usage_known_charge_count(totals);
+    }
 
-    if unknown_cost > 0 || partial {
-        if known_count == 0 {
-            return "unknown".to_owned();
-        }
+    let mut label = parts.join(" + ");
 
-        return format!("{label} (partial)");
+    if usage_unknown_cost_count(totals) > 0 || partial {
+        label.push_str(" (partial)");
     }
 
     label
+}
+
+#[cfg(test)]
+mod usage_text_tests {
+    use dx_core::metrics::{ChargeSource, UsageTotalsV1};
+    use dx_core::usage::Decimal;
+
+    use super::usage_cost_label;
+
+    #[test]
+    fn metrics_export_text_labels_mixed_charge_sources_separately_with_partial_unknown() {
+        let mut totals = UsageTotalsV1 {
+            logical_requests: 5,
+            ..UsageTotalsV1::default()
+        };
+
+        totals
+            .charges
+            .record(ChargeSource::ReportedUsd, Decimal::parse("0.00042"));
+        totals
+            .charges
+            .record(ChargeSource::GoAllowance, Decimal::parse("0.0001"));
+        totals
+            .charges
+            .record(ChargeSource::GoListCostFallback, Decimal::parse("0.0002"));
+        totals
+            .charges
+            .record(ChargeSource::LegacyUnknown, Decimal::parse("0.75"));
+        totals.charges.record(ChargeSource::Unavailable, None);
+
+        let label = usage_cost_label(&totals);
+
+        assert!(label.contains("reported_usd $0.00042"), "{label}");
+        assert!(label.contains("go_allowance $0.0001"), "{label}");
+        assert!(label.contains("go_list_cost_fallback $0.0002"), "{label}");
+        assert!(label.contains("legacy_unknown $0.75"), "{label}");
+        assert!(label.ends_with("(partial)"), "{label}");
+    }
+
+    #[test]
+    fn metrics_export_text_keeps_partial_and_unknown_charge_labels_explicit() {
+        let mut partial = UsageTotalsV1 {
+            logical_requests: 2,
+            ..UsageTotalsV1::default()
+        };
+
+        partial
+            .charges
+            .record(ChargeSource::ReportedUsd, Decimal::parse("0.1"));
+        partial.charges.record(ChargeSource::ReportedUsd, None);
+
+        assert_eq!(usage_cost_label(&partial), "reported_usd $0.1 (partial)");
+
+        let mut unknown = UsageTotalsV1 {
+            logical_requests: 1,
+            ..UsageTotalsV1::default()
+        };
+
+        unknown.charges.record(ChargeSource::Unavailable, None);
+
+        assert_eq!(usage_cost_label(&unknown), "unknown");
+    }
+
+    #[test]
+    fn metrics_export_text_zero_requests_keeps_the_currency_unit() {
+        assert_eq!(usage_cost_label(&UsageTotalsV1::default()), "$0");
+    }
 }
 
 impl Session {
