@@ -384,11 +384,6 @@ impl ReportPrompt {
     pub(crate) fn messages(&self) -> Arc<Vec<Message>> {
         Arc::new(vec![Message::user_text(self.user.clone())])
     }
-
-    /// Total byte size of the system and user prompt text.
-    pub(crate) fn total_bytes(&self) -> usize {
-        self.system.len() + self.user.len()
-    }
 }
 
 /// Build a bounded, tool-free prompt from a frozen snapshot.
@@ -1378,13 +1373,14 @@ fn push_context(html: &mut String, snapshot: &UsageSnapshotV1, section: ReportSe
 
 fn push_trends(html: &mut String, snapshot: &UsageSnapshotV1, section: ReportSection) {
     let trends = &snapshot.trends;
+    let timezone = trends_timezone_label(&trends.timezone);
     let (title, buckets) = match section.grouping {
-        ReportGrouping::Week => ("Weekly UTC buckets", &trends.weekly),
-        _ => ("Daily UTC buckets", &trends.daily),
+        ReportGrouping::Week => (format!("Weekly {timezone} buckets"), &trends.weekly),
+        _ => (format!("Daily {timezone} buckets"), &trends.daily),
     };
 
     html.push_str("<p class=\"meta\">Time bucket timezone: <code>");
-    escape_html_into(html, &trends.timezone);
+    escape_html_into(html, timezone);
     html.push_str("</code> · Coverage start (Unix seconds): ");
     push_optional_u64(html, trends.coverage_start);
     html.push_str("</p>\n");
@@ -1395,14 +1391,14 @@ fn push_trends(html: &mut String, snapshot: &UsageSnapshotV1, section: ReportSec
             .map(|bucket| (bucket.bucket.clone(), bucket.totals.logical_requests))
             .collect::<Vec<_>>();
 
-        push_bar_chart(html, title, &bars);
+        push_bar_chart(html, &title, &bars);
     } else if section.chart == ReportChartKind::Line {
         let points = buckets
             .iter()
             .map(|bucket| (bucket.bucket.clone(), bucket.totals.logical_requests))
             .collect::<Vec<_>>();
 
-        push_line_chart(html, title, &points);
+        push_line_chart(html, &title, &points);
     }
 
     let rows = buckets
@@ -1420,6 +1416,12 @@ fn push_trends(html: &mut String, snapshot: &UsageSnapshotV1, section: ReportSec
         .collect::<Vec<_>>();
 
     push_breakdown_table(html, "Bucket", &table_rows);
+}
+
+fn trends_timezone_label(timezone: &str) -> &str {
+    let timezone = timezone.trim();
+
+    if timezone.is_empty() { "UTC" } else { timezone }
 }
 
 fn push_breakdown_table(html: &mut String, first_header: &str, rows: &[(&str, &UsageTotalsV1)]) {
@@ -1555,12 +1557,6 @@ fn push_line_chart(html: &mut String, title: &str, rows: &[(String, u64)]) {
 
     let max = rows.iter().map(|(_, value)| *value).max().unwrap_or(0);
 
-    if max == 0 {
-        html.push_str("<p class=\"notice\">No measured trend values.</p>\n</div>\n");
-
-        return;
-    }
-
     html.push_str("<svg class=\"line-chart\" viewBox=\"0 0 100 30\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"");
     escape_html_into(html, title);
     html.push_str(
@@ -1579,7 +1575,11 @@ fn push_line_chart(html: &mut String, title: &str, rows: &[(String, u64)]) {
         } else {
             (index as f64) * 100.0 / ((count - 1) as f64)
         };
-        let y = 28.0 - (*value as f64) * 26.0 / (max as f64);
+        let y = if max == 0 {
+            28.0
+        } else {
+            28.0 - (*value as f64) * 26.0 / (max as f64)
+        };
 
         write!(html, "{x:.2},{y:.2}").expect("writing to a String cannot fail");
     }
@@ -2232,7 +2232,7 @@ mod tests {
         let prompt = build_report_prompt(&snapshot).expect("bounded private prompt");
         let combined = format!("{}{}", prompt.system, prompt.user);
 
-        assert!(prompt.total_bytes() <= MAX_REPORT_PROMPT_BYTES);
+        assert!(combined.len() <= MAX_REPORT_PROMPT_BYTES);
         assert!(combined.contains("schema_version"));
         assert!(combined.contains("summary"));
         assert!(combined.contains("coverage"));
@@ -2570,5 +2570,67 @@ mod tests {
         assert!(weekly_html.contains("2026-W51"));
         assert!(weekly_html.contains("class=\"bar-fill\""));
         assert!(!weekly_html.contains("2026-12-14"));
+    }
+
+    #[test]
+    fn metrics_report_zero_trends_are_not_missing_and_titles_follow_timezone() {
+        let line_layout = ReportLayoutV1::parse(
+            r#"{"schema_version":1,"palette":"ink","sections":[{"id":"summary","chart":"table","grouping":"none"},{"id":"coverage","chart":"table","grouping":"none"},{"id":"trends","chart":"line","grouping":"day"}]}"#,
+        )
+        .expect("valid line layout");
+        let bar_layout = ReportLayoutV1::parse(
+            r#"{"schema_version":1,"palette":"ink","sections":[{"id":"summary","chart":"table","grouping":"none"},{"id":"coverage","chart":"table","grouping":"none"},{"id":"trends","chart":"bar","grouping":"day"}]}"#,
+        )
+        .expect("valid bar layout");
+
+        // Missing buckets stay missing, not a zero baseline.
+        let missing = bare_snapshot();
+        let missing_html = render_report(&missing, &line_layout).expect("render missing trends");
+        assert!(
+            missing_html.contains("No trend buckets recorded."),
+            "{missing_html}"
+        );
+        assert!(!missing_html.contains("<polyline"), "{missing_html}");
+
+        // A recorded all-zero bucket is a known zero: keep the inert chart and
+        // its table row instead of reporting missing measurements.
+        let mut zero = bare_snapshot();
+        zero.trends.timezone = "America/New_York".to_owned();
+        zero.trends.daily.push(TrendBucket {
+            bucket: "2026-12-14".to_owned(),
+            starts_at: 1_797_206_400,
+            totals: UsageTotalsV1::default(),
+        });
+
+        let line_html = render_report(&zero, &line_layout).expect("render zero line");
+        assert!(line_html.contains("<polyline"), "{line_html}");
+        assert!(
+            line_html.contains("Daily America/New_York buckets"),
+            "{line_html}"
+        );
+        assert!(!line_html.contains("Daily UTC buckets"), "{line_html}");
+        assert!(
+            !line_html.contains("No measured trend values."),
+            "{line_html}"
+        );
+        assert!(line_html.contains("2026-12-14"), "{line_html}");
+
+        let bar_html = render_report(&zero, &bar_layout).expect("render zero bar");
+        assert!(bar_html.contains("class=\"bar-fill\""), "{bar_html}");
+        assert!(bar_html.contains(">0</span>"), "{bar_html}");
+
+        // An empty timezone uses the same UTC label as the panel.
+        let mut utc = bare_snapshot();
+        utc.trends.daily.push(TrendBucket {
+            bucket: "2026-12-14".to_owned(),
+            starts_at: 1_797_206_400,
+            totals: UsageTotalsV1::default(),
+        });
+        let utc_html = render_report(&utc, &line_layout).expect("render UTC fallback");
+        assert!(utc_html.contains("Daily UTC buckets"), "{utc_html}");
+        assert!(
+            utc_html.contains("Time bucket timezone: <code>UTC</code>"),
+            "{utc_html}"
+        );
     }
 }

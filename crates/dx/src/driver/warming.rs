@@ -558,6 +558,7 @@ mod tests {
             session_id: Some(journal.id().to_string()),
             cache_policy: CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
 
         let active = super::spawn_warming(
@@ -634,6 +635,7 @@ mod tests {
             session_id: None,
             cache_policy: CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
 
         let mut warming = Warming::new(WarmingSettings::default());

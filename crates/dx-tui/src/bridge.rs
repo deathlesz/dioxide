@@ -20,7 +20,7 @@ use crate::question::{PendingQuestion, TuiQuestionRouter};
 use dx_core::Secret;
 
 /// Commands the TUI sends to the agent driver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TuiCommand {
     /// An ordinary coordinator submission: the typed prompt plus the stable
     /// identities of the inline images it carries, in draft order.
@@ -135,6 +135,22 @@ pub enum TuiCommand {
         panel_generation: u64,
         request_generation: u64,
         scope: dx_core::metrics::UsageScope,
+    },
+    /// Generate and save one local HTML report from the panel's frozen
+    /// snapshot for the selected scope.
+    ///
+    /// The panel explains that aggregate snapshot data goes to the active
+    /// model and may incur usage. The driver sends one bounded, tool-free
+    /// request and answers with [`UiControl::UsageReport`].
+    GenerateUsageReport {
+        panel_generation: u64,
+        request_generation: u64,
+        scope: dx_core::metrics::UsageScope,
+        snapshot: Box<dx_core::metrics::UsageSnapshotV1>,
+    },
+    /// Cancel the panel generation's in-flight report, if any.
+    CancelUsageReport {
+        panel_generation: u64,
     },
     /// Start, budget, or finish the session's swarm. The board and the status
     /// report are drawn from state the TUI already holds, so they never travel.
@@ -440,6 +456,19 @@ pub enum LimitsView {
     Unavailable { reason: String },
     /// The read failed; the message is fixed and contains no response body.
     Failed { message: String },
+}
+
+/// The state of an explicit saved-report request for the open usage panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsageReportState {
+    /// The bounded model request is in flight.
+    Generating,
+    /// The report was saved locally under the dx state directory.
+    Saved { path: String },
+    /// Generation or publication failed; the message is fixed and safe.
+    Failed { message: String },
+    /// The report request was cancelled before publication.
+    Cancelled,
 }
 
 /// One limits answer tagged with the panel and route it belongs to.
@@ -875,6 +904,17 @@ pub enum UiControl {
         request_generation: u64,
         scope: dx_core::metrics::UsageScope,
         result: Result<Box<dx_core::metrics::UsageSnapshotV1>, String>,
+    },
+    /// One saved-report status for the open panel.
+    ///
+    /// Tagged with the panel generation, request generation, and scope the
+    /// frozen snapshot belongs to, so a late status cannot replace another
+    /// scope's view.
+    UsageReport {
+        panel_generation: u64,
+        request_generation: u64,
+        scope: dx_core::metrics::UsageScope,
+        state: UsageReportState,
     },
 }
 

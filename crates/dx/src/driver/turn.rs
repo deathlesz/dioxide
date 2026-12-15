@@ -695,6 +695,7 @@ async fn handle_while_running(
         }
         TuiCommand::UsageLimitsClosed { panel_generation } => {
             runtime.limits.close(panel_generation);
+            runtime.report.cancel(panel_generation).await;
         }
         TuiCommand::UsageSnapshot {
             panel_generation,
@@ -709,6 +710,31 @@ async fn handle_while_running(
                 scope,
                 events,
             );
+        }
+        TuiCommand::GenerateUsageReport {
+            panel_generation,
+            request_generation,
+            scope,
+            snapshot,
+        } => {
+            let paths = runtime.paths.clone();
+            runtime
+                .report
+                .start(
+                    session,
+                    &paths,
+                    super::report::ReportRequest {
+                        panel_generation,
+                        request_generation,
+                        scope,
+                        snapshot,
+                    },
+                    events,
+                )
+                .await;
+        }
+        TuiCommand::CancelUsageReport { panel_generation } => {
+            runtime.report.cancel(panel_generation).await;
         }
         TuiCommand::ListSessions => {
             runtime

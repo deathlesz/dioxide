@@ -34,6 +34,7 @@ fn request(model: &str) -> ProviderRequest {
         session_id: Some("ses_route".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
         measurement: None,
+        automatic_retries: true,
     }
 }
 

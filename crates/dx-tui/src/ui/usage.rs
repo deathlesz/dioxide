@@ -8,7 +8,7 @@ use dx_core::metrics::{
 };
 use dx_core::usage::{Decimal, Total};
 
-use crate::bridge::{LimitStatus, LimitsView};
+use crate::bridge::{LimitStatus, LimitsView, UsageReportState};
 use crate::state::{AppState, UsagePanelData, UsagePanelScope, UsageSection};
 use crate::theme::Theme;
 
@@ -99,6 +99,7 @@ fn build_body(
 
     push_header(&mut lines, panel, theme);
     push_limits(&mut lines, panel, theme, width);
+    push_report_status(&mut lines, panel, theme, width);
 
     match &panel.data {
         UsagePanelData::Loading => {
@@ -148,7 +149,50 @@ fn push_header(lines: &mut Vec<Line<'static>>, panel: &crate::state::UsagePanel,
         ));
     }
 
+    spans.push(Span::raw("   "));
+    spans.push(Span::styled(
+        "[R] Save HTML",
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+
     lines.push(Line::from(spans));
+}
+
+fn push_report_status(
+    lines: &mut Vec<Line<'static>>,
+    panel: &crate::state::UsagePanel,
+    theme: Theme,
+    width: usize,
+) {
+    lines.push(Line::styled(
+        elide(
+            "Save HTML (R) sends aggregate usage data to the active model and may incur usage.",
+            width,
+        ),
+        Style::default().fg(theme.dim),
+    ));
+
+    match &panel.report {
+        Some(UsageReportState::Generating) => lines.push(Line::styled(
+            elide("Generating HTML report… Esc closes and cancels.", width),
+            Style::default().fg(theme.warning),
+        )),
+        Some(UsageReportState::Saved { path }) => lines.push(Line::styled(
+            elide(&format!("Saved report: {path}"), width),
+            Style::default().fg(theme.accent),
+        )),
+        Some(UsageReportState::Failed { message }) => lines.push(Line::styled(
+            elide(&format!("Report failed: {message}"), width),
+            Style::default().fg(theme.error),
+        )),
+        Some(UsageReportState::Cancelled) => lines.push(Line::styled(
+            elide("Report generation cancelled.", width),
+            Style::default().fg(theme.warning),
+        )),
+        None => {}
+    }
 }
 
 fn push_limits(

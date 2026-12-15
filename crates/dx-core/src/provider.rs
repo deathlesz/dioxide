@@ -49,6 +49,11 @@ pub struct ProviderRequest {
     pub session_id: Option<String>,
     /// Prompt-caching policy for this request.
     pub cache_policy: CachePolicy,
+    /// Whether the transport may automatically retry a rejected send.
+    ///
+    /// One-shot report requests disable this so a rejected model request is
+    /// reported instead of re-sent, including route-specific retry classes.
+    pub automatic_retries: bool,
     /// Live local measurement tracker for this logical request, when installed.
     pub measurement: Option<Arc<RequestTracker>>,
 }
@@ -577,6 +582,7 @@ mod measurement_tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: CachePolicy::Default,
+            automatic_retries: true,
             measurement,
         }
     }

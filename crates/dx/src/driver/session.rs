@@ -59,6 +59,7 @@ pub(super) async fn new_session(
     // left behind, and their tasks hold that session's journal.
     runtime.btw.stop().await;
     runtime.warming.reset().await;
+    runtime.report.stop().await;
     crate::metrics::flush_journal(session.journal.as_ref()).await;
 
     // A session switch abandons the previous session's MCP servers: a startup
@@ -143,6 +144,7 @@ async fn resume_session(
     // The panel shows this session's state, and the tasks hold its journal.
     runtime.btw.stop().await;
     runtime.warming.reset().await;
+    runtime.report.stop().await;
     crate::metrics::flush_journal(session.journal.as_ref()).await;
     let id = match SessionId::parse(raw) {
         Ok(id) => id,
