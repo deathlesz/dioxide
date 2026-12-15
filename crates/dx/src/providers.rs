@@ -70,6 +70,7 @@ pub struct Catalog {
 pub(crate) enum RouteLimits {
     /// The provider returned its current usage windows.
     Available(dx_opencode::UsageLimits),
+    ChatGpt(Vec<dx_chatgpt::UsageWindow>),
     /// The route has no documented read-only subscription quota source.
     Unavailable(&'static str),
     /// The route supports limits, but no credential is active.
@@ -81,10 +82,6 @@ pub(crate) enum RouteLimits {
 /// Why OpenRouter is not queried for subscription limits.
 const OPENROUTER_LIMITS_UNAVAILABLE: &str =
     "OpenRouter is not a subscription route; subscription limits are not queried";
-
-/// Why ChatGPT is reported unavailable rather than probed.
-const CHATGPT_LIMITS_UNAVAILABLE: &str =
-    "ChatGPT plan usage has no documented quota API; check ChatGPT Settings → Usage";
 
 #[derive(Default)]
 struct Clients {
@@ -101,6 +98,8 @@ pub struct RoutingProvider {
     cache_root: Option<PathBuf>,
     openrouter_base_url: String,
     opencode_base_url: String,
+    usage_token: Option<dx_core::Secret>,
+    usage_account: Option<dx_core::Secret>,
     proxy: ProxyPolicy,
 }
 
@@ -118,6 +117,8 @@ impl RoutingProvider {
             cache_root: settings.catalog_cache_root.clone(),
             openrouter_base_url: settings.base_url.clone(),
             opencode_base_url: crate::config::DEFAULT_OPENCODE_GO_BASE_URL.to_owned(),
+            usage_token: settings.chatgpt_usage_token.clone(),
+            usage_account: settings.chatgpt_account_id.clone(),
             proxy: settings.proxy.clone(),
         };
         for (route, key) in [
@@ -190,6 +191,8 @@ impl RoutingProvider {
             cache_root: None,
             openrouter_base_url: crate::config::DEFAULT_BASE_URL.to_owned(),
             opencode_base_url: dx_opencode::DEFAULT_BASE_URL.to_owned(),
+            usage_token: None,
+            usage_account: None,
             proxy: ProxyPolicy::default(),
         }
     }
@@ -295,9 +298,7 @@ impl RoutingProvider {
 
     /// Read the selected route's current subscription limits.
     ///
-    /// Only OpenCode Go has a documented read-only quota endpoint; OpenRouter
-    /// is not a subscription route and ChatGPT documents no API for plan usage.
-    /// Neither unsupported route sends a probe, and the reasons are fixed.
+    /// Only read quotas for a connected subscription with suitable authorization.
     pub(crate) async fn usage_limits(&self, route: Route) -> RouteLimits {
         match route {
             Route::OpenRouter => RouteLimits::Unavailable(OPENROUTER_LIMITS_UNAVAILABLE),
@@ -309,12 +310,16 @@ impl RoutingProvider {
                     .chatgpt_usage
                     .clone();
                 let Some(client) = client else {
-                    return RouteLimits::Unavailable(CHATGPT_LIMITS_UNAVAILABLE);
+                    return RouteLimits::NotConnected;
                 };
-                match client.subscription_limits().await {
-                    Ok(dx_chatgpt::SubscriptionLimits::Unavailable) => {
-                        RouteLimits::Unavailable(CHATGPT_LIMITS_UNAVAILABLE)
-                    }
+                let Some(token) = &self.usage_token else {
+                    return RouteLimits::Unavailable(
+                        "ChatGPT usage requires DX_CHATGPT_USAGE_TOKEN",
+                    );
+                };
+                let account = self.usage_account.as_ref().map(dx_core::Secret::expose);
+                match client.subscription_limits(token, account).await {
+                    Ok(windows) => RouteLimits::ChatGpt(windows),
                     Err(error) => RouteLimits::Failed(error),
                 }
             }

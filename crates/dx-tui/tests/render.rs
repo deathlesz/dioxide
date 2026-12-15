@@ -1932,7 +1932,7 @@ fn the_model_picker_filters_and_reports_an_empty_result() {
     let screen = draw(&mut app, 100, 30);
 
     assert!(screen.contains("model picker"), "{screen}");
-    assert!(screen.contains("filter: lrg"), "{screen}");
+    assert!(screen.contains("Search: lrg"), "{screen}");
     assert!(screen.contains("vendor/large"), "{screen}");
     assert!(!screen.contains("vendor/small"), "{screen}");
     assert!(screen.contains("type to filter"), "{screen}");
@@ -1949,8 +1949,8 @@ fn the_model_picker_filters_and_reports_an_empty_result() {
 
     let screen = draw(&mut empty, 100, 30);
 
-    assert!(screen.contains("filter: z"), "{screen}");
-    assert!(screen.contains("no matching models"), "{screen}");
+    assert!(screen.contains("Search: z"), "{screen}");
+    assert!(screen.contains("No matches"), "{screen}");
     assert!(!screen.contains("vendor/large"), "{screen}");
 }
 
@@ -1975,7 +1975,7 @@ fn the_session_picker_lists_titles_ages_and_orders_by_recency() {
     let screen = draw(&mut app, 100, 30);
 
     assert!(screen.contains("resume session"), "{screen}");
-    assert!(screen.contains("filter: all sessions"), "{screen}");
+    assert!(screen.contains("Search: ▏"), "{screen}");
     assert!(screen.contains("session-fresh"), "{screen}");
     assert!(screen.contains("session-stale"), "{screen}");
     assert!(screen.contains("older work"), "{screen}");
@@ -2038,8 +2038,8 @@ fn the_session_picker_distinguishes_loading_empty_and_no_match() {
 
     let no_match = draw(&mut app, 100, 30);
 
-    assert!(no_match.contains("filter: zzz"), "{no_match}");
-    assert!(no_match.contains("no matching sessions"), "{no_match}");
+    assert!(no_match.contains("Search: zzz"), "{no_match}");
+    assert!(no_match.contains("No matches"), "{no_match}");
 }
 
 #[test]
@@ -2087,7 +2087,7 @@ fn a_finished_child_agent_draws_its_report_and_the_inspect_command() {
 
     let compact = draw(&mut app, 110, 30);
     assert!(compact.contains("sleeping"), "{compact}");
-    assert!(compact.contains("/activity"), "{compact}");
+    assert!(compact.contains("/agents"), "{compact}");
     assert!(
         !compact.contains("added the parser and its tests"),
         "{compact}"
@@ -3366,7 +3366,7 @@ fn a_member_view_keeps_a_running_codemode_calls_nested_audit() {
 }
 
 #[test]
-fn the_board_drawer_shows_its_header_roster_and_feed() {
+fn board_tabs_show_header_and_posts_first() {
     let mut app = state();
 
     swarm_state(&mut app);
@@ -3379,11 +3379,16 @@ fn the_board_drawer_shows_its_header_roster_and_feed() {
         screen.contains("swarm audit · live · 2 posts · $0.25 / $5"),
         "{screen}"
     );
-    assert!(screen.contains("roster"), "{screen}");
-    assert!(screen.contains("@coordinator"), "{screen}");
+    assert!(screen.contains("Members"), "{screen}");
+    assert!(!screen.contains("◆ @coordinator"), "{screen}");
     // A post's row is its sender and its time: every member reads every post,
     // so a route would name the whole swarm.
-    assert!(screen.contains("#2 @parser · "), "{screen}");
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.contains("#2 @parser") && line.contains("00:00:01")),
+        "{screen}"
+    );
     assert!(screen.contains("the parser compiles"), "{screen}");
 }
 
@@ -3872,11 +3877,15 @@ fn fixture_snapshot(
         }],
         by_agent: vec![
             AgentBreakdown {
-                agent: Some("coordinator".to_owned()),
+                agent: Some("root".into()),
                 totals: small_totals(requests),
             },
             AgentBreakdown {
-                agent: Some("reviewer".to_owned()),
+                agent: Some("a1".into()),
+                totals: small_totals(3),
+            },
+            AgentBreakdown {
+                agent: Some("a2".into()),
                 totals: small_totals(2),
             },
             AgentBreakdown {
@@ -3980,7 +3989,7 @@ fn drain_commands(
 }
 
 #[test]
-fn usage_panel_scope() {
+fn usage_tabs_render_each_scope() {
     use dx_core::metrics::UsageScope;
     use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
     use dx_tui::state::UsagePanelScope;
@@ -4035,7 +4044,7 @@ fn usage_panel_scope() {
     // Session is the default and local data loads independently of limits.
     let loading = draw(&mut app, 100, 30);
     assert!(loading.contains("Usage"), "{loading}");
-    assert!(loading.contains("[Session]"), "{loading}");
+    assert!(loading.contains("Session"), "{loading}");
     assert!(loading.contains("All time"), "{loading}");
     assert!(
         loading.contains("Active provider limits: refreshing"),
@@ -4053,7 +4062,13 @@ fn usage_panel_scope() {
         "opening changed the footer totals"
     );
 
-    let session_snapshot = fixture_snapshot(session_scope.clone(), 14, 42_000, "0.18");
+    let mut session_snapshot = fixture_snapshot(session_scope.clone(), 14, 42_000, "0.18");
+    for row in &mut session_snapshot.by_agent {
+        row.totals.charges.reported_usd = Default::default();
+    }
+    let mut short = session_snapshot.by_model[0].clone();
+    short.model = "界".into();
+    session_snapshot.by_model.push(short);
     app.apply_event(UiControl::UsageSnapshot {
         panel_generation,
         request_generation: session_generation,
@@ -4074,48 +4089,87 @@ fn usage_panel_scope() {
     for expected in [
         "Active provider limits: failed",
         "provider refused the limits request",
-        "Snapshot ",
-        "UTC",
-        "incomplete coverage",
-        "unknown dates",
-        "unknown agents",
         "Requests",
         "14",
         "Input",
-        "42,000+",
+        "42K+",
         "Output",
-        "3,100",
+        "3.1K",
         "Reported USD",
         "$0.18+",
         "Cache read",
-        "28,000",
+        "28K",
         "Cache write",
         "—",
         "Reasoning",
         "900",
-        "Go allowance",
-        "$1.25",
-        "Go list cost",
-        "Legacy cost",
-        "$0.05",
-        "Unavailable",
-        "Models",
-        "Agents",
+    ] {
+        assert!(screen.contains(expected), "missing {expected}: {screen}");
+    }
+    let top = screen.lines().find(|row| row.contains("Requests")).unwrap();
+    let bottom = screen
+        .lines()
+        .find(|row| row.contains("Cache write"))
+        .unwrap();
+    for (a, b) in [("Input", "Cache write"), ("Output", "Reasoning")] {
+        let column = |row: &str, label: &str| {
+            ratatui::text::Span::raw(row.split_once(label).unwrap().0).width()
+        };
+        assert_eq!(column(top, a), column(bottom, b), "{screen}");
+    }
+    for field in ["Go allowance", "Go list cost", "Legacy cost", "Unavailable"] {
+        assert!(!screen.contains(field), "{screen}");
+    }
+    assert!(!screen.contains("openrouter:vendor/model-a"));
+    assert!(!screen.contains("Snapshot ") && !screen.contains("Coverage details"));
+    app.step_usage_section(true);
+    let models = draw(&mut app, 180, 80);
+    assert!(
+        models.contains("openrouter:vendor/model-a") && !models.contains("reviewer"),
+        "{models}"
+    );
+    let positions: Vec<_> = models
+        .lines()
+        .filter(|l| l.contains("openrouter:"))
+        // draw emits one symbol per cell, including the continuation of 界.
+        .map(|l| l.split_once("42K+").unwrap().0.chars().count())
+        .collect();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0], positions[1]);
+    assert!(models.contains('█'));
+    assert!(draw(&mut app, 32, 40).contains("42K+"));
+    app.step_usage_section(true);
+    let agents = draw(&mut app, 180, 80);
+    assert!(!agents.contains("read_file"));
+    for expected in [
         "Purpose",
-        "Tools",
-        "Performance",
-        "Context",
-        "Trends",
-        "openrouter:vendor/model-a",
-        "coordinator",
-        "reviewer",
+        "Root",
+        "Subagents",
         "unknown agent",
         "normal work",
         "compaction",
         "warming",
         "/btw",
-        "report generation",
         "unknown legacy purpose",
+    ] {
+        assert!(agents.contains(expected), "missing {expected}: {agents}");
+    }
+    assert_eq!(agents.matches("Subagents").count(), 1);
+    assert!(
+        agents
+            .lines()
+            .any(|l| l.contains("Subagents") && l.split_whitespace().any(|s| s == "5")),
+        "{agents}"
+    );
+    assert!(
+        !agents
+            .lines()
+            .any(|l| l.contains("Agent ") && l.contains("USD"))
+    );
+    app.step_usage_section(true);
+    let tools = draw(&mut app, 180, 80);
+    assert!(!tools.contains("Output speed"));
+    for expected in [
         "read_file",
         "mcp__alpha_server_with_a_long_name__fetch_repository_issue_list",
         "Direct",
@@ -4129,6 +4183,15 @@ fn usage_panel_scope() {
         "cancelled",
         "not executed",
         "truncated",
+    ] {
+        assert!(tools.contains(expected), "missing {expected}: {tools}");
+    }
+    app.step_usage_section(true);
+    let performance = draw(&mut app, 180, 80);
+    assert!(!performance.contains("read_file"));
+    app.step_usage_section(true);
+    app.step_usage_section(true);
+    for expected in [
         "Output speed",
         "38.5 tok/s",
         "Failure rate",
@@ -4139,19 +4202,15 @@ fn usage_panel_scope() {
         "Tool p50",
         "First delta",
         "Context estimates",
-        "Estimated context share by serialized text size, not billed tokens",
-        "serialized_utf8_bytes_v1",
-        "instructions",
+        "Instructions",
+        "400 B",
         "40.0%",
-        "excluded",
-        "Trends",
-        "UTC",
-        "coverage start",
-        "2026-12-13",
-        "2026-12-14",
-        "2026-W51",
+        "██",
     ] {
-        assert!(screen.contains(expected), "missing {expected:?}:\n{screen}");
+        assert!(
+            performance.contains(expected),
+            "missing {expected}: {performance}"
+        );
     }
     assert!(screen.contains("keep this draft"), "{screen}");
     assert_eq!(
@@ -4189,33 +4248,86 @@ fn usage_panel_scope() {
     });
     let limits = draw(&mut app, 140, 40);
     assert!(
-        limits.contains("rolling") && limits.contains("70% left"),
+        limits.contains("OpenCode Go")
+            && limits.lines().any(|l| l.contains("5h")
+                && l.contains("30%")
+                && l.contains("██")
+                && l.contains("░")),
         "{limits}"
     );
     assert!(
-        limits.contains("weekly") && limits.contains("0% left") && limits.contains("rate limited"),
+        limits.contains("Weekly") && limits.contains("100%") && limits.contains("rate limited"),
         "{limits}"
     );
 
     // Compact terminals keep the scope controls, local header, and close hint.
     let compact = draw(&mut app, 48, 14);
     assert!(compact.contains("Usage"), "{compact}");
-    assert!(compact.contains("[Session]"), "{compact}");
-    assert!(compact.contains("Active provider limits"), "{compact}");
+    assert!(compact.contains("Session"), "{compact}");
+    assert!(compact.contains("OpenCode Go"), "{compact}");
+    app.apply_usage_limits(LimitsSnapshot {
+        panel_generation,
+        route: Some("chatgpt".into()),
+        view: LimitsView::Available {
+            windows: vec![dx_tui::bridge::LimitWindow {
+                name: "monthly".into(),
+                unit: dx_tui::bridge::LimitUnit::Percent,
+                used_percent: None,
+                remaining_percent: Some(75),
+                status: dx_tui::bridge::LimitStatus::Ok,
+                reset_at: Some(1),
+                fetched_at: 0,
+            }],
+        },
+    });
+    let monthly = draw(&mut app, 100, 40);
+    assert!(
+        monthly.contains("ChatGPT")
+            && monthly.lines().any(|l| l.contains("Monthly")
+                && l.contains("████░")
+                && l.contains("25% used")
+                && l.contains("reset due")),
+        "{monthly}"
+    );
+    assert!(!monthly.contains("Weekly"), "{monthly}");
+    let narrow = draw(&mut app, 32, 40);
+    assert!(
+        narrow.contains("Monthly") && narrow.contains("25% used"),
+        "{narrow}"
+    );
     assert!(compact.contains("Esc close"), "{compact}");
 
+    app.step_usage_section(false);
+    app.step_usage_section(false);
     let narrow = draw(&mut app, 48, 100);
-    for phrase in [
-        "Estimated context share",
-        "by serialized text size,",
-        "not billed tokens",
-    ] {
-        assert!(narrow.contains(phrase), "{narrow}");
+    for screen in [&narrow, &performance] {
+        assert!(
+            !screen.contains("serialized")
+                && !screen.contains("covered ")
+                && !screen.contains("excluded"),
+            "{screen}"
+        );
+        assert!(
+            screen.lines().any(|row| row.contains("Instructions")
+                && row.contains("400 B")
+                && row.contains("40.0%")),
+            "{screen}"
+        );
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.contains("██") && row.contains("▓▓") && row.contains("▒▒")),
+            "{screen}"
+        );
     }
 
     // A long MCP name elides in the narrow tool row and keeps its outcomes in
     // the row detail below.
+    app.step_usage_section(false);
     let compact_tools = draw(&mut app, 48, 50);
+    app.step_usage_section(true);
+    app.step_usage_section(true);
+    app.step_usage_section(true);
     assert!(
         compact_tools.contains("mcp__alpha_server"),
         "{compact_tools}"
@@ -4249,10 +4361,10 @@ fn usage_panel_scope() {
     assert_eq!(app.usage_panel_scope(), Some(UsagePanelScope::AllTime));
 
     let loading_all = draw(&mut app, 100, 30);
-    assert!(loading_all.contains("[All time]"), "{loading_all}");
+    assert!(loading_all.contains("All time"), "{loading_all}");
     assert!(loading_all.contains("Loading local usage"), "{loading_all}");
     assert!(
-        !loading_all.contains("42,000") && !loading_all.contains("$0.18+"),
+        !loading_all.contains("42K") && !loading_all.contains("$0.18+"),
         "session data leaked into the all-time view: {loading_all}"
     );
 
@@ -4265,7 +4377,7 @@ fn usage_panel_scope() {
     });
     let still_all = draw(&mut app, 100, 30);
     assert!(still_all.contains("Loading local usage"), "{still_all}");
-    assert!(!still_all.contains("42,000"), "{still_all}");
+    assert!(!still_all.contains("42K"), "{still_all}");
 
     let all_snapshot = fixture_snapshot(all_scope.clone(), 99, 99_000, "2.50");
     app.apply_event(UiControl::UsageSnapshot {
@@ -4275,7 +4387,7 @@ fn usage_panel_scope() {
         result: Ok(Box::new(all_snapshot.clone())),
     });
     let all_screen = draw(&mut app, 140, 60);
-    assert!(all_screen.contains("99,000+"), "{all_screen}");
+    assert!(all_screen.contains("99K+"), "{all_screen}");
     assert!(all_screen.contains("$2.50+"), "{all_screen}");
 
     // All time -> Session while the all-time response is still on its way.
@@ -4305,7 +4417,7 @@ fn usage_panel_scope() {
     });
     let still_loading_session = draw(&mut app, 100, 30);
     assert!(
-        still_loading_session.contains("[Session]"),
+        still_loading_session.contains("Session"),
         "{still_loading_session}"
     );
     assert!(
@@ -4313,7 +4425,7 @@ fn usage_panel_scope() {
         "{still_loading_session}"
     );
     assert!(
-        !still_loading_session.contains("99,000"),
+        !still_loading_session.contains("99K"),
         "a stale all-time response overwrote the session view: {still_loading_session}"
     );
 
@@ -4324,9 +4436,9 @@ fn usage_panel_scope() {
         result: Ok(Box::new(session_snapshot)),
     });
     let session_again = draw(&mut app, 140, 60);
-    assert!(session_again.contains("42,000+"), "{session_again}");
+    assert!(session_again.contains("42K+"), "{session_again}");
     assert!(session_again.contains("$0.18+"), "{session_again}");
-    assert!(!session_again.contains("99,000"), "{session_again}");
+    assert!(!session_again.contains("99K"), "{session_again}");
 
     // Escape/close returns to the unchanged composer and sends only the
     // limits-close command.
@@ -4377,9 +4489,9 @@ fn usage_panel_empty_history_and_quota_unavailable() {
 
     app.apply_usage_limits(LimitsSnapshot {
         panel_generation,
-        route: Some("chatgpt".to_owned()),
+        route: Some("openrouter".to_owned()),
         view: LimitsView::Unavailable {
-            reason: "ChatGPT does not publish a quota endpoint".to_owned(),
+            reason: "not a subscription".to_owned(),
         },
     });
     app.apply_event(UiControl::UsageSnapshot {
@@ -4397,16 +4509,20 @@ fn usage_panel_empty_history_and_quota_unavailable() {
         "{screen}"
     );
     assert!(
-        screen.contains("Active provider limits: unavailable"),
+        !screen.contains("not a subscription")
+            && !screen.contains("Provider usage")
+            && !screen.contains("Active provider limits"),
         "{screen}"
     );
+    assert!(!screen.contains("Reported USD"));
+    app.step_usage_section(false);
+    app.step_usage_section(false);
+    let empty = draw(&mut app, 100, 60);
     assert!(
-        screen.contains("ChatGPT does not publish a quota endpoint"),
-        "{screen}"
-    );
-    assert!(
-        screen.contains("Reported USD") && screen.contains('—'),
-        "missing amounts must stay unknown: {screen}"
+        empty.contains("No usage recorded")
+            && !empty.contains("Output speed")
+            && !empty.contains("Context estimates"),
+        "{empty}"
     );
     assert!(
         !screen.contains("$0.00"),
@@ -4449,7 +4565,7 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
         panel_generation,
         route: Some("opencode-go".to_owned()),
         view: LimitsView::Unavailable {
-            reason: "no documented quota endpoint".to_owned(),
+            reason: "account changed; reopen usage for current limits".to_owned(),
         },
     });
     app.apply_event(UiControl::UsageSnapshot {
@@ -4461,14 +4577,14 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
 
     let screen = draw(&mut app, 100, 30);
     assert!(screen.contains("Usage"), "{screen}");
-    assert!(screen.contains("[Session]"), "{screen}");
+    assert!(screen.contains("Session"), "{screen}");
     assert!(
         screen.contains("Cannot load local usage: state directory is unreadable"),
         "{screen}"
     );
     assert!(
-        screen.contains("Active provider limits: unavailable")
-            && screen.contains("no documented quota endpoint"),
+        screen.contains("Provider usage unavailable")
+            && screen.contains("account changed; reopen usage"),
         "{screen}"
     );
     assert!(screen.contains("Esc close"), "{screen}");
@@ -4476,8 +4592,7 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
 }
 
 #[test]
-fn usage_panel_trends_use_one_timezone_label() {
-    use dx_core::metrics::UsageScope;
+fn usage_context_without_performance_samples() {
     use dx_tui::bridge::TuiCommand;
     use tokio::sync::mpsc;
 
@@ -4497,36 +4612,42 @@ fn usage_panel_trends_use_one_timezone_label() {
         })
         .expect("snapshot request");
 
-    let mut snapshot = fixture_snapshot(UsageScope::AllTime, 2, 200, "0.10");
-    snapshot.scope = scope.clone();
-    snapshot.trends.timezone.clear();
-
+    let mut snapshot = empty_snapshot(scope.clone());
+    snapshot.context_estimates = fixture_snapshot(scope.clone(), 2, 200, "0.10").context_estimates;
+    for share in &mut snapshot.context_estimates.shares {
+        share.bytes *= 10_000;
+    }
     app.apply_event(UiControl::UsageSnapshot {
         panel_generation,
         request_generation,
         scope,
         result: Ok(Box::new(snapshot)),
     });
-
-    let screen = draw(&mut app, 180, 80);
-    assert!(screen.contains("Trends (UTC)"), "{screen}");
-    assert!(screen.contains("Daily (UTC)"), "{screen}");
-    assert!(screen.contains("Weekly (UTC)"), "{screen}");
-    assert!(!screen.contains("Daily ()"), "{screen}");
-    assert!(!screen.contains("Weekly ()"), "{screen}");
+    app.step_usage_section(false);
+    app.step_usage_section(false);
+    let screen = draw(&mut app, 120, 60);
+    assert!(
+        screen.contains("Context estimates")
+            && screen.contains("4 MB")
+            && screen.contains("800 KB")
+            && screen.contains("▓▓")
+            && !screen.contains("No usage recorded")
+            && !screen.contains("Output speed"),
+        "{screen}"
+    );
 }
 
 #[test]
-fn usage_panel_save_report_discloses_scope_and_shows_saved_path() {
-    use dx_tui::bridge::{TuiCommand, UsageReportState};
+fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::bridge::TuiCommand;
     use tokio::sync::mpsc;
 
     let mut app = state();
-    app.set_input("draft stays");
     let (commands, mut received) = mpsc::unbounded_channel();
-    let before_entries = app.transcript.entries.clone();
-
     app.open_usage_panel(&commands);
+    drain_commands(&mut received);
+    app.toggle_usage_scope(&commands);
     let opened = drain_commands(&mut received);
     let (panel_generation, request_generation, scope) = opened
         .iter()
@@ -4540,97 +4661,59 @@ fn usage_panel_save_report_discloses_scope_and_shows_saved_path() {
         })
         .expect("snapshot request");
 
-    // R cannot generate before a frozen snapshot has loaded.
-    app.request_usage_report(&commands);
-    assert!(
-        drain_commands(&mut received).is_empty(),
-        "a report was requested without a snapshot"
-    );
+    let mut snapshot = empty_snapshot(scope.clone());
+    snapshot.trends = fixture_snapshot(UsageScope::AllTime, 2, 200, "0.10").trends;
+    snapshot.scope = scope.clone();
+    let monday = 1_797_206_400;
+    snapshot.coverage.generated_at = monday + 3 * 86_400;
+    snapshot.trends.daily[0].starts_at = monday;
+    snapshot.trends.daily[1].starts_at = monday + 2 * 86_400;
+    snapshot.trends.daily[1].totals.input_tokens = fixture_u64_total(&[Some(220)]);
 
-    let snapshot = fixture_snapshot(scope.clone(), 14, 42_000, "0.18");
     app.apply_event(UiControl::UsageSnapshot {
         panel_generation,
         request_generation,
-        scope: scope.clone(),
-        result: Ok(Box::new(snapshot.clone())),
-    });
-
-    let ready = draw(&mut app, 180, 80);
-    assert!(ready.contains("[R] Save HTML"), "{ready}");
-    assert!(ready.contains("aggregate usage data"), "{ready}");
-    assert!(ready.contains("active model"), "{ready}");
-    assert!(ready.contains("may incur usage"), "{ready}");
-
-    app.request_usage_report(&commands);
-    let requested = drain_commands(&mut received);
-    assert_eq!(requested.len(), 1, "{requested:?}");
-    match &requested[0] {
-        TuiCommand::GenerateUsageReport {
-            panel_generation: panel,
-            request_generation: request,
-            scope: requested_scope,
-            snapshot: requested_snapshot,
-        } => {
-            assert_eq!(*panel, panel_generation);
-            assert_eq!(*request, request_generation);
-            assert_eq!(requested_scope, &scope);
-            assert_eq!(requested_snapshot.as_ref(), &snapshot);
-        }
-        other => panic!("unexpected command {other:?}"),
-    }
-
-    // A second R while generating does not start another report.
-    app.request_usage_report(&commands);
-    assert!(drain_commands(&mut received).is_empty());
-
-    let generating = draw(&mut app, 180, 80);
-    assert!(
-        generating.contains("Generating HTML report"),
-        "{generating}"
-    );
-    assert!(
-        generating.contains("Esc closes and cancels"),
-        "{generating}"
-    );
-
-    let path = "/state/dx/reports/usage-report-1.html";
-    app.apply_event(UiControl::UsageReport {
-        panel_generation,
-        request_generation,
-        scope: scope.clone(),
-        state: UsageReportState::Saved {
-            path: path.to_owned(),
-        },
-    });
-    let saved = draw(&mut app, 180, 80);
-    assert!(saved.contains(path), "{saved}");
-
-    // A late failure from an older request cannot replace the saved path.
-    app.apply_event(UiControl::UsageReport {
-        panel_generation,
-        request_generation: request_generation - 1,
-        scope: scope.clone(),
-        state: UsageReportState::Failed {
-            message: "stale failure".to_owned(),
-        },
-    });
-    let still_saved = draw(&mut app, 180, 80);
-    assert!(still_saved.contains(path), "{still_saved}");
-    assert!(!still_saved.contains("stale failure"), "{still_saved}");
-
-    app.apply_event(UiControl::UsageReport {
-        panel_generation,
-        request_generation,
         scope,
-        state: UsageReportState::Cancelled,
+        result: Ok(Box::new(snapshot)),
     });
+
+    app.step_usage_section(false);
+    let short = draw(&mut app, 48, 16);
     assert!(
-        draw(&mut app, 180, 80).contains("Report generation cancelled"),
-        "cancelled status is not shown"
+        short.contains("[ ] week") && short.contains("t today"),
+        "{short}"
     );
-    assert_eq!(app.input(), "draft stays");
-    assert_eq!(
-        app.transcript.entries, before_entries,
-        "report status changed the transcript"
-    );
+    for width in [100, 48, 32] {
+        let screen = draw(&mut app, width, 60);
+        for label in [
+            "Mon",
+            "Tue",
+            "Wed",
+            "Thu",
+            "Fri",
+            "Sat",
+            "Sun",
+            "360 tokens",
+            "UTC",
+            "█",
+        ] {
+            assert!(screen.contains(label), "missing {label}: {screen}");
+        }
+        if width >= 48 {
+            for (name, first, third) in [
+                ("Requests", "1", "2"),
+                ("Input", "100", "220"),
+                ("Output", "20", "20"),
+            ] {
+                let row = screen.lines().find(|row| row.contains(name)).unwrap();
+                let values = row
+                    .split_once(name)
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .collect::<Vec<_>>();
+                assert_eq!(&values[..3], &[first, "0", third], "{screen}");
+            }
+        }
+    }
 }

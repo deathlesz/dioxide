@@ -74,6 +74,8 @@ impl AppState {
         !self.completions.dismissed
             && !self.completions.items.is_empty()
             && !self.help
+            && self.login.picker.is_none()
+            && self.login.modal.is_none()
             && self.catalog.picker.is_none()
             && self.sessions.picker.is_none()
             && self.reasoning.picker.is_none()

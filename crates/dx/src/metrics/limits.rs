@@ -233,6 +233,25 @@ fn finish(
             },
             None,
         ),
+        FetchOutcome::Limits(RouteLimits::ChatGpt(usage)) => {
+            let windows = usage
+                .into_iter()
+                .map(|w| LimitWindow {
+                    name: w.name.to_owned(),
+                    unit: LimitUnit::Percent,
+                    used_percent: Some(w.percent_used),
+                    remaining_percent: Some(100 - w.percent_used),
+                    status: if w.limited {
+                        LimitStatus::RateLimited
+                    } else {
+                        LimitStatus::Ok
+                    },
+                    reset_at: w.reset_at,
+                    fetched_at,
+                })
+                .collect();
+            (LimitsView::Available { windows }, None)
+        }
         FetchOutcome::Limits(RouteLimits::Available(usage)) => {
             let windows = usage
                 .windows
@@ -369,6 +388,12 @@ fn failed_view(route: Route, error: ProviderError) -> (LimitsView, Option<Instan
 
             (LimitsView::Failed { message }, until)
         }
+        ProviderError::Auth(_) if route == Route::ChatGpt => (
+            LimitsView::Failed {
+                message: "ChatGPT rejected the usage token or workspace".to_owned(),
+            },
+            None,
+        ),
         ProviderError::Auth(_) => (
             LimitsView::Failed {
                 message: format!(

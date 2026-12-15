@@ -88,17 +88,21 @@ In the TUI:
 | `/attach`, `@path` | Attach an image / mention a file |
 | `/btw <question>` | Side question that never enters the conversation |
 | `/handoff` | Summarize and continue in a fresh session |
-| `/activity`, `/agents`, `↓` | Open the activity menu, or the swarm board while a swarm is live |
+| `/agents` | Browse subagents. ↓ opens the active swarm board or otherwise subagents. |
+| `/process` | Browse processes; Enter shows output, s requests a stop. Use `/process list`, `view <id>` or `stop <id>` directly. |
 | `/usage` | On-demand local usage panel for the current session or all time |
-| `R` (in `/usage`) | Save a local HTML report; sends aggregate snapshot data to the active model and may incur usage |
 | `/swarm <task>` | Start a swarm of coordinated members |
 | `/tasks`, `/mcp` | Inspect your task list and MCP servers |
-| `/login`, `/logout` | Manage credentials |
+| `/login [provider]`, `/logout <provider>` | Search and choose a provider with `/login`, or sign in directly with `openrouter`, `opencode-go` or `chatgpt`. `/logout` removes the named credential. |
 | `↑` / `↓` | Recall earlier prompts |
 
-`/usage` reads local measurements without contacting a provider: **Session** covers the current session's resumed history and attributable child agents, and **All time** covers every locally recorded session across projects. Agent and purpose rows are separate dimensions, not additive totals. Opening the panel separately queries only the selected subscription route's limits (OpenCode Go when available; ChatGPT and OpenRouter are labelled unavailable without a request). Missing readings stay `—`, never zero; context shares are serialized UTF-8 byte estimates, not billed tokens or dollars, and speed uses only measured generation windows.
+Use Tab/Right and Shift+Tab/Left to browse usage pages; `s` switches scope without changing pages. `/usage` reads local measurements without contacting a provider: **Session** covers the current session's resumed history and attributable child agents, and **All time** covers every locally recorded session across projects. Agent and purpose rows are separate dimensions, not additive totals. Overview shows percentage used and reset times for the selected subscription’s reported windows (5h, weekly, monthly). OpenCode Go uses its key; ChatGPT requires separate usage authorization. OpenRouter is not queried. Missing readings stay `—`, never zero; context shares are serialized UTF-8 byte estimates, not billed tokens or dollars, and speed uses only measured generation windows.
 
-In the `R` saved-report flow, the open panel's frozen snapshot stays local until explicitly generating a report. The aggregate snapshot (with tool and agent names pseudonymized, no conversation, local paths, account details, call IDs, or quota payloads) is sent to the active model as a separate bounded, tool-free request; this may incur usage and is recorded as report generation after the snapshot is frozen. There are no automatic retries or fallback model. The model only chooses a bounded declarative layout; dx renders self-contained local HTML with escaped labels, restrictive CSP, and inert charts, then saves a unique owner-only file under `$XDG_STATE_HOME/dx/reports/` and shows its path without launching a browser. Closing the panel cancels an in-progress report, and failures or cancellation create no file. See [docs/usage-metrics.md](docs/usage-metrics.md) for the schema, storage, estimation limits, quota support, and export compatibility.
+In **All time → History**, use `[` and `]` to move one week at a time and `t` to return to this week. Each UTC week runs Monday–Sunday. Bar heights compare daily input plus output tokens against the busiest day that week. Performance shows estimated context composition by text size, not billed tokens.
+
+For optional ChatGPT limits, sign in with dx and supply a ChatGPT backend access token via `DX_CHATGPT_USAGE_TOKEN` and, for a specific workspace, `DX_CHATGPT_ACCOUNT_ID`. Use the same account as your dx login. The meters reflect the supplied token, not necessarily your inference account. dx does not read Codex credentials or refresh this separate token; replace it and restart dx when it expires. Never use an OpenAI API key or a refresh token here.
+
+See [docs/usage-metrics.md](docs/usage-metrics.md) for the schema, storage, estimation limits, quota support, and export compatibility.
 
 ## Diagnostics
 
@@ -151,7 +155,7 @@ bearer_token_env = "LINEAR_TOKEN"   # env var name, never the token
 plan = "read-only"                  # allow in plan mode
 ```
 
-The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage measurements, saved reports, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
+The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage measurements, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
 
 ### Automatic compaction
 
@@ -244,7 +248,7 @@ return {process: id, tail: so_far.content.split("\n").slice(-5), task: task.cont
 
 The coordinator posts each member's brief to the board and delegates over it. Every `spawn_agents` entry joins the swarm while one is live, so `name`, `count`, and `brief` decide the roster.
 
-- **Addressing.** `@name` and `@group` message a member from the composer, and `@all` addresses everyone while a swarm is live. `↓` with a one-line draft (when prompt history does not take it) opens the board: roster, posts, and the selected post in full, with `Enter` opening a member's live conversation.
+- **Addressing.** `@name` and `@group` message a member from the composer, and `@all` addresses everyone while a swarm is live. `↓` with a one-line draft (when prompt history does not take it) opens the board. `/swarm` and `/swarm board` start on Posts. Tab/Right and Shift+Tab/Left switch between Posts and Members. Press `p` to filter posts or `Enter` to read a post or open a member’s conversation.
 - **Budget.** `[swarm] budget_usd` (default `5`) or `/swarm --budget <usd>` caps the coordinator's and the members' spend. `/swarm budget <usd>` raises it; on exhaustion dx posts once and every member pauses after its current step.
 - **Landing.** Worktree members are cut from the swarm's own integration branch (`dx/<session>/swarm-<name>`) and land on it with `swarm_land`, which commits, rebases, fast-forwards, and posts the landing — with the optional `report` the member adds for anything the summary cannot carry — to the board for `@coordinator`. A conflict aborts with the files named; the user's checkout, branch, and index are never touched, and no worktree or branch is ever deleted.
 - **Ending.** `/swarm finish` marks the members removed, keeps their worktrees and branches, and reports where the integration branch is so you can review and merge it yourself.

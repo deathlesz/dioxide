@@ -2,7 +2,7 @@
 
 `dx` records local usage measurements in owner-only state under
 `$XDG_STATE_HOME/dx`, reduces them into one offline `UsageSnapshotV1`, and uses
-that same snapshot for the usage panel, saved HTML reports, and evaluation
+that same snapshot for the usage panel and evaluation
 exports. The existing journal and usage ledger remain authoritative for
 dispatch and billing; measurements add correlation, timing, tool, coverage,
 context, and trend detail without replacing them.
@@ -163,7 +163,7 @@ retries. It correlates with the journal and ledger through
 | `generation_id` | string | yes | Provider generation identity for billing deduplication, when reported. |
 | `route` | string | yes | Billing route id when known (`openrouter`, `opencode-go`, `chatgpt`). |
 | `model` | string | no | Model id the request named. |
-| `purpose` | string | no | `turn`, `compaction`, `warming`, `btw`, `report`, or `legacy_unknown`. |
+| `purpose` | string | no | `turn`, `compaction`, `warming`, `btw`, or `legacy_unknown`. |
 | `input_tokens`, `output_tokens` | integer | yes | Provider-reported token counts. |
 | `cache_read_tokens`, `cache_write_tokens` | integer | yes | Provider-reported cache subsets; never added to input/output totals. |
 | `reasoning_tokens` | integer | yes | Provider-reported reasoning subset of output; never added to totals. |
@@ -577,7 +577,7 @@ original records, never from rebuild time.
 ## Reduction rules that consumers can rely on
 
 - Share the existing `usage::summarize` billing rules instead of recomputing
-  billing in UI or report code. Merge usage by `(session_id, request_id)`;
+  billing in UI code. Merge usage by `(session_id, request_id)`;
   preserve distinct billable requests even when provider generation ids
   collide, and count generation identities separately. Join measurements by
   stable identity (`RequestKey`, `call_id`, `parent_call_id`), never by
@@ -597,7 +597,7 @@ original records, never from rebuild time.
   `UsageSnapshotV1` is the only format needed by the eval runner. Quota limits
   are not part of this snapshot and are never fetched during export or evals.
 
-## Usage panel and saved HTML reports
+## Usage panel
 
 ### Panel scope
 
@@ -605,82 +605,31 @@ original records, never from rebuild time.
 the current session including resumed history and attributable child agents;
 **All time** covers every locally recorded session across projects. Child
 records join the owning root session and are never counted in two roots. The
-Models, Agents, Purpose, Tools, Performance, Context, and Trends sections are
-different dimensions: agents and purposes are not additive totals, and a
-report-origin request is labelled `report generation` rather than normal work.
+Overview page shows totals and limits. Tab/Right and Shift+Tab/Left cycle through
+Overview, Models, Agents, Tools, Performance and History. Press `s` to change scope.
+Agents lists purposes separately; the two breakdowns are not additive.
+Performance shows estimated context composition by bytes and percentage.
+In All time, History charts one UTC week (Monday to Sunday) with daily
+requests, input and output. Bars compare combined token counts within the week.
+Use `[` and `]` for the previous and next week, and `t` for this week.
 
 The panel loads its snapshot from local state only. Opening it also asks the
 selected subscription route for current limits, independently of the chosen
 scope; limits never affect historical totals or trigger a snapshot refresh.
 The panel shows missing values as `—`, partial known subtotals as marked (`+`
-in the panel, with known/eligible counts in HTML), and reported zero as zero.
-
-### Explicit `R` report flow
-
-Pressing `R` in the panel is the only way to generate a saved HTML report. The
-panel states that aggregate usage data goes to the active model and may incur
-usage. `R` is ignored while the snapshot is loading and while a report request
-is already in flight. Scope changes and closing the panel cancel an in-flight
-report; a cancelled, invalid, or failed request creates no file.
-
-The report uses the panel's frozen snapshot for the selected scope. The
-snapshot is sent as a separate bounded request (24 KiB prompt cap, 8 KiB layout
-response cap) with one user message, no conversation history, no session
-correlation id, no tools, no local paths, no account details, no call IDs, and
-no quota payloads. OpenCode Go requires a session header; each report gets a
-fresh random value unrelated to the conversation. It asks for a report design only. Model, agent, tool, and
-route labels are replaced by opaque pseudonyms before sending; only safe
-aggregate counts, fixed labels, and allowlisted coverage names leave the
-process.
-
-Report generation is one-shot: automatic transport retries (including route
-retry classes) are disabled, no fallback model is used, and a rejected or
-cancelled request is never replayed. The request is accounted as report
-generation after the snapshot was frozen: its usage record uses `kind:
-"report"`, its measurement uses `purpose: "report"`, and observed usage is
-preserved on failure or cancellation. The frozen snapshot itself does not
-include this later report-generation request, and the flow creates no
-conversation turn, transcript entry, or user-visible message.
-
-### Local layout and HTML contract
-
-The model returns only `ReportLayoutV1`: a schema version, one of the fixed
-palettes, and an ordered list of allowed section IDs with chart type and
-grouping. `summary` and `coverage` are required; unknown fields, labels,
-numbers, HTML, CSS, URLs, scripts, duplicate sections, oversized layouts, and
-invalid chart/grouping combinations are rejected. Every displayed value is
-bound locally from the frozen snapshot, every snapshot string is HTML-escaped,
-and no model-provided markup is rendered.
-
-Saved reports are self-contained HTML with a restrictive CSP (`default-src 'none';` with scripts, images, connections, fonts, objects, bases, and forms denied; inline style allowed only for the local stylesheet), static local CSS, no scripts, links, forms, frames, remote assets, or images, and inert CSS-bar or inline-SVG line charts. A
-recorded zero renders as a zero value and flat baseline; missing buckets render
-as missing (`—` or a no-buckets notice), never as zero. The HTML contains only
-aggregate snapshot data (including model, agent, tool, and route names from
-the snapshot), never prompts, tool arguments, local paths, account details,
-call IDs, or quota payloads.
-
-Reports are written atomically under `$XDG_STATE_HOME/dx/reports/` as
-`usage-report-<unix>-<uuid>.html`: the directory is created owner-only `0700`,
-the temporary file is written and synced `0600`, published without
-overwriting an existing name, and the directory entry is synced. Repeated
-saves choose new names. The panel shows the saved path and never launches a
-browser.
+in the panel), and reported zero as zero.
 
 ## Storage, privacy, estimation limits, and export compatibility
 
 - **Storage.** State lives under `$XDG_STATE_HOME/dx`: session journals,
 owner-only measurement sidecars `sessions/<id>/metrics.v1.jsonl`, the usage
-ledger `usage/ledger.jsonl`, and saved reports `reports/usage-report-*.html`.
-Measurement sidecars and report files are created lazily on first use with
+ledger `usage/ledger.jsonl`. Measurement sidecars are created lazily on first use with
 owner-only permissions; a malformed or truncated measurement tail is recorded
 as a gap, never guessed away.
 - **Privacy.** Measurements store identifiers, names, counts, byte lengths,
 durations, and outcome words only — never prompts, assistant text, tool
 arguments, results, commands, paths from arguments, headers, credentials,
-account IDs, provider error bodies, or raw request payloads. Report prompts
-carry only safe aggregate numbers, fixed labels, and pseudonyms, and report
-inputs or outputs are never logged. Report failures shown in the panel use
-fixed messages rather than raw provider bodies.
+account IDs, provider error bodies, or raw request payloads.
 - **Costs and estimation limits.** Charges remain exact decimal strings grouped
 by source (`reported_usd`, `go_allowance`, `go_list_cost_fallback`,
 `legacy_unknown`, `unavailable`); cache read/write and reasoning tokens are
@@ -692,14 +641,14 @@ journals without timings never make speed look faster. Failure rate and cache
 fraction use only their stated terminal or compatible denominators; all
 empty denominators are null, not zero.
 - **Quota support.** Quota limits are not part of `UsageSnapshotV1` and are
-never fetched for snapshots, saved reports, exports, or evals. Only the
+never fetched for snapshots, exports, or evals. Only the
 selected subscription route is queried, and only when the panel opens; the
 capability matrix below records what is documented for each route. OpenRouter
 is pay-as-you-go and its key endpoint is not a subscription allowance, so it
-is not queried; ChatGPT has no documented plan-usage endpoint, so no request is
-made. Neither route falls back to a provider request to discover capacity.
+is not queried. ChatGPT uses an optional, separately authorized Codex backend
+read. No route sends an inference request to discover capacity.
 - **Export compatibility.** `UsageSnapshotV1` is the single versioned snapshot
-schema used by the panel, saved reports, the evaluation runner, and machine
+schema used by the panel, the evaluation runner, and machine
 JSON export (`dx usage --json`/`--format json`); there is no legacy JSON
 renderer. Within `schema_version: 1`, only additive optional object fields and
 new open metric keys are compatible; field order is never significant, while
@@ -711,7 +660,7 @@ as reported cash.
 
 ## Subscription limits and capability matrix
 
-Verified against public provider documentation on 2026-12-14. No live API
+Based on provider documentation and the Codex backend client. No live API
 requests were made. The `/usage` panel queries only the currently selected
 subscription route, on explicit panel open; it never polls, never queries
 limits during export or evals, and never treats a model catalog, a per-request
@@ -720,8 +669,8 @@ charge, or an error response as remaining capacity.
 | Route | Subscription? | Read-only quota source | Authorization scope | Rate limits | Reset semantics | Panel behavior |
 | --- | --- | --- | --- | --- | --- | --- |
 | OpenCode Go | Yes | `GET https://opencode.ai/inference/go/v1/usage` (`## Usage` and `## Usage limits` in <https://opencode.ai/docs/console/go/>) | `Authorization: Bearer <token>` using the same key as Go chat: on Go and Go Plus, the subscriber's personal API key or a service-account key; on Go Teams, any member's personal API key. Missing or invalid keys return `401`; keys Go does not cover return `403` (for example a workspace with no active Go subscription). | No endpoint-specific rate limit is documented. `429` is still handled; when it carries `Retry-After` delta-seconds, dx refuses to start another read until that wait has passed. Reads happen only on panel open; there is no polling and duplicate in-flight reads are shared. | One `rolling` meter for the 5-hour limit (20% of monthly allowance; the window starts on first use and lasts five hours; before it starts `resetsAt` is five hours from now), one `weekly` meter (50% of monthly allowance; resets Monday 00:00 UTC), and one `monthly` meter (resets every month of the billing cycle). `percent` is a whole number 0–100 of the limit used; `status` is `ok` or `rate-limited`; `resetsAt` is ISO 8601. | Available: one window per reported meter with unit `percent`, used percentage as reported, remaining percentage (`100 - used`, so zero remaining is explicit), optional reset instant parsed to Unix seconds (absent or unparseable stays absent), provider status, and fetch timestamp. |
-| ChatGPT | Yes | None documented. The public documentation points users to the usage dashboard at <https://chatgpt.com/codex/settings/usage> or Codex `/status` (<https://learn.chatgpt.com/docs/pricing>, <https://learn.chatgpt.com/docs/sign-in-with-chatgpt>). The sign-in grant carries `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, which authorizes inference and catalog access, not a documented usage endpoint. | Not applicable: no documented, authorized quota endpoint exists for this subscription. dx does not probe undocumented/private endpoints or issue a generation to discover capacity. | Not applicable. | Not applicable. | Unavailable, explicitly labelled, with zero network requests. |
-| OpenRouter | No (pay-as-you-go API credits) | A read-only key endpoint is documented at `GET https://openrouter.ai/api/v1/key` (<https://openrouter.ai/docs/api_reference/limits>) returning `limit`, `limit_reset`, `limit_remaining`, `budgets`, and `effective_budget`, with `X-RateLimit-*` headers on some free-model/key-management errors. It is not a subscription allowance and this panel is scoped to subscription limits, so it is not queried. | Not queried. | Not queried. | Not queried (`limit_reset` is the key's own reset period when its per-key cap applies). | Unavailable, explicitly labelled, with zero network requests; `provider.base_url` is never contacted for limits. |
+| ChatGPT | Yes | `GET https://chatgpt.com/backend-api/wham/usage` (Codex backend; not a stable public API) | Requires dx ChatGPT sign-in and a separate `DX_CHATGPT_USAGE_TOKEN` bearer; optional `DX_CHATGPT_ACCOUNT_ID` selects the workspace. The dx OAuth grant targets api.openai.com and is never sent here. | One read on open; honors 429 Retry-After delta-seconds. | Uses the reported primary and secondary window durations and Unix reset instants. | Shows percentage used for recognized 5h, weekly and 30-day windows. No inference or polling. |
+| OpenRouter | No (pay-as-you-go API credits) | A read-only key endpoint is documented at `GET https://openrouter.ai/api/v1/key` (<https://openrouter.ai/docs/api_reference/limits>) returning `limit`, `limit_reset`, `limit_remaining`, `budgets`, and `effective_budget`, with `X-RateLimit-*` headers on some free-model/key-management errors. It is not a subscription allowance and this panel is scoped to subscription limits, so it is not queried. | Not queried. | Not queried. | Not queried (`limit_reset` is the key's own reset period when its per-key cap applies). | Hidden, with zero network requests; `provider.base_url` is never contacted for limits. |
 
 ### Limits request safety
 
@@ -732,7 +681,7 @@ charge, or an error response as remaining capacity.
 - The encoded request token contains only the panel generation, canonical route
   id, and current authentication generation. No secret is part of the token,
   diagnostics, logs, or snapshot.
-- Unsupported routes (OpenRouter and ChatGPT) and unconnected credentials make
+- OpenRouter and subscriptions missing the required credentials make
   zero requests. 401, 403, 429, timeout, transport, and malformed-response
   failures carry fixed messages only: raw response bodies and provider error
   text are never shown, logged, or stored.

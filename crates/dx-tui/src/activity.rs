@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 pub(crate) struct Activity {
     pub open: bool,
     pub processes: bool,
-    opened: bool,
     pub area: Option<ratatui::layout::Rect>,
     selected: [Option<String>; 2],
     pub detail: Option<(u64, String)>,
@@ -32,13 +31,14 @@ pub(crate) struct Row<'a> {
 }
 
 impl Activity {
-    pub fn open(state: &mut AppState) {
+    pub fn open(state: &mut AppState, processes: bool) {
+        state.board.open = false;
         let drawer = &mut state.activity;
-        if !drawer.opened {
-            drawer.processes = state.agents.views.is_empty() && !state.processes.views.is_empty();
-            drawer.opened = true;
-        }
-
+        drawer.processes = processes;
+        drawer.confirm = None;
+        drawer.detail = None;
+        drawer.output = None;
+        drawer.detail_scroll = 0;
         drawer.open = true;
         drawer.area = None;
         Self::remember_selection(state);
@@ -161,7 +161,6 @@ impl Activity {
         } else {
             match key {
                 KeyCode::Esc => drawer.open = false,
-                KeyCode::Left | KeyCode::Right => drawer.processes = !drawer.processes,
                 KeyCode::Up | KeyCode::Down => {
                     let next = if key == KeyCode::Up {
                         index.saturating_sub(1)

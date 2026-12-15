@@ -1698,7 +1698,7 @@ fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool)
         heading.push_str(" · worktree");
     }
     if !expanded && card.report.is_some() {
-        heading.push_str(" · /activity");
+        heading.push_str(" · /agents");
     }
 
     let dim = Style::default().fg(theme.dim);
@@ -3898,7 +3898,7 @@ mod tests {
         assert!(
             after
                 .iter()
-                .any(|line| line.contains("Agent a2 · worker · sleeping · /activity")),
+                .any(|line| line.contains("Agent a2 · worker · sleeping · /agents")),
             "the card did not take its report: {after:?}"
         );
     }

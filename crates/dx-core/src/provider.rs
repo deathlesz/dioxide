@@ -51,7 +51,7 @@ pub struct ProviderRequest {
     pub cache_policy: CachePolicy,
     /// Whether the transport may automatically retry a rejected send.
     ///
-    /// One-shot report requests disable this so a rejected model request is
+    /// One-shot requests can disable this so a rejected model request is
     /// reported instead of re-sent, including route-specific retry classes.
     pub automatic_retries: bool,
     /// Live local measurement tracker for this logical request, when installed.

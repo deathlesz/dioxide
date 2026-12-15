@@ -1,7 +1,7 @@
 //! Versioned local measurements and offline usage snapshots.
 //!
 //! These types are the contract shared by measurement collection, the offline
-//! reducer, the usage panel, and saved HTML reports. `schema_version` versions
+//! reducer and the usage panel. `schema_version` versions
 //! the contract: additive fields stay in version 1, and a missing reading stays
 //! null or absent instead of becoming zero.
 //!
@@ -121,20 +121,17 @@ pub enum Purpose {
     Warming,
     /// A `/btw` side question.
     Btw,
-    /// A saved-report design or generation request.
-    Report,
     /// An unrecognized or legacy purpose word.
     #[default]
     LegacyUnknown,
 }
 
 impl Purpose {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Turn,
         Self::Compaction,
         Self::Warming,
         Self::Btw,
-        Self::Report,
         Self::LegacyUnknown,
     ];
 
@@ -145,7 +142,6 @@ impl Purpose {
             "compaction" => Self::Compaction,
             "warming" => Self::Warming,
             "btw" => Self::Btw,
-            "report" => Self::Report,
             _ => Self::LegacyUnknown,
         }
     }
@@ -156,7 +152,6 @@ impl Purpose {
             Self::Compaction => "compaction",
             Self::Warming => "warming",
             Self::Btw => "btw",
-            Self::Report => "report",
             Self::LegacyUnknown => "legacy_unknown",
         }
     }
@@ -625,7 +620,7 @@ fn elapsed_ms(duration: std::time::Duration) -> u64 {
 /// The owning session id is carried here explicitly and never inferred from a
 /// provider wire session id: child agents send `<root>-<agent>` on the wire but
 /// their measurements belong to the root session that holds the journal and
-/// ledger. The same context starts report requests as well as turn requests.
+/// ledger.
 #[derive(Clone, Default)]
 pub struct MeasurementContext {
     sink: Option<Arc<dyn MetricsSink>>,
@@ -1474,6 +1469,11 @@ mod tests {
         SCHEMA_VERSION, ToolMeasurement, UsageSnapshotV1, count_billable_generations,
     };
     use crate::usage::{Decimal, Usage};
+
+    #[test]
+    fn metrics_rejects_retired_purpose() {
+        assert!(serde_json::from_str::<super::Purpose>(r#""report""#).is_err());
+    }
 
     #[test]
     fn metrics_charge_provenance() {

@@ -14,6 +14,8 @@ pub const CREDENTIAL_VARIABLES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "OPENCODE_GO_API_KEY",
     "OPENAI_API_KEY",
+    "DX_CHATGPT_USAGE_TOKEN",
+    "DX_CHATGPT_ACCOUNT_ID",
 ];
 
 /// Redacts formatting and wipes its allocation on drop. Serialization is
