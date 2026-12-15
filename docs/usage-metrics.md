@@ -589,6 +589,117 @@ original records, never from rebuild time.
   `UsageSnapshotV1` is the only format needed by the eval runner. Quota limits
   are not part of this snapshot and are never fetched during export or evals.
 
+## Usage panel and saved HTML reports
+
+### Panel scope
+
+`/usage` opens a local, offline panel. **Session** is the default and covers
+the current session including resumed history and attributable child agents;
+**All time** covers every locally recorded session across projects. Child
+records join the owning root session and are never counted in two roots. The
+Models, Agents, Purpose, Tools, Performance, Context, and Trends sections are
+different dimensions: agents and purposes are not additive totals, and a
+report-origin request is labelled `report generation` rather than normal work.
+
+The panel loads its snapshot from local state only. Opening it also asks the
+selected subscription route for current limits, independently of the chosen
+scope; limits never affect historical totals or trigger a snapshot refresh.
+The panel shows missing values as `—`, partial known subtotals as marked (`+`
+in the panel, with known/eligible counts in HTML), and reported zero as zero.
+
+### Explicit `R` report flow
+
+Pressing `R` in the panel is the only way to generate a saved HTML report. The
+panel states that aggregate usage data goes to the active model and may incur
+usage. `R` is ignored while the snapshot is loading and while a report request
+is already in flight. Scope changes and closing the panel cancel an in-flight
+report; a cancelled, invalid, or failed request creates no file.
+
+The report uses the panel's frozen snapshot for the selected scope. The
+snapshot is sent as a separate bounded request (24 KiB prompt cap, 8 KiB layout
+response cap) with one user message, no conversation history, no session
+correlation id, no tools, no local paths, no account details, no call IDs, and
+no quota payloads. It asks for a report design only. Model, agent, tool, and
+route labels are replaced by opaque pseudonyms before sending; only safe
+aggregate counts, fixed labels, and allowlisted coverage names leave the
+process.
+
+Report generation is one-shot: automatic transport retries (including route
+retry classes) are disabled, no fallback model is used, and a rejected or
+cancelled request is never replayed. The request is accounted as report
+generation after the snapshot was frozen: its usage record uses `kind:
+"report"`, its measurement uses `purpose: "report"`, and observed usage is
+preserved on failure or cancellation. The frozen snapshot itself does not
+include this later report-generation request, and the flow creates no
+conversation turn, transcript entry, or user-visible message.
+
+### Local layout and HTML contract
+
+The model returns only `ReportLayoutV1`: a schema version, one of the fixed
+palettes, and an ordered list of allowed section IDs with chart type and
+grouping. `summary` and `coverage` are required; unknown fields, labels,
+numbers, HTML, CSS, URLs, scripts, duplicate sections, oversized layouts, and
+invalid chart/grouping combinations are rejected. Every displayed value is
+bound locally from the frozen snapshot, every snapshot string is HTML-escaped,
+and no model-provided markup is rendered.
+
+Saved reports are self-contained HTML with a restrictive CSP (`default-src 'none';` with scripts, images, connections, fonts, objects, bases, and forms denied; inline style allowed only for the local stylesheet), static local CSS, no scripts, links, forms, frames, remote assets, or images, and inert CSS-bar or inline-SVG line charts. A
+recorded zero renders as a zero value and flat baseline; missing buckets render
+as missing (`—` or a no-buckets notice), never as zero. The HTML contains only
+aggregate snapshot data (including model, agent, tool, and route names from
+the snapshot), never prompts, tool arguments, local paths, account details,
+call IDs, or quota payloads.
+
+Reports are written atomically under `$XDG_STATE_HOME/dx/reports/` as
+`usage-report-<unix>-<uuid>.html`: the directory is created owner-only `0700`,
+the temporary file is written and synced `0600`, published without
+overwriting an existing name, and the directory entry is synced. Repeated
+saves choose new names. The panel shows the saved path and never launches a
+browser.
+
+## Storage, privacy, estimation limits, and export compatibility
+
+- **Storage.** State lives under `$XDG_STATE_HOME/dx`: session journals,
+owner-only measurement sidecars `sessions/<id>/metrics.v1.jsonl`, the usage
+ledger `usage/ledger.jsonl`, and saved reports `reports/usage-report-*.html`.
+Measurement sidecars and report files are created lazily on first use with
+owner-only permissions; a malformed or truncated measurement tail is recorded
+as a gap, never guessed away.
+- **Privacy.** Measurements store identifiers, names, counts, byte lengths,
+durations, and outcome words only — never prompts, assistant text, tool
+arguments, results, commands, paths from arguments, headers, credentials,
+account IDs, provider error bodies, or raw request payloads. Report prompts
+carry only safe aggregate numbers, fixed labels, and pseudonyms, and report
+inputs or outputs are never logged. Report failures shown in the panel use
+fixed messages rather than raw provider bodies.
+- **Costs and estimation limits.** Charges remain exact decimal strings grouped
+by source (`reported_usd`, `go_allowance`, `go_list_cost_fallback`,
+`legacy_unknown`, `unavailable`); cache read/write and reasoning tokens are
+never added to input/output totals, and tools never receive dollar
+allocations. Context shares estimate relative serialized UTF-8 text size, not
+provider tokens, and excluded bytes stay outside the denominator. Output speed
+counts only measured generation windows; missing timings stay unknown, so old
+journals without timings never make speed look faster. Failure rate and cache
+fraction use only their stated terminal or compatible denominators; all
+empty denominators are null, not zero.
+- **Quota support.** Quota limits are not part of `UsageSnapshotV1` and are
+never fetched for snapshots, saved reports, exports, or evals. Only the
+selected subscription route is queried, and only when the panel opens; the
+capability matrix below records what is documented for each route. OpenRouter
+is pay-as-you-go and its key endpoint is not a subscription allowance, so it
+is not queried; ChatGPT has no documented plan-usage endpoint, so no request is
+made. Neither route falls back to a provider request to discover capacity.
+- **Export compatibility.** `UsageSnapshotV1` is the single versioned snapshot
+schema used by the panel, saved reports, the evaluation runner, and machine
+JSON export (`dx usage --json`/`--format json`); there is no legacy JSON
+renderer. Within `schema_version: 1`, only additive optional object fields and
+new open metric keys are compatible; field order is never significant, while
+changing a field's meaning or unit, removing a field, or changing enum value
+sets requires a new `schema_version`. Old journals and ledger data remain
+readable: historical backfill and `dx usage --rebuild` preserve old records and
+classify records without provenance as `legacy_unknown` or `unavailable`, never
+as reported cash.
+
 ## Subscription limits and capability matrix
 
 Verified against public provider documentation on 2026-12-14. No live API

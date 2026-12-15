@@ -129,6 +129,7 @@ impl ContextCompactor for ModelCompactor {
                 session_id: self.current_session_id(),
                 cache_policy: CachePolicy::Disable,
                 measurement: tracker.clone(),
+                automatic_retries: true,
             };
 
             let text = self

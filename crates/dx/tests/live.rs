@@ -239,6 +239,7 @@ fn request(
         session_id: Some("ses_dx-live-test".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
         measurement: None,
+        automatic_retries: true,
     }
 }
 

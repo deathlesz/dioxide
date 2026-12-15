@@ -820,6 +820,7 @@ impl Agent {
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
             cache_policy: CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         }
     }
 
@@ -862,6 +863,7 @@ impl Agent {
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
             cache_policy: CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         }
     }
 
@@ -1558,6 +1560,7 @@ impl Agent {
                 session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
                 cache_policy: CachePolicy::Default,
                 measurement: Some(Arc::clone(&tracker)),
+                automatic_retries: true,
             };
 
             let started = Instant::now();

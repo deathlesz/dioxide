@@ -2306,6 +2306,7 @@ mod tests {
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
         let chat = dx_openai::messages::request_body(&request).unwrap();
         let responses = super::responses_request::body(&request).unwrap();

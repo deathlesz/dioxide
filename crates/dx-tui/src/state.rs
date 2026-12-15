@@ -1090,6 +1090,14 @@ impl AppState {
             } => {
                 self.apply_usage_snapshot(panel_generation, request_generation, scope, result);
             }
+            UiControl::UsageReport {
+                panel_generation,
+                request_generation,
+                scope,
+                state,
+            } => {
+                self.apply_usage_report(panel_generation, request_generation, scope, state);
+            }
             UiControl::SwarmCard { name, task } => {
                 self.transcript.entries.push(Entry::MemberCard {
                     heading: format!("▸ swarm {name}"),

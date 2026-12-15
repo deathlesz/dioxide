@@ -35,6 +35,7 @@ pub(crate) mod mode;
 mod model;
 mod processes;
 mod queue;
+mod report;
 mod session;
 mod swarm;
 mod turn;
@@ -97,6 +98,7 @@ struct Runtime {
     processes: Processes,
     btw: SideQuestions,
     warming: Warming,
+    report: report::Reports,
     limits: crate::metrics::limits::LimitsController,
     boundary: Boundary,
     frontend: Frontend,
@@ -374,6 +376,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         processes: Processes::new(process_tx, process_detail_tx, notify_on_exit),
         btw: SideQuestions::new(btw_tx),
         warming: Warming::new(session.warming.clone()),
+        report: report::Reports::new(),
         limits: crate::metrics::limits::LimitsController::new(limits_tx),
         boundary: Boundary::default(),
         frontend: Frontend::new(history_tx, files_tx, skills_tx, provider_failures),
@@ -691,6 +694,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
     runtime.btw.stop().await;
     runtime.warming.stop_active().await;
+    runtime.report.stop().await;
     runtime.limits.shutdown();
     crate::metrics::flush_journal(session.journal.as_ref()).await;
     discovery.catalog.abort();
@@ -947,6 +951,7 @@ async fn handle_command(
         }
         TuiCommand::UsageLimitsClosed { panel_generation } => {
             runtime.limits.close(panel_generation);
+            runtime.report.cancel(panel_generation).await;
 
             true
         }
@@ -963,6 +968,35 @@ async fn handle_command(
                 scope,
                 events,
             );
+
+            true
+        }
+        TuiCommand::GenerateUsageReport {
+            panel_generation,
+            request_generation,
+            scope,
+            snapshot,
+        } => {
+            let paths = runtime.paths.clone();
+            runtime
+                .report
+                .start(
+                    session,
+                    &paths,
+                    report::ReportRequest {
+                        panel_generation,
+                        request_generation,
+                        scope,
+                        snapshot,
+                    },
+                    events,
+                )
+                .await;
+
+            true
+        }
+        TuiCommand::CancelUsageReport { panel_generation } => {
+            runtime.report.cancel(panel_generation).await;
 
             true
         }
@@ -2492,6 +2526,7 @@ mod tests {
             session_id: Some(session_id.clone()),
             cache_policy: dx_core::CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
         let measurement = dx_core::metrics::MeasurementContext::new(
             Some(journal.metrics_sink()),
@@ -2547,6 +2582,7 @@ mod tests {
                 None,
                 None,
             )),
+            automatic_retries: true,
         };
         let (warming_emitter, _warming_events) = EventEmitter::channel();
         let warming_events = test_events(&warming_emitter);
@@ -3970,6 +4006,7 @@ mod tests {
             session_id: Some(journal.id().to_string()),
             cache_policy: dx_core::CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
         sides
             .start(
@@ -6397,5 +6434,582 @@ mod tests {
 
         bridge.command_tx.send(TuiCommand::Quit).unwrap();
         handle.await.unwrap();
+    }
+
+    fn only_session_id(paths: &StatePaths) -> String {
+        std::fs::read_dir(&paths.sessions)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join("journal.jsonl").is_file())
+            .expect("the started session journal")
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn report_test_snapshot(
+        scope: dx_core::metrics::UsageScope,
+    ) -> dx_core::metrics::UsageSnapshotV1 {
+        use dx_core::metrics::{
+            AgentBreakdown, ChargesBySource, ContextEstimate, Coverage, ModelBreakdown,
+            Performance, ToolBreakdown, Trends, UsageSnapshotV1, UsageTotalsV1,
+        };
+        use dx_core::usage::{Decimal, Total};
+
+        let mut reported = Total::default();
+
+        reported.record(Some(Decimal::parse("0.18").expect("valid decimal")));
+
+        UsageSnapshotV1 {
+            schema_version: 1,
+            scope,
+            coverage: Coverage {
+                generated_at: 1_795_273_200,
+                sessions: 1,
+                earliest_at: Some(1_792_000_000),
+                latest_at: Some(1_795_273_200),
+                complete: true,
+                ..Coverage::default()
+            },
+            totals: UsageTotalsV1 {
+                logical_requests: 14,
+                physical_attempts: Total::from(14),
+                input_tokens: Total::from(42_000),
+                output_tokens: Total::from(3_100),
+                charges: ChargesBySource {
+                    reported_usd: reported,
+                    ..ChargesBySource::default()
+                },
+                ..UsageTotalsV1::default()
+            },
+            by_model: vec![ModelBreakdown {
+                route: Some("openrouter".to_owned()),
+                model: "CANARY_MODEL_<script>alert(1)</script>".to_owned(),
+                totals: UsageTotalsV1::default(),
+            }],
+            by_agent: vec![AgentBreakdown {
+                agent: Some("CANARY_AGENT_BETA".to_owned()),
+                totals: UsageTotalsV1::default(),
+            }],
+            by_purpose: Vec::new(),
+            tools: vec![ToolBreakdown {
+                name: "CANARY_TOOL_GAMMA".to_owned(),
+                ..ToolBreakdown::default()
+            }],
+            performance: Performance::default(),
+            context_estimates: ContextEstimate::default(),
+            trends: Trends::default(),
+        }
+    }
+
+    async fn wait_report_terminal(
+        bridge: &mut dx_tui::bridge::TuiBridge,
+        panel: u64,
+        request: u64,
+    ) -> (dx_tui::bridge::UsageReportState, Vec<UiEvent>) {
+        use dx_tui::bridge::UsageReportState;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut events = Vec::new();
+
+            loop {
+                let event = next_emitted(&mut bridge.event_rx).await;
+                let terminal = match &event {
+                    UiEvent::Control(UiControl::UsageReport {
+                        panel_generation,
+                        request_generation,
+                        state,
+                        ..
+                    }) if *panel_generation == panel && *request_generation == request => {
+                        (!matches!(state, UsageReportState::Generating)).then(|| state.clone())
+                    }
+                    _ => None,
+                };
+
+                events.push(event);
+
+                if let Some(state) = terminal {
+                    return (state, events);
+                }
+            }
+        })
+        .await
+        .expect("the report reaches a terminal panel state")
+    }
+
+    #[tokio::test]
+    async fn metrics_report_generation_is_private_accounted_and_never_starts_a_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use dx_core::AgentEvent;
+        use dx_core::event::UsageKind;
+        use dx_core::metrics::{MeasurementV1, Outcome, Purpose, UsageScope};
+        use dx_openai::test_support::FakeServer;
+        use dx_tui::bridge::{TuiCommand, UsageReportState};
+
+        const LAYOUT: &str = r#"{"schema_version":1,"palette":"ink","sections":[{"id":"summary","chart":"table","grouping":"none"},{"id":"coverage","chart":"table","grouping":"none"},{"id":"models","chart":"bar","grouping":"model"},{"id":"agents","chart":"table","grouping":"agent"},{"id":"tools","chart":"bar","grouping":"tool"}]}"#;
+
+        let server = FakeServer::start(vec![measured_text_reply(
+            LAYOUT,
+            "gen-report",
+            0.02,
+            Duration::ZERO,
+        )])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let session_id = only_session_id(&paths);
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let scope = snapshot.scope.clone();
+
+        bridge
+            .command_tx
+            .send(TuiCommand::GenerateUsageReport {
+                panel_generation: 1,
+                request_generation: 1,
+                scope,
+                snapshot: Box::new(snapshot),
+            })
+            .unwrap();
+        let (state, events) = wait_report_terminal(&mut bridge, 1, 1).await;
+        let UsageReportState::Saved { path } = state else {
+            panic!("expected a saved report, got {state:?}");
+        };
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "exactly one model request");
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/chat/completions");
+        assert_eq!(request.authorization.as_deref(), Some("Bearer test-key"));
+        assert!(request.body.get("tools").is_none(), "{request:?}");
+        assert!(request.body.get("session_id").is_none(), "{request:?}");
+        assert_eq!(request.body["max_tokens"], json!(1536));
+        let messages = request.body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 2, "system + one user snapshot message");
+        assert_eq!(messages[0]["role"], json!("system"));
+        assert_eq!(messages[1]["role"], json!("user"));
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("Frozen snapshot facts")),
+            "{messages:?}"
+        );
+        let raw = &request.raw_body;
+        assert!(!raw.contains("CANARY"), "snapshot names leaked: {raw}");
+        assert!(!raw.contains("test-key"), "credential leaked: {raw}");
+        assert!(!raw.contains(&session_id), "session id leaked: {raw}");
+        assert!(
+            !raw.contains(&temp.path().to_string_lossy().to_string()),
+            "local path leaked: {raw}"
+        );
+
+        for event in &events {
+            if let UiEvent::Agent(event) = event {
+                assert!(
+                    matches!(
+                        event,
+                        AgentEvent::UsageRecorded {
+                            kind: UsageKind::Report,
+                            ..
+                        }
+                    ),
+                    "report flow emitted a user-visible agent event: {event:?}"
+                );
+            }
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Agent(AgentEvent::UsageRecorded {
+                kind: UsageKind::Report,
+                ..
+            })
+        )));
+
+        let html = std::fs::read_to_string(&path).expect("the saved report is readable");
+        assert!(
+            std::path::Path::new(&path).starts_with(paths.root.join("reports")),
+            "{path}"
+        );
+        for expected in [
+            "42000",
+            "0.18",
+            "CANARY_TOOL_GAMMA",
+            "CANARY_AGENT_BETA",
+            "CANARY_MODEL_&lt;script&gt;alert(1)&lt;/script&gt;",
+        ] {
+            assert!(html.contains(expected), "missing {expected:?} in {html}");
+        }
+        assert!(!html.contains("<script"), "raw script tag in {html}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(paths.root.join("reports"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(
+            &paths,
+            &crate::session::SessionId::parse(&session_id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loaded.usage.len(), 1, "one report usage record");
+        let usage = &loaded.usage[0];
+        assert_eq!(usage.kind, "report");
+        assert!(
+            usage.request_id.starts_with("report-"),
+            "{}",
+            usage.request_id
+        );
+        assert_eq!(usage.model, "vendor/model");
+        assert_eq!(usage.agent, "root");
+        assert_eq!(usage.usage.input_tokens, Some(120));
+        assert_eq!(usage.usage.output_tokens, Some(30));
+        assert_eq!(usage.usage.cost_usd.as_deref(), Some("0.02"));
+        assert_eq!(
+            usage.usage.charge_source,
+            Some(dx_core::metrics::ChargeSource::ReportedUsd)
+        );
+
+        let ledger = crate::usage::UsageLedger::open(&paths);
+        let entries = ledger.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, "report");
+        assert_eq!(entries[0].request_id, usage.request_id);
+
+        let records = std::fs::read_to_string(paths.metrics_path(&session_id))
+            .expect("flushed measurement sidecar")
+            .lines()
+            .map(|line| serde_json::from_str::<MeasurementV1>(line).expect("measurement"))
+            .collect::<Vec<_>>();
+        let measured = records
+            .iter()
+            .find_map(|record| match record {
+                MeasurementV1::Request(request) if request.purpose == Purpose::Report => {
+                    Some(request.as_ref())
+                }
+                _ => None,
+            })
+            .expect("a report request measurement");
+        assert_eq!(measured.request_id, usage.request_id);
+        assert_eq!(measured.envelope.session_id, session_id);
+        assert_eq!(measured.envelope.agent, "root");
+        assert_eq!(measured.envelope.outcome, Outcome::Ok);
+        assert_eq!(measured.attempts, 1);
+        assert_eq!(measured.route.as_deref(), Some("openrouter"));
+        assert_eq!(measured.model, "vendor/model");
+        assert_eq!(measured.usage.input_tokens, Some(120));
+        assert_eq!(measured.usage.charge_usd.as_deref(), Some("0.02"));
+    }
+
+    #[tokio::test]
+    async fn metrics_report_cancellation_publishes_nothing_and_records_cancelled() {
+        use dx_core::metrics::{MeasurementV1, Outcome, Purpose, UsageScope};
+        use dx_openai::test_support::{FakeServer, Reply};
+        use dx_tui::bridge::{TuiCommand, UsageReportState};
+        use tokio::sync::Notify;
+
+        let gate = Arc::new(Notify::new());
+        let server = FakeServer::start(vec![
+            Reply::sse(vec![b"data: {}\n\n".to_vec()]).with_gate(Arc::clone(&gate)),
+        ])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let session_id = only_session_id(&paths);
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let scope = snapshot.scope.clone();
+
+        bridge
+            .command_tx
+            .send(TuiCommand::GenerateUsageReport {
+                panel_generation: 1,
+                request_generation: 1,
+                scope,
+                snapshot: Box::new(snapshot),
+            })
+            .unwrap();
+        wait_requests(&server, 1).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::CancelUsageReport {
+                panel_generation: 1,
+            })
+            .unwrap();
+        let (state, _events) = wait_report_terminal(&mut bridge, 1, 1).await;
+        gate.notify_one();
+
+        assert!(
+            matches!(state, UsageReportState::Cancelled),
+            "expected cancelled, got {state:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+        assert!(
+            !paths.root.join("reports").exists(),
+            "a cancelled report created a file"
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(
+            &paths,
+            &crate::session::SessionId::parse(&session_id).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            loaded.usage.is_empty(),
+            "cancellation invented usage that was never observed"
+        );
+
+        let records = std::fs::read_to_string(paths.metrics_path(&session_id))
+            .expect("flushed measurement sidecar")
+            .lines()
+            .map(|line| serde_json::from_str::<MeasurementV1>(line).expect("measurement"))
+            .collect::<Vec<_>>();
+        let measured = records
+            .iter()
+            .find_map(|record| match record {
+                MeasurementV1::Request(request) if request.purpose == Purpose::Report => {
+                    Some(request.as_ref())
+                }
+                _ => None,
+            })
+            .expect("a cancelled report measurement");
+        assert_eq!(measured.envelope.outcome, Outcome::Cancelled);
+        assert_eq!(measured.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_report_rejected_request_is_not_retried_and_creates_nothing() {
+        use dx_core::metrics::{MeasurementV1, Outcome, Purpose, UsageScope};
+        use dx_openai::test_support::{FakeServer, Reply};
+        use dx_tui::bridge::{TuiCommand, UsageReportState};
+
+        let server = FakeServer::start(vec![
+            Reply::status(429, "{\"error\":{\"message\":\"RAW-REPORT-429\"}}")
+                .with_header("Retry-After", "0"),
+        ])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let session_id = only_session_id(&paths);
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let scope = snapshot.scope.clone();
+
+        bridge
+            .command_tx
+            .send(TuiCommand::GenerateUsageReport {
+                panel_generation: 1,
+                request_generation: 1,
+                scope,
+                snapshot: Box::new(snapshot),
+            })
+            .unwrap();
+        let (state, _events) = wait_report_terminal(&mut bridge, 1, 1).await;
+
+        let UsageReportState::Failed { message } = state else {
+            panic!("expected a failed report, got {state:?}");
+        };
+        assert!(message.contains("rate limited"), "{message}");
+        assert!(!message.contains("RAW-REPORT-429"), "{message}");
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "a rejected report request was retried"
+        );
+        assert!(!paths.root.join("reports").exists());
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(
+            &paths,
+            &crate::session::SessionId::parse(&session_id).unwrap(),
+        )
+        .unwrap();
+        assert!(loaded.usage.is_empty());
+
+        let records = std::fs::read_to_string(paths.metrics_path(&session_id))
+            .expect("flushed measurement sidecar")
+            .lines()
+            .map(|line| serde_json::from_str::<MeasurementV1>(line).expect("measurement"))
+            .collect::<Vec<_>>();
+        let measured = records
+            .iter()
+            .find_map(|record| match record {
+                MeasurementV1::Request(request) if request.purpose == Purpose::Report => {
+                    Some(request.as_ref())
+                }
+                _ => None,
+            })
+            .expect("a rejected report measurement");
+        assert_eq!(measured.envelope.outcome, Outcome::Error);
+        assert_eq!(measured.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_report_invalid_layout_and_write_failure_create_no_file() {
+        use std::time::Duration;
+
+        use dx_core::metrics::UsageScope;
+        use dx_openai::test_support::FakeServer;
+        use dx_tui::bridge::{TuiCommand, UsageReportState};
+
+        let server = FakeServer::start(vec![measured_text_reply(
+            "not a layout",
+            "gen-invalid",
+            0.01,
+            Duration::ZERO,
+        )])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let scope = snapshot.scope.clone();
+
+        bridge
+            .command_tx
+            .send(TuiCommand::GenerateUsageReport {
+                panel_generation: 1,
+                request_generation: 1,
+                scope,
+                snapshot: Box::new(snapshot),
+            })
+            .unwrap();
+        let (state, _events) = wait_report_terminal(&mut bridge, 1, 1).await;
+        let UsageReportState::Failed { message } = state else {
+            panic!("expected invalid layout failure, got {state:?}");
+        };
+        assert!(message.contains("invalid report layout JSON"), "{message}");
+        assert!(!paths.root.join("reports").exists());
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        // A valid model response cannot overwrite a non-directory reports path.
+        const LAYOUT: &str = r#"{"schema_version":1,"palette":"ink","sections":[{"id":"summary","chart":"table","grouping":"none"},{"id":"coverage","chart":"table","grouping":"none"}]}"#;
+        let server = FakeServer::start(vec![measured_text_reply(
+            LAYOUT,
+            "gen-write-failure",
+            0.01,
+            Duration::ZERO,
+        )])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let blocked = paths.root.join("reports");
+
+        std::fs::write(&blocked, b"occupied").unwrap();
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let scope = snapshot.scope.clone();
+        bridge
+            .command_tx
+            .send(TuiCommand::GenerateUsageReport {
+                panel_generation: 1,
+                request_generation: 1,
+                scope,
+                snapshot: Box::new(snapshot),
+            })
+            .unwrap();
+        let (state, _events) = wait_report_terminal(&mut bridge, 1, 1).await;
+        let UsageReportState::Failed { message } = state else {
+            panic!("expected write failure, got {state:?}");
+        };
+        assert!(message.contains("could not save the report"), "{message}");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"occupied");
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metrics_report_repeated_saves_use_unique_files() {
+        use std::time::Duration;
+
+        use dx_core::metrics::UsageScope;
+        use dx_openai::test_support::FakeServer;
+        use dx_tui::bridge::{TuiCommand, UsageReportState};
+
+        const LAYOUT: &str = r#"{"schema_version":1,"palette":"ink","sections":[{"id":"summary","chart":"table","grouping":"none"},{"id":"coverage","chart":"table","grouping":"none"}]}"#;
+        let server = FakeServer::start(vec![
+            measured_text_reply(LAYOUT, "gen-report-1", 0.01, Duration::ZERO),
+            measured_text_reply(LAYOUT, "gen-report-2", 0.01, Duration::ZERO),
+        ])
+        .await;
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(server.base_url())).await;
+
+        let snapshot = report_test_snapshot(UsageScope::AllTime);
+        let mut paths = Vec::new();
+
+        for request_generation in 1..=2 {
+            let scope = snapshot.scope.clone();
+            bridge
+                .command_tx
+                .send(TuiCommand::GenerateUsageReport {
+                    panel_generation: 1,
+                    request_generation,
+                    scope,
+                    snapshot: Box::new(snapshot.clone()),
+                })
+                .unwrap();
+            let (state, _events) = wait_report_terminal(&mut bridge, 1, request_generation).await;
+            let UsageReportState::Saved { path } = state else {
+                panic!("expected saved report, got {state:?}");
+            };
+            paths.push(path);
+        }
+
+        assert_ne!(paths[0], paths[1], "repeated saves reused a file name");
+        for path in &paths {
+            assert!(std::path::Path::new(path).is_file(), "{path}");
+        }
+        assert_eq!(
+            std::fs::read(&paths[0]).unwrap(),
+            std::fs::read(&paths[1]).unwrap()
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+        drop(temp);
     }
 }

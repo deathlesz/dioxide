@@ -311,6 +311,16 @@ fn handle_usage_key(
     key: KeyEvent,
     commands: &mpsc::UnboundedSender<TuiCommand>,
 ) {
+    if let KeyCode::Char(character) = key.code
+        && character.eq_ignore_ascii_case(&'r')
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+    {
+        state.request_usage_report(commands);
+
+        return;
+    }
+
     match key.code {
         KeyCode::Esc => state.close_usage_panel(commands),
         KeyCode::Tab => state.toggle_usage_scope(commands),
@@ -3002,5 +3012,125 @@ mod tests {
         let at_models = state.usage_panel_scroll();
         press(&mut state, &commands, KeyCode::PageUp);
         assert!(state.usage_panel_scroll() < at_models);
+    }
+
+    #[test]
+    fn usage_panel_r_generates_for_the_ready_snapshot_and_escape_cancels() {
+        use dx_core::metrics::{ContextEstimate, Coverage, Performance, Trends, UsageSnapshotV1};
+
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.open_usage_panel(&commands);
+        let opened = drain_usage_commands(&mut received);
+        let (panel_generation, request_generation, scope) = opened
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageSnapshot {
+                    panel_generation,
+                    request_generation,
+                    scope,
+                } => Some((*panel_generation, *request_generation, scope.clone())),
+                _ => None,
+            })
+            .expect("snapshot request");
+        let snapshot = UsageSnapshotV1 {
+            schema_version: 1,
+            scope: scope.clone(),
+            coverage: Coverage {
+                generated_at: 1,
+                sessions: 1,
+                complete: true,
+                ..Coverage::default()
+            },
+            totals: Default::default(),
+            by_model: Vec::new(),
+            by_agent: Vec::new(),
+            by_purpose: Vec::new(),
+            tools: Vec::new(),
+            performance: Performance::default(),
+            context_estimates: ContextEstimate::default(),
+            trends: Trends::default(),
+        };
+        state.apply_event(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope: scope.clone(),
+            result: Ok(Box::new(snapshot.clone())),
+        });
+
+        press(&mut state, &commands, KeyCode::Char('R'));
+        let requested = drain_usage_commands(&mut received);
+        assert_eq!(requested.len(), 1, "{requested:?}");
+        match &requested[0] {
+            TuiCommand::GenerateUsageReport {
+                panel_generation: panel,
+                request_generation: request,
+                scope: requested_scope,
+                snapshot: requested_snapshot,
+            } => {
+                assert_eq!(*panel, panel_generation);
+                assert_eq!(*request, request_generation);
+                assert_eq!(requested_scope, &scope);
+                assert_eq!(requested_snapshot.as_ref(), &snapshot);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        // A second R while the request is in flight is ignored.
+        press(&mut state, &commands, KeyCode::Char('r'));
+        assert!(drain_usage_commands(&mut received).is_empty());
+
+        // Toggling scope cancels the in-flight report before requesting the
+        // new snapshot, so no old-scope file appears later.
+        press(&mut state, &commands, KeyCode::Tab);
+        let toggled = drain_usage_commands(&mut received);
+        assert!(
+            matches!(
+                toggled.first(),
+                Some(TuiCommand::CancelUsageReport { panel_generation: generation })
+                    if *generation == panel_generation
+            ),
+            "{toggled:?}"
+        );
+        assert!(
+            matches!(toggled.last(), Some(TuiCommand::UsageSnapshot { .. })),
+            "{toggled:?}"
+        );
+
+        // A fresh ready snapshot can start again; closing the panel cancels
+        // the in-flight report without touching the running turn.
+        let all_scope = match toggled.last() {
+            Some(TuiCommand::UsageSnapshot {
+                request_generation: all_generation,
+                scope,
+                ..
+            }) => (*all_generation, scope.clone()),
+            _ => unreachable!(),
+        };
+        let mut all_snapshot = snapshot;
+        all_snapshot.scope = all_scope.1.clone();
+        state.apply_event(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation: all_scope.0,
+            scope: all_scope.1.clone(),
+            result: Ok(Box::new(all_snapshot)),
+        });
+        state.busy = true;
+        press(&mut state, &commands, KeyCode::Char('r'));
+        assert!(matches!(
+            drain_usage_commands(&mut received).as_slice(),
+            [TuiCommand::GenerateUsageReport { .. }]
+        ));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(!state.usage_panel_open());
+        assert!(state.busy, "closing the panel cancelled the running turn");
+        let closed = drain_usage_commands(&mut received);
+        assert_eq!(
+            closed,
+            vec![
+                TuiCommand::UsageLimitsClosed { panel_generation },
+                TuiCommand::CancelUsageReport { panel_generation },
+            ]
+        );
     }
 }

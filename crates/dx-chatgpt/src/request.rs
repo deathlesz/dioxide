@@ -190,6 +190,7 @@ mod tests {
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         }
     }
 

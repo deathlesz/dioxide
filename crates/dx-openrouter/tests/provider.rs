@@ -24,6 +24,7 @@ fn request(prompt: &str) -> ProviderRequest {
         session_id: Some("ses_test".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
         measurement: None,
+        automatic_retries: true,
     }
 }
 

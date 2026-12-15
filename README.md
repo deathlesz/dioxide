@@ -89,10 +89,16 @@ In the TUI:
 | `/btw <question>` | Side question that never enters the conversation |
 | `/handoff` | Summarize and continue in a fresh session |
 | `/activity`, `/agents`, `↓` | Open the activity menu, or the swarm board while a swarm is live |
+| `/usage` | On-demand local usage panel for the current session or all time |
+| `R` (in `/usage`) | Save a local HTML report; sends aggregate snapshot data to the active model and may incur usage |
 | `/swarm <task>` | Start a swarm of coordinated members |
 | `/tasks`, `/mcp` | Inspect your task list and MCP servers |
 | `/login`, `/logout` | Manage credentials |
 | `↑` / `↓` | Recall earlier prompts |
+
+`/usage` reads local measurements without contacting a provider: **Session** covers the current session's resumed history and attributable child agents, and **All time** covers every locally recorded session across projects. Agent and purpose rows are separate dimensions, not additive totals. Opening the panel separately queries only the selected subscription route's limits (OpenCode Go when available; ChatGPT and OpenRouter are labelled unavailable without a request). Missing readings stay `—`, never zero; context shares are serialized UTF-8 byte estimates, not billed tokens or dollars, and speed uses only measured generation windows.
+
+In the `R` saved-report flow, the open panel's frozen snapshot stays local until explicitly generating a report. The aggregate snapshot (with tool and agent names pseudonymized, no conversation, local paths, account details, call IDs, or quota payloads) is sent to the active model as a separate bounded, tool-free request; this may incur usage and is recorded as report generation after the snapshot is frozen. There are no automatic retries or fallback model. The model only chooses a bounded declarative layout; dx renders self-contained local HTML with escaped labels, restrictive CSP, and inert charts, then saves a unique owner-only file under `$XDG_STATE_HOME/dx/reports/` and shows its path without launching a browser. Closing the panel cancels an in-progress report, and failures or cancellation create no file. See [docs/usage-metrics.md](docs/usage-metrics.md) for the schema, storage, estimation limits, quota support, and export compatibility.
 
 ## Diagnostics
 
@@ -145,7 +151,7 @@ bearer_token_env = "LINEAR_TOKEN"   # env var name, never the token
 plan = "read-only"                  # allow in plan mode
 ```
 
-The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
+The full option list is in [docs/nix-modules.md](docs/nix-modules.md#options). State (sessions, usage measurements, saved reports, trust, logs) lives in `$XDG_STATE_HOME/dx` (`~/.local/state/dx`). At launch, dx loads `$XDG_CONFIG_HOME/dx/AGENTS.md` (default `~/.config/dx/AGENTS.md`) separately from project instructions. For the project, dx walks from the launch directory up to the Git root, checking `AGENTS.md` before `CLAUDE.md` in each directory; the first usable file wins. Outside Git it checks only the launch directory.
 
 ### Automatic compaction
 

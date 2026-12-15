@@ -4514,3 +4514,122 @@ fn usage_panel_trends_use_one_timezone_label() {
     assert!(!screen.contains("Daily ()"), "{screen}");
     assert!(!screen.contains("Weekly ()"), "{screen}");
 }
+
+#[test]
+fn usage_panel_save_report_discloses_scope_and_shows_saved_path() {
+    use dx_tui::bridge::{TuiCommand, UsageReportState};
+    use tokio::sync::mpsc;
+
+    let mut app = state();
+    app.set_input("draft stays");
+    let (commands, mut received) = mpsc::unbounded_channel();
+    let before_entries = app.transcript.entries.clone();
+
+    app.open_usage_panel(&commands);
+    let opened = drain_commands(&mut received);
+    let (panel_generation, request_generation, scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+            } => Some((*panel_generation, *request_generation, scope.clone())),
+            _ => None,
+        })
+        .expect("snapshot request");
+
+    // R cannot generate before a frozen snapshot has loaded.
+    app.request_usage_report(&commands);
+    assert!(
+        drain_commands(&mut received).is_empty(),
+        "a report was requested without a snapshot"
+    );
+
+    let snapshot = fixture_snapshot(scope.clone(), 14, 42_000, "0.18");
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope: scope.clone(),
+        result: Ok(Box::new(snapshot.clone())),
+    });
+
+    let ready = draw(&mut app, 180, 80);
+    assert!(ready.contains("[R] Save HTML"), "{ready}");
+    assert!(ready.contains("aggregate usage data"), "{ready}");
+    assert!(ready.contains("active model"), "{ready}");
+    assert!(ready.contains("may incur usage"), "{ready}");
+
+    app.request_usage_report(&commands);
+    let requested = drain_commands(&mut received);
+    assert_eq!(requested.len(), 1, "{requested:?}");
+    match &requested[0] {
+        TuiCommand::GenerateUsageReport {
+            panel_generation: panel,
+            request_generation: request,
+            scope: requested_scope,
+            snapshot: requested_snapshot,
+        } => {
+            assert_eq!(*panel, panel_generation);
+            assert_eq!(*request, request_generation);
+            assert_eq!(requested_scope, &scope);
+            assert_eq!(requested_snapshot.as_ref(), &snapshot);
+        }
+        other => panic!("unexpected command {other:?}"),
+    }
+
+    // A second R while generating does not start another report.
+    app.request_usage_report(&commands);
+    assert!(drain_commands(&mut received).is_empty());
+
+    let generating = draw(&mut app, 180, 80);
+    assert!(
+        generating.contains("Generating HTML report"),
+        "{generating}"
+    );
+    assert!(
+        generating.contains("Esc closes and cancels"),
+        "{generating}"
+    );
+
+    let path = "/state/dx/reports/usage-report-1.html";
+    app.apply_event(UiControl::UsageReport {
+        panel_generation,
+        request_generation,
+        scope: scope.clone(),
+        state: UsageReportState::Saved {
+            path: path.to_owned(),
+        },
+    });
+    let saved = draw(&mut app, 180, 80);
+    assert!(saved.contains(path), "{saved}");
+
+    // A late failure from an older request cannot replace the saved path.
+    app.apply_event(UiControl::UsageReport {
+        panel_generation,
+        request_generation: request_generation - 1,
+        scope: scope.clone(),
+        state: UsageReportState::Failed {
+            message: "stale failure".to_owned(),
+        },
+    });
+    let still_saved = draw(&mut app, 180, 80);
+    assert!(still_saved.contains(path), "{still_saved}");
+    assert!(!still_saved.contains("stale failure"), "{still_saved}");
+
+    app.apply_event(UiControl::UsageReport {
+        panel_generation,
+        request_generation,
+        scope,
+        state: UsageReportState::Cancelled,
+    });
+    assert!(
+        draw(&mut app, 180, 80).contains("Report generation cancelled"),
+        "cancelled status is not shown"
+    );
+    assert_eq!(app.input(), "draft stays");
+    assert_eq!(
+        app.transcript.entries, before_entries,
+        "report status changed the transcript"
+    );
+}

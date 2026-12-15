@@ -2,7 +2,7 @@ use tokio::sync::mpsc;
 
 use dx_core::metrics::{UsageScope, UsageSnapshotV1};
 
-use crate::bridge::{LimitsSnapshot, TuiCommand};
+use crate::bridge::{LimitsSnapshot, TuiCommand, UsageReportState};
 use crate::question::QuestionProgress;
 
 use super::AppState;
@@ -164,6 +164,8 @@ pub struct UsagePanel {
     pub(crate) section_offsets: [usize; UsageSection::ALL.len()],
     pub(crate) data: UsagePanelData,
     pub(crate) limits: LimitsSnapshot,
+    /// The latest explicit saved-report status for this snapshot, if any.
+    pub(crate) report: Option<UsageReportState>,
     /// A close the run loop still has to send, set when a session switch
     /// drops the panel and there is no command sender here.
     pub(crate) pending_limits_close: Option<u64>,
@@ -184,6 +186,7 @@ impl Default for UsagePanel {
             section_offsets: [0; UsageSection::ALL.len()],
             data: UsagePanelData::Loading,
             limits: LimitsSnapshot::default(),
+            report: None,
             pending_limits_close: None,
         }
     }
@@ -252,6 +255,7 @@ impl AppState {
         panel.section_offsets = [0; UsageSection::ALL.len()];
         panel.data = UsagePanelData::Loading;
         panel.limits = LimitsSnapshot::default();
+        panel.report = None;
 
         let requested_scope = panel.scope.to_scope(&session_id);
         panel.requested_scope = Some(requested_scope.clone());
@@ -269,11 +273,19 @@ impl AppState {
 
     /// Close the open `/usage` panel and release the driver's panel generation.
     pub fn close_usage_panel(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
+        let report_active = matches!(
+            self.overlays.usage.report,
+            Some(UsageReportState::Generating)
+        );
         let Some(panel_generation) = self.close_usage_panel_locally() else {
             return;
         };
 
         let _ = commands.send(TuiCommand::UsageLimitsClosed { panel_generation });
+
+        if report_active {
+            let _ = commands.send(TuiCommand::CancelUsageReport { panel_generation });
+        }
 
         if self.overlays.usage.pending_limits_close == Some(panel_generation) {
             self.overlays.usage.pending_limits_close = None;
@@ -295,6 +307,7 @@ impl AppState {
         panel.open = false;
         panel.data = UsagePanelData::Loading;
         panel.limits = LimitsSnapshot::default();
+        panel.report = None;
         panel.requested_scope = None;
         panel.scroll = 0;
         panel.page_rows = 0;
@@ -318,10 +331,12 @@ impl AppState {
 
         let session_id = self.header.session_id.clone();
         let panel = &mut self.overlays.usage;
+        let report_active = matches!(panel.report, Some(UsageReportState::Generating));
 
         panel.scope = panel.scope.toggled();
         panel.request_generation = UsagePanel::next_generation(panel.request_generation);
         panel.data = UsagePanelData::Loading;
+        panel.report = None;
         panel.scroll = 0;
         panel.section_offsets = [0; UsageSection::ALL.len()];
 
@@ -330,6 +345,10 @@ impl AppState {
 
         let panel_generation = panel.generation;
         let request_generation = panel.request_generation;
+
+        if report_active {
+            let _ = commands.send(TuiCommand::CancelUsageReport { panel_generation });
+        }
 
         let _ = commands.send(TuiCommand::UsageSnapshot {
             panel_generation,
@@ -373,6 +392,67 @@ impl AppState {
         };
 
         panel.data = data;
+    }
+
+    /// Request one explicit saved HTML report from the open panel's frozen
+    /// snapshot. Only a ready snapshot can generate; repeated presses while a
+    /// request is in flight are ignored.
+    pub fn request_usage_report(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
+        let panel = &mut self.overlays.usage;
+
+        if !panel.open || matches!(panel.report, Some(UsageReportState::Generating)) {
+            return;
+        }
+
+        let UsagePanelData::Ready(snapshot) = &panel.data else {
+            return;
+        };
+        let Some(scope) = panel.requested_scope.clone() else {
+            return;
+        };
+
+        if snapshot.scope != scope {
+            return;
+        }
+
+        panel.report = Some(UsageReportState::Generating);
+
+        let panel_generation = panel.generation;
+        let request_generation = panel.request_generation;
+        let snapshot = snapshot.clone();
+
+        let _ = commands.send(TuiCommand::GenerateUsageReport {
+            panel_generation,
+            request_generation,
+            scope,
+            snapshot,
+        });
+    }
+
+    /// Apply one saved-report status only while the open panel still shows the
+    /// generation, request, and scope it belongs to.
+    pub fn apply_usage_report(
+        &mut self,
+        panel_generation: u64,
+        request_generation: u64,
+        scope: UsageScope,
+        state: UsageReportState,
+    ) {
+        let panel = &mut self.overlays.usage;
+
+        if !panel.open
+            || panel.generation != panel_generation
+            || panel.request_generation != request_generation
+            || panel.requested_scope.as_ref() != Some(&scope)
+        {
+            return;
+        }
+
+        if !matches!(&panel.data, UsagePanelData::Ready(snapshot) if snapshot.scope == scope) {
+            return;
+        }
+
+        panel.report = Some(state);
     }
 
     pub fn usage_panel_open(&self) -> bool {

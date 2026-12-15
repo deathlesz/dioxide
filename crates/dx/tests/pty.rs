@@ -6290,6 +6290,14 @@ async fn a_wake_turn_can_be_cancelled_and_the_interface_stays_responsive() {
         session.screen
     );
 
+    // The error can render before the cancelled turn finishes its final
+    // durability flush. Wait for its idle boundary before Ctrl-C means quit.
+    assert!(
+        session.wait_for_idle(Duration::from_secs(10)),
+        "the cancelled wake never returned to idle: {:?}",
+        session.screen
+    );
+
     // Idle again, so Ctrl-C quits rather than cancelling.
     session.send(b"\x03");
 

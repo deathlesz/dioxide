@@ -174,6 +174,9 @@ async fn send(
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
+        if !request.automatic_retries {
+            return Err(error);
+        }
         let Some(delay) = retry_delay(&error, attempt, hooks) else {
             return Err(error);
         };
@@ -245,6 +248,7 @@ mod tests {
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
             measurement: None,
+            automatic_retries: true,
         };
         let (sender, mut receiver) = mpsc::channel(32);
         let url = format!("{}/chat/completions", server.base_url());
@@ -438,6 +442,7 @@ mod tests {
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
             measurement: Some(Arc::clone(&tracker)),
+            automatic_retries: true,
         };
         let (sender, mut receiver) = mpsc::channel(32);
         let url = format!("{}/chat/completions", server.base_url());
@@ -482,5 +487,112 @@ mod tests {
         assert_eq!(request.route.as_deref(), Some("openrouter"));
         assert!(request.first_delta_ms.is_some());
         assert_eq!(request.envelope.agent, "root");
+    }
+
+    #[tokio::test]
+    async fn a_request_without_automatic_retries_never_resends_a_rate_limit() {
+        let server = FakeServer::start(vec![
+            Reply::status(429, "{}").with_header("Retry-After", "0"),
+        ])
+        .await;
+        let http =
+            dx_http::client::build_client(dx_http::client::ClientPolicy::PROXIED).expect("client");
+        let request = ProviderRequest {
+            model: "vendor/model".into(),
+            system: String::new(),
+            messages: Vec::new().into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
+            automatic_retries: false,
+        };
+        let (sender, mut receiver) = mpsc::channel(32);
+        let url = format!("{}/chat/completions", server.base_url());
+        let secret = Secret::new("test-key");
+        let pumped = pump_stream(
+            StreamRequest {
+                http: &http,
+                url: &url,
+                headers: &[],
+                secret: &secret,
+                request: &request,
+                body: request_body,
+                hooks: WireHooks::default(),
+                idle: STREAM_IDLE_TIMEOUT,
+                route: Some("openrouter"),
+            },
+            &sender,
+        )
+        .await;
+
+        drop(sender);
+        while receiver.recv().await.is_some() {}
+
+        assert!(matches!(pumped, Err(ProviderError::RateLimited { .. })));
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "a one-shot report request must not resend after a rejection"
+        );
+    }
+
+    fn route_retry_wait(_error: &ProviderError) -> Option<u64> {
+        Some(0)
+    }
+
+    #[tokio::test]
+    async fn a_request_without_automatic_retries_never_resends_a_route_retry_class() {
+        let server = FakeServer::start(vec![Reply::status(402, "{}")]).await;
+        let http =
+            dx_http::client::build_client(dx_http::client::ClientPolicy::PROXIED).expect("client");
+        let request = ProviderRequest {
+            model: "vendor/model".into(),
+            system: String::new(),
+            messages: Vec::new().into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
+            automatic_retries: false,
+        };
+        let (sender, mut receiver) = mpsc::channel(32);
+        let url = format!("{}/chat/completions", server.base_url());
+        let secret = Secret::new("test-key");
+        let hooks = WireHooks {
+            retry_wait: Some(route_retry_wait),
+            ..WireHooks::default()
+        };
+        let pumped = pump_stream(
+            StreamRequest {
+                http: &http,
+                url: &url,
+                headers: &[],
+                secret: &secret,
+                request: &request,
+                body: request_body,
+                hooks,
+                idle: STREAM_IDLE_TIMEOUT,
+                route: Some("openrouter"),
+            },
+            &sender,
+        )
+        .await;
+
+        drop(sender);
+        while receiver.recv().await.is_some() {}
+
+        assert!(matches!(pumped, Err(ProviderError::PaymentRequired { .. })));
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "a route-specific retry class must not resend a one-shot report request"
+        );
     }
 }

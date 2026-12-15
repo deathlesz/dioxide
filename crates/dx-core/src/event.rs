@@ -111,6 +111,8 @@ pub enum UsageKind {
     Compaction,
     /// A transient session-warming keep-alive request.
     Warming,
+    /// One saved usage report design request.
+    Report,
     /// A purpose this build does not name.
     Other(UnnamedKind),
 }
@@ -140,6 +142,7 @@ impl UsageKind {
             "btw" => Self::Btw,
             "compaction" => Self::Compaction,
             "warming" => Self::Warming,
+            "report" => Self::Report,
             other => Self::Other(UnnamedKind(other.to_owned())),
         }
     }
@@ -151,6 +154,7 @@ impl UsageKind {
             Self::Btw => "btw",
             Self::Compaction => "compaction",
             Self::Warming => "warming",
+            Self::Report => "report",
             Self::Other(value) => value.as_str(),
         }
     }
