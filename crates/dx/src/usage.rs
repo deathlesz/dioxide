@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use dx_core::journal::UsageRecord;
+use dx_core::metrics::{ChargeSource, ChargesBySource, RequestKey, effective_charge_source};
 use serde::{Deserialize, Serialize};
 
 use crate::private_state;
@@ -38,8 +39,24 @@ pub struct LedgerEntry {
     pub output_tokens: Option<u64>,
     #[serde(default)]
     pub cost_usd: Option<String>,
+    /// Provenance of the recorded cost; absent on old ledger lines, which are
+    /// read as legacy/unknown rather than reported cash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_source: Option<ChargeSource>,
     #[serde(default)]
     pub recorded_at: u64,
+}
+
+impl LedgerEntry {
+    /// The effective provenance of this entry's cost.
+    pub fn effective_charge_source(&self) -> ChargeSource {
+        effective_charge_source(self.cost_usd.as_deref(), self.charge_source)
+    }
+
+    /// The stable key correlating this entry with request measurements.
+    pub fn request_key(&self) -> RequestKey {
+        RequestKey::new(&self.session_id, &self.request_id)
+    }
 }
 
 /// The fields that identify one journal record, borrowed from a ledger line.
@@ -61,6 +78,7 @@ struct RecordIdentity<'a> {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cost_usd: Option<&'a str>,
+    charge_source: Option<ChargeSource>,
 }
 
 impl<'a> From<&'a LedgerEntry> for RecordIdentity<'a> {
@@ -76,6 +94,7 @@ impl<'a> From<&'a LedgerEntry> for RecordIdentity<'a> {
             input_tokens: entry.input_tokens,
             output_tokens: entry.output_tokens,
             cost_usd: entry.cost_usd.as_deref(),
+            charge_source: entry.charge_source,
         }
     }
 }
@@ -103,6 +122,8 @@ pub struct UsageTotals {
     pub unknown_cost: u64,
     pub merged_records: u64,
     pub duplicate_generations: u64,
+    /// Exact costs by provenance, keeping legacy costs out of reported cash.
+    pub charges: ChargesBySource,
 }
 
 impl Default for UsageTotals {
@@ -117,6 +138,7 @@ impl Default for UsageTotals {
             unknown_cost: 0,
             merged_records: 0,
             duplicate_generations: 0,
+            charges: ChargesBySource::default(),
         }
     }
 }
@@ -433,6 +455,11 @@ pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
                     changed = true;
                 }
 
+                if existing.charge_source.is_none() {
+                    existing.charge_source = entry.charge_source;
+                    changed = true;
+                }
+
                 if existing.generation_id.is_none() {
                     existing.generation_id.clone_from(&entry.generation_id);
                     changed = true;
@@ -509,6 +536,10 @@ fn totals_for(entry: &LedgerEntry) -> UsageTotals {
     }
 
     totals
+        .charges
+        .record_cost(entry.cost_usd.as_deref(), entry.charge_source);
+
+    totals
 }
 
 fn add_totals(target: &mut UsageTotals, value: &UsageTotals) {
@@ -519,6 +550,7 @@ fn add_totals(target: &mut UsageTotals, value: &UsageTotals) {
     target.unknown_input += value.unknown_input;
     target.unknown_output += value.unknown_output;
     target.unknown_cost += value.unknown_cost;
+    target.charges.merge(&value.charges);
 }
 
 fn add_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
@@ -594,6 +626,7 @@ fn entry_from_record(session: &SessionId, usage: &UsageRecord) -> LedgerEntry {
         input_tokens: usage.usage.input_tokens,
         output_tokens: usage.usage.output_tokens,
         cost_usd: usage.usage.cost_usd.clone(),
+        charge_source: usage.usage.charge_source,
         recorded_at: now_seconds(),
     }
 }
@@ -699,6 +732,7 @@ mod tests {
             input_tokens: input,
             output_tokens: Some(2),
             cost_usd: cost.map(str::to_owned),
+            charge_source: None,
             recorded_at: 0,
         }
     }
@@ -829,6 +863,103 @@ mod tests {
         assert_eq!(summary.totals.unknown_cost, 1);
         assert_eq!(summary.totals.input_label(), "unknown");
         assert_eq!(summary.totals.cost_label(), "unknown");
+    }
+
+    #[test]
+    fn metrics_ledger_keeps_charge_provenance_and_legacy_costs_unknown() {
+        use dx_core::metrics::ChargeSource;
+        use dx_core::usage::Decimal;
+
+        let mut allowance = entry("go", Some("gen-go"), Some(10), Some("0.0001"));
+        allowance.charge_source = Some(ChargeSource::GoAllowance);
+        let mut fallback = entry("fallback", Some("gen-fb"), Some(20), Some("0.0002"));
+        fallback.charge_source = Some(ChargeSource::GoListCostFallback);
+        let legacy: LedgerEntry = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "session_id": "session",
+            "request_id": "old",
+            "generation_id": "gen-old",
+            "model": "model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 5,
+            "output_tokens": 2,
+            "cost_usd": "0.25",
+            "recorded_at": 1
+        }))
+        .expect("legacy ledger line");
+
+        assert_eq!(
+            legacy.effective_charge_source(),
+            ChargeSource::LegacyUnknown
+        );
+        assert_eq!(legacy.request_key().request_id, "old");
+
+        let contradictory: LedgerEntry = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "session_id": "session",
+            "request_id": "mixed",
+            "model": "model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cost_usd": "0.75",
+            "charge_source": "unavailable",
+            "recorded_at": 1
+        }))
+        .expect("contradictory ledger line");
+
+        assert_eq!(
+            contradictory.effective_charge_source(),
+            ChargeSource::LegacyUnknown
+        );
+
+        let mixed_summary = summarize(std::slice::from_ref(&contradictory));
+
+        assert_eq!(mixed_summary.totals.charges.unavailable.value(), None);
+        assert_eq!(mixed_summary.totals.charges.unavailable.eligible(), 0);
+        assert_eq!(
+            mixed_summary
+                .totals
+                .charges
+                .legacy_unknown
+                .value()
+                .map(Decimal::render),
+            Some("0.75".to_owned())
+        );
+
+        let summary = summarize(&[allowance, fallback, legacy]);
+
+        assert_eq!(
+            summary
+                .totals
+                .charges
+                .go_allowance
+                .value()
+                .map(Decimal::render),
+            Some("0.0001".to_owned())
+        );
+        assert_eq!(
+            summary
+                .totals
+                .charges
+                .go_list_cost_fallback
+                .value()
+                .map(Decimal::render),
+            Some("0.0002".to_owned())
+        );
+        assert_eq!(
+            summary
+                .totals
+                .charges
+                .legacy_unknown
+                .value()
+                .map(Decimal::render),
+            Some("0.25".to_owned())
+        );
+        assert_eq!(summary.totals.charges.reported_usd.value(), None);
+        assert_eq!(summary.totals.charges.reported_usd.eligible(), 0);
     }
 
     #[test]

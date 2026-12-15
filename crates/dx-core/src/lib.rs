@@ -20,6 +20,7 @@ pub mod ids;
 pub mod journal;
 pub mod mcp_name;
 pub mod message;
+pub mod metrics;
 pub mod notice;
 pub mod policy;
 pub mod provider;
@@ -63,6 +64,10 @@ pub use journal::{
     AgentJournal, CompactionRecord, JournalError, ModelAttempt, NullJournal, UsageRecord,
 };
 pub use message::{Conversation, Message, Role};
+pub use metrics::{
+    ChargeSource, ChargesBySource, Coverage, MeasurementV1, MetricsSink, NullMetrics, Purpose,
+    RequestKey, UsageScope, UsageSnapshotV1,
+};
 pub use notice::{
     AgentNoticeRow, BoardNoticeRow, BoardPostRow, Notice, NoticeRow, PROCESS_NOTICE_TAIL,
     ProcessNotice, ProcessNoticeRow, parse_notice,

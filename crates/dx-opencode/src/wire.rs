@@ -1,6 +1,7 @@
 //! What OpenCode Go adds to the shared chat-completions wire.
 
 use dx_core::error::ProviderError;
+use dx_core::metrics::ChargeSource;
 use dx_core::provider::{ProviderRequest, ReasoningEffort};
 use dx_core::usage::Usage;
 use dx_openai::messages::request_body;
@@ -53,10 +54,16 @@ fn opencode_usage(extra: &Map<String, Value>) -> Result<Option<Usage>, ProviderE
     })?;
 
     let tokens = block.tokens;
-    let cost_usd = block
-        .allowance
-        .or(block.list_cost)
-        .map(|cost| cost.to_string());
+    let (cost_usd, charge_source) = if let Some(allowance) = block.allowance {
+        (Some(allowance.to_string()), Some(ChargeSource::GoAllowance))
+    } else if let Some(list_cost) = block.list_cost {
+        (
+            Some(list_cost.to_string()),
+            Some(ChargeSource::GoListCostFallback),
+        )
+    } else {
+        (None, None)
+    };
 
     if tokens.is_none() && cost_usd.is_none() {
         return Ok(None);
@@ -71,6 +78,7 @@ fn opencode_usage(extra: &Map<String, Value>) -> Result<Option<Usage>, ProviderE
             .and_then(|tokens| tokens.cache_write_5m.or(tokens.cache_write_1h)),
         reasoning_tokens: tokens.as_ref().and_then(|tokens| tokens.reasoning),
         cost_usd,
+        charge_source,
         ..Usage::default()
     }))
 }
@@ -136,6 +144,45 @@ mod tests {
 
         assert_eq!(body["stream_options"], json!({ "include_usage": true }));
         assert!(body.get("usage").is_none());
+    }
+
+    #[test]
+    fn metrics_charge_provenance() {
+        use dx_core::metrics::ChargeSource;
+
+        let allowance: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "opencode": { "allowance": 0.00002016, "list_cost": 0.0000336 }
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let usage = super::opencode_usage(&allowance)
+            .expect("allowance")
+            .expect("usage");
+
+        assert_eq!(usage.cost_usd.as_deref(), Some("0.00002016"));
+        assert_eq!(usage.charge_source, Some(ChargeSource::GoAllowance));
+
+        let fallback: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "opencode": { "billing_source": "go", "list_cost": 0.0000336 }
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let usage = super::opencode_usage(&fallback)
+            .expect("fallback")
+            .expect("usage");
+
+        assert_eq!(usage.cost_usd.as_deref(), Some("0.0000336"));
+        assert_eq!(usage.charge_source, Some(ChargeSource::GoListCostFallback));
+
+        let absent: serde_json::Map<String, serde_json::Value> =
+            serde_json::json!({ "opencode": { "billing_source": "go" } })
+                .as_object()
+                .expect("object")
+                .clone();
+
+        assert!(super::opencode_usage(&absent).expect("absent").is_none());
     }
 
     #[test]

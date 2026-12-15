@@ -46,6 +46,23 @@ pub struct UsageRecord {
     pub usage: Usage,
 }
 
+impl UsageRecord {
+    /// The purpose this record served; an unknown legacy word stays unknown.
+    pub fn purpose(&self) -> crate::metrics::Purpose {
+        crate::metrics::Purpose::from_kind(&self.kind)
+    }
+
+    /// The effective charge provenance carried by this record.
+    pub fn charge_source(&self) -> crate::metrics::ChargeSource {
+        self.usage.effective_charge_source()
+    }
+
+    /// Provider generation identity used for billing deduplication.
+    pub fn generation_id(&self) -> Option<&str> {
+        self.usage.generation_id.as_ref().map(|id| id.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub summary: String,
@@ -154,6 +171,60 @@ impl AgentJournal for NullJournal {
 mod tests {
     use super::*;
     use crate::tool::ToolStatus;
+
+    #[test]
+    fn metrics_legacy_roundtrip() {
+        use crate::metrics::{ChargeSource, ChargesBySource, Purpose};
+        use crate::usage::Decimal;
+
+        let old = serde_json::json!({
+            "request_id": "legacy-1",
+            "model": "vendor/old",
+            "agent": "root",
+            "kind": "turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cost_usd": "0.25",
+                "generation_id": "gen-legacy"
+            }
+        });
+        let record: UsageRecord = serde_json::from_value(old).expect("legacy record");
+
+        // A record written before provenance existed stays legacy/unknown and is
+        // never presented as a reported cash charge.
+        assert_eq!(record.charge_source(), ChargeSource::LegacyUnknown);
+        assert_eq!(record.purpose(), Purpose::Turn);
+
+        let mut charges = ChargesBySource::default();
+
+        charges.record_usage(&record.usage);
+        assert_eq!(charges.reported_usd.value(), None);
+        assert_eq!(charges.reported_usd.eligible(), 0);
+        assert_eq!(
+            charges.legacy_unknown.value().map(Decimal::render),
+            Some("0.25".to_owned())
+        );
+
+        let roundtrip = serde_json::to_value(&record).expect("serialize legacy");
+
+        assert!(roundtrip["usage"].get("charge_source").is_none());
+        let again: UsageRecord = serde_json::from_value(roundtrip).expect("decode legacy");
+
+        assert_eq!(again.charge_source(), ChargeSource::LegacyUnknown);
+
+        let no_cost: UsageRecord = serde_json::from_value(serde_json::json!({
+            "request_id": "legacy-2",
+            "model": "vendor/old",
+            "agent": "root",
+            "kind": "unknown_purpose",
+            "usage": { "input_tokens": 7 }
+        }))
+        .expect("legacy record without cost");
+
+        assert_eq!(no_cost.charge_source(), ChargeSource::Unavailable);
+        assert_eq!(no_cost.purpose(), Purpose::LegacyUnknown);
+    }
 
     /// A session-less agent journals nothing, so no hook may fail: an error
     /// here would end every turn at the dispatch boundary.
