@@ -535,7 +535,8 @@ mod tests {
         // leaves performance unknown, never zero-filled or faster.
         assert_eq!(cold.performance.request_duration.samples, 0);
         assert_eq!(cold.performance.request_duration.p50_ms, None);
-        assert!(cold.coverage.complete);
+        assert!(!cold.coverage.complete);
+        assert_eq!(json!(cold.coverage)["gap_reasons"]["missing_metrics"], 1);
 
         let warm = load_snapshot(&paths, UsageScope::AllTime).expect("warm snapshot");
 
@@ -1021,6 +1022,71 @@ mod tests {
         assert!(!snapshot.coverage.complete);
         assert!(snapshot.coverage.metrics["requests"].gaps >= 4);
         assert!(snapshot.coverage.metrics["tools"].gaps >= 4);
+    }
+
+    #[test]
+    fn metrics_rebuild_preserves_unlinked_bills_and_refuses_incomplete_sources() {
+        let (_dir, paths) = state();
+        let journal = single_session_journal(&paths, "session-a", 10);
+        let ledger = UsageLedger::open(&paths);
+        ledger.rebuild(&paths).unwrap();
+        fs::remove_dir_all(paths.session_dir("session-a")).unwrap();
+        single_session_journal(&paths, "session-b", 20);
+        for _ in 0..2 {
+            assert_eq!(ledger.rebuild(&paths).unwrap().len(), 2);
+            let snapshot = load_snapshot(&paths, UsageScope::AllTime).unwrap();
+            assert_eq!(snapshot.totals.input_tokens.value(), Some(30));
+        }
+
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let before = fs::read(paths.usage_ledger()).unwrap();
+        for bad in ["{", "invalid\n", r#"{"kind":"usage","record":{}}"#] {
+            fs::write(&journal, bad).unwrap();
+            assert!(ledger.rebuild(&paths).is_err());
+            assert_eq!(fs::read(paths.usage_ledger()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn metrics_invalid_bills_are_gaps_but_explicit_unknown_usage_counts() {
+        let (_dir, paths) = state();
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                json!({"kind":"usage","record":{"request_id":"missing"}}),
+                json!({"kind":"usage","record":{"request_id":"null","usage":null}}),
+                json!({"kind":"usage","record":{"request_id":"unknown","usage":{}}}),
+            ]),
+        );
+        write(&paths.root, "sessions/session-a/metrics.v1.jsonl", "");
+        write(
+            &paths.root,
+            "usage/ledger.jsonl",
+            &lines(vec![
+                json!({"v":2,"session_id":"session-a","request_id":"future","model":"m","input_tokens":42}),
+            ]),
+        );
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).unwrap();
+        assert_eq!(snapshot.totals.logical_requests, 1);
+        assert_eq!(snapshot.coverage.metrics["requests"].gaps, 3);
+        fs::remove_file(paths.journal_path("session-a")).unwrap();
+        assert!(UsageLedger::open(&paths).rebuild(&paths).is_err());
+    }
+
+    #[test]
+    fn metrics_oversized_source_is_not_partially_billed() {
+        let (_dir, paths) = state();
+        let journal = single_session_journal(&paths, "session-a", 10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(journal)
+            .unwrap()
+            .set_len(268_435_457)
+            .unwrap();
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).unwrap();
+        assert!(!snapshot.coverage.complete);
+        assert_eq!(snapshot.totals.logical_requests, 0);
     }
 
     #[test]
@@ -1709,7 +1775,10 @@ mod edge_tests {
         let final_snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("final snapshot");
 
         assert_eq!(final_snapshot.totals.logical_requests, 61);
-        assert!(final_snapshot.coverage.complete);
+        assert_eq!(
+            json!(final_snapshot.coverage)["gap_reasons"],
+            json!({"missing_metrics":1})
+        );
         assert_eq!(final_snapshot.coverage.unknown_timestamps, 0);
     }
 }

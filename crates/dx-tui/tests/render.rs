@@ -3842,6 +3842,7 @@ fn fixture_snapshot(
             earliest_at: Some(1_795_000_000),
             latest_at: Some(1_795_273_200),
             complete: false,
+            gap_reasons: BTreeMap::new(),
             unknown_timestamps: 1,
             unknown_agents: 1,
             metrics: BTreeMap::from([

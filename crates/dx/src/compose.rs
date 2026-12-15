@@ -831,7 +831,7 @@ fn agent_config(
         journal
             .map(|journal| journal.id().to_string())
             .unwrap_or_else(|| "run".to_owned()),
-        std::process::id()
+        uuid::Uuid::new_v4()
     );
 
     config
@@ -1368,6 +1368,16 @@ pub(crate) mod tests {
                 .system_prompt()
                 .contains("- review: Review a change."),
             "skills reach the initial system prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_root_rebuild_does_not_reuse_request_namespace() {
+        let first = built_session(&settings()).await;
+        let second = built_session(&settings()).await;
+        assert_ne!(
+            first.agent.config().request_namespace,
+            second.agent.config().request_namespace
         );
     }
 

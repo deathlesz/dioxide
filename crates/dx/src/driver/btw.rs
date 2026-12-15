@@ -223,7 +223,9 @@ async fn run_side_question(
     }
 
     if let Some(journal) = &journal
-        && let Err(error) = journal.record_model_attempt(&attempt).await
+        && let Err(error) = journal
+            .append_durable(crate::session::JournalRecord::ModelAttempt(attempt.clone()))
+            .await
     {
         if !cancel.is_cancelled() {
             let _ = btw_tx.send(BtwUpdate::Failed {

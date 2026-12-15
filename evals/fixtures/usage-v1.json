@@ -9,28 +9,31 @@
     "earliest_at": 1797206400,
     "latest_at": 1797206500,
     "complete": false,
+    "gap_reasons": {
+      "missing_metrics": 1
+    },
     "unknown_timestamps": 3,
     "unknown_agents": 0,
     "metrics": {
       "agents": {
         "known": 5,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "charges": {
         "known": 4,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "context": {
         "known": 2,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "dates": {
         "known": 2,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "generation_collisions": {
         "known": 4,
@@ -40,22 +43,22 @@
       "request_timing": {
         "known": 2,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "requests": {
         "known": 2,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "tokens": {
         "known": 5,
         "eligible": 5,
-        "gaps": 0
+        "gaps": 1
       },
       "tools": {
         "known": 3,
         "eligible": 3,
-        "gaps": 0
+        "gaps": 1
       }
     }
   },

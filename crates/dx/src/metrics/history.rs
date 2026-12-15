@@ -12,7 +12,9 @@
 //! never an original event time, so dates come only from journal `at` values
 //! and measurement `timestamp` fields.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use dx_core::metrics::{GapMetric, GapReason, MeasurementV1, SCHEMA_VERSION, UsageScope};
@@ -22,7 +24,7 @@ use serde::Deserialize;
 use crate::session::journal_read::lenient_records;
 use crate::session::{SessionId, root_session_ids};
 use crate::state::StatePaths;
-use crate::usage::LedgerEntry;
+use crate::usage::{LedgerEntry, RecordIdentity};
 
 /// One usage record as read tolerantly from a root or child journal.
 ///
@@ -79,6 +81,7 @@ pub(crate) struct OwnedMeasurement {
 #[derive(Debug, Clone)]
 pub(crate) struct ScanGap {
     pub(crate) metric: GapMetric,
+    pub(crate) reason: GapReason,
     pub(crate) dropped: u64,
 }
 
@@ -93,6 +96,8 @@ pub(crate) struct HistoryScan {
     pub(crate) gaps: Vec<ScanGap>,
     /// A source file could not be read or a symlink was refused.
     pub(crate) unreadable: bool,
+    bytes_scanned: u64,
+    sidecars: BTreeSet<String>,
 }
 
 const METRICS_FILE: &str = "metrics.v1.jsonl";
@@ -101,6 +106,7 @@ impl HistoryScan {
     fn gap(&mut self, metric: GapMetric, reason: GapReason, dropped: u64) {
         self.gaps.push(ScanGap {
             metric,
+            reason,
             dropped: dropped.max(1),
         });
 
@@ -138,6 +144,24 @@ pub(crate) fn scan_for_scope(
 
     scan_ledger(&mut scan, paths);
 
+    let billed_roots = scan
+        .journal_usages
+        .iter()
+        .map(|u| &u.root_session)
+        .chain(scan.ledger.iter().map(|entry| &entry.session_id))
+        .filter(|root| match scope {
+            UsageScope::AllTime => true,
+            UsageScope::Session { session_id } => session_id == *root,
+        })
+        .collect::<BTreeSet<_>>();
+    let missing = billed_roots
+        .into_iter()
+        .filter(|root| !scan.sidecars.contains(*root))
+        .count();
+    if missing > 0 {
+        scan.gap(GapMetric::All, GapReason::MissingMetrics, missing as u64);
+    }
+
     Ok(scan)
 }
 
@@ -162,7 +186,12 @@ pub(crate) fn scan_journals(paths: &StatePaths) -> Result<HistoryScan, String> {
 /// unlinked child journal does not silently drop historical billing records
 /// from a rebuild.
 pub(crate) fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, String> {
-    let scan = scan_journals(paths)?;
+    let mut scan = scan_journals(paths)?;
+    scan_ledger(&mut scan, paths);
+    if scan.unreadable {
+        return Err("incomplete journal or ledger scan; existing ledger left unchanged".to_owned());
+    }
+
     let recorded_at = now_seconds();
     let mut entries = Vec::with_capacity(scan.journal_usages.len());
 
@@ -178,6 +207,12 @@ pub(crate) fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, St
         ));
     }
 
+    // Detached journals and complementary records for the same request
+    // may now exist only in the ledger. Ignore append time when matching.
+    let projected: HashSet<_> = entries.iter().map(RecordIdentity::from).collect();
+    scan.ledger
+        .retain(|entry| !projected.contains(&RecordIdentity::from(entry)));
+    entries.extend(scan.ledger);
     Ok(entries)
 }
 
@@ -286,17 +321,7 @@ fn scan_journal(
     stream_agent: &str,
     child_envelope: bool,
 ) {
-    let bytes = match read_source(path) {
-        SourceRead::Missing => return,
-        SourceRead::Bytes(bytes) => bytes,
-        SourceRead::Unreadable => {
-            scan.gap(GapMetric::All, GapReason::Other, 1);
-
-            return;
-        }
-    };
-
-    for line in lenient_records(&bytes) {
+    read_source(scan, path, |scan, line| {
         match decode_journal_line(line.bytes, child_envelope) {
             Ok((_, DecodedJournal::Ignore)) => {}
             Ok((timestamp, DecodedJournal::Usage(mut record))) => {
@@ -328,27 +353,17 @@ fn scan_journal(
                 scan.gap(GapMetric::All, reason, 1);
             }
         }
-    }
+    });
 }
 
 fn scan_metrics(scan: &mut HistoryScan, path: &Path, root: &str) {
-    let bytes = match read_source(path) {
-        SourceRead::Missing => return,
-        SourceRead::Bytes(bytes) => bytes,
-        SourceRead::Unreadable => {
-            scan.gap(GapMetric::All, GapReason::Other, 1);
-
-            return;
-        }
-    };
-
-    for line in lenient_records(&bytes) {
+    let present = read_source(scan, path, |scan, line| {
         match serde_json::from_slice::<MeasurementV1>(line.bytes) {
             Ok(measurement) => {
                 if measurement.schema_version() != SCHEMA_VERSION {
                     scan.gap(GapMetric::All, GapReason::Other, 1);
 
-                    continue;
+                    return;
                 }
 
                 scan.measurements.push(OwnedMeasurement {
@@ -366,23 +381,19 @@ fn scan_metrics(scan: &mut HistoryScan, path: &Path, root: &str) {
                 scan.gap(GapMetric::All, reason, 1);
             }
         }
+    });
+    if present {
+        scan.sidecars.insert(root.to_owned());
     }
 }
 
 fn scan_ledger(scan: &mut HistoryScan, paths: &StatePaths) {
-    let bytes = match read_source(&paths.usage_ledger()) {
-        SourceRead::Missing => return,
-        SourceRead::Bytes(bytes) => bytes,
-        SourceRead::Unreadable => {
-            scan.gap(GapMetric::All, GapReason::Other, 1);
-
-            return;
-        }
-    };
-
-    for line in lenient_records(&bytes) {
-        match serde_json::from_slice::<LedgerEntry>(line.bytes) {
-            Ok(entry) => scan.ledger.push(entry),
+    read_source(
+        scan,
+        &paths.usage_ledger(),
+        |scan, line| match serde_json::from_slice::<LedgerEntry>(line.bytes) {
+            Ok(entry) if entry.v == 1 => scan.ledger.push(entry),
+            Ok(_) => scan.gap(GapMetric::All, GapReason::Other, 1),
             Err(_) => {
                 let reason = if line.terminated {
                     GapReason::MalformedTail
@@ -392,28 +403,66 @@ fn scan_ledger(scan: &mut HistoryScan, paths: &StatePaths) {
 
                 scan.gap(GapMetric::All, reason, 1);
             }
-        }
-    }
-}
-
-enum SourceRead {
-    Missing,
-    Bytes(Vec<u8>),
-    Unreadable,
-}
-
-fn read_source(path: &Path) -> SourceRead {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            SourceRead::Unreadable
-        }
-        Ok(_) => match std::fs::read(path) {
-            Ok(bytes) => SourceRead::Bytes(bytes),
-            Err(_) => SourceRead::Unreadable,
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SourceRead::Missing,
-        Err(_) => SourceRead::Unreadable,
+    );
+}
+
+const MAX_SCAN_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Return false only for an absent source. Pin each file before checking its
+/// type and charge its initial length against the shared snapshot budget.
+fn read_source(
+    scan: &mut HistoryScan,
+    path: &Path,
+    mut visit: impl FnMut(&mut HistoryScan, crate::session::journal_read::LenientRecord<'_>),
+) -> bool {
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => {
+            scan.gap(GapMetric::All, GapReason::Other, 1);
+            return true;
+        }
+    };
+    let Some(metadata) = file.metadata().ok().filter(|m| m.is_file()) else {
+        scan.gap(GapMetric::All, GapReason::Other, 1);
+        return true;
+    };
+    let mut remaining = metadata.len();
+    if remaining > MAX_SCAN_BYTES - scan.bytes_scanned {
+        scan.gap(GapMetric::All, GapReason::Overflow, 1);
+        return true;
     }
+    scan.bytes_scanned += remaining;
+    let mut reader = BufReader::new(file.take(remaining));
+    let mut bytes = Vec::new();
+    while remaining > 0 {
+        bytes.clear();
+        match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) | Err(_) => {
+                scan.gap(GapMetric::All, GapReason::Other, 1);
+                break;
+            }
+            Ok(n) if n as u64 > MAX_LINE_BYTES => {
+                scan.gap(GapMetric::All, GapReason::Overflow, 1);
+                break;
+            }
+            Ok(n) => remaining -= n as u64,
+        }
+        for line in lenient_records(&bytes) {
+            visit(scan, line);
+        }
+    }
+    true
 }
 
 enum DecodedJournal {
@@ -468,7 +517,6 @@ fn decode_usage(raw: &[u8]) -> Result<ScannedUsageRecord, GapReason> {
         agent: Option<String>,
         #[serde(default)]
         kind: String,
-        #[serde(default)]
         usage: Usage,
     }
 

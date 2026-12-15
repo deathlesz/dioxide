@@ -999,6 +999,9 @@ pub struct Coverage {
     pub latest_at: Option<u64>,
     /// Whether every included source was readable with no recorded gaps.
     pub complete: bool,
+    /// Gap counts by cause, including missing sidecars and rejected records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gap_reasons: BTreeMap<GapReason, u64>,
     /// Included records whose original timestamp was unknown.
     #[serde(default)]
     pub unknown_timestamps: u64,

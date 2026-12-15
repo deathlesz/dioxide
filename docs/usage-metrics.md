@@ -213,6 +213,13 @@ its subprocesses.
 | `reason` | string | no | `overflow`, `flush_failed`, `truncated_tail`, `malformed_tail`, `missing_metrics`, or `other`. |
 | `dropped` | integer | no | Number of affected records. A `flush_failed` marker can have `0` when the batch was retained and no loss is known. Each marker contributes at least one gap to the affected coverage counters and makes `complete` false; gap counts are not counts of lost requests. |
 
+Offline scans stream up to 256 MiB across sources and accept lines up to
+16 MiB. Exceeding either limit records an overflow gap. Rebuild refuses to
+replace the ledger on incomplete journal or ledger reads, including unknown
+versions, and preserves bills no longer backed by a journal. Legacy usage
+lines without request IDs remain separate attempts even when identical;
+there is no reliable way to distinguish retries from equal bills.
+
 Gaps describe incomplete measurement coverage; they are not requests and add
 nothing to request/token/charge totals. `outcome` is `unresolved` because the
 missing measurements' outcomes are unknown.
@@ -253,6 +260,7 @@ needs. Its top-level keys are stable for schema version 1:
 | `sessions` | integer | no | Root sessions included in the scope. |
 | `earliest_at`, `latest_at` | integer | yes | Earliest/latest known original record timestamp (Unix seconds). |
 | `complete` | boolean | no | `false` when a source was unreadable or a gap/overflow/truncation was recorded. |
+| `gap_reasons` | object | yes | Counts by reason, omitted when empty. Each billed root without a sidecar contributes one `missing_metrics` gap. |
 | `unknown_timestamps` | integer | no | Included records whose original timestamp was unknown. |
 | `unknown_agents` | integer | no | Included records whose agent attribution was unknown. |
 | `metrics` | object | no | Per-metric `{"known","eligible","gaps"}` counters. Common keys are `requests`, `request_timing`, `tokens`, `charges`, `tools`, `context`, `dates`, and `agents`; readers ignore unknown metric names. |
@@ -619,7 +627,8 @@ The report uses the panel's frozen snapshot for the selected scope. The
 snapshot is sent as a separate bounded request (24 KiB prompt cap, 8 KiB layout
 response cap) with one user message, no conversation history, no session
 correlation id, no tools, no local paths, no account details, no call IDs, and
-no quota payloads. It asks for a report design only. Model, agent, tool, and
+no quota payloads. OpenCode Go requires a session header; each report gets a
+fresh random value unrelated to the conversation. It asks for a report design only. Model, agent, tool, and
 route labels are replaced by opaque pseudonyms before sending; only safe
 aggregate counts, fixed labels, and allowlisted coverage names leave the
 process.

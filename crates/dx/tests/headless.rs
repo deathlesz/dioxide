@@ -2145,7 +2145,7 @@ async fn metrics_export_reconciles_history() {
         }
     })]);
 
-    let mut new_journal = lines(vec![
+    let new_journal = lines(vec![
         json!({
             "v": 1,
             "at": 1797206400,
@@ -2235,9 +2235,6 @@ async fn metrics_export_reconciles_history() {
             }
         }),
     ]);
-    // A torn append from a crashed writer is a coverage gap, never a reason to
-    // discard the complete records before it.
-    new_journal.push_str("{\"v\":1,\"at\":1797206403,\"kind\":\"usage\",\"record\":");
     let new_child = lines(vec![json!({
         "v": 1,
         "at": 1797206500,
@@ -2509,7 +2506,12 @@ async fn metrics_export_reconciles_history() {
 
     write("sessions/old-session/journal.jsonl", &old_journal);
     write("sessions/old-session/agents/a1/journal.jsonl", &old_child);
-    write("sessions/new-session/journal.jsonl", &new_journal);
+    // A torn append is a coverage gap for read-only export, but prevents a rebuild.
+    let new_journal_path = "sessions/new-session/journal.jsonl";
+    write(
+        new_journal_path,
+        &format!("{new_journal}{{\"v\":1,\"at\":1797206403,\"kind\":\"usage\",\"record\":"),
+    );
     write("sessions/new-session/agents/a1/journal.jsonl", &new_child);
     write("sessions/new-session/metrics.v1.jsonl", &metrics);
     write("usage/ledger.jsonl", &ledger);
@@ -2526,7 +2528,7 @@ async fn metrics_export_reconciles_history() {
         String::from_utf8_lossy(&usage.stderr)
     );
 
-    let mut before: Value = serde_json::from_slice(&usage.stdout).expect("snapshot JSON");
+    let before: Value = serde_json::from_slice(&usage.stdout).expect("snapshot JSON");
     assert_eq!(before["schema_version"], json!(1));
     assert_eq!(before["scope"], json!({"kind":"all_time"}));
     assert_eq!(before["totals"]["logical_requests"], json!(5));
@@ -2781,6 +2783,25 @@ async fn metrics_export_reconciles_history() {
         "{all_time_text}"
     );
 
+    let refused = project
+        .command()
+        .args(["usage", "--rebuild", "--format", "json"])
+        .output()
+        .expect("rebuild with torn journal");
+    assert!(!refused.status.success());
+    assert_eq!(
+        std::fs::read(state.join("usage/ledger.jsonl")).expect("unchanged ledger"),
+        ledger.as_bytes()
+    );
+
+    write(new_journal_path, &new_journal);
+    let clean = project
+        .command()
+        .args(["usage", "--format", "json"])
+        .output()
+        .expect("clean snapshot");
+    assert!(clean.status.success());
+    let mut before: Value = serde_json::from_slice(&clean.stdout).expect("clean snapshot JSON");
     let rebuilt = project
         .command()
         .args(["usage", "--rebuild", "--format", "json"])

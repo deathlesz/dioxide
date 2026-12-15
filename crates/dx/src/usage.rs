@@ -68,9 +68,8 @@ impl LedgerEntry {
 /// Two lines sharing this identity describe one record. `session_id` and
 /// `request_id` stay in the key because they are what [`summarize`] merges on:
 /// lines that differ there are separate billable attempts and both survive.
-#[cfg(test)]
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct RecordIdentity<'a> {
+pub(crate) struct RecordIdentity<'a> {
     v: u64,
     session_id: &'a str,
     request_id: &'a str,
@@ -84,7 +83,6 @@ struct RecordIdentity<'a> {
     charge_source: Option<ChargeSource>,
 }
 
-#[cfg(test)]
 impl<'a> From<&'a LedgerEntry> for RecordIdentity<'a> {
     fn from(entry: &'a LedgerEntry) -> Self {
         Self {
@@ -1126,7 +1124,10 @@ mod tests {
 
         worker.join().expect("rebuild worker");
 
-        assert_eq!(rebuilt.len(), 1);
+        // The preexisting ledger-only bill must survive the swap too.
+        assert_eq!(rebuilt.len(), 2);
+        assert!(rebuilt.contains(&stale));
+        assert!(rebuilt.iter().any(|entry| entry.request_id == "r1"));
         assert_eq!(ledger.entries().expect("entries"), rebuilt);
     }
 }

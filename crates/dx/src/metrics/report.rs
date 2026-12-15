@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{File, Permissions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,7 +43,7 @@ use dx_core::usage::{Decimal, Total};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::state::{StatePaths, ensure_private_dir};
+use crate::state::StatePaths;
 
 /// Schema version for [`ReportLayoutV1`].
 pub(crate) const REPORT_LAYOUT_SCHEMA_VERSION: u32 = 1;
@@ -351,7 +351,7 @@ const REPORT_SYSTEM_PROMPT: &str = "\
 You design the presentation of a local usage report for dx. You choose only section ids, section order, inert chart types, grouping, and palette. The local renderer binds every value from one frozen snapshot; you must never provide numbers, labels, HTML, CSS, URLs, scripts, or extra fields.
 
 Respond with exactly one JSON object and no Markdown fences or prose. Do not use tools. The object must contain only schema_version, palette, and sections:
-{\"schema_version\":1,\"palette\":\"ink\",\"sections\":[{\"id\":\"summary\",\"chart\":\"table\",\"grouping\":\"none\"}]}
+{\"schema_version\":1,\"palette\":\"ink\",\"sections\":[{\"id\":\"summary\",\"chart\":\"table\",\"grouping\":\"none\"},{\"id\":\"coverage\",\"chart\":\"table\",\"grouping\":\"none\"}]}
 
 Allowed palettes: ink, ocean, forest, clay, mono.
 Allowed sections (at most 11 total, no duplicates; summary and coverage are required):
@@ -1559,6 +1559,15 @@ fn push_line_chart(html: &mut String, title: &str, rows: &[(String, u64)]) {
 
     html.push_str("<svg class=\"line-chart\" viewBox=\"0 0 100 30\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"");
     escape_html_into(html, title);
+    if rows.len() == 1 {
+        let y = if max == 0 { 28 } else { 2 };
+        write!(
+            html,
+            r#""><circle cx="50" cy="{y}" r="1.5" fill="currentColor"/></svg></div>"#
+        )
+        .expect("writing to a String cannot fail");
+        return;
+    }
     html.push_str(
         "\"><polyline fill=\"none\" stroke=\"currentColor\" stroke-width=\"0.8\" points=\"",
     );
@@ -1570,11 +1579,7 @@ fn push_line_chart(html: &mut String, title: &str, rows: &[(String, u64)]) {
             html.push(' ');
         }
 
-        let x = if count <= 1 {
-            50.0
-        } else {
-            (index as f64) * 100.0 / ((count - 1) as f64)
-        };
+        let x = (index as f64) * 100.0 / ((count - 1) as f64);
         let y = if max == 0 {
             28.0
         } else {
@@ -1639,7 +1644,7 @@ fn render_optional_f64_unit(value: Option<f64>, suffix: &str) -> String {
 /// before the atomic no-clobber publish. The target name is generated locally
 /// with a timestamp and random UUID, so repeated saves never overwrite each
 /// other; the temporary file is written owner-only, synced, linked into place
-/// with `persist_noclobber`, and the directory entry is synced afterwards.
+/// with `linkat`, and the directory entry is synced afterwards.
 pub(crate) fn publish_report(
     paths: &StatePaths,
     html: &str,
@@ -1651,54 +1656,69 @@ pub(crate) fn publish_report(
 
     let reports = paths.root.join(REPORTS_DIRECTORY);
 
-    ensure_private_dir(&reports).map_err(ReportError::ReportsDirectory)?;
+    use nix::fcntl::{AtFlags, OFlag, openat};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
+
+    // Keep creation, chmod, publication and cleanup on the same directory
+    // even if its pathname is replaced while a report is being written.
+    let directory = (|| -> std::io::Result<File> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&reports)?;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+            .open(&reports)?;
+        dir.set_permissions(Permissions::from_mode(0o700))?;
+        Ok(dir)
+    })()
+    .map_err(ReportError::ReportsDirectory)?;
 
     if cancel.is_cancelled() {
         return Err(ReportError::Cancelled);
     }
 
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".usage-report-")
-        .suffix(".html.tmp")
-        .tempfile_in(&reports)
-        .map_err(ReportError::CreateFile)?;
+    let name = format!(".{}.tmp", report_filename());
+    let fd = openat(
+        &directory,
+        name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .map_err(|error| ReportError::CreateFile(error.into()))?;
+    let mut temporary = File::from(fd);
+    let result = (|| {
+        temporary
+            .write_all(html.as_bytes())
+            .map_err(ReportError::Write)?;
+        temporary.sync_all().map_err(ReportError::Write)?;
 
-    temporary
-        .as_file()
-        .set_permissions(Permissions::from_mode(0o600))
-        .map_err(ReportError::CreateFile)?;
-    temporary
-        .write_all(html.as_bytes())
-        .map_err(ReportError::Write)?;
-    temporary.as_file().sync_all().map_err(ReportError::Write)?;
-
-    if cancel.is_cancelled() {
-        return Err(ReportError::Cancelled);
-    }
-
-    for _ in 0..MAX_REPORT_NAME_ATTEMPTS {
-        if cancel.is_cancelled() {
-            return Err(ReportError::Cancelled);
-        }
-
-        let target = reports.join(report_filename());
-
-        match temporary.persist_noclobber(&target) {
-            Ok(_) => {
-                File::open(&reports)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(ReportError::SyncDirectory)?;
-
-                return Ok(target);
+        for _ in 0..MAX_REPORT_NAME_ATTEMPTS {
+            if cancel.is_cancelled() {
+                return Err(ReportError::Cancelled);
             }
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                temporary = error.file;
+            let target = report_filename();
+            match linkat(
+                &directory,
+                name.as_str(),
+                &directory,
+                target.as_str(),
+                AtFlags::empty(),
+            ) {
+                Ok(()) => return Ok(reports.join(target)),
+                Err(nix::errno::Errno::EEXIST) => continue,
+                Err(error) => return Err(ReportError::Publish(error.into())),
             }
-            Err(error) => return Err(ReportError::Publish(error.error)),
         }
-    }
-
-    Err(ReportError::NameExhausted)
+        Err(ReportError::NameExhausted)
+    })();
+    let cleanup = unlinkat(&directory, name.as_str(), UnlinkatFlags::NoRemoveDir);
+    let target = result?;
+    cleanup.map_err(|error| ReportError::Publish(error.into()))?;
+    directory.sync_all().map_err(ReportError::SyncDirectory)?;
+    Ok(target)
 }
 
 fn report_filename() -> String {
@@ -1824,6 +1844,7 @@ mod tests {
                 earliest_at: Some(1_797_206_400),
                 latest_at: Some(1_797_249_600),
                 complete: false,
+                gap_reasons: BTreeMap::new(),
                 unknown_timestamps: 2,
                 unknown_agents: 1,
                 metrics: BTreeMap::from([
@@ -2351,6 +2372,28 @@ mod tests {
     }
 
     #[test]
+    fn metrics_report_prompt_example_passes_validation() {
+        let example = super::REPORT_SYSTEM_PROMPT
+            .lines()
+            .find(|line| line.starts_with('{'))
+            .unwrap();
+        ReportLayoutV1::parse(example).unwrap();
+    }
+
+    #[test]
+    fn metrics_report_rejects_symlink_before_chmod_or_publication() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        fs::create_dir_all(&paths.root).unwrap();
+        let outside = TempDir::new().unwrap();
+        let before = mode(outside.path());
+        std::os::unix::fs::symlink(outside.path(), paths.root.join("reports")).unwrap();
+        assert!(publish_report(&paths, "private", &CancellationToken::new()).is_err());
+        assert_eq!(mode(outside.path()), before);
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn metrics_report_publication_is_owner_only_atomic_and_unique() {
         let dir = TempDir::new().expect("temp dir");
         let paths = test_paths(&dir);
@@ -2552,7 +2595,7 @@ mod tests {
         let all = render_report(&snapshot, &all_sections_layout()).expect("render all sections");
 
         assert!(all.contains("class=\"bar-fill\""));
-        assert!(all.contains("<polyline"));
+        assert!(all.contains("<circle"));
         assert!(all.contains("<h2>Tools</h2>"));
         assert!(all.contains("<h2>Performance</h2>"));
         assert!(all.contains("Serialized UTF-8 bytes"));
@@ -2603,7 +2646,7 @@ mod tests {
         });
 
         let line_html = render_report(&zero, &line_layout).expect("render zero line");
-        assert!(line_html.contains("<polyline"), "{line_html}");
+        assert!(line_html.contains("<circle"), "{line_html}");
         assert!(
             line_html.contains("Daily America/New_York buckets"),
             "{line_html}"
@@ -2614,6 +2657,17 @@ mod tests {
             "{line_html}"
         );
         assert!(line_html.contains("2026-12-14"), "{line_html}");
+
+        let mut multiple = zero.clone();
+        let mut next = multiple.trends.daily[0].clone();
+        next.bucket = "2026-12-15".to_owned();
+        next.starts_at += 86_400;
+        multiple.trends.daily.push(next);
+        assert!(
+            render_report(&multiple, &line_layout)
+                .unwrap()
+                .contains("<polyline")
+        );
 
         let bar_html = render_report(&zero, &bar_layout).expect("render zero bar");
         assert!(bar_html.contains("class=\"bar-fill\""), "{bar_html}");

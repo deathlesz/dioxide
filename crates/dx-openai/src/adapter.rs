@@ -64,6 +64,7 @@ pub struct ChatRoute<'a> {
 /// One route's transport, endpoint base, credential, and idle deadline.
 pub struct ChatClient {
     http: reqwest::Client,
+    single_send: reqwest::Client,
     base_url: String,
 
     /// `None` when the client was built without a credential: every request
@@ -102,6 +103,7 @@ impl ChatClient {
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             http: build_client_with_proxy(policy, proxy)?,
+            single_send: build_client_with_proxy(ClientPolicy::FIXED_ORIGIN, proxy)?,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
@@ -160,7 +162,12 @@ impl ChatClient {
     /// A client built without a credential fails here instead of sending an
     /// unauthenticated call.
     pub fn open_stream(&self, request: ProviderRequest, route: ChatRoute<'_>) -> ProviderStream {
-        let http = self.http.clone();
+        // The pump controls application retries, not redirects or protocol resends.
+        let http = if request.automatic_retries {
+            self.http.clone()
+        } else {
+            self.single_send.clone()
+        };
         let url = self.endpoint(route.path);
         let api_key = self.api_key.clone();
         let idle = self.stream_idle_timeout;

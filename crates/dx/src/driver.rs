@@ -4025,6 +4025,11 @@ mod tests {
             tokio::time::timeout(timeout, pending.notified())
                 .await
                 .unwrap();
+            assert_eq!(
+                journal.barriers_for_test(),
+                1,
+                "attempt durable before dispatch"
+            );
             tokio::time::timeout(timeout, sides.cancel(id))
                 .await
                 .unwrap();

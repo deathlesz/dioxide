@@ -1203,10 +1203,10 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
         );
     }
 
-    let mut all_gaps: Vec<(GapMetric, u64)> = scan
+    let mut all_gaps: Vec<_> = scan
         .gaps
         .iter()
-        .map(|gap| (gap.metric, gap.dropped))
+        .map(|gap| (gap.metric, gap.reason, gap.dropped))
         .collect();
 
     for owned in &scan.measurements {
@@ -1215,11 +1215,15 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
         }
 
         if let MeasurementV1::Gap(gap) = &owned.measurement {
-            all_gaps.push((gap.metric, gap.dropped.max(1)));
+            all_gaps.push((gap.metric, gap.reason, gap.dropped.max(1)));
         }
     }
 
-    for (metric, dropped) in &all_gaps {
+    let mut gap_reasons = BTreeMap::new();
+    for (metric, reason, dropped) in &all_gaps {
+        let total = gap_reasons.entry(*reason).or_insert(0_u64);
+        *total = total.saturating_add(*dropped);
+
         for key in gap_coverage_keys(*metric) {
             if let Some(coverage) = metrics.get_mut(*key) {
                 coverage.gaps = coverage.gaps.saturating_add(*dropped);
@@ -1247,6 +1251,7 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
         earliest_at,
         latest_at,
         complete,
+        gap_reasons,
         unknown_timestamps,
         unknown_agents,
         metrics,
