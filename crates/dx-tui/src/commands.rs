@@ -40,7 +40,9 @@ impl CommandSpec {
             "/model" | "/reasoning" | "/show-reasoning" | "/plan" | "/code" | "/new"
             | "/sessions" | "/resume" => "Session / model",
             "/skill" | "/attach" | "/btw" | "/handoff" | "/latest" => "Prompt",
-            "/agents" | "/tasks" | "/process" | "/mcp" | "/activity" | "/swarm" => "Activity",
+            "/agents" | "/tasks" | "/process" | "/mcp" | "/activity" | "/usage" | "/swarm" => {
+                "Activity"
+            }
             _ => "App",
         }
     }
@@ -220,6 +222,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/mcp",
         hint: "",
         description: "show MCP server status",
+        values: &[],
+    },
+    CommandSpec {
+        name: "/usage",
+        usage: "/usage",
+        hint: "",
+        description: "show token, cost, and time usage",
         values: &[],
     },
     CommandSpec {
@@ -1320,5 +1329,32 @@ mod tests {
         let error = super::parse_swarm("status of the parsers please").expect_err("not a task");
 
         assert!(error.contains("takes no argument"), "{error}");
+    }
+
+    #[test]
+    fn usage_is_advertised_by_completion_and_palette() {
+        assert_eq!(names("/us"), vec!["/usage"]);
+
+        let row = suggestions("/usage")
+            .into_iter()
+            .find(|completion| completion.spec().is_some_and(|spec| spec.name == "/usage"))
+            .expect("usage completion");
+
+        assert_eq!(row.hint(), "");
+        assert!(row.description().contains("usage"), "{}", row.description());
+
+        let palette = super::palette_rows("usage")
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(palette, vec!["/usage"]);
+        assert_eq!(
+            COMMANDS
+                .iter()
+                .find(|spec| spec.name == "/usage")
+                .expect("usage command")
+                .group(),
+            "Activity"
+        );
     }
 }

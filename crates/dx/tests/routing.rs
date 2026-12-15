@@ -33,6 +33,7 @@ fn request(model: &str) -> ProviderRequest {
         reasoning_value: None,
         session_id: Some("ses_route".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
+        measurement: None,
     }
 }
 

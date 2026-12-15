@@ -30,6 +30,39 @@ pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
         .map(|(index, raw)| (index + 1, raw))
 }
 
+/// One non-empty line from a journal-like file, including whether it ended
+/// with a newline.
+///
+/// A final unterminated line is still yielded: tolerant historical readers
+/// decode it as a record when it is whole JSON and report a torn tail when it
+/// is not. Strict session resume keeps using [`records`] and
+/// [`unterminated_record`] instead.
+pub(crate) struct LenientRecord<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) terminated: bool,
+}
+
+/// Every non-empty line in `bytes`, including a final unterminated record.
+pub(crate) fn lenient_records(bytes: &[u8]) -> impl Iterator<Item = LenientRecord<'_>> {
+    let mut parts = bytes.split(|byte| *byte == b'\n').peekable();
+
+    std::iter::from_fn(move || {
+        loop {
+            let line = parts.next()?;
+            let terminated = parts.peek().is_some();
+
+            if line.is_empty() {
+                continue;
+            }
+
+            return Some(LenientRecord {
+                bytes: line,
+                terminated,
+            });
+        }
+    })
+}
+
 /// The unterminated record a buffer ends with, and the offset it starts at.
 ///
 /// `None` when the buffer is empty or ends on a record boundary.
@@ -200,8 +233,8 @@ mod tests {
     use dx_core::message::Message;
 
     use super::{
-        PromptClass, RecordScan, is_prompt, newest_message_at, prompt_class, records,
-        unterminated_record,
+        PromptClass, RecordScan, is_prompt, lenient_records, newest_message_at, prompt_class,
+        records, unterminated_record,
     };
 
     #[test]
@@ -218,6 +251,24 @@ mod tests {
         );
         assert_eq!(records(b"").count(), 0);
         assert_eq!(records(b"\n\n").count(), 0);
+    }
+
+    #[test]
+    fn lenient_records_keep_the_final_unterminated_record_marked() {
+        let records = lenient_records(b"one\n\ntwo\nthree")
+            .map(|record| (record.bytes.to_vec(), record.terminated))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            records,
+            vec![
+                (b"one".to_vec(), true),
+                (b"two".to_vec(), true),
+                (b"three".to_vec(), false)
+            ]
+        );
+        assert!(lenient_records(b"one\n").all(|record| record.terminated));
+        assert_eq!(lenient_records(b"").count(), 0);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use dx_core::event::AgentEvent;
 use dx_core::journal::{AgentJournal, UsageRecord};
+use dx_core::metrics::{MeasurementContext, Outcome, Purpose};
 use dx_core::provider::{Provider, ProviderEvent, ProviderRequest};
+use dx_core::usage::Usage;
 use dx_tui::bridge::{BtwRequestId, BtwUpdate};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -52,10 +54,11 @@ impl SideQuestions {
         request: Option<ProviderRequest>,
         journal: Option<Arc<crate::session::SessionJournal>>,
         events: &Events,
+        measurement: MeasurementContext,
     ) {
         self.stop().await;
 
-        let Some(request) = request else {
+        let Some(mut request) = request else {
             let _ = self.updates.send(BtwUpdate::Failed {
                 id,
                 message: "this turn has not reached the model yet; try again in a moment"
@@ -64,10 +67,20 @@ impl SideQuestions {
 
             return;
         };
+        let request_id = format!("btw-{}-{id}", self.namespace);
+        let tracker = measurement.start_request(
+            request_id.clone(),
+            request.model.clone(),
+            Purpose::Btw,
+            None,
+            None,
+        );
+
+        request.measurement = Some(Arc::clone(&tracker));
 
         self.active = Some(spawn_side_question(
             id,
-            format!("btw-{}-{id}", self.namespace),
+            request_id,
             provider,
             request,
             journal,
@@ -112,6 +125,7 @@ pub(super) async fn ask(
             Some(request),
             session.journal.clone(),
             events,
+            session.agent.measurement_context(),
         )
         .await;
 }
@@ -131,7 +145,14 @@ pub(super) async fn ask_during_turn(
     let request = session.agent.side_request_snapshot(&question);
     runtime
         .btw
-        .start(id, session.pinned_provider(), request, journal, events)
+        .start(
+            id,
+            session.pinned_provider(),
+            request,
+            journal,
+            events,
+            session.agent.measurement_context(),
+        )
         .await;
 }
 
@@ -158,114 +179,167 @@ fn spawn_side_question(
         max_output_tokens: request.max_output_tokens,
         message_count: request.messages.len(),
     };
+    let tracker = request.measurement.clone();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
-        let cancel = task_cancel;
-        if cancel.is_cancelled() {
-            return;
+        let (outcome, usage) = run_side_question(
+            id,
+            attempt,
+            provider,
+            request,
+            journal,
+            events,
+            btw_tx,
+            task_cancel,
+        )
+        .await;
+
+        if let Some(tracker) = &tracker {
+            tracker.finish(outcome, usage.as_ref());
         }
 
-        if let Some(journal) = &journal
-            && let Err(error) = journal.record_model_attempt(&attempt).await
-        {
-            if !cancel.is_cancelled() {
-                let _ = btw_tx.send(BtwUpdate::Failed {
-                    id,
-                    message: format!("could not record the side request attempt: {error}"),
-                });
-            }
+        let sink = tracker.as_ref().and_then(|tracker| tracker.sink());
 
-            return;
-        }
-
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        let mut stream = provider.stream(request);
-        let mut answer = String::new();
-        let mut last_usage = None;
-        let mut dropped = false;
-
-        let stream_error = loop {
-            let next = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break None,
-                next = stream.next() => next,
-            };
-
-            let Some(item) = next else { break None };
-
-            match item {
-                Ok(ProviderEvent::TextDelta(delta)) => {
-                    answer.push_str(&delta);
-
-                    // The panel shows the end of the answer, so the cap drops
-                    // the oldest bytes rather than refusing new ones.
-                    if answer.len() > BTW_MAX_BYTES {
-                        let cut = answer.len() - BTW_MAX_BYTES;
-                        let cut = (0..=cut)
-                            .rev()
-                            .find(|index| answer.is_char_boundary(*index))
-                            .unwrap_or(0);
-
-                        answer.drain(..cut);
-                        dropped = true;
-                    }
-
-                    let _ = btw_tx.send(BtwUpdate::Delta {
-                        id,
-                        answer: answer.clone(),
-                    });
-                }
-                Ok(ProviderEvent::Usage(usage)) => last_usage = Some(usage),
-                Ok(_) => {}
-                Err(error) => break Some(error),
-            }
-        };
-        drop(stream);
-
-        // EOF, errors, and cancellation all account for the last report the
-        // task actually observed. Cancellation must not interrupt this write.
-        if let Some(usage) = last_usage {
-            let record = UsageRecord {
-                request_id: attempt.request_id,
-                model: attempt.model,
-                agent: attempt.agent,
-                kind: "btw".to_owned(),
-                usage,
-            };
-
-            if let Some(journal) = &journal
-                && let Err(error) = journal.record_usage(&record).await
-            {
-                events.send(AgentEvent::Error {
-                    message: format!("could not record side request usage: {error}"),
-                });
-            } else {
-                events.send(usage_event(&record));
-            }
-        }
-
-        if cancel.is_cancelled() {
-            return;
-        }
-
-        let update = if let Some(error) = stream_error {
-            BtwUpdate::Failed {
-                id,
-                message: error.to_string(),
-            }
-        } else {
-            if dropped {
-                answer.insert_str(0, "… (earlier part of the answer dropped)\n\n");
-            }
-
-            BtwUpdate::Finished { id, answer }
-        };
-        let _ = btw_tx.send(update);
+        dx_core::metrics::flush_sink(sink).await;
     });
 
     SideQuestion { id, cancel, task }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_side_question(
+    id: BtwRequestId,
+    attempt: dx_core::journal::ModelAttempt,
+    provider: Arc<dyn Provider>,
+    request: ProviderRequest,
+    journal: Option<Arc<crate::session::SessionJournal>>,
+    events: Events,
+    btw_tx: mpsc::UnboundedSender<BtwUpdate>,
+    cancel: CancellationToken,
+) -> (Outcome, Option<Usage>) {
+    if cancel.is_cancelled() {
+        return (Outcome::Cancelled, None);
+    }
+
+    if let Some(journal) = &journal
+        && let Err(error) = journal.record_model_attempt(&attempt).await
+    {
+        if !cancel.is_cancelled() {
+            let _ = btw_tx.send(BtwUpdate::Failed {
+                id,
+                message: format!("could not record the side request attempt: {error}"),
+            });
+        }
+
+        return (Outcome::Error, None);
+    }
+
+    if cancel.is_cancelled() {
+        return (Outcome::Cancelled, None);
+    }
+
+    let tracker = request.measurement.clone();
+    let mut stream = provider.stream(request);
+    let mut answer = String::new();
+    let mut last_usage = None;
+    let mut dropped = false;
+
+    let stream_error = loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break None,
+            next = stream.next() => next,
+        };
+
+        let Some(item) = next else { break None };
+
+        match item {
+            Ok(ProviderEvent::TextDelta(delta)) => {
+                if let Some(tracker) = &tracker {
+                    tracker.observe_delta(&delta);
+                }
+                answer.push_str(&delta);
+
+                // The panel shows the end of the answer, so the cap drops
+                // the oldest bytes rather than refusing new ones.
+                if answer.len() > BTW_MAX_BYTES {
+                    let cut = answer.len() - BTW_MAX_BYTES;
+                    let cut = (0..=cut)
+                        .rev()
+                        .find(|index| answer.is_char_boundary(*index))
+                        .unwrap_or(0);
+
+                    answer.drain(..cut);
+                    dropped = true;
+                }
+
+                let _ = btw_tx.send(BtwUpdate::Delta {
+                    id,
+                    answer: answer.clone(),
+                });
+            }
+            Ok(ProviderEvent::ReasoningDelta(delta)) => {
+                if let Some(tracker) = &tracker {
+                    tracker.observe_delta(&delta);
+                }
+            }
+            Ok(ProviderEvent::Usage(usage)) => last_usage = Some(usage),
+            Ok(_) => {}
+            Err(error) => break Some(error),
+        }
+    };
+    drop(stream);
+
+    let outcome = if cancel.is_cancelled() {
+        Outcome::Cancelled
+    } else {
+        match &stream_error {
+            None => Outcome::Ok,
+            Some(dx_core::ProviderError::Cancelled) => Outcome::Cancelled,
+            Some(_) => Outcome::Error,
+        }
+    };
+
+    // EOF, errors, and cancellation all account for the last report the
+    // task actually observed. Cancellation must not interrupt this write.
+    if let Some(usage) = last_usage.clone() {
+        let record = UsageRecord {
+            request_id: attempt.request_id,
+            model: attempt.model,
+            agent: attempt.agent,
+            kind: "btw".to_owned(),
+            usage,
+        };
+
+        if let Some(journal) = &journal
+            && let Err(error) = journal.record_usage(&record).await
+        {
+            events.send(AgentEvent::Error {
+                message: format!("could not record side request usage: {error}"),
+            });
+        } else {
+            events.send(usage_event(&record));
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return (outcome, last_usage);
+    }
+
+    let update = if let Some(error) = stream_error {
+        BtwUpdate::Failed {
+            id,
+            message: error.to_string(),
+        }
+    } else {
+        if dropped {
+            answer.insert_str(0, "… (earlier part of the answer dropped)\n\n");
+        }
+
+        BtwUpdate::Finished { id, answer }
+    };
+    let _ = btw_tx.send(update);
+
+    (outcome, last_usage)
 }

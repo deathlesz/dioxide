@@ -15,6 +15,7 @@ use dx_core::content::Content;
 use dx_core::context::{estimate_message, estimate_messages, estimate_tokens};
 use dx_core::journal::{ModelAttempt, UsageRecord};
 use dx_core::message::Message;
+use dx_core::metrics::{Outcome, RequestTracker};
 use dx_core::provider::{
     CachePolicy, FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
 };
@@ -116,7 +117,7 @@ impl ContextCompactor for ModelCompactor {
                 .record_attempt(&attempt)
                 .await
                 .map_err(|error| CompactionError::Failed(error.0))?;
-
+            let tracker = accounting.request_metrics(&attempt);
             let request = ProviderRequest {
                 model: model.to_owned(),
                 system: SUMMARY_INSTRUCTION.to_owned(),
@@ -127,10 +128,19 @@ impl ContextCompactor for ModelCompactor {
                 reasoning_value: None,
                 session_id: self.current_session_id(),
                 cache_policy: CachePolicy::Disable,
+                measurement: tracker.clone(),
             };
 
             let text = self
-                .run_chunk(request, &request_id, model, agent, accounting, cancel)
+                .run_chunk(
+                    request,
+                    &request_id,
+                    model,
+                    agent,
+                    accounting,
+                    cancel,
+                    tracker.as_deref(),
+                )
                 .await?;
 
             running = text;
@@ -155,6 +165,7 @@ impl ModelCompactor {
     /// Whatever the outcome, the attempt ends with a usage record: the usage the
     /// provider reported, or an empty one that says the usage is unknown. A
     /// failed or cancelled request stays a visible billable attempt either way.
+    #[allow(clippy::too_many_arguments)]
     async fn run_chunk(
         &self,
         request: ProviderRequest,
@@ -163,11 +174,13 @@ impl ModelCompactor {
         agent: &str,
         accounting: &dyn CompactionAccounting,
         cancel: &CancellationToken,
+        tracker: Option<&RequestTracker>,
     ) -> Result<String, CompactionError> {
         let mut stream = self.provider.stream(request);
         let mut text = String::new();
         let mut finish = None;
         let mut usage_seen = false;
+        let mut last_usage: Option<Usage> = None;
         let mut failure = None;
 
         loop {
@@ -183,16 +196,26 @@ impl ModelCompactor {
             };
 
             match item {
-                Ok(ProviderEvent::ReasoningDelta(_)) => {}
+                Ok(ProviderEvent::ReasoningDelta(delta)) => {
+                    if let Some(tracker) = tracker {
+                        tracker.observe_delta(&delta);
+                    }
+                }
                 // A retry notice from the transport has no place in a
                 // summary; the compaction either completes or fails.
                 Ok(ProviderEvent::Warning(_)) => {}
                 // State the summary model attached describes its own response,
                 // which is not replayed as a conversation turn.
                 Ok(ProviderEvent::Continuation(_)) => {}
-                Ok(ProviderEvent::TextDelta(delta)) => text.push_str(&delta),
+                Ok(ProviderEvent::TextDelta(delta)) => {
+                    if let Some(tracker) = tracker {
+                        tracker.observe_delta(&delta);
+                    }
+                    text.push_str(&delta);
+                }
                 Ok(ProviderEvent::Usage(usage)) => {
                     usage_seen = true;
+                    last_usage = Some(usage.clone());
 
                     let record = UsageRecord {
                         request_id: request_id.to_owned(),
@@ -245,10 +268,19 @@ impl ModelCompactor {
                 usage: Usage::default(),
             };
 
-            accounting
-                .record_usage(&unknown)
-                .await
-                .map_err(|error| CompactionError::Failed(error.0))?;
+            if let Err(error) = accounting.record_usage(&unknown).await {
+                failure = Some(CompactionError::Failed(error.0));
+            }
+        }
+
+        if let Some(tracker) = tracker {
+            let outcome = match &failure {
+                None => Outcome::Ok,
+                Some(CompactionError::Cancelled) => Outcome::Cancelled,
+                Some(CompactionError::Failed(_) | CompactionError::Truncated) => Outcome::Error,
+            };
+
+            tracker.finish(outcome, last_usage.as_ref());
         }
 
         match failure {

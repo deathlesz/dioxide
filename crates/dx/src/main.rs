@@ -1385,6 +1385,7 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     session.processes.shutdown().await;
 
     settle_warm_catalog(warm_refresh.take(), *catalog_deadline).await;
+    crate::metrics::flush_journal(session.journal.as_ref()).await;
 
     Ok(HeadlessTurn {
         outcome,
@@ -2281,108 +2282,166 @@ fn short_description(description: &str) -> String {
 }
 
 fn run_usage(args: &UsageArgs, paths: &StatePaths) -> i32 {
-    let ledger = ledger(paths);
-    let entries = if args.rebuild {
-        match ledger.rebuild(paths) {
-            Ok(entries) => entries,
+    let scope = match &args.session {
+        Some(id) => match SessionId::parse(id) {
+            Ok(id) => dx_core::metrics::UsageScope::Session {
+                session_id: id.as_str().to_owned(),
+            },
+            Err(error) => {
+                eprintln!("dx: {error}");
+
+                return exit::USAGE;
+            }
+        },
+        None => dx_core::metrics::UsageScope::AllTime,
+    };
+
+    if args.rebuild {
+        match ledger(paths).rebuild(paths) {
+            Ok(_) => {}
             Err(error) => {
                 eprintln!("dx: {error}");
 
                 return exit::FAILURE;
             }
         }
-    } else {
-        match ledger.entries() {
-            Ok(entries) if entries.is_empty() => match usage::rebuild_entries(paths) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    eprintln!("dx: cannot read usage: {error}");
+    }
 
-                    return exit::FAILURE;
-                }
-            },
-            Ok(entries) => entries,
-            Err(error) => {
-                eprintln!("dx: {error}");
+    let snapshot = match metrics::load_snapshot(paths, scope) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("dx: cannot read usage: {error}");
 
-                return exit::FAILURE;
-            }
+            return exit::FAILURE;
         }
     };
-    let summary = usage::summarize(&entries);
 
-    if args.json {
-        let payload = serde_json::json!({
-            "requests": summary.totals.requests,
-            "input_tokens": summary.totals.input_tokens,
-            "output_tokens": summary.totals.output_tokens,
-            "input_unknown": summary.totals.unknown_input,
-            "output_unknown": summary.totals.unknown_output,
-            "cost_usd": summary.totals.cost_label(),
-            "unknown_cost_records": summary.totals.unknown_cost,
-            "merged_records": summary.totals.merged_records,
-            "duplicate_generations": summary.totals.duplicate_generations,
-            "by_model": summary.by_model.iter().map(|(model, totals)| {
-                serde_json::json!({
-                    "model": model,
-                    "requests": totals.requests,
-                    "input": totals.input_label(),
-                    "output": totals.output_label(),
-                    "cost": totals.cost_label(),
-                })
-            }).collect::<Vec<_>>(),
-            "by_agent": summary.by_agent.iter().map(|(agent, totals)| {
-                serde_json::json!({
-                    "agent": agent,
-                    "requests": totals.requests,
-                    "input": totals.input_label(),
-                    "output": totals.output_label(),
-                    "cost": totals.cost_label(),
-                })
-            }).collect::<Vec<_>>(),
-        });
-
-        match serde_json::to_string_pretty(&payload) {
+    match args.output_format() {
+        OutputFormat::Json => match serde_json::to_string_pretty(&snapshot) {
             Ok(text) => println!("{text}"),
             Err(error) => {
                 eprintln!("dx: cannot serialize usage: {error}");
 
                 return exit::FAILURE;
             }
-        }
-    } else {
-        println!(
-            "{} request(s): input {} / output {} tokens, cost ${}",
-            summary.totals.requests,
-            summary.totals.input_label(),
-            summary.totals.output_label(),
-            summary.totals.cost_label()
-        );
-
-        if summary.totals.unknown_input > 0 || summary.totals.unknown_cost > 0 {
-            println!(
-                "partial: {} request(s) with unknown input, {} with unknown cost",
-                summary.totals.unknown_input, summary.totals.unknown_cost
-            );
-        }
-
-        if !summary.by_model.is_empty() {
-            println!("\nBy model:");
-
-            for (model, totals) in &summary.by_model {
-                println!(
-                    "  {}\t{} requests\t{}/{}\t${}",
-                    terminal_safe_line(model),
-                    totals.requests,
-                    totals.input_label(),
-                    totals.output_label(),
-                    totals.cost_label()
-                );
-            }
-        }
+        },
+        OutputFormat::Text => print!("{}", render_usage_text(&snapshot)),
     }
 
     exit::SUCCESS
+}
+
+fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
+    use std::fmt::Write as _;
+
+    let totals = &snapshot.totals;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "{} request(s): input {} / output {} tokens, cost ${}",
+        totals.logical_requests,
+        total_u64_label(&totals.input_tokens),
+        total_u64_label(&totals.output_tokens),
+        usage_cost_label(totals)
+    );
+    let unknown_input = totals
+        .logical_requests
+        .saturating_sub(totals.input_tokens.known());
+    let unknown_cost = usage_unknown_cost_count(totals);
+
+    if unknown_input > 0 || unknown_cost > 0 {
+        let _ = writeln!(
+            text,
+            "partial: {unknown_input} request(s) with unknown input, {unknown_cost} with unknown cost"
+        );
+    }
+
+    if !snapshot.by_model.is_empty() {
+        text.push_str("\nBy model:\n");
+
+        for row in &snapshot.by_model {
+            let _ = writeln!(
+                text,
+                "  {}\t{} requests\t{}/{}\t${}",
+                terminal_safe_line(&row.model),
+                row.totals.logical_requests,
+                total_u64_label(&row.totals.input_tokens),
+                total_u64_label(&row.totals.output_tokens),
+                usage_cost_label(&row.totals)
+            );
+        }
+    }
+
+    text
+}
+
+fn total_u64_label(total: &dx_core::usage::Total<u64>) -> String {
+    match (total.value(), total.is_partial()) {
+        (Some(value), true) => format!("{value}+"),
+        (Some(value), false) => value.to_string(),
+        (None, _) => "unknown".to_owned(),
+    }
+}
+
+fn usage_known_charge_count(totals: &dx_core::metrics::UsageTotalsV1) -> u64 {
+    [
+        dx_core::metrics::ChargeSource::ReportedUsd,
+        dx_core::metrics::ChargeSource::GoAllowance,
+        dx_core::metrics::ChargeSource::GoListCostFallback,
+        dx_core::metrics::ChargeSource::LegacyUnknown,
+    ]
+    .into_iter()
+    .map(|source| totals.charges.get(source).known())
+    .sum()
+}
+
+fn usage_unknown_cost_count(totals: &dx_core::metrics::UsageTotalsV1) -> u64 {
+    totals
+        .logical_requests
+        .saturating_sub(usage_known_charge_count(totals))
+}
+
+fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
+    if totals.logical_requests == 0 {
+        return "0".to_owned();
+    }
+
+    let sources = [
+        dx_core::metrics::ChargeSource::ReportedUsd,
+        dx_core::metrics::ChargeSource::GoAllowance,
+        dx_core::metrics::ChargeSource::GoListCostFallback,
+        dx_core::metrics::ChargeSource::LegacyUnknown,
+    ];
+    let mut label = None;
+    let mut partial = false;
+
+    for source in sources {
+        let total = totals.charges.get(source);
+
+        if total.is_partial() {
+            partial = true;
+        }
+
+        if let (None, Some(value)) = (&label, total.value()) {
+            label = Some(value.render());
+        }
+    }
+
+    let unknown_cost = usage_unknown_cost_count(totals);
+    let Some(label) = label else {
+        return "unknown".to_owned();
+    };
+    let known_count = usage_known_charge_count(totals);
+
+    if unknown_cost > 0 || partial {
+        if known_count == 0 {
+            return "unknown".to_owned();
+        }
+
+        return format!("{label} (partial)");
+    }
+
+    label
 }
 
 impl Session {

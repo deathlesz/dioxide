@@ -199,6 +199,8 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     session
         .agent
         .set_journal(Arc::clone(&journal) as Arc<dyn AgentJournal>);
+    session.agent.set_metrics_sink(Some(journal.metrics_sink()));
+    session.agent.set_owning_session_id(id.clone());
     session.agent.set_projection(projection);
     session.agent.set_session_id(id.clone());
     if let Some(state) = &session.agents {

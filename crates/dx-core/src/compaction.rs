@@ -4,6 +4,8 @@
 //! a complete summary or fails; the agent only commits a projection after every
 //! chunk succeeded.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +30,17 @@ pub trait CompactionAccounting: Send + Sync {
     async fn record_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError>;
 
     async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError>;
+
+    /// Start the optional local request measurement for one summarize chunk.
+    ///
+    /// This starts after the attempt is recorded and before the request is
+    /// dispatched, so a chunk retry still stays one logical measurement.
+    fn request_metrics(
+        &self,
+        _attempt: &ModelAttempt,
+    ) -> Option<Arc<crate::metrics::RequestTracker>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -131,13 +131,31 @@ pub struct SessionsArgs {
 
 #[derive(Debug, Args)]
 pub struct UsageArgs {
-    /// Emit JSON instead of a readable report.
-    #[arg(long)]
-    pub json: bool,
+    /// Output format written to stdout: a readable report or the v1 snapshot.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Shorthand for `--format json`; emits the same snapshot schema.
+    #[arg(long = "json", hide = true)]
+    pub json_alias: bool,
+
+    /// Show one session's history instead of all locally recorded sessions.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
 
     /// Rebuild totals from session journals before printing.
     #[arg(long)]
     pub rebuild: bool,
+}
+
+impl UsageArgs {
+    pub fn output_format(&self) -> OutputFormat {
+        if self.json_alias {
+            OutputFormat::Json
+        } else {
+            self.format
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -451,5 +469,39 @@ mod phase_two_tests {
                 .command,
             Some(Command::Usage(_))
         ));
+    }
+
+    #[test]
+    fn usage_accepts_snapshot_json_and_a_session_scope() {
+        let cli =
+            Cli::try_parse_from(["dx", "usage", "--format", "json", "--session", "session-1"])
+                .expect("parses");
+        let Some(Command::Usage(args)) = cli.command else {
+            panic!("expected usage");
+        };
+
+        assert_eq!(args.output_format(), crate::cli::OutputFormat::Json);
+        assert_eq!(args.session.as_deref(), Some("session-1"));
+        assert!(!args.rebuild);
+        assert_eq!(
+            Cli::try_parse_from(["dx", "usage"])
+                .expect("parses")
+                .command
+                .map(|command| match command {
+                    Command::Usage(args) => args.output_format(),
+                    _ => panic!("expected usage"),
+                }),
+            Some(crate::cli::OutputFormat::Text)
+        );
+        assert!(
+            matches!(
+                Cli::try_parse_from(["dx", "usage", "--json"])
+                    .expect("parses")
+                    .command,
+                Some(Command::Usage(args))
+                    if args.output_format() == crate::cli::OutputFormat::Json
+            ),
+            "--json is an alias for the same snapshot schema"
+        );
     }
 }

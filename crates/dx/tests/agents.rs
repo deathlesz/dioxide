@@ -1702,7 +1702,7 @@ async fn a_childs_usage_is_attributed_and_survives_a_rebuild() {
 
     let rebuilt = project
         .command()
-        .args(["usage", "--rebuild", "--json"])
+        .args(["usage", "--rebuild", "--format", "json"])
         .output()
         .expect("usage rebuild");
 
@@ -1720,9 +1720,9 @@ async fn a_childs_usage_is_attributed_and_survives_a_rebuild() {
         .find(|agent| agent["agent"] == json!("a1"))
         .expect("the child is attributed after a rebuild");
 
-    assert_eq!(child["input"], json!("100"));
-    assert_eq!(child["output"], json!("20"));
-    assert_eq!(child["cost"], json!("0.5"));
+    assert_eq!(child["input_tokens"]["value"], json!(100));
+    assert_eq!(child["output_tokens"]["value"], json!(20));
+    assert_eq!(child["charges"]["reported_usd"]["value"], json!("0.5"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

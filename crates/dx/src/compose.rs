@@ -825,6 +825,7 @@ fn agent_config(
     config.session_id = journal
         .map(|journal| journal.id().to_string())
         .unwrap_or_default();
+    config.owning_session_id = config.session_id.clone();
     config.request_namespace = format!(
         "{}-{}",
         journal
@@ -878,6 +879,7 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
     )));
 
     compactor.set_session_id(journal.as_ref().map(|journal| journal.id().to_string()));
+    let metrics_sink = journal.as_ref().map(|journal| journal.metrics_sink());
 
     Agent::builder(provider, tools, Policy::new(mode), config, context)
         .codemode(
@@ -887,6 +889,7 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
         .projection(projection)
         .reasoning(settings.reasoning_effort, reasoning_profile)
         .journal(journal.map(|journal| journal as Arc<dyn dx_core::journal::AgentJournal>))
+        .metrics_sink(metrics_sink)
         .compactor(compactor)
         .build()
 }

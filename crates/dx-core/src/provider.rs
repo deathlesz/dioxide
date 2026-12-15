@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::continuation::Continuation;
 use crate::error::ProviderError;
 use crate::message::Message;
+use crate::metrics::{ContextBucketCounts, RequestTracker};
 use crate::tool::{ToolCall, ToolSpec};
 use crate::usage::Usage;
 
@@ -48,6 +49,45 @@ pub struct ProviderRequest {
     pub session_id: Option<String>,
     /// Prompt-caching policy for this request.
     pub cache_policy: CachePolicy,
+    /// Live local measurement tracker for this logical request, when installed.
+    pub measurement: Option<Arc<RequestTracker>>,
+}
+
+impl ProviderRequest {
+    /// Record the actual billing route selected for this request.
+    pub fn set_route(&self, route: &str) {
+        if let Some(tracker) = &self.measurement {
+            tracker.set_route(route);
+        }
+    }
+
+    /// Count one actual transport send attempt at the transport boundary.
+    pub fn begin_transport_attempt(&self) {
+        if let Some(tracker) = &self.measurement {
+            tracker.attempt_started();
+        }
+    }
+
+    /// Observe a forwarded provider event for first-delta timing.
+    pub fn observe_event(&self, event: &ProviderEvent) {
+        let Some(tracker) = &self.measurement else {
+            return;
+        };
+
+        match event {
+            ProviderEvent::TextDelta(text) | ProviderEvent::ReasoningDelta(text) => {
+                tracker.observe_delta(text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Set the finalized submission's context bucket counts once.
+    pub fn set_context(&self, context: ContextBucketCounts) {
+        if let Some(tracker) = &self.measurement {
+            tracker.set_context(context);
+        }
+    }
 }
 
 /// Requested reasoning effort. `Default` sends no reasoning field at all.

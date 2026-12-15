@@ -23,6 +23,7 @@ use dx_core::subagent::AgentId;
 use dx_core::tool::{ToolCall, ToolResult};
 use dx_core::usage::Usage;
 
+#[cfg(test)]
 use crate::session::journal_read::RecordScan;
 use crate::state::{ensure_private_dir, ensure_private_file};
 use crate::usage::{Decimal, UsageLedger};
@@ -581,6 +582,7 @@ fn scanned_usage(bytes: &[u8]) -> Vec<UsageRecord> {
 /// ledger. Directories and records are visited in a stable order, and each
 /// journal is streamed a record at a time, so the scan costs one record of
 /// memory rather than the whole transcript.
+#[cfg(test)]
 pub fn load_usage(session_dir: &Path) -> Vec<UsageRecord> {
     let agents = session_dir.join("agents");
     let Ok(entries) = std::fs::read_dir(&agents) else {

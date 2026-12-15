@@ -1979,7 +1979,7 @@ async fn sessions_and_usage_are_offline_after_a_turn() {
 
     let usage = project
         .command()
-        .args(["usage", "--json"])
+        .args(["usage", "--format", "json"])
         .output()
         .expect("run sessions");
 
@@ -1991,9 +1991,25 @@ async fn sessions_and_usage_are_offline_after_a_turn() {
 
     let usage: Value = serde_json::from_slice(&usage.stdout).unwrap();
 
-    assert_eq!(usage["requests"], serde_json::json!(1));
-    assert_eq!(usage["input_tokens"], serde_json::json!(12));
-    assert_eq!(usage["cost_usd"], serde_json::json!("0.00042"));
+    assert_eq!(usage["schema_version"], serde_json::json!(1));
+    assert_eq!(usage["scope"], serde_json::json!({"kind":"all_time"}));
+    assert_eq!(usage["totals"]["logical_requests"], serde_json::json!(1));
+    assert_eq!(
+        usage["totals"]["input_tokens"]["value"],
+        serde_json::json!(12)
+    );
+    assert_eq!(
+        usage["totals"]["output_tokens"]["value"],
+        serde_json::json!(3)
+    );
+    assert_eq!(
+        usage["totals"]["charges"]["reported_usd"]["value"],
+        serde_json::json!("0.00042")
+    );
+    assert_eq!(
+        usage["by_model"][0]["model"],
+        serde_json::json!("vendor/test-model")
+    );
 
     let state = project.home.path().join("state/dx");
     let journal = state
@@ -2016,6 +2032,754 @@ async fn sessions_and_usage_are_offline_after_a_turn() {
 
         assert_eq!(mode & 0o777, 0o600);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_export_reconciles_history() {
+    let server = FakeServer::start(Vec::new()).await;
+    let project = Project::new(&server);
+    let state = project.state();
+    let write = |relative: &str, contents: &str| {
+        let path = state.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    let lines = |values: Vec<Value>| {
+        let mut text = values
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push('\n');
+        text
+    };
+
+    let old_journal = lines(vec![
+        json!({
+            "v": 1,
+            "kind": "header",
+            "session_id": "old-session",
+            "project_root": "/project",
+            "created_at": 0,
+            "model": null,
+            "mode": "coding"
+        }),
+        json!({
+            "v": 1,
+            "kind": "usage",
+            "record": {
+                "request_id": "old-r1",
+                "model": "vendor/legacy-model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": { "input_tokens": 10, "generation_id": "gen-shared" }
+            }
+        }),
+        json!({
+            "v": 1,
+            "kind": "usage",
+            "record": {
+                "request_id": "old-r1",
+                "model": "vendor/legacy-model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cost_usd": "0.25",
+                    "generation_id": "gen-shared"
+                }
+            }
+        }),
+        json!({
+            "v": 1,
+            "kind": "usage",
+            "record": {
+                "request_id": "old-r2",
+                "model": "vendor/legacy-model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": {
+                    "input_tokens": 7,
+                    "output_tokens": 2,
+                    "generation_id": "gen-sub"
+                }
+            }
+        }),
+        json!({
+            "v": 1,
+            "kind": "dispatch",
+            "call": {
+                "id": "call-old",
+                "name": "read_file",
+                "arguments": { "path": "old.txt" }
+            }
+        }),
+        json!({
+            "v": 1,
+            "kind": "tool_result",
+            "result": {
+                "call_id": "call-old",
+                "name": "read_file",
+                "status": "ok",
+                "content": "legacy",
+                "truncated": false
+            }
+        }),
+    ]);
+    let old_child = lines(vec![json!({
+        "v": 1,
+        "at": 1797206400,
+        "kind": "usage",
+        "record": {
+            "request_id": "old-child-r1",
+            "model": "vendor/legacy-model",
+            "agent": "a1",
+            "kind": "turn",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cost_usd": "0.5",
+                "generation_id": "gen-child"
+            }
+        }
+    })]);
+
+    let mut new_journal = lines(vec![
+        json!({
+            "v": 1,
+            "at": 1797206400,
+            "kind": "header",
+            "session_id": "new-session",
+            "project_root": "/project",
+            "created_at": 1797206400,
+            "model": "vendor/model",
+            "mode": "coding"
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206400,
+            "kind": "usage",
+            "record": {
+                "request_id": "new-r1",
+                "model": "vendor/model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 30,
+                    "cache_read_tokens": 64,
+                    "cache_write_tokens": 16,
+                    "reasoning_tokens": 12,
+                    "cost_usd": "0.00042",
+                    "charge_source": "reported_usd",
+                    "generation_id": "gen-shared"
+                }
+            }
+        }),
+        // A repeated record for the same request after a restart must merge,
+        // not double the request or its bill.
+        json!({
+            "v": 1,
+            "at": 1797206401,
+            "kind": "usage",
+            "record": {
+                "request_id": "new-r1",
+                "model": "vendor/model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 30,
+                    "cache_read_tokens": 64,
+                    "cache_write_tokens": 16,
+                    "reasoning_tokens": 12,
+                    "cost_usd": "0.00042",
+                    "charge_source": "reported_usd",
+                    "generation_id": "gen-shared"
+                }
+            }
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206400,
+            "kind": "dispatch",
+            "call": {
+                "id": "call-1",
+                "name": "read_file",
+                "arguments": { "path": "new.txt" }
+            }
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206401,
+            "kind": "tool_result",
+            "result": {
+                "call_id": "call-1",
+                "name": "read_file",
+                "status": "ok",
+                "content": "new",
+                "truncated": false
+            }
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206402,
+            "kind": "tool_result",
+            "result": {
+                "call_id": "call-denied",
+                "name": "write_file",
+                "status": "denied",
+                "content": "denied",
+                "truncated": false
+            }
+        }),
+    ]);
+    // A torn append from a crashed writer is a coverage gap, never a reason to
+    // discard the complete records before it.
+    new_journal.push_str("{\"v\":1,\"at\":1797206403,\"kind\":\"usage\",\"record\":");
+    let new_child = lines(vec![json!({
+        "v": 1,
+        "at": 1797206500,
+        "kind": "usage",
+        "record": {
+            "request_id": "new-child-r1",
+            "model": "vendor/model",
+            "agent": "a1",
+            "kind": "turn",
+            "usage": {
+                "input_tokens": 40,
+                "output_tokens": 10,
+                "cost_usd": "0.0001",
+                "charge_source": "reported_usd",
+                "generation_id": "gen-child-new"
+            }
+        }
+    })]);
+
+    let ledger = lines(vec![
+        json!({
+            "v": 1,
+            "session_id": "old-session",
+            "request_id": "old-r1",
+            "generation_id": "gen-shared",
+            "model": "vendor/legacy-model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_usd": "0.25",
+            "recorded_at": 1900000000
+        }),
+        json!({
+            "v": 1,
+            "session_id": "old-session",
+            "request_id": "old-r1",
+            "generation_id": "gen-shared",
+            "model": "vendor/legacy-model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cost_usd": "0.25",
+            "recorded_at": 1900000001
+        }),
+        json!({
+            "v": 1,
+            "session_id": "old-session",
+            "request_id": "old-r2",
+            "generation_id": "gen-sub",
+            "model": "vendor/legacy-model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 7,
+            "output_tokens": 2,
+            "recorded_at": 1900000002
+        }),
+        json!({
+            "v": 1,
+            "session_id": "old-session",
+            "request_id": "old-child-r1",
+            "generation_id": "gen-child",
+            "model": "vendor/legacy-model",
+            "agent": "a1",
+            "kind": "turn",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cost_usd": "0.5",
+            "recorded_at": 1900000003
+        }),
+        json!({
+            "v": 1,
+            "session_id": "new-session",
+            "request_id": "new-r1",
+            "generation_id": "gen-shared",
+            "model": "vendor/model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "cost_usd": "0.00042",
+            "charge_source": "reported_usd",
+            "recorded_at": 1900000004
+        }),
+        json!({
+            "v": 1,
+            "session_id": "new-session",
+            "request_id": "new-child-r1",
+            "generation_id": "gen-child-new",
+            "model": "vendor/model",
+            "agent": "a1",
+            "kind": "turn",
+            "input_tokens": 40,
+            "output_tokens": 10,
+            "cost_usd": "0.0001",
+            "charge_source": "reported_usd",
+            "recorded_at": 1900000005
+        }),
+    ]);
+
+    let mut metrics = lines(vec![
+        json!({
+            "schema_version": 1,
+            "kind": "request",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "turn": 0,
+            "timestamp": 1797206400,
+            "outcome": "ok",
+            "elapsed_ms": 900,
+            "request_id": "new-r1",
+            "attempts": 2,
+            "generation_id": "gen-shared",
+            "route": "openrouter",
+            "model": "vendor/model",
+            "purpose": "turn",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "cache_read_tokens": 64,
+            "cache_write_tokens": 16,
+            "reasoning_tokens": 12,
+            "charge_usd": "0.00042",
+            "charge_source": "reported_usd",
+            "first_delta_ms": 120,
+            "generation_ms": 780,
+            "context": {
+                "instructions": 1000,
+                "tool_definitions": 2000,
+                "conversation": 3000,
+                "tool_calls": 1000,
+                "tool_results": 2500,
+                "summary": 500,
+                "other": 0,
+                "excluded": 4096
+            }
+        }),
+        // Duplicate sidecar copy of the same logical request: context and
+        // attempts are counted once, not once per transport attempt or line.
+        json!({
+            "schema_version": 1,
+            "kind": "request",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "turn": 0,
+            "timestamp": 1797206400,
+            "outcome": "ok",
+            "elapsed_ms": 900,
+            "request_id": "new-r1",
+            "attempts": 2,
+            "generation_id": "gen-shared",
+            "route": "openrouter",
+            "model": "vendor/model",
+            "purpose": "turn",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "cache_read_tokens": 64,
+            "cache_write_tokens": 16,
+            "reasoning_tokens": 12,
+            "charge_usd": "0.00042",
+            "charge_source": "reported_usd",
+            "first_delta_ms": 120,
+            "generation_ms": 780,
+            "context": {
+                "instructions": 1000,
+                "tool_definitions": 2000,
+                "conversation": 3000,
+                "tool_calls": 1000,
+                "tool_results": 2500,
+                "summary": 500,
+                "other": 0,
+                "excluded": 4096
+            }
+        }),
+        json!({
+            "schema_version": 1,
+            "kind": "request",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "a1",
+            "timestamp": 1797206500,
+            "outcome": "ok",
+            "elapsed_ms": 500,
+            "request_id": "new-child-r1",
+            "attempts": 1,
+            "generation_id": "gen-child-new",
+            "route": "openrouter",
+            "model": "vendor/model",
+            "purpose": "turn",
+            "input_tokens": 40,
+            "output_tokens": 10,
+            "charge_usd": "0.0001",
+            "charge_source": "reported_usd",
+            "first_delta_ms": 80,
+            "generation_ms": 400,
+            "context": {
+                "instructions": 0,
+                "tool_definitions": 0,
+                "conversation": 0,
+                "tool_calls": 0,
+                "tool_results": 1000,
+                "summary": 0,
+                "other": 0,
+                "excluded": 0
+            }
+        }),
+        json!({
+            "schema_version": 1,
+            "kind": "tool",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "timestamp": 1797206400,
+            "outcome": "ok",
+            "elapsed_ms": 8,
+            "call_id": "call-1",
+            "parent_call_id": null,
+            "name": "read_file",
+            "dispatched": true,
+            "arguments_bytes": 25,
+            "result_bytes": 100,
+            "truncated": false
+        }),
+        json!({
+            "schema_version": 1,
+            "kind": "tool",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "timestamp": 1797206400,
+            "outcome": "ok",
+            "elapsed_ms": 8,
+            "call_id": "call-1",
+            "parent_call_id": null,
+            "name": "read_file",
+            "dispatched": true,
+            "arguments_bytes": 25,
+            "result_bytes": 100,
+            "truncated": false
+        }),
+        json!({
+            "schema_version": 1,
+            "kind": "tool",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "timestamp": 1797206402,
+            "outcome": "denied",
+            "call_id": "call-denied",
+            "name": "write_file",
+            "dispatched": false
+        }),
+        json!({
+            "schema_version": 1,
+            "kind": "gap",
+            "session_id": "new-session",
+            "root_session_id": "new-session",
+            "agent": "root",
+            "timestamp": 1797206400,
+            "outcome": "unresolved",
+            "metric": "tool",
+            "reason": "overflow",
+            "dropped": 2
+        }),
+    ]);
+    metrics.push_str("{\"schema_version\":1,\"kind\":\"request\"");
+
+    write("sessions/old-session/journal.jsonl", &old_journal);
+    write("sessions/old-session/agents/a1/journal.jsonl", &old_child);
+    write("sessions/new-session/journal.jsonl", &new_journal);
+    write("sessions/new-session/agents/a1/journal.jsonl", &new_child);
+    write("sessions/new-session/metrics.v1.jsonl", &metrics);
+    write("usage/ledger.jsonl", &ledger);
+
+    let usage = project
+        .command()
+        .args(["usage", "--format", "json"])
+        .output()
+        .expect("usage snapshot");
+
+    assert!(
+        usage.status.success(),
+        "{}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+
+    let mut before: Value = serde_json::from_slice(&usage.stdout).expect("snapshot JSON");
+    assert_eq!(before["schema_version"], json!(1));
+    assert_eq!(before["scope"], json!({"kind":"all_time"}));
+    assert_eq!(before["totals"]["logical_requests"], json!(5));
+    assert_eq!(before["totals"]["input_tokens"]["value"], json!(277));
+    assert_eq!(before["totals"]["input_tokens"]["known"], json!(5));
+    assert_eq!(before["totals"]["output_tokens"]["value"], json!(67));
+    assert_eq!(before["totals"]["cache_read_tokens"]["value"], json!(64));
+    assert_eq!(before["totals"]["cache_read_tokens"]["eligible"], json!(5));
+    assert_eq!(before["totals"]["cache_write_tokens"]["value"], json!(16));
+    assert_eq!(before["totals"]["reasoning_tokens"]["value"], json!(12));
+    assert_eq!(before["totals"]["physical_attempts"]["value"], json!(3));
+    assert_eq!(before["totals"]["physical_attempts"]["known"], json!(2));
+    assert_eq!(before["totals"]["physical_attempts"]["eligible"], json!(5));
+    assert_eq!(before["totals"]["retries"]["value"], json!(1));
+    assert_eq!(before["totals"]["failures"]["value"], json!(0));
+    assert_eq!(before["totals"]["failures"]["known"], json!(2));
+    assert_eq!(before["totals"]["billable_generations"]["value"], json!(4));
+    assert_eq!(
+        before["totals"]["charges"]["reported_usd"]["value"],
+        json!("0.00052")
+    );
+    assert_eq!(
+        before["totals"]["charges"]["reported_usd"]["known"],
+        json!(2)
+    );
+    assert_eq!(
+        before["totals"]["charges"]["legacy_unknown"]["value"],
+        json!("0.75")
+    );
+    assert_eq!(
+        before["totals"]["charges"]["legacy_unknown"]["known"],
+        json!(2)
+    );
+    // A subscription request without a reported cost is unavailable, never a
+    // fabricated zero-dollar `reported_usd` charge.
+    assert_eq!(
+        before["totals"]["charges"]["unavailable"]["value"],
+        Value::Null
+    );
+    assert_eq!(
+        before["totals"]["charges"]["unavailable"]["eligible"],
+        json!(1)
+    );
+    assert_eq!(
+        before["totals"]["charges"]["reported_usd"]["eligible"],
+        json!(2)
+    );
+
+    let model = before["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == json!("vendor/model"))
+        .expect("new model row");
+    assert_eq!(model["route"], json!("openrouter"));
+    assert_eq!(model["logical_requests"], json!(2));
+    assert_eq!(model["input_tokens"]["value"], json!(160));
+    assert_eq!(model["charges"]["reported_usd"]["value"], json!("0.00052"));
+
+    let legacy_model = before["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == json!("vendor/legacy-model"))
+        .expect("old model row");
+    assert_eq!(legacy_model["logical_requests"], json!(3));
+    assert_eq!(
+        legacy_model["charges"]["legacy_unknown"]["value"],
+        json!("0.75")
+    );
+    assert_eq!(legacy_model["charges"]["unavailable"]["eligible"], json!(1));
+
+    let child = before["by_agent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent"] == json!("a1"))
+        .expect("child agent row");
+    assert_eq!(child["logical_requests"], json!(2));
+    assert_eq!(child["input_tokens"]["value"], json!(140));
+    assert_eq!(child["output_tokens"]["value"], json!(30));
+
+    assert_eq!(before["by_purpose"][0]["purpose"], json!("turn"));
+    assert_eq!(before["by_purpose"][0]["logical_requests"], json!(5));
+
+    let read_file = before["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("read_file"))
+        .expect("read_file tools row");
+    assert_eq!(read_file["direct"], json!(2));
+    assert_eq!(read_file["nested"], json!(0));
+    assert_eq!(read_file["ok"], json!(2));
+    assert_eq!(read_file["duration"]["samples"], json!(1));
+    assert_eq!(read_file["duration"]["p50_ms"], json!(8.0));
+    assert_eq!(read_file["argument_bytes"]["value"], json!(25));
+    assert_eq!(read_file["argument_bytes"]["eligible"], json!(2));
+
+    let write_file = before["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("write_file"))
+        .expect("write_file tools row");
+    assert_eq!(write_file["direct"], json!(0));
+    assert_eq!(write_file["nested"], json!(0));
+    assert_eq!(write_file["blocked"], json!(1));
+    assert_eq!(write_file["denied"], json!(1));
+
+    assert_eq!(
+        before["performance"]["request_duration"]["samples"],
+        json!(2)
+    );
+    assert_eq!(
+        before["performance"]["request_duration"]["p50_ms"],
+        json!(700.0)
+    );
+    assert_eq!(before["performance"]["tool_duration"]["samples"], json!(1));
+    assert_eq!(before["performance"]["tool_duration"]["p50_ms"], json!(8.0));
+    assert_eq!(
+        before["performance"]["time_to_first_delta"]["samples"],
+        json!(2)
+    );
+    assert_eq!(before["performance"]["terminal_requests"], json!(2));
+    assert_eq!(before["performance"]["failure_rate"], json!(0.0));
+    assert_eq!(before["performance"]["cache_samples"], json!(1));
+    let cache_fraction = before["performance"]["cache_read_fraction"]
+        .as_f64()
+        .unwrap();
+    assert!((cache_fraction - 64.0 / 120.0).abs() < 1e-12);
+    assert_eq!(before["performance"]["output_speed_samples"], json!(2));
+    let speed = before["performance"]["output_tokens_per_second"]
+        .as_f64()
+        .unwrap();
+    assert!((speed - 40.0 * 1000.0 / 1180.0).abs() < 1e-9);
+
+    assert_eq!(before["context_estimates"]["covered_requests"], json!(2));
+    assert_eq!(before["context_estimates"]["eligible_requests"], json!(5));
+    let tool_results = before["context_estimates"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|share| share["bucket"] == json!("tool_results"))
+        .expect("tool results share");
+    assert_eq!(tool_results["bytes"], json!(3500));
+    let excluded = before["context_estimates"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|share| share["bucket"] == json!("excluded"))
+        .expect("excluded share");
+    assert_eq!(excluded["bytes"], json!(4096));
+    assert_eq!(excluded["percent"], Value::Null);
+
+    assert_eq!(before["coverage"]["sessions"], json!(2));
+    assert_eq!(before["coverage"]["complete"], json!(false));
+    assert_eq!(before["coverage"]["earliest_at"], json!(1797206400));
+    assert_eq!(before["coverage"]["latest_at"], json!(1797206500));
+    assert_eq!(before["coverage"]["unknown_timestamps"], json!(2));
+    assert_eq!(before["coverage"]["unknown_agents"], json!(0));
+    assert_eq!(
+        before["coverage"]["metrics"]["request_timing"]["known"],
+        json!(2)
+    );
+    assert_eq!(
+        before["coverage"]["metrics"]["request_timing"]["eligible"],
+        json!(5)
+    );
+    assert_eq!(before["coverage"]["metrics"]["tools"]["known"], json!(3));
+    assert_eq!(before["coverage"]["metrics"]["tools"]["eligible"], json!(3));
+    assert!(
+        before["coverage"]["metrics"]["tools"]["gaps"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(before["coverage"]["metrics"]["dates"]["known"], json!(3));
+    assert_eq!(before["coverage"]["metrics"]["dates"]["eligible"], json!(5));
+
+    assert_eq!(before["trends"]["timezone"], json!("UTC"));
+    assert_eq!(before["trends"]["coverage_start"], json!(1797206400));
+    let daily = before["trends"]["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0]["bucket"], json!("2026-12-14"));
+    assert_eq!(daily[0]["starts_at"], json!(1797206400));
+    assert_eq!(daily[0]["logical_requests"], json!(3));
+    let weekly = before["trends"]["weekly"].as_array().unwrap();
+    assert_eq!(weekly.len(), 1);
+    assert_eq!(weekly[0]["bucket"], json!("2026-W51"));
+    assert_eq!(weekly[0]["starts_at"], json!(1797206400));
+    assert_eq!(weekly[0]["logical_requests"], json!(3));
+
+    // Session scope includes the resumed history and the attributable child,
+    // but not an unrelated session. All-time history is still available after
+    // a maintenance rebuild.
+    let session = project
+        .command()
+        .args(["usage", "--format", "json", "--session", "old-session"])
+        .output()
+        .expect("session snapshot");
+    assert!(
+        session.status.success(),
+        "{}",
+        String::from_utf8_lossy(&session.stderr)
+    );
+    let session: Value = serde_json::from_slice(&session.stdout).expect("session JSON");
+    assert_eq!(
+        session["scope"],
+        json!({"kind":"session","session_id":"old-session"})
+    );
+    assert_eq!(session["coverage"]["sessions"], json!(1));
+    assert_eq!(session["totals"]["logical_requests"], json!(3));
+    assert_eq!(session["totals"]["input_tokens"]["value"], json!(117));
+    assert_eq!(session["trends"]["daily"], json!([]));
+    assert_eq!(session["trends"]["weekly"], json!([]));
+
+    let text = project
+        .command()
+        .args(["usage", "--session", "old-session"])
+        .output()
+        .expect("usage text");
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("3 request(s): input 117 / output 27 tokens, cost $0.75 (partial)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("partial: 0 request(s) with unknown input, 1 with unknown cost"),
+        "{text}"
+    );
+
+    let rebuilt = project
+        .command()
+        .args(["usage", "--rebuild", "--format", "json"])
+        .output()
+        .expect("rebuilt snapshot");
+    assert!(
+        rebuilt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    let mut after: Value = serde_json::from_slice(&rebuilt.stdout).expect("rebuilt JSON");
+    before["coverage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generated_at");
+    after["coverage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generated_at");
+    assert_eq!(before, after);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3783,22 +4547,44 @@ async fn missing_usage_is_unknown_and_the_ledger_can_be_rebuilt() {
 
     let usage = project
         .command()
-        .args(["usage", "--json"])
+        .args(["usage", "--format", "json"])
         .output()
         .expect("usage");
     let usage: Value = serde_json::from_slice(&usage.stdout).unwrap();
 
-    assert_eq!(usage["requests"], serde_json::json!(1));
-    assert_eq!(usage["input_tokens"], Value::Null);
-    assert_eq!(usage["input_unknown"], serde_json::json!(1));
-    assert_eq!(usage["cost_usd"], serde_json::json!("unknown"));
+    assert_eq!(usage["totals"]["logical_requests"], serde_json::json!(1));
+    assert_eq!(usage["totals"]["input_tokens"]["value"], Value::Null);
+    assert_eq!(
+        usage["totals"]["input_tokens"]["known"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        usage["totals"]["input_tokens"]["eligible"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        usage["totals"]["input_tokens"]["partial"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        usage["totals"]["charges"]["unavailable"]["value"],
+        Value::Null
+    );
+    assert_eq!(
+        usage["totals"]["charges"]["unavailable"]["eligible"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        usage["totals"]["charges"]["reported_usd"]["value"],
+        Value::Null
+    );
 
     let ledger = project.home.path().join("state/dx/usage/ledger.jsonl");
     std::fs::remove_file(&ledger).unwrap();
 
     let rebuilt = project
         .command()
-        .args(["usage", "--rebuild", "--json"])
+        .args(["usage", "--rebuild", "--format", "json"])
         .output()
         .expect("rebuild");
 
@@ -3809,8 +4595,16 @@ async fn missing_usage_is_unknown_and_the_ledger_can_be_rebuilt() {
     );
     let rebuilt: Value = serde_json::from_slice(&rebuilt.stdout).unwrap();
 
-    assert_eq!(rebuilt["requests"], serde_json::json!(1));
-    assert_eq!(rebuilt["input_unknown"], serde_json::json!(1));
+    assert_eq!(rebuilt["totals"]["logical_requests"], serde_json::json!(1));
+    assert_eq!(rebuilt["totals"]["input_tokens"]["value"], Value::Null);
+    assert_eq!(
+        rebuilt["totals"]["input_tokens"]["eligible"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        rebuilt["totals"]["charges"]["unavailable"]["eligible"],
+        serde_json::json!(1)
+    );
     assert!(ledger.exists(), "the rebuilt ledger was not written");
 
     // The rebuild must keep the missing usage unknown, not invent zeros.

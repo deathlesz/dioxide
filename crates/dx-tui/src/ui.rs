@@ -22,6 +22,8 @@ use crate::transcript::{
 
 pub use crate::transcript::{TranscriptLayout, WrapCache, wrap_ranges};
 
+mod usage;
+
 pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLayout) {
     let screen = frame.area();
     let sidebar_width = if state.sidebar_visible && screen.width >= 110 && screen.height >= 20 {
@@ -162,6 +164,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         ))
     } else if let Some(choice) = &state.overlays.plan_choice {
         Some(plan_panel(choice, &state.theme, panel_width, panel_max))
+    } else if state.overlays.usage.open && panel_max >= 1 {
+        Some(usage::panel(state, panel_width, panel_max))
     } else {
         // The side answer is not part of the conversation, so it sits in the
         // panel slot above the composer rather than in the transcript.

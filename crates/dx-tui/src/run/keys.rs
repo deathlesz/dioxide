@@ -87,6 +87,12 @@ pub(super) fn handle_key(
         return;
     }
 
+    if state.usage_panel_open() {
+        handle_usage_key(state, key, commands);
+
+        return;
+    }
+
     // Close the side answer before forwarding Escape to the running turn.
     if key.code == KeyCode::Esc
         && let Some(panel) = &state.btw.panel
@@ -292,6 +298,31 @@ pub(super) fn handle_key(
                 apply_edit(state, commands, edit);
             }
         }
+    }
+}
+
+/// Act on one key while the `/usage` panel owns the keyboard.
+///
+/// The composer and the running turn are left alone: Tab only switches the
+/// panel's scope, arrows scroll or move between sections, and Escape closes the
+/// panel without cancelling anything.
+fn handle_usage_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    match key.code {
+        KeyCode::Esc => state.close_usage_panel(commands),
+        KeyCode::Tab => state.toggle_usage_scope(commands),
+        KeyCode::Left => state.step_usage_section(false),
+        KeyCode::Right => state.step_usage_section(true),
+        KeyCode::Up => state.scroll_usage_by(-1),
+        KeyCode::Down => state.scroll_usage_by(1),
+        KeyCode::PageUp => state.page_usage(false),
+        KeyCode::PageDown => state.page_usage(true),
+        KeyCode::Home => state.usage_scroll_edge(false),
+        KeyCode::End => state.usage_scroll_edge(true),
+        _ => {}
     }
 }
 
@@ -2793,5 +2824,183 @@ mod tests {
                 .any(|entry| matches!(entry, Entry::Info(text) if text.contains("still settling"))),
             "the deferred-submit refusal was not rendered"
         );
+    }
+
+    fn drain_usage_commands(received: &mut mpsc::UnboundedReceiver<TuiCommand>) -> Vec<TuiCommand> {
+        let mut commands = Vec::new();
+        while let Ok(command) = received.try_recv() {
+            commands.push(command);
+        }
+        commands
+    }
+
+    #[test]
+    fn usage_panel_tab_toggles_scope_and_escape_leaves_the_composer_unchanged() {
+        use crate::state::UsagePanelScope;
+        use dx_core::metrics::UsageScope;
+
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.set_input("half typed draft");
+        state.busy = true;
+        state.open_usage_panel(&commands);
+        let entries = state.transcript.entries.clone();
+        let usage = state.active_usage().clone();
+        let opened = drain_usage_commands(&mut received);
+        let panel_generation = opened
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageLimits { panel_generation } => Some(*panel_generation),
+                _ => None,
+            })
+            .expect("limits request");
+        let session_request = opened
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageSnapshot {
+                    request_generation,
+                    scope,
+                    ..
+                } if *scope
+                    == UsageScope::Session {
+                        session_id: "session-1".to_owned(),
+                    } =>
+                {
+                    Some(*request_generation)
+                }
+                _ => None,
+            })
+            .expect("session snapshot request");
+
+        press(&mut state, &commands, KeyCode::Tab);
+        assert_eq!(state.usage_panel_scope(), Some(UsagePanelScope::AllTime));
+        let toggled = drain_usage_commands(&mut received);
+        assert_eq!(toggled.len(), 1, "{toggled:?}");
+        let all_request = match &toggled[0] {
+            TuiCommand::UsageSnapshot {
+                panel_generation: generation,
+                request_generation,
+                scope,
+            } => {
+                assert_eq!(*generation, panel_generation);
+                assert!(*request_generation > session_request);
+                assert_eq!(*scope, UsageScope::AllTime);
+                *request_generation
+            }
+            other => panic!("unexpected command {other:?}"),
+        };
+
+        press(&mut state, &commands, KeyCode::Tab);
+        assert_eq!(state.usage_panel_scope(), Some(UsagePanelScope::Session));
+        let back = drain_usage_commands(&mut received);
+        assert_eq!(back.len(), 1, "{back:?}");
+        match &back[0] {
+            TuiCommand::UsageSnapshot {
+                panel_generation: generation,
+                request_generation,
+                scope,
+            } => {
+                assert_eq!(*generation, panel_generation);
+                assert!(*request_generation > all_request);
+                assert_eq!(
+                    *scope,
+                    UsageScope::Session {
+                        session_id: "session-1".to_owned()
+                    }
+                );
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(!state.usage_panel_open());
+        assert_eq!(state.input(), "half typed draft");
+        assert!(state.busy, "closing the panel cancelled the running turn");
+        assert_eq!(state.transcript.entries, entries);
+        assert_eq!(*state.active_usage(), usage);
+        let closed = drain_usage_commands(&mut received);
+        assert_eq!(
+            closed,
+            vec![TuiCommand::UsageLimitsClosed { panel_generation }]
+        );
+    }
+
+    #[test]
+    fn usage_panel_keys_navigate_sections_and_scroll() {
+        use crate::state::UsageSection;
+        use dx_core::metrics::{ContextEstimate, Coverage, Performance, Trends, UsageSnapshotV1};
+
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.open_usage_panel(&commands);
+        let opened = drain_usage_commands(&mut received);
+        let (panel_generation, request_generation, scope) = opened
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageSnapshot {
+                    panel_generation,
+                    request_generation,
+                    scope,
+                } => Some((*panel_generation, *request_generation, scope.clone())),
+                _ => None,
+            })
+            .expect("snapshot request");
+        let snapshot = UsageSnapshotV1 {
+            schema_version: 1,
+            scope: scope.clone(),
+            coverage: Coverage {
+                generated_at: 1,
+                sessions: 1,
+                complete: true,
+                ..Coverage::default()
+            },
+            totals: Default::default(),
+            by_model: Vec::new(),
+            by_agent: Vec::new(),
+            by_purpose: Vec::new(),
+            tools: Vec::new(),
+            performance: Performance::default(),
+            context_estimates: ContextEstimate::default(),
+            trends: Trends::default(),
+        };
+        state.apply_event(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+            result: Ok(Box::new(snapshot)),
+        });
+
+        // Draw once so the panel knows its visible rows and section offsets on
+        // this compact terminal.
+        draw(&mut state, 80, 20);
+        assert_eq!(state.usage_panel_section(), Some(UsageSection::Models));
+
+        press(&mut state, &commands, KeyCode::Right);
+        assert_eq!(state.usage_panel_section(), Some(UsageSection::Agents));
+        assert!(
+            state.usage_panel_scroll() > 0,
+            "moving to the next section did not scroll to its heading"
+        );
+        let at_agents = state.usage_panel_scroll();
+
+        press(&mut state, &commands, KeyCode::Down);
+        assert_eq!(state.usage_panel_scroll(), at_agents + 1);
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.usage_panel_scroll(), at_agents);
+
+        press(&mut state, &commands, KeyCode::PageDown);
+        assert!(
+            state.usage_panel_scroll() > at_agents,
+            "PageDown did not page through the panel"
+        );
+        press(&mut state, &commands, KeyCode::Home);
+        assert_eq!(state.usage_panel_scroll(), 0);
+        press(&mut state, &commands, KeyCode::End);
+        assert!(state.usage_panel_scroll() > 0, "End did not reach the tail");
+        press(&mut state, &commands, KeyCode::Left);
+        assert_eq!(state.usage_panel_section(), Some(UsageSection::Models));
+        let at_models = state.usage_panel_scroll();
+        press(&mut state, &commands, KeyCode::PageUp);
+        assert!(state.usage_panel_scroll() < at_models);
     }
 }

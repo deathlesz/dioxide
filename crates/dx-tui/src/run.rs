@@ -249,6 +249,7 @@ async fn run_interface<S: Screen>(
         if !bridge.event_rx.is_empty() {
             let drained = drain_events(&mut bridge.event_rx, &mut state, &mut attention);
 
+            flush_usage_limits_close(&mut state, &bridge.command_tx);
             urgent |= drained.urgent;
             dirty |= drained.applied;
         }
@@ -418,6 +419,7 @@ async fn run_interface<S: Screen>(
                     Some(event) => {
                         let drained = absorb_one(&mut state, &mut attention, event);
 
+                        flush_usage_limits_close(&mut state, &bridge.command_tx);
                         urgent |= drained.urgent;
                         dirty |= drained.applied;
                     }
@@ -450,6 +452,12 @@ async fn run_interface<S: Screen>(
             }
             () = watch_changed(&mut bridge.auth_rx) => {
                 state.set_auth(*bridge.auth_rx.borrow_and_update());
+                dirty = true;
+            }
+            () = watch_changed(&mut bridge.limits_rx) => {
+                let snapshot = bridge.limits_rx.borrow_and_update().clone();
+
+                state.apply_usage_limits(snapshot);
                 dirty = true;
             }
             () = watch_changed(&mut bridge.chatgpt_login_rx) => {
@@ -548,6 +556,14 @@ async fn run_interface<S: Screen>(
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Release the driver's limits read when a session switch closed the usage
+/// panel from inside state, where no command sender was available.
+fn flush_usage_limits_close(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    if let Some(panel_generation) = state.take_usage_limits_close() {
+        let _ = commands.send(TuiCommand::UsageLimitsClosed { panel_generation });
     }
 }
 
@@ -1206,5 +1222,76 @@ mod tests {
             ended.is_err(),
             "a closed side-answer stream ended the interface"
         );
+    }
+
+    async fn next_ui_command(
+        received: &mut mpsc::UnboundedReceiver<crate::bridge::TuiCommand>,
+    ) -> crate::bridge::TuiCommand {
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .expect("the interface sent a command")
+            .expect("the command channel stays open")
+    }
+
+    #[tokio::test]
+    async fn a_session_switch_closes_the_usage_panel_and_releases_limits() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let (bridge, mut endpoints) = crate::bridge::bridge();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (driver_tx, driver_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut screen = RecordingScreen::default();
+
+            run_interface_to(bridge, input_rx, driver_rx, &mut screen).await
+        });
+
+        for character in "/usage".chars() {
+            input_tx
+                .send(Event::Key(KeyEvent::new(
+                    KeyCode::Char(character),
+                    KeyModifiers::NONE,
+                )))
+                .unwrap();
+        }
+        input_tx
+            .send(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+
+        let limits = next_ui_command(&mut endpoints.command_rx).await;
+        let TuiCommand::UsageLimits { panel_generation } = limits else {
+            panic!("unexpected command {limits:?}");
+        };
+        let snapshot = next_ui_command(&mut endpoints.command_rx).await;
+        let TuiCommand::UsageSnapshot {
+            panel_generation: snapshot_generation,
+            ..
+        } = snapshot
+        else {
+            panic!("unexpected command {snapshot:?}");
+        };
+        assert_eq!(snapshot_generation, panel_generation);
+
+        endpoints
+            .event_tx
+            .send(UiEvent::Control(UiControl::SessionChanged {
+                session_id: "session-2".to_owned(),
+            }))
+            .unwrap();
+
+        let closed = next_ui_command(&mut endpoints.command_rx).await;
+        assert_eq!(
+            closed,
+            TuiCommand::UsageLimitsClosed { panel_generation },
+            "a session switch must release the panel's limits read"
+        );
+
+        let _ = driver_tx.send(DriverEnd::Finished);
+        let _ = task.await;
     }
 }

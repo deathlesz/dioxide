@@ -1,0 +1,933 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "kind": "all_time"
+  },
+  "coverage": {
+    "generated_at": 1797249600,
+    "sessions": 2,
+    "earliest_at": 1797206400,
+    "latest_at": 1797206500,
+    "complete": true,
+    "unknown_timestamps": 3,
+    "unknown_agents": 0,
+    "metrics": {
+      "agents": {
+        "known": 5,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "charges": {
+        "known": 4,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "context": {
+        "known": 2,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "dates": {
+        "known": 2,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "generation_collisions": {
+        "known": 4,
+        "eligible": 5,
+        "gaps": 1
+      },
+      "request_timing": {
+        "known": 2,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "requests": {
+        "known": 2,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "tokens": {
+        "known": 5,
+        "eligible": 5,
+        "gaps": 0
+      },
+      "tools": {
+        "known": 3,
+        "eligible": 3,
+        "gaps": 0
+      }
+    }
+  },
+  "totals": {
+    "logical_requests": 5,
+    "physical_attempts": {
+      "value": 3,
+      "partial": true,
+      "known": 2,
+      "eligible": 5
+    },
+    "retries": {
+      "value": 1,
+      "partial": true,
+      "known": 2,
+      "eligible": 5
+    },
+    "failures": {
+      "value": 0,
+      "partial": true,
+      "known": 2,
+      "eligible": 5
+    },
+    "billable_generations": {
+      "value": 4,
+      "partial": false,
+      "known": 4,
+      "eligible": 4
+    },
+    "input_tokens": {
+      "value": 197,
+      "partial": false,
+      "known": 5,
+      "eligible": 5
+    },
+    "output_tokens": {
+      "value": 51,
+      "partial": false,
+      "known": 5,
+      "eligible": 5
+    },
+    "cache_read_tokens": {
+      "value": 64,
+      "partial": true,
+      "known": 1,
+      "eligible": 5
+    },
+    "cache_write_tokens": {
+      "value": 16,
+      "partial": true,
+      "known": 1,
+      "eligible": 5
+    },
+    "reasoning_tokens": {
+      "value": 12,
+      "partial": true,
+      "known": 1,
+      "eligible": 5
+    },
+    "charges": {
+      "reported_usd": {
+        "value": "0.00052",
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "go_allowance": {
+        "value": null,
+        "partial": false,
+        "known": 0,
+        "eligible": 0
+      },
+      "go_list_cost_fallback": {
+        "value": null,
+        "partial": false,
+        "known": 0,
+        "eligible": 0
+      },
+      "legacy_unknown": {
+        "value": "0.75",
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "unavailable": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 1
+      }
+    }
+  },
+  "by_model": [
+    {
+      "model": "vendor/model",
+      "logical_requests": 3,
+      "physical_attempts": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "retries": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "failures": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "billable_generations": {
+        "value": 3,
+        "partial": false,
+        "known": 3,
+        "eligible": 3
+      },
+      "input_tokens": {
+        "value": 37,
+        "partial": false,
+        "known": 3,
+        "eligible": 3
+      },
+      "output_tokens": {
+        "value": 11,
+        "partial": false,
+        "known": 3,
+        "eligible": 3
+      },
+      "cache_read_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "cache_write_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "reasoning_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 3
+      },
+      "charges": {
+        "reported_usd": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_allowance": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_list_cost_fallback": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "legacy_unknown": {
+          "value": "0.75",
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "unavailable": {
+          "value": null,
+          "partial": true,
+          "known": 0,
+          "eligible": 1
+        }
+      }
+    },
+    {
+      "route": "openrouter",
+      "model": "vendor/model",
+      "logical_requests": 2,
+      "physical_attempts": {
+        "value": 3,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "retries": {
+        "value": 1,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "failures": {
+        "value": 0,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "billable_generations": {
+        "value": 2,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "input_tokens": {
+        "value": 160,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "output_tokens": {
+        "value": 40,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "cache_read_tokens": {
+        "value": 64,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "cache_write_tokens": {
+        "value": 16,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "reasoning_tokens": {
+        "value": 12,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "charges": {
+        "reported_usd": {
+          "value": "0.00052",
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "go_allowance": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_list_cost_fallback": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "legacy_unknown": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "unavailable": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        }
+      }
+    }
+  ],
+  "by_agent": [
+    {
+      "agent": "a1",
+      "logical_requests": 2,
+      "physical_attempts": {
+        "value": 1,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "retries": {
+        "value": 0,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "failures": {
+        "value": 0,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "billable_generations": {
+        "value": 2,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "input_tokens": {
+        "value": 60,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "output_tokens": {
+        "value": 14,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "cache_read_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 2
+      },
+      "cache_write_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 2
+      },
+      "reasoning_tokens": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 2
+      },
+      "charges": {
+        "reported_usd": {
+          "value": "0.0001",
+          "partial": false,
+          "known": 1,
+          "eligible": 1
+        },
+        "go_allowance": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_list_cost_fallback": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "legacy_unknown": {
+          "value": "0.5",
+          "partial": false,
+          "known": 1,
+          "eligible": 1
+        },
+        "unavailable": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        }
+      }
+    },
+    {
+      "agent": "root",
+      "logical_requests": 3,
+      "physical_attempts": {
+        "value": 2,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "retries": {
+        "value": 1,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "failures": {
+        "value": 0,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "billable_generations": {
+        "value": 2,
+        "partial": false,
+        "known": 2,
+        "eligible": 2
+      },
+      "input_tokens": {
+        "value": 137,
+        "partial": false,
+        "known": 3,
+        "eligible": 3
+      },
+      "output_tokens": {
+        "value": 37,
+        "partial": false,
+        "known": 3,
+        "eligible": 3
+      },
+      "cache_read_tokens": {
+        "value": 64,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "cache_write_tokens": {
+        "value": 16,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "reasoning_tokens": {
+        "value": 12,
+        "partial": true,
+        "known": 1,
+        "eligible": 3
+      },
+      "charges": {
+        "reported_usd": {
+          "value": "0.00042",
+          "partial": false,
+          "known": 1,
+          "eligible": 1
+        },
+        "go_allowance": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_list_cost_fallback": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "legacy_unknown": {
+          "value": "0.25",
+          "partial": false,
+          "known": 1,
+          "eligible": 1
+        },
+        "unavailable": {
+          "value": null,
+          "partial": true,
+          "known": 0,
+          "eligible": 1
+        }
+      }
+    }
+  ],
+  "by_purpose": [
+    {
+      "purpose": "turn",
+      "logical_requests": 5,
+      "physical_attempts": {
+        "value": 3,
+        "partial": true,
+        "known": 2,
+        "eligible": 5
+      },
+      "retries": {
+        "value": 1,
+        "partial": true,
+        "known": 2,
+        "eligible": 5
+      },
+      "failures": {
+        "value": 0,
+        "partial": true,
+        "known": 2,
+        "eligible": 5
+      },
+      "billable_generations": {
+        "value": 4,
+        "partial": false,
+        "known": 4,
+        "eligible": 4
+      },
+      "input_tokens": {
+        "value": 197,
+        "partial": false,
+        "known": 5,
+        "eligible": 5
+      },
+      "output_tokens": {
+        "value": 51,
+        "partial": false,
+        "known": 5,
+        "eligible": 5
+      },
+      "cache_read_tokens": {
+        "value": 64,
+        "partial": true,
+        "known": 1,
+        "eligible": 5
+      },
+      "cache_write_tokens": {
+        "value": 16,
+        "partial": true,
+        "known": 1,
+        "eligible": 5
+      },
+      "reasoning_tokens": {
+        "value": 12,
+        "partial": true,
+        "known": 1,
+        "eligible": 5
+      },
+      "charges": {
+        "reported_usd": {
+          "value": "0.00052",
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "go_allowance": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "go_list_cost_fallback": {
+          "value": null,
+          "partial": false,
+          "known": 0,
+          "eligible": 0
+        },
+        "legacy_unknown": {
+          "value": "0.75",
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "unavailable": {
+          "value": null,
+          "partial": true,
+          "known": 0,
+          "eligible": 1
+        }
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "read_file",
+      "direct": 2,
+      "nested": 0,
+      "blocked": 0,
+      "ok": 2,
+      "error": 0,
+      "cancelled": 0,
+      "denied": 0,
+      "unresolved": 0,
+      "not_executed": 0,
+      "other": 0,
+      "duration": {
+        "p50_ms": 8.0,
+        "p95_ms": 8.0,
+        "samples": 1
+      },
+      "argument_bytes": {
+        "value": 25,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "result_bytes": {
+        "value": 100,
+        "partial": true,
+        "known": 1,
+        "eligible": 2
+      },
+      "truncated_results": 0
+    },
+    {
+      "name": "write_file",
+      "direct": 0,
+      "nested": 0,
+      "blocked": 1,
+      "ok": 0,
+      "error": 0,
+      "cancelled": 0,
+      "denied": 1,
+      "unresolved": 0,
+      "not_executed": 0,
+      "other": 0,
+      "duration": {
+        "p50_ms": null,
+        "p95_ms": null,
+        "samples": 0
+      },
+      "argument_bytes": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 1
+      },
+      "result_bytes": {
+        "value": null,
+        "partial": true,
+        "known": 0,
+        "eligible": 1
+      },
+      "truncated_results": 0
+    }
+  ],
+  "performance": {
+    "request_duration": {
+      "p50_ms": 700.0,
+      "p95_ms": 880.0,
+      "samples": 2
+    },
+    "tool_duration": {
+      "p50_ms": 8.0,
+      "p95_ms": 8.0,
+      "samples": 1
+    },
+    "time_to_first_delta": {
+      "p50_ms": 100.0,
+      "p95_ms": 118.0,
+      "samples": 2
+    },
+    "output_tokens_per_second": 33.898305084745765,
+    "output_speed_samples": 2,
+    "failure_rate": 0.0,
+    "terminal_requests": 2,
+    "cache_read_fraction": 0.5333333333333333,
+    "cache_samples": 1
+  },
+  "context_estimates": {
+    "method": "serialized_utf8_bytes_v1",
+    "version": 1,
+    "shares": [
+      {
+        "bucket": "instructions",
+        "bytes": 1000,
+        "percent": 9.090909090909092
+      },
+      {
+        "bucket": "tool_definitions",
+        "bytes": 2000,
+        "percent": 18.181818181818183
+      },
+      {
+        "bucket": "conversation",
+        "bytes": 3000,
+        "percent": 27.272727272727273
+      },
+      {
+        "bucket": "tool_calls",
+        "bytes": 1000,
+        "percent": 9.090909090909092
+      },
+      {
+        "bucket": "tool_results",
+        "bytes": 3500,
+        "percent": 31.818181818181817
+      },
+      {
+        "bucket": "summary",
+        "bytes": 500,
+        "percent": 4.545454545454546
+      },
+      {
+        "bucket": "other",
+        "bytes": 0,
+        "percent": 0.0
+      },
+      {
+        "bucket": "excluded",
+        "bytes": 4096,
+        "percent": null
+      }
+    ],
+    "covered_requests": 2,
+    "eligible_requests": 5
+  },
+  "trends": {
+    "timezone": "UTC",
+    "coverage_start": 1797206400,
+    "daily": [
+      {
+        "bucket": "2026-12-14",
+        "starts_at": 1797206400,
+        "logical_requests": 2,
+        "physical_attempts": {
+          "value": 3,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "retries": {
+          "value": 1,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "failures": {
+          "value": 0,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "billable_generations": {
+          "value": 2,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "input_tokens": {
+          "value": 160,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "output_tokens": {
+          "value": 40,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "cache_read_tokens": {
+          "value": 64,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "cache_write_tokens": {
+          "value": 16,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "reasoning_tokens": {
+          "value": 12,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "charges": {
+          "reported_usd": {
+            "value": "0.00052",
+            "partial": false,
+            "known": 2,
+            "eligible": 2
+          },
+          "go_allowance": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "go_list_cost_fallback": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "legacy_unknown": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "unavailable": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          }
+        }
+      }
+    ],
+    "weekly": [
+      {
+        "bucket": "2026-W51",
+        "starts_at": 1797206400,
+        "logical_requests": 2,
+        "physical_attempts": {
+          "value": 3,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "retries": {
+          "value": 1,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "failures": {
+          "value": 0,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "billable_generations": {
+          "value": 2,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "input_tokens": {
+          "value": 160,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "output_tokens": {
+          "value": 40,
+          "partial": false,
+          "known": 2,
+          "eligible": 2
+        },
+        "cache_read_tokens": {
+          "value": 64,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "cache_write_tokens": {
+          "value": 16,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "reasoning_tokens": {
+          "value": 12,
+          "partial": true,
+          "known": 1,
+          "eligible": 2
+        },
+        "charges": {
+          "reported_usd": {
+            "value": "0.00052",
+            "partial": false,
+            "known": 2,
+            "eligible": 2
+          },
+          "go_allowance": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "go_list_cost_fallback": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "legacy_unknown": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          },
+          "unavailable": {
+            "value": null,
+            "partial": false,
+            "known": 0,
+            "eligible": 0
+          }
+        }
+      }
+    ]
+  }
+}

@@ -3694,3 +3694,813 @@ fn member_usage_merges_history_and_live_once_and_never_uses_root_totals() {
     assert_eq!(app.active_usage().cost_usd.value(), None);
     assert!(!draw(&mut app, 110, 24).contains("$0.25"));
 }
+
+// ---------------------------------------------------------------------------
+// `/usage` panel fixtures and tests
+// ---------------------------------------------------------------------------
+
+fn fixture_u64_total(values: &[Option<u64>]) -> Total<u64> {
+    let mut total = Total::default();
+    for value in values {
+        total.record(*value);
+    }
+    total
+}
+
+fn fixture_totals(requests: u64, input: u64, reported: &str) -> dx_core::metrics::UsageTotalsV1 {
+    use dx_core::metrics::{ChargesBySource, UsageTotalsV1};
+
+    let mut charges = ChargesBySource::default();
+    charges
+        .reported_usd
+        .record(Some(Decimal::parse(reported).unwrap()));
+    charges.reported_usd.record(None);
+    charges
+        .go_allowance
+        .record(Some(Decimal::parse("1.25").unwrap()));
+    charges.go_list_cost_fallback.record(None);
+    charges
+        .legacy_unknown
+        .record(Some(Decimal::parse("0.05").unwrap()));
+    charges.unavailable.record(None);
+
+    UsageTotalsV1 {
+        logical_requests: requests,
+        physical_attempts: fixture_u64_total(&[Some(requests + 2)]),
+        retries: fixture_u64_total(&[Some(2)]),
+        failures: fixture_u64_total(&[Some(2)]),
+        billable_generations: fixture_u64_total(&[Some(requests)]),
+        input_tokens: fixture_u64_total(&[Some(input), None]),
+        output_tokens: fixture_u64_total(&[Some(3100)]),
+        cache_read_tokens: fixture_u64_total(&[Some(28000)]),
+        cache_write_tokens: fixture_u64_total(&[None]),
+        reasoning_tokens: fixture_u64_total(&[Some(900)]),
+        charges,
+    }
+}
+
+fn small_totals(requests: u64) -> dx_core::metrics::UsageTotalsV1 {
+    use dx_core::metrics::{ChargesBySource, UsageTotalsV1};
+
+    let mut charges = ChargesBySource::default();
+    charges
+        .reported_usd
+        .record(Some(Decimal::parse("0.01").unwrap()));
+
+    UsageTotalsV1 {
+        logical_requests: requests,
+        input_tokens: fixture_u64_total(&[Some(100)]),
+        output_tokens: fixture_u64_total(&[Some(20)]),
+        charges,
+        ..UsageTotalsV1::default()
+    }
+}
+
+fn fixture_snapshot(
+    scope: dx_core::metrics::UsageScope,
+    requests: u64,
+    input: u64,
+    reported: &str,
+) -> dx_core::metrics::UsageSnapshotV1 {
+    use dx_core::metrics::{
+        AgentBreakdown, ContextBucket, ContextEstimate, ContextShare, Coverage, CoverageMetric,
+        DurationStats, ModelBreakdown, Performance, Purpose, PurposeBreakdown, ToolBreakdown,
+        TrendBucket, Trends, UsageSnapshotV1,
+    };
+    use std::collections::BTreeMap;
+
+    let totals = fixture_totals(requests, input, reported);
+    let shares = [
+        (ContextBucket::Instructions, 400, Some(40.0)),
+        (ContextBucket::ToolDefinitions, 200, Some(20.0)),
+        (ContextBucket::Conversation, 150, Some(15.0)),
+        (ContextBucket::ToolCalls, 100, Some(10.0)),
+        (ContextBucket::ToolResults, 80, Some(8.0)),
+        (ContextBucket::Summary, 40, Some(4.0)),
+        (ContextBucket::Other, 30, Some(3.0)),
+        (ContextBucket::Excluded, 120, None),
+    ]
+    .into_iter()
+    .map(|(bucket, bytes, percent)| ContextShare {
+        bucket,
+        bytes,
+        percent,
+    })
+    .collect();
+
+    let tools = vec![
+        ToolBreakdown {
+            name: "read_file".to_owned(),
+            direct: 4,
+            nested: 3,
+            blocked: 1,
+            ok: 6,
+            error: 1,
+            cancelled: 0,
+            denied: 0,
+            unresolved: 0,
+            not_executed: 0,
+            other: 0,
+            duration: DurationStats {
+                p50_ms: Some(8.0),
+                p95_ms: Some(15.0),
+                samples: 7,
+            },
+            argument_bytes: fixture_u64_total(&[Some(310)]),
+            result_bytes: fixture_u64_total(&[Some(12800)]),
+            truncated_results: 1,
+        },
+        ToolBreakdown {
+            name: "mcp__alpha_server_with_a_long_name__fetch_repository_issue_list".to_owned(),
+            direct: 1,
+            nested: 1,
+            blocked: 0,
+            ok: 1,
+            error: 0,
+            cancelled: 1,
+            denied: 0,
+            unresolved: 0,
+            not_executed: 1,
+            other: 0,
+            duration: DurationStats {
+                p50_ms: Some(42.0),
+                p95_ms: None,
+                samples: 2,
+            },
+            argument_bytes: fixture_u64_total(&[Some(580)]),
+            result_bytes: fixture_u64_total(&[Some(1200)]),
+            truncated_results: 0,
+        },
+    ];
+
+    UsageSnapshotV1 {
+        schema_version: 1,
+        scope,
+        coverage: Coverage {
+            generated_at: 1_795_273_200,
+            sessions: 2,
+            earliest_at: Some(1_795_000_000),
+            latest_at: Some(1_795_273_200),
+            complete: false,
+            unknown_timestamps: 1,
+            unknown_agents: 1,
+            metrics: BTreeMap::from([
+                (
+                    "requests".to_owned(),
+                    CoverageMetric {
+                        known: 13,
+                        eligible: 14,
+                        gaps: 1,
+                    },
+                ),
+                (
+                    "tools".to_owned(),
+                    CoverageMetric {
+                        known: 5,
+                        eligible: 5,
+                        gaps: 0,
+                    },
+                ),
+            ]),
+        },
+        totals,
+        by_model: vec![ModelBreakdown {
+            route: Some("openrouter".to_owned()),
+            model: "vendor/model-a".to_owned(),
+            totals: fixture_totals(requests, input, reported),
+        }],
+        by_agent: vec![
+            AgentBreakdown {
+                agent: Some("coordinator".to_owned()),
+                totals: small_totals(requests),
+            },
+            AgentBreakdown {
+                agent: Some("reviewer".to_owned()),
+                totals: small_totals(2),
+            },
+            AgentBreakdown {
+                agent: None,
+                totals: small_totals(1),
+            },
+        ],
+        by_purpose: Purpose::ALL
+            .iter()
+            .map(|purpose| PurposeBreakdown {
+                purpose: *purpose,
+                totals: small_totals(1),
+            })
+            .collect(),
+        tools,
+        performance: Performance {
+            request_duration: DurationStats {
+                p50_ms: Some(120.0),
+                p95_ms: Some(340.0),
+                samples: 4,
+            },
+            tool_duration: DurationStats {
+                p50_ms: Some(9.0),
+                p95_ms: Some(42.0),
+                samples: 7,
+            },
+            time_to_first_delta: DurationStats {
+                p50_ms: Some(45.0),
+                p95_ms: Some(80.0),
+                samples: 4,
+            },
+            output_tokens_per_second: Some(38.5),
+            output_speed_samples: 3,
+            failure_rate: Some(0.25),
+            terminal_requests: 4,
+            cache_read_fraction: Some(0.35),
+            cache_samples: 2,
+        },
+        context_estimates: ContextEstimate {
+            method: "serialized_utf8_bytes_v1".to_owned(),
+            version: 1,
+            shares,
+            covered_requests: 3,
+            eligible_requests: 4,
+        },
+        trends: Trends {
+            timezone: "UTC".to_owned(),
+            coverage_start: Some(1_795_000_000),
+            daily: vec![
+                TrendBucket {
+                    bucket: "2026-12-13".to_owned(),
+                    starts_at: 1_795_000_000,
+                    totals: small_totals(1),
+                },
+                TrendBucket {
+                    bucket: "2026-12-14".to_owned(),
+                    starts_at: 1_795_100_000,
+                    totals: small_totals(2),
+                },
+            ],
+            weekly: vec![TrendBucket {
+                bucket: "2026-W51".to_owned(),
+                starts_at: 1_795_000_000,
+                totals: small_totals(3),
+            }],
+        },
+    }
+}
+
+fn empty_snapshot(scope: dx_core::metrics::UsageScope) -> dx_core::metrics::UsageSnapshotV1 {
+    use dx_core::metrics::{Coverage, UsageSnapshotV1};
+
+    UsageSnapshotV1 {
+        schema_version: 1,
+        scope,
+        coverage: Coverage {
+            generated_at: 1_795_273_200,
+            sessions: 0,
+            complete: true,
+            ..Coverage::default()
+        },
+        totals: dx_core::metrics::UsageTotalsV1::default(),
+        by_model: Vec::new(),
+        by_agent: Vec::new(),
+        by_purpose: Vec::new(),
+        tools: Vec::new(),
+        performance: dx_core::metrics::Performance::default(),
+        context_estimates: dx_core::metrics::ContextEstimate::default(),
+        trends: dx_core::metrics::Trends::default(),
+    }
+}
+
+fn drain_commands(
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::TuiCommand>,
+) -> Vec<dx_tui::bridge::TuiCommand> {
+    let mut commands = Vec::new();
+    while let Ok(command) = received.try_recv() {
+        commands.push(command);
+    }
+    commands
+}
+
+#[test]
+fn usage_panel_scope() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
+    use dx_tui::state::UsagePanelScope;
+    use tokio::sync::mpsc;
+
+    let mut app = state();
+    app.set_input("keep this draft");
+    let (commands, mut received) = mpsc::unbounded_channel();
+    let before_entries = app.transcript.entries.clone();
+    let before_usage = app.active_usage().clone();
+    let before_footer = draw(&mut app, 180, 80).lines().last().unwrap().to_owned();
+
+    app.open_usage_panel(&commands);
+    assert!(app.usage_panel_open());
+    assert_eq!(app.usage_panel_scope(), Some(UsagePanelScope::Session));
+
+    let opened = drain_commands(&mut received);
+    assert_eq!(
+        opened.len(),
+        2,
+        "opening must request local usage and limits only: {opened:?}"
+    );
+    let panel_generation = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageLimits { panel_generation } => Some(*panel_generation),
+            _ => None,
+        })
+        .expect("the limits request");
+    let (session_generation, session_scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation: generation,
+                request_generation,
+                scope,
+            } if *generation == panel_generation => Some((*request_generation, scope.clone())),
+            _ => None,
+        })
+        .expect("the snapshot request");
+    assert_eq!(
+        session_scope,
+        UsageScope::Session {
+            session_id: "session-1".to_owned()
+        }
+    );
+    assert!(opened.iter().all(|command| matches!(
+        command,
+        TuiCommand::UsageLimits { .. } | TuiCommand::UsageSnapshot { .. }
+    )));
+
+    // Session is the default and local data loads independently of limits.
+    let loading = draw(&mut app, 100, 30);
+    assert!(loading.contains("Usage"), "{loading}");
+    assert!(loading.contains("[Session]"), "{loading}");
+    assert!(loading.contains("All time"), "{loading}");
+    assert!(
+        loading.contains("Active provider limits: refreshing"),
+        "{loading}"
+    );
+    assert!(loading.contains("Loading local usage"), "{loading}");
+    assert!(loading.contains("keep this draft"), "{loading}");
+    assert_eq!(
+        app.transcript.entries, before_entries,
+        "opening changed the transcript"
+    );
+    assert_eq!(
+        *app.active_usage(),
+        before_usage,
+        "opening changed the footer totals"
+    );
+
+    let session_snapshot = fixture_snapshot(session_scope.clone(), 14, 42_000, "0.18");
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation: session_generation,
+        scope: session_scope.clone(),
+        result: Ok(Box::new(session_snapshot.clone())),
+    });
+
+    // A failed quota fetch never hides local measurements.
+    app.apply_usage_limits(LimitsSnapshot {
+        panel_generation,
+        route: Some("opencode-go".to_owned()),
+        view: LimitsView::Failed {
+            message: "provider refused the limits request".to_owned(),
+        },
+    });
+
+    let screen = draw(&mut app, 180, 80);
+    for expected in [
+        "Active provider limits: failed",
+        "provider refused the limits request",
+        "Snapshot ",
+        "UTC",
+        "incomplete coverage",
+        "unknown dates",
+        "unknown agents",
+        "Requests",
+        "14",
+        "Input",
+        "42,000+",
+        "Output",
+        "3,100",
+        "Reported USD",
+        "$0.18+",
+        "Cache read",
+        "28,000",
+        "Cache write",
+        "—",
+        "Reasoning",
+        "900",
+        "Go allowance",
+        "$1.25",
+        "Go list cost",
+        "Legacy cost",
+        "$0.05",
+        "Unavailable",
+        "Models",
+        "Agents",
+        "Purpose",
+        "Tools",
+        "Performance",
+        "Context",
+        "Trends",
+        "openrouter:vendor/model-a",
+        "coordinator",
+        "reviewer",
+        "unknown agent",
+        "normal work",
+        "compaction",
+        "warming",
+        "/btw",
+        "report generation",
+        "unknown legacy purpose",
+        "read_file",
+        "mcp__alpha_server_with_a_long_name__fetch_repository_issue_list",
+        "Direct",
+        "Nested",
+        "OK",
+        "Error",
+        "Other",
+        "p50",
+        "In / Out",
+        "blocked 1",
+        "cancelled",
+        "not executed",
+        "truncated",
+        "Output speed",
+        "38.5 tok/s",
+        "Failure rate",
+        "25.0%",
+        "Cache read fraction",
+        "35.0%",
+        "Request p50",
+        "Tool p50",
+        "First delta",
+        "Context estimates",
+        "serialized_utf8_bytes_v1",
+        "instructions",
+        "40.0%",
+        "excluded",
+        "Trends",
+        "UTC",
+        "coverage start",
+        "2026-12-13",
+        "2026-12-14",
+        "2026-W51",
+    ] {
+        assert!(screen.contains(expected), "missing {expected:?}:\n{screen}");
+    }
+    assert!(screen.contains("keep this draft"), "{screen}");
+    assert_eq!(
+        draw(&mut app, 180, 80).lines().last().unwrap(),
+        before_footer,
+        "the footer scope changed"
+    );
+
+    // Limits that arrive later are shown beside the local data.
+    app.apply_usage_limits(LimitsSnapshot {
+        panel_generation,
+        route: Some("opencode-go".to_owned()),
+        view: LimitsView::Available {
+            windows: vec![
+                dx_tui::bridge::LimitWindow {
+                    name: "rolling".to_owned(),
+                    unit: dx_tui::bridge::LimitUnit::Percent,
+                    used_percent: Some(30),
+                    remaining_percent: Some(70),
+                    status: dx_tui::bridge::LimitStatus::Ok,
+                    reset_at: Some(1_795_273_200),
+                    fetched_at: 1_795_270_000,
+                },
+                dx_tui::bridge::LimitWindow {
+                    name: "weekly".to_owned(),
+                    unit: dx_tui::bridge::LimitUnit::Percent,
+                    used_percent: Some(100),
+                    remaining_percent: Some(0),
+                    status: dx_tui::bridge::LimitStatus::RateLimited,
+                    reset_at: None,
+                    fetched_at: 1_795_270_000,
+                },
+            ],
+        },
+    });
+    let limits = draw(&mut app, 140, 40);
+    assert!(
+        limits.contains("rolling") && limits.contains("70% left"),
+        "{limits}"
+    );
+    assert!(
+        limits.contains("weekly") && limits.contains("0% left") && limits.contains("rate limited"),
+        "{limits}"
+    );
+
+    // Compact terminals keep the scope controls, local header, and close hint.
+    let compact = draw(&mut app, 48, 14);
+    assert!(compact.contains("Usage"), "{compact}");
+    assert!(compact.contains("[Session]"), "{compact}");
+    assert!(compact.contains("Active provider limits"), "{compact}");
+    assert!(compact.contains("Esc close"), "{compact}");
+
+    // A long MCP name elides in the narrow tool row and keeps its outcomes in
+    // the row detail below.
+    let compact_tools = draw(&mut app, 48, 50);
+    assert!(
+        compact_tools.contains("mcp__alpha_server"),
+        "{compact_tools}"
+    );
+    assert!(compact_tools.contains("Direct 1"), "{compact_tools}");
+    assert!(compact_tools.contains("Nested 1"), "{compact_tools}");
+    assert!(compact_tools.contains("cancelled 1"), "{compact_tools}");
+    assert!(compact_tools.contains("not executed 1"), "{compact_tools}");
+
+    // Session -> All time while a response is still loading.
+    app.toggle_usage_scope(&commands);
+    let toggled = drain_commands(&mut received);
+    assert_eq!(
+        toggled.len(),
+        1,
+        "scope switch must not refetch limits: {toggled:?}"
+    );
+    let (all_generation, all_scope) = match &toggled[0] {
+        TuiCommand::UsageSnapshot {
+            panel_generation: generation,
+            request_generation,
+            scope,
+        } => {
+            assert_eq!(*generation, panel_generation);
+            assert!(*request_generation > session_generation);
+            (*request_generation, scope.clone())
+        }
+        other => panic!("unexpected command {other:?}"),
+    };
+    assert_eq!(all_scope, UsageScope::AllTime);
+    assert_eq!(app.usage_panel_scope(), Some(UsagePanelScope::AllTime));
+
+    let loading_all = draw(&mut app, 100, 30);
+    assert!(loading_all.contains("[All time]"), "{loading_all}");
+    assert!(loading_all.contains("Loading local usage"), "{loading_all}");
+    assert!(
+        !loading_all.contains("42,000") && !loading_all.contains("$0.18+"),
+        "session data leaked into the all-time view: {loading_all}"
+    );
+
+    // A late session response must not replace the loading all-time view.
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation: session_generation,
+        scope: session_scope.clone(),
+        result: Ok(Box::new(session_snapshot.clone())),
+    });
+    let still_all = draw(&mut app, 100, 30);
+    assert!(still_all.contains("Loading local usage"), "{still_all}");
+    assert!(!still_all.contains("42,000"), "{still_all}");
+
+    let all_snapshot = fixture_snapshot(all_scope.clone(), 99, 99_000, "2.50");
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation: all_generation,
+        scope: all_scope.clone(),
+        result: Ok(Box::new(all_snapshot.clone())),
+    });
+    let all_screen = draw(&mut app, 140, 60);
+    assert!(all_screen.contains("99,000+"), "{all_screen}");
+    assert!(all_screen.contains("$2.50+"), "{all_screen}");
+
+    // All time -> Session while the all-time response is still on its way.
+    app.toggle_usage_scope(&commands);
+    let back = drain_commands(&mut received);
+    let (back_generation, back_scope) = match &back[0] {
+        TuiCommand::UsageSnapshot {
+            panel_generation: generation,
+            request_generation,
+            scope,
+        } => {
+            assert_eq!(*generation, panel_generation);
+            assert!(*request_generation > all_generation);
+            (*request_generation, scope.clone())
+        }
+        other => panic!("unexpected command {other:?}"),
+    };
+    assert_eq!(back_scope, session_scope);
+    assert_eq!(app.usage_panel_scope(), Some(UsagePanelScope::Session));
+
+    // A stale all-time response cannot overwrite the session view.
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation: all_generation,
+        scope: all_scope,
+        result: Ok(Box::new(all_snapshot)),
+    });
+    let still_loading_session = draw(&mut app, 100, 30);
+    assert!(
+        still_loading_session.contains("[Session]"),
+        "{still_loading_session}"
+    );
+    assert!(
+        still_loading_session.contains("Loading local usage"),
+        "{still_loading_session}"
+    );
+    assert!(
+        !still_loading_session.contains("99,000"),
+        "a stale all-time response overwrote the session view: {still_loading_session}"
+    );
+
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation: back_generation,
+        scope: back_scope,
+        result: Ok(Box::new(session_snapshot)),
+    });
+    let session_again = draw(&mut app, 140, 60);
+    assert!(session_again.contains("42,000+"), "{session_again}");
+    assert!(session_again.contains("$0.18+"), "{session_again}");
+    assert!(!session_again.contains("99,000"), "{session_again}");
+
+    // Escape/close returns to the unchanged composer and sends only the
+    // limits-close command.
+    app.close_usage_panel(&commands);
+    assert!(!app.usage_panel_open());
+    let closed = drain_commands(&mut received);
+    assert_eq!(
+        closed,
+        vec![TuiCommand::UsageLimitsClosed { panel_generation }]
+    );
+    assert_eq!(app.input(), "keep this draft");
+    assert_eq!(app.transcript.entries, before_entries);
+    assert_eq!(*app.active_usage(), before_usage);
+    let after = draw(&mut app, 180, 80);
+    assert!(!after.contains("Loading local usage"), "{after}");
+    assert!(after.contains("keep this draft"), "{after}");
+    assert_eq!(after.lines().last().unwrap(), before_footer);
+}
+
+#[test]
+fn usage_panel_empty_history_and_quota_unavailable() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
+    use tokio::sync::mpsc;
+
+    let mut app = state();
+    let (commands, mut received) = mpsc::unbounded_channel();
+
+    app.open_usage_panel(&commands);
+    let opened = drain_commands(&mut received);
+    let (panel_generation, request_generation, scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+            } => Some((*panel_generation, *request_generation, scope.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        scope,
+        UsageScope::Session {
+            session_id: "session-1".to_owned()
+        }
+    );
+
+    app.apply_usage_limits(LimitsSnapshot {
+        panel_generation,
+        route: Some("chatgpt".to_owned()),
+        view: LimitsView::Unavailable {
+            reason: "ChatGPT does not publish a quota endpoint".to_owned(),
+        },
+    });
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope,
+        result: Ok(Box::new(empty_snapshot(UsageScope::Session {
+            session_id: "session-1".to_owned(),
+        }))),
+    });
+
+    let screen = draw(&mut app, 100, 40);
+    assert!(
+        screen.contains("No usage recorded in this scope yet."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Active provider limits: unavailable"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("ChatGPT does not publish a quota endpoint"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Reported USD") && screen.contains('—'),
+        "missing amounts must stay unknown: {screen}"
+    );
+    assert!(
+        !screen.contains("$0.00"),
+        "empty history fabricated a cost: {screen}"
+    );
+    assert!(app.active_usage().cost_usd.value().is_none());
+}
+
+#[test]
+fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
+    use tokio::sync::mpsc;
+
+    let mut app = state();
+    app.set_input("draft stays");
+    let (commands, mut received) = mpsc::unbounded_channel();
+
+    app.open_usage_panel(&commands);
+    let opened = drain_commands(&mut received);
+    let (panel_generation, request_generation, scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+            } => Some((*panel_generation, *request_generation, scope.clone())),
+            _ => None,
+        })
+        .expect("snapshot request");
+    assert_eq!(
+        scope,
+        UsageScope::Session {
+            session_id: "session-1".to_owned()
+        }
+    );
+
+    app.apply_usage_limits(LimitsSnapshot {
+        panel_generation,
+        route: Some("opencode-go".to_owned()),
+        view: LimitsView::Unavailable {
+            reason: "no documented quota endpoint".to_owned(),
+        },
+    });
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope,
+        result: Err("state directory is unreadable".to_owned()),
+    });
+
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("Usage"), "{screen}");
+    assert!(screen.contains("[Session]"), "{screen}");
+    assert!(
+        screen.contains("Cannot load local usage: state directory is unreadable"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Active provider limits: unavailable")
+            && screen.contains("no documented quota endpoint"),
+        "{screen}"
+    );
+    assert!(screen.contains("Esc close"), "{screen}");
+    assert!(screen.contains("draft stays"), "{screen}");
+}
+
+#[test]
+fn usage_panel_trends_use_one_timezone_label() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::bridge::TuiCommand;
+    use tokio::sync::mpsc;
+
+    let mut app = state();
+    let (commands, mut received) = mpsc::unbounded_channel();
+    app.open_usage_panel(&commands);
+    let opened = drain_commands(&mut received);
+    let (panel_generation, request_generation, scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+            } => Some((*panel_generation, *request_generation, scope.clone())),
+            _ => None,
+        })
+        .expect("snapshot request");
+
+    let mut snapshot = fixture_snapshot(UsageScope::AllTime, 2, 200, "0.10");
+    snapshot.scope = scope.clone();
+    snapshot.trends.timezone.clear();
+
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope,
+        result: Ok(Box::new(snapshot)),
+    });
+
+    let screen = draw(&mut app, 180, 80);
+    assert!(screen.contains("Trends (UTC)"), "{screen}");
+    assert!(screen.contains("Daily (UTC)"), "{screen}");
+    assert!(screen.contains("Weekly (UTC)"), "{screen}");
+    assert!(!screen.contains("Daily ()"), "{screen}");
+    assert!(!screen.contains("Weekly ()"), "{screen}");
+}

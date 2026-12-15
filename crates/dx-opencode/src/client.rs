@@ -255,6 +255,7 @@ fn transport(
 fn chat_route() -> ChatRoute<'static> {
     ChatRoute {
         path: CHAT_PATH,
+        route: dx_core::route::OPENCODE_GO,
         body: wire::chat_body,
         headers: chat_headers,
         hooks: wire::hooks(),
@@ -461,6 +462,7 @@ mod tests {
                 reasoning_value: None,
                 session_id: Some(session.into()),
                 cache_policy: dx_core::CachePolicy::Default,
+                measurement: None,
             };
 
             let events: Vec<_> = client.stream(request).collect().await;

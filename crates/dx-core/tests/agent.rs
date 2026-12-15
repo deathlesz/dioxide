@@ -5093,3 +5093,105 @@ async fn warming_request_preserves_prefix_and_does_not_consume_mode_change() {
         "warming must not consume the pending mode-change notice"
     );
 }
+
+struct RecordingMetricsSink {
+    events: Mutex<Vec<dx_core::metrics::MeasurementV1>>,
+}
+
+impl dx_core::metrics::MetricsSink for RecordingMetricsSink {
+    fn record(&self, event: dx_core::metrics::MeasurementV1) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn flush(&self) {}
+}
+
+fn measured_tools(sink: &RecordingMetricsSink) -> Vec<dx_core::metrics::ToolMeasurement> {
+    sink.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            dx_core::metrics::MeasurementV1::Tool(tool) => Some(tool.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn metrics_direct_tool_bounds_once_and_blocked_proposals() {
+    use dx_core::metrics::Outcome;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let arguments = json!({ "command": "CANARY_ARG ".repeat(10_000) });
+    let mut first_harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![ToolCall::new(
+                "call-large",
+                "bash",
+                arguments.clone(),
+            )]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "bash",
+            ToolEffect::Process,
+            Arc::clone(&calls),
+        ))],
+    );
+    let sink = Arc::new(RecordingMetricsSink {
+        events: Mutex::new(Vec::new()),
+    });
+
+    first_harness.agent.set_metrics_sink(Some(sink.clone()));
+    first_harness.agent.set_owning_session_id("session-metrics");
+    first_harness.run().await.expect("turn");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "bash ran once");
+    let tools = measured_tools(&sink);
+    assert_eq!(tools.len(), 1, "one bash invocation, not its subprocesses");
+    assert_eq!(tools[0].name, "bash");
+    assert_eq!(tools[0].parent_call_id, None);
+    assert!(tools[0].dispatched);
+    assert_eq!(tools[0].envelope.outcome, Outcome::Ok);
+    assert_eq!(
+        tools[0].arguments_bytes,
+        Some(serde_json::to_vec(&arguments).unwrap().len() as u64)
+    );
+    assert!(
+        tools[0].arguments_bytes.unwrap() > 64 * 1024,
+        "direct arguments are not 64 KiB bounded"
+    );
+    assert_eq!(tools[0].result_bytes, Some("tool ran".len() as u64));
+    assert_eq!(tools[0].truncated, Some(false));
+    assert!(tools[0].envelope.elapsed_ms.is_some());
+    let rendered = serde_json::to_string(&*sink.events.lock().unwrap()).unwrap();
+    assert!(!rendered.contains("CANARY_ARG"));
+
+    let denied_calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = harness(
+        ScriptedProvider::new(vec![
+            ScriptedProvider::tool_step(vec![call("denied", "write_file")]),
+            ScriptedProvider::text_step("done"),
+        ]),
+        vec![Box::new(CountingTool::new(
+            "write_file",
+            ToolEffect::Mutating,
+            Arc::clone(&denied_calls),
+        ))],
+    );
+    let sink = Arc::new(RecordingMetricsSink {
+        events: Mutex::new(Vec::new()),
+    });
+
+    harness.agent.set_mode(Mode::Plan);
+    harness.agent.set_metrics_sink(Some(sink.clone()));
+    harness.agent.set_owning_session_id("session-metrics");
+    harness.run().await.expect("plan turn");
+    assert_eq!(denied_calls.load(Ordering::SeqCst), 0);
+    let tools = measured_tools(&sink);
+    assert_eq!(tools.len(), 1);
+    assert!(!tools[0].dispatched, "a blocked proposal is not dispatched");
+    assert_eq!(tools[0].envelope.outcome, Outcome::Denied);
+    assert_eq!(tools[0].result_bytes, None);
+}

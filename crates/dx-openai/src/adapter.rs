@@ -47,6 +47,9 @@ pub struct ChatRoute<'a> {
     /// Path appended to the base URL.
     pub path: &'a str,
 
+    /// Billing route id recorded on request measurements.
+    pub route: &'static str,
+
     /// Builds the route's finished request body.
     pub body: fn(&ProviderRequest) -> Result<serde_json::Value, ProviderError>,
 
@@ -161,9 +164,11 @@ impl ChatClient {
         let url = self.endpoint(route.path);
         let api_key = self.api_key.clone();
         let idle = self.stream_idle_timeout;
+        let route_id = route.route;
         let headers = (route.headers)(&request);
         let body = route.body;
         let hooks = route.hooks;
+        request.set_route(route_id);
         let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
         let task = tokio::spawn(async move {
@@ -179,6 +184,7 @@ impl ChatClient {
                             body,
                             hooks,
                             idle,
+                            route: Some(route_id),
                         },
                         &sender,
                     )
