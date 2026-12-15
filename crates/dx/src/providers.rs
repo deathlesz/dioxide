@@ -66,11 +66,33 @@ pub struct Catalog {
     pub warnings: Vec<String>,
 }
 
+/// What one limits read for a route produced.
+pub(crate) enum RouteLimits {
+    /// The provider returned its current usage windows.
+    Available(dx_opencode::UsageLimits),
+    /// The route has no documented read-only subscription quota source.
+    Unavailable(&'static str),
+    /// The route supports limits, but no credential is active.
+    NotConnected,
+    /// The provider request failed without carrying a response body.
+    Failed(ProviderError),
+}
+
+/// Why OpenRouter is not queried for subscription limits.
+const OPENROUTER_LIMITS_UNAVAILABLE: &str =
+    "OpenRouter is not a subscription route; subscription limits are not queried";
+
+/// Why ChatGPT is reported unavailable rather than probed.
+const CHATGPT_LIMITS_UNAVAILABLE: &str =
+    "ChatGPT plan usage has no documented quota API; check ChatGPT Settings → Usage";
+
 #[derive(Default)]
 struct Clients {
     entries: BTreeMap<Route, Arc<dyn Provider>>,
     scopes: BTreeMap<Route, PathBuf>,
     generation: u64,
+    go_usage: Option<Arc<OpenCodeGoClient>>,
+    chatgpt_usage: Option<Arc<ChatGptClient>>,
 }
 
 pub struct RoutingProvider {
@@ -116,7 +138,7 @@ impl RoutingProvider {
         path: &std::path::Path,
         connected: bool,
     ) -> Result<(), ProviderError> {
-        let entry = if connected {
+        let (entry, chatgpt_usage) = if connected {
             let revision = crate::auth::read_chatgpt(path)
                 .ok()
                 .flatten()
@@ -135,15 +157,16 @@ impl RoutingProvider {
                 revision,
                 proxy: self.proxy.clone(),
             };
-            let client: Arc<dyn Provider> = Arc::new(ChatGptClient::new_with_proxy(
+            let client = Arc::new(ChatGptClient::new_with_proxy(
                 Arc::new(source),
                 &self.proxy,
             )?);
-            Some((client, scope))
+            let provider: Arc<dyn Provider> = client.clone();
+            (Some((provider, scope)), Some(client))
         } else {
-            None
+            (None, None)
         };
-        self.replace(Route::ChatGpt, entry);
+        self.replace_entry(Route::ChatGpt, entry, None, chatgpt_usage);
         Ok(())
     }
 
@@ -171,6 +194,18 @@ impl RoutingProvider {
         }
     }
 
+    /// A routing provider whose OpenCode Go client points at a loopback server.
+    #[cfg(test)]
+    pub(crate) fn for_loopback_opencode_go(base_url: String, key: &str) -> Self {
+        let mut routing = Self::from_clients(None, None);
+        routing.opencode_base_url = base_url;
+        routing.proxy = ProxyPolicy::default();
+        routing
+            .set_credential(Route::OpencodeGo, Some(key))
+            .expect("loopback OpenCode Go client");
+        routing
+    }
+
     pub fn has_credentials(&self) -> bool {
         !self
             .clients
@@ -189,22 +224,30 @@ impl RoutingProvider {
     }
 
     pub fn set_credential(&self, route: Route, key: Option<&str>) -> Result<(), ProviderError> {
-        let client: Option<Arc<dyn Provider>> = match key.filter(|key| !key.trim().is_empty()) {
-            Some(key) => Some(match route {
-                Route::OpenRouter => Arc::new(OpenRouterClient::with_base_url_and_proxy(
-                    &self.openrouter_base_url,
-                    key,
-                    &self.proxy,
-                )?),
-                Route::OpencodeGo => Arc::new(OpenCodeGoClient::with_base_url_and_proxy(
-                    &self.opencode_base_url,
-                    key,
-                    &self.proxy,
-                )?),
-                Route::ChatGpt => return Err(subscription_unavailable()),
-            }),
-            None => None,
-        };
+        let (client, go_usage): (Option<Arc<dyn Provider>>, Option<Arc<OpenCodeGoClient>>) =
+            match key.filter(|key| !key.trim().is_empty()) {
+                Some(key) => match route {
+                    Route::OpenRouter => (
+                        Some(Arc::new(OpenRouterClient::with_base_url_and_proxy(
+                            &self.openrouter_base_url,
+                            key,
+                            &self.proxy,
+                        )?)),
+                        None,
+                    ),
+                    Route::OpencodeGo => {
+                        let client = Arc::new(OpenCodeGoClient::with_base_url_and_proxy(
+                            &self.opencode_base_url,
+                            key,
+                            &self.proxy,
+                        )?);
+                        let provider: Arc<dyn Provider> = client.clone();
+                        (Some(provider), Some(client))
+                    }
+                    Route::ChatGpt => return Err(subscription_unavailable()),
+                },
+                None => (None, None),
+            };
         // The cache is keyed by route and endpoint only: a credential never
         // reaches a snapshot path or payload.
         let endpoint = match route {
@@ -213,14 +256,25 @@ impl RoutingProvider {
             Route::ChatGpt => return Err(subscription_unavailable()),
         };
         let scope = crate::catalog_cache::scope(self.cache_root.as_deref(), route, &endpoint, "");
-        self.replace(route, client.map(|client| (client, scope)));
+        self.replace_entry(route, client.map(|client| (client, scope)), go_usage, None);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn replace(
         &self,
         route: Route,
         entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
+    ) {
+        self.replace_entry(route, entry, None, None);
+    }
+
+    fn replace_entry(
+        &self,
+        route: Route,
+        entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
+        go_usage: Option<Arc<OpenCodeGoClient>>,
+        chatgpt_usage: Option<Arc<ChatGptClient>>,
     ) {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
@@ -231,6 +285,54 @@ impl RoutingProvider {
             clients.scopes.extend(scope.map(|path| (route, path)));
         } else {
             clients.entries.remove(&route);
+        }
+        match route {
+            Route::OpencodeGo => clients.go_usage = go_usage,
+            Route::ChatGpt => clients.chatgpt_usage = chatgpt_usage,
+            Route::OpenRouter => {}
+        }
+    }
+
+    /// Read the selected route's current subscription limits.
+    ///
+    /// Only OpenCode Go has a documented read-only quota endpoint; OpenRouter
+    /// is not a subscription route and ChatGPT documents no API for plan usage.
+    /// Neither unsupported route sends a probe, and the reasons are fixed.
+    pub(crate) async fn usage_limits(&self, route: Route) -> RouteLimits {
+        match route {
+            Route::OpenRouter => RouteLimits::Unavailable(OPENROUTER_LIMITS_UNAVAILABLE),
+            Route::ChatGpt => {
+                let client = self
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .chatgpt_usage
+                    .clone();
+                let Some(client) = client else {
+                    return RouteLimits::Unavailable(CHATGPT_LIMITS_UNAVAILABLE);
+                };
+                match client.subscription_limits().await {
+                    Ok(dx_chatgpt::SubscriptionLimits::Unavailable) => {
+                        RouteLimits::Unavailable(CHATGPT_LIMITS_UNAVAILABLE)
+                    }
+                    Err(error) => RouteLimits::Failed(error),
+                }
+            }
+            Route::OpencodeGo => {
+                let client = self
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .go_usage
+                    .clone();
+                let Some(client) = client else {
+                    return RouteLimits::NotConnected;
+                };
+                match client.usage_limits().await {
+                    Ok(limits) => RouteLimits::Available(limits),
+                    Err(error) => RouteLimits::Failed(error),
+                }
+            }
         }
     }
 

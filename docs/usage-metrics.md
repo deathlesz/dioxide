@@ -565,3 +565,35 @@ original records, never from rebuild time.
 - `MeasurementV1` is stored in owner-only session state beside the journal;
   `UsageSnapshotV1` is the only format needed by the eval runner. Quota limits
   are not part of this snapshot and are never fetched during export or evals.
+
+## Subscription limits and capability matrix
+
+Verified against public provider documentation on 2026-12-14. No live API
+requests were made. The `/usage` panel queries only the currently selected
+subscription route, on explicit panel open; it never polls, never queries
+limits during export or evals, and never treats a model catalog, a per-request
+charge, or an error response as remaining capacity.
+
+| Route | Subscription? | Read-only quota source | Authorization scope | Rate limits | Reset semantics | Panel behavior |
+| --- | --- | --- | --- | --- | --- | --- |
+| OpenCode Go | Yes | `GET https://opencode.ai/inference/go/v1/usage` (`## Usage` and `## Usage limits` in <https://opencode.ai/docs/console/go/>) | `Authorization: Bearer <token>` using the same key as Go chat: on Go and Go Plus, the subscriber's personal API key or a service-account key; on Go Teams, any member's personal API key. Missing or invalid keys return `401`; keys Go does not cover return `403` (for example a workspace with no active Go subscription). | No endpoint-specific rate limit is documented. `429` is still handled; when it carries `Retry-After` delta-seconds, dx refuses to start another read until that wait has passed. Reads happen only on panel open; there is no polling and duplicate in-flight reads are shared. | One `rolling` meter for the 5-hour limit (20% of monthly allowance; the window starts on first use and lasts five hours; before it starts `resetsAt` is five hours from now), one `weekly` meter (50% of monthly allowance; resets Monday 00:00 UTC), and one `monthly` meter (resets every month of the billing cycle). `percent` is a whole number 0–100 of the limit used; `status` is `ok` or `rate-limited`; `resetsAt` is ISO 8601. | Available: one window per reported meter with unit `percent`, used percentage as reported, remaining percentage (`100 - used`, so zero remaining is explicit), optional reset instant parsed to Unix seconds (absent or unparseable stays absent), provider status, and fetch timestamp. |
+| ChatGPT | Yes | None documented. The public documentation points users to the usage dashboard at <https://chatgpt.com/codex/settings/usage> or Codex `/status` (<https://learn.chatgpt.com/docs/pricing>, <https://learn.chatgpt.com/docs/sign-in-with-chatgpt>). The sign-in grant carries `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, which authorizes inference and catalog access, not a documented usage endpoint. | Not applicable: no documented, authorized quota endpoint exists for this subscription. dx does not probe undocumented/private endpoints or issue a generation to discover capacity. | Not applicable. | Not applicable. | Unavailable, explicitly labelled, with zero network requests. |
+| OpenRouter | No (pay-as-you-go API credits) | A read-only key endpoint is documented at `GET https://openrouter.ai/api/v1/key` (<https://openrouter.ai/docs/api_reference/limits>) returning `limit`, `limit_reset`, `limit_remaining`, `budgets`, and `effective_budget`, with `X-RateLimit-*` headers on some free-model/key-management errors. It is not a subscription allowance and this panel is scoped to subscription limits, so it is not queried. | Not queried. | Not queried. | Not queried (`limit_reset` is the key's own reset period when its per-key cap applies). | Unavailable, explicitly labelled, with zero network requests; `provider.base_url` is never contacted for limits. |
+
+### Limits request safety
+
+- Requests use the existing credential and proxy policy. The OpenCode Go base
+  URL is fixed (`https://opencode.ai/inference/go`); its usage client uses the
+  fixed-origin policy (no redirects, no implicit retries), so a credential
+  cannot follow a redirect to another host.
+- The encoded request token contains only the panel generation, canonical route
+  id, and current authentication generation. No secret is part of the token,
+  diagnostics, logs, or snapshot.
+- Unsupported routes (OpenRouter and ChatGPT) and unconnected credentials make
+  zero requests. 401, 403, 429, timeout, transport, and malformed-response
+  failures carry fixed messages only: raw response bodies and provider error
+  text are never shown, logged, or stored.
+- A response is published only while its panel generation, route, and
+  authentication generation still match. Closing the panel, switching the
+  model/route, logging out, or changing credentials discards an in-flight read
+  and labels the open view unavailable instead of showing stale data.

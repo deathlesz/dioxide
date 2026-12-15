@@ -21,6 +21,9 @@ pub(super) struct Auth {
     snapshot: watch::Sender<AuthSnapshot>,
     /// The sign-in link while a ChatGPT login is in progress.
     login_link: watch::Sender<Option<dx_core::Secret>>,
+    /// Increments on every credential change, so a limits read started under
+    /// the previous account can never publish as current.
+    generation: u64,
 }
 
 impl Auth {
@@ -33,11 +36,17 @@ impl Auth {
             sources,
             snapshot,
             login_link,
+            generation: 0,
         }
     }
 
     pub(super) fn current(&self) -> AuthSnapshot {
         self.sources.snapshot()
+    }
+
+    /// The current authentication generation, never a credential.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn publish(&self) {
@@ -55,6 +64,7 @@ impl Auth {
             Route::OpencodeGo => self.sources.opencode_go = source,
             Route::ChatGpt => self.sources.chatgpt = source,
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -234,6 +244,10 @@ async fn update_chatgpt(
         },
     );
     runtime.auth.publish();
+    runtime.limits.invalidate(
+        crate::metrics::limits::AUTH_CHANGED_REASON,
+        session.selected_route(),
+    );
     catalog.publish_pending();
     if session.has_credentials {
         model::seed_catalog(session, catalog, &runtime.lifecycle, events).await;
@@ -321,6 +335,10 @@ async fn apply_credentials(
 
     runtime.auth.set(route, source);
     runtime.auth.publish();
+    runtime.limits.invalidate(
+        crate::metrics::limits::AUTH_CHANGED_REASON,
+        session.selected_route(),
+    );
     catalog.publish_pending();
     runtime.boundary.model = None;
 

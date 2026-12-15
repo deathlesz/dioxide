@@ -28,6 +28,17 @@ pub trait SubscriptionCredentials: Send + Sync {
     async fn access_token(&self) -> Result<Secret, ProviderError>;
 }
 
+/// What the ChatGPT subscription can report for current usage limits.
+///
+/// The public documentation exposes ChatGPT plan usage only in the ChatGPT
+/// usage dashboard and Codex `/status`; there is no documented read-only quota
+/// endpoint for this subscription. dx reports that explicitly instead of
+/// probing private endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionLimits {
+    Unavailable,
+}
+
 #[derive(Clone)]
 pub struct ChatGptClient {
     http: reqwest::Client,
@@ -60,6 +71,14 @@ impl ChatGptClient {
             origin: origin.into(),
             credentials,
         })
+    }
+
+    /// Report the subscription limits capability without touching the network.
+    ///
+    /// ChatGPT plan limits have no documented API, so this never probes an
+    /// undocumented endpoint and never issues a generation.
+    pub async fn subscription_limits(&self) -> Result<SubscriptionLimits, ProviderError> {
+        Ok(SubscriptionLimits::Unavailable)
     }
 
     async fn pump(&self, request: ProviderRequest, sender: &Sender) -> Result<(), ProviderError> {
@@ -668,6 +687,23 @@ mod tests {
         let client = client(&server);
         let events: Vec<_> = client.stream(request()).map(Result::unwrap).collect().await;
         assert_eq!(events, [ProviderEvent::Finished(FinishReason::Length)]);
+    }
+
+    #[tokio::test]
+    async fn metrics_limits_chatgpt_is_unavailable_without_a_request() {
+        let server = FakeServer::start(vec![Reply::json(r#"{"usage":{}}"#)]).await;
+        let client = client(&server);
+
+        let limits = client
+            .subscription_limits()
+            .await
+            .expect("subscription limits capability");
+
+        assert_eq!(limits, crate::SubscriptionLimits::Unavailable);
+        assert!(
+            server.requests().is_empty(),
+            "ChatGPT has no documented quota endpoint to probe"
+        );
     }
 
     #[tokio::test]

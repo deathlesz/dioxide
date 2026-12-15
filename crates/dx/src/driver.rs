@@ -97,6 +97,7 @@ struct Runtime {
     processes: Processes,
     btw: SideQuestions,
     warming: Warming,
+    limits: crate::metrics::limits::LimitsController,
     boundary: Boundary,
     frontend: Frontend,
     /// What the running turn last sent, so a side question can read it.
@@ -111,6 +112,22 @@ struct Runtime {
     /// while quietly spending money.
     cancelled_by_user: bool,
     quit: bool,
+}
+
+/// Start the limits read for one usage-panel open.
+fn open_usage_limits(session: &Session, runtime: &Runtime, panel_generation: u64) {
+    let token = crate::metrics::limits::LimitsToken {
+        panel_generation,
+        route: session.selected_route(),
+        auth_generation: runtime.auth.generation(),
+    };
+
+    runtime.limits.open(token, session.routing.clone());
+}
+
+/// Label any open panel's limits stale after a model, route, or account change.
+fn invalidate_usage_limits(session: &Session, runtime: &Runtime, reason: &'static str) {
+    runtime.limits.invalidate(reason, session.selected_route());
 }
 
 impl Runtime {
@@ -242,6 +259,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         context_tx,
         mcp_tx,
         btw_tx,
+        limits_tx,
         history_tx,
     } = endpoints;
     let DriverInit {
@@ -290,6 +308,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         processes: Processes::new(process_tx, process_detail_tx, notify_on_exit),
         btw: SideQuestions::new(btw_tx),
         warming: Warming::new(session.warming.clone()),
+        limits: crate::metrics::limits::LimitsController::new(limits_tx),
         boundary: Boundary::default(),
         frontend: Frontend::new(history_tx, files_tx, skills_tx, provider_failures),
         snapshot: ConversationSnapshot::default(),
@@ -606,6 +625,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
     runtime.btw.stop().await;
     runtime.warming.stop_active().await;
+    runtime.limits.shutdown();
     discovery.catalog.abort();
     discovery.mcp.retire(&mut session, &events).await;
 
@@ -765,7 +785,15 @@ async fn handle_command(
         }
         TuiCommand::SelectModel(row) => {
             runtime.warming.reset().await;
+            let before = (session.agent.model().to_owned(), session.selected_route());
             model::select(session, runtime, &row, events).await;
+            if (session.agent.model().to_owned(), session.selected_route()) != before {
+                invalidate_usage_limits(
+                    session,
+                    runtime,
+                    crate::metrics::limits::MODEL_CHANGED_REASON,
+                );
+            }
 
             true
         }
@@ -801,7 +829,15 @@ async fn handle_command(
             true
         }
         TuiCommand::ResumeSession(id) => {
+            let before = (session.agent.model().to_owned(), session.selected_route());
             session::resume_command(session, runtime, discovery, &id, events).await;
+            if (session.agent.model().to_owned(), session.selected_route()) != before {
+                invalidate_usage_limits(
+                    session,
+                    runtime,
+                    crate::metrics::limits::MODEL_CHANGED_REASON,
+                );
+            }
 
             true
         }
@@ -834,6 +870,16 @@ async fn handle_command(
         }
         TuiCommand::OpenMember { agent } => {
             open_member(session, runtime, agent, events).await;
+
+            true
+        }
+        TuiCommand::UsageLimits { panel_generation } => {
+            open_usage_limits(session, runtime, panel_generation);
+
+            true
+        }
+        TuiCommand::UsageLimitsClosed { panel_generation } => {
+            runtime.limits.close(panel_generation);
 
             true
         }
@@ -4907,5 +4953,618 @@ mod tests {
         );
         assert_eq!(skill_name("earlier text <skill name=\"review\">"), None);
         assert_eq!(skill_name("plain prompt"), None);
+    }
+
+    /// Start a driver whose selected model is `model`. When `opencode_base` is
+    /// set, the OpenCode Go client is built against that loopback origin and
+    /// no startup catalog request is made: the test drives limits explicitly.
+    async fn start_limits_driver(
+        model: &str,
+        opencode_base: Option<String>,
+        openrouter_base: Option<String>,
+    ) -> (
+        tempfile::TempDir,
+        dx_tui::bridge::TuiBridge,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+
+        use dx_core::{EventEmitter, Mode, ReasoningEffort};
+
+        use crate::{config, root, session::SessionJournal, usage::UsageLedger};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(base) = &openrouter_base {
+            env.insert("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned());
+            env.insert("DX_BASE_URL".to_owned(), base.clone());
+        }
+        let config_paths = config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = config::resolve(
+            root::RootInfo {
+                path: project.clone(),
+                source: root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &config::CliOverrides::default(),
+            &config::EnvSource::Map(env),
+            false,
+            (
+                &config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some(model.to_owned()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let session_id = journal.id().to_string();
+        let (emitter, event_rx) = EventEmitter::channel();
+        let mut session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: &settings,
+            instructions: &Default::default(),
+            questions: None,
+            model: Some(model.to_owned()),
+            mode: Mode::Coding,
+            conversation: dx_core::message::Conversation::new(),
+            projection: None,
+            journal: Some(Arc::clone(&journal)),
+            recall: None,
+            agents: None,
+        })
+        .await
+        .unwrap();
+        if let Some(base) = opencode_base {
+            session.routing = Some(Arc::new(
+                crate::providers::RoutingProvider::for_loopback_opencode_go(base, "test-key"),
+            ));
+        }
+        // Keep startup offline: these tests open the panel explicitly instead
+        // of letting catalog discovery send a request to the fake server.
+        session.has_credentials = false;
+        let (bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths,
+                ledger,
+                project_root: project,
+                queued: vec![],
+                queue_paused: false,
+                attachments: vec![],
+                session_id,
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        (temp, bridge, handle)
+    }
+
+    /// Wait until the driver publishes a limits snapshot for `panel` that
+    /// satisfies `done`. The watch notification is the synchronization point;
+    /// the timeout only keeps a broken driver from hanging the test.
+    async fn wait_limits_until(
+        bridge: &mut dx_tui::bridge::TuiBridge,
+        panel: u64,
+        mut done: impl FnMut(&dx_tui::bridge::LimitsSnapshot) -> bool,
+    ) -> dx_tui::bridge::LimitsSnapshot {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot = bridge.limits_rx.borrow_and_update().clone();
+
+                if snapshot.panel_generation == panel && done(&snapshot) {
+                    return snapshot;
+                }
+
+                bridge
+                    .limits_rx
+                    .changed()
+                    .await
+                    .expect("the limits channel stays open");
+            }
+        })
+        .await
+        .expect("the limits snapshot is published")
+    }
+
+    /// Wait until the driver has published any limits snapshot for `panel`.
+    async fn wait_limits_generation(
+        bridge: &mut dx_tui::bridge::TuiBridge,
+        panel: u64,
+    ) -> dx_tui::bridge::LimitsSnapshot {
+        wait_limits_until(bridge, panel, |_| true).await
+    }
+
+    /// Wait until `panel` has a settled (non-loading) limits view.
+    async fn wait_limits_settled(
+        bridge: &mut dx_tui::bridge::TuiBridge,
+        panel: u64,
+    ) -> dx_tui::bridge::LimitsSnapshot {
+        use dx_tui::bridge::LimitsView;
+
+        wait_limits_until(bridge, panel, |snapshot| {
+            !matches!(snapshot.view, LimitsView::Loading)
+        })
+        .await
+    }
+
+    /// Wait for every command sent before this call to be handled by the
+    /// driver. `ProcessList` publishes a control message synchronously.
+    async fn fence_driver(bridge: &mut dx_tui::bridge::TuiBridge) {
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        bridge.command_tx.send(TuiCommand::ProcessList).unwrap();
+
+        loop {
+            let event = next_emitted(&mut bridge.event_rx).await;
+
+            if let UiEvent::Control(UiControl::ProcessSnapshot { .. }) = event {
+                return;
+            }
+        }
+    }
+
+    async fn wait_requests(server: &dx_openai::test_support::FakeServer, count: usize) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.wait_for_requests(count),
+        )
+        .await
+        .expect("the fake server receives the expected request count");
+    }
+
+    async fn wait_served(server: &dx_openai::test_support::FakeServer, count: usize) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.wait_for_served(count),
+        )
+        .await
+        .expect("the fake server finishes serving the expected replies");
+    }
+
+    /// Advance Tokio time without sleeping, so a Retry-After wait passes
+    /// deterministically whether or not the host is busy.
+    async fn advance_clock(duration: std::time::Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn metrics_limits_current_route() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use dx_core::Secret;
+        use dx_openai::test_support::{FakeServer, Reply};
+        use dx_tui::bridge::{
+            LimitStatus, LimitUnit, LimitsView, ModelRow, TuiCommand, UiControl, UiEvent,
+        };
+        use tokio::sync::Notify;
+
+        let supported = |rolling: u8| {
+            format!(
+                r#"{{"usage":{{
+                    "rolling":{{"status":"ok","percent":{rolling},"resetsAt":"2026-11-21T15:00:00.000Z"}},
+                    "weekly":{{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"}},
+                    "monthly":{{"status":"ok","percent":50}}
+                }}}}"#
+            )
+        };
+
+        // Supported windows, zero remaining, missing reset, duplicate
+        // suppression, no polling, and a closed panel's response discarded.
+        let first_gate = Arc::new(Notify::new());
+        let second_gate = Arc::new(Notify::new());
+        let server = FakeServer::start(vec![
+            Reply::json(supported(30)).with_gate(Arc::clone(&first_gate)),
+            Reply::json(supported(5)).with_gate(Arc::clone(&second_gate)),
+        ])
+        .await;
+        let (_temp, mut bridge, handle) =
+            start_limits_driver("opencode-go:vendor/model", Some(server.base_url()), None).await;
+        assert!(
+            server.requests().is_empty(),
+            "opening the driver must not query limits before the panel opens"
+        );
+
+        let before = crate::metrics::limits::unix_now();
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        let loading = wait_limits_generation(&mut bridge, 1).await;
+        assert_eq!(loading.route.as_deref(), Some("opencode-go"));
+        assert_eq!(loading.view, LimitsView::Loading);
+        wait_requests(&server, 1).await;
+
+        // A duplicate open for the same panel does not start a second read.
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        fence_driver(&mut bridge).await;
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "duplicate open shares the in-flight read"
+        );
+
+        first_gate.notify_one();
+        let settled = wait_limits_settled(&mut bridge, 1).await;
+        wait_served(&server, 1).await;
+        let LimitsView::Available { windows } = settled.view else {
+            panic!("expected available windows, got {:?}", settled.view);
+        };
+        assert_eq!(windows.len(), 3);
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| window.name.as_str())
+                .collect::<Vec<_>>(),
+            ["rolling", "weekly", "monthly"]
+        );
+        assert!(
+            windows
+                .iter()
+                .all(|window| window.unit == LimitUnit::Percent)
+        );
+        assert_eq!(windows[0].used_percent, Some(30));
+        assert_eq!(windows[0].remaining_percent, Some(70));
+        assert_eq!(windows[0].status, LimitStatus::Ok);
+        assert_eq!(windows[0].reset_at, Some(1_795_273_200));
+        assert_eq!(windows[1].used_percent, Some(100));
+        assert_eq!(
+            windows[1].remaining_percent,
+            Some(0),
+            "zero remaining is known, not missing"
+        );
+        assert_eq!(windows[1].status, LimitStatus::RateLimited);
+        assert_eq!(windows[1].reset_at, Some(1_795_392_000));
+        assert_eq!(windows[2].used_percent, Some(50));
+        assert_eq!(windows[2].remaining_percent, Some(50));
+        assert_eq!(windows[2].reset_at, None, "a missing reset stays missing");
+        assert!(
+            windows.iter().all(|window| window.fetched_at >= before),
+            "every window carries the fetch time"
+        );
+
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "duplicate open shares the in-flight read"
+        );
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/usage");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer test-key")
+        );
+        assert!(
+            requests[0]
+                .header("user-agent")
+                .is_some_and(|value| value.starts_with("dx/"))
+        );
+
+        // No polling: advancing time far ahead must not issue another read.
+        advance_clock(Duration::from_secs(3_600)).await;
+        fence_driver(&mut bridge).await;
+        assert_eq!(server.requests().len(), 1, "limits are never polled");
+
+        // A late response for a closed panel is discarded. The gate holds the
+        // reply until the driver has processed the close command.
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 2,
+            })
+            .unwrap();
+        let loading = wait_limits_generation(&mut bridge, 2).await;
+        assert_eq!(loading.view, LimitsView::Loading);
+        wait_requests(&server, 2).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimitsClosed {
+                panel_generation: 2,
+            })
+            .unwrap();
+        fence_driver(&mut bridge).await;
+        second_gate.notify_one();
+        wait_served(&server, 2).await;
+        let after_close = bridge.limits_rx.borrow().clone();
+        assert!(
+            !matches!(after_close.view, LimitsView::Available { .. }),
+            "a response for a closed panel must not be published: {:?}",
+            after_close.view
+        );
+        assert_eq!(server.requests().len(), 2);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        // 401 and 429: fixed diagnostics only, never the response body, and
+        // Retry-After suppresses another read until its wait passes.
+        let server = FakeServer::start(vec![
+            Reply::status(401, r#"{"error":{"message":"RAW-BODY-CANARY-401"}}"#),
+            Reply::status(429, r#"{"error":{"message":"RAW-BODY-CANARY-429"}}"#)
+                .with_header("Retry-After", "1"),
+            Reply::json(supported(20)),
+        ])
+        .await;
+        let (_temp, mut bridge, handle) =
+            start_limits_driver("opencode-go:vendor/model", Some(server.base_url()), None).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        let rejected = wait_limits_settled(&mut bridge, 1).await;
+        wait_served(&server, 1).await;
+        let LimitsView::Failed { message } = rejected.view else {
+            panic!("expected a failed limits view, got {:?}", rejected.view);
+        };
+        assert!(message.contains("credential"), "{message}");
+        assert!(message.contains("/login opencode-go"), "{message}");
+        assert!(!message.contains("RAW-BODY-CANARY"), "{message}");
+        assert_eq!(server.requests().len(), 1);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 2,
+            })
+            .unwrap();
+        let limited = wait_limits_settled(&mut bridge, 2).await;
+        wait_served(&server, 2).await;
+        let LimitsView::Failed { message } = limited.view else {
+            panic!("expected a failed limits view, got {:?}", limited.view);
+        };
+        assert!(
+            message.contains("rate limited") && message.contains("retry after"),
+            "{message}"
+        );
+        assert!(!message.contains("RAW-BODY-CANARY"), "{message}");
+        assert_eq!(server.requests().len(), 2);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 3,
+            })
+            .unwrap();
+        let suppressed = wait_limits_settled(&mut bridge, 3).await;
+        fence_driver(&mut bridge).await;
+        assert!(
+            matches!(suppressed.view, LimitsView::Failed { .. }),
+            "the retry window suppresses a fresh read"
+        );
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "Retry-After must be respected before another read"
+        );
+
+        advance_clock(Duration::from_millis(1_001)).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 4,
+            })
+            .unwrap();
+        let recovered = wait_limits_settled(&mut bridge, 4).await;
+        wait_requests(&server, 3).await;
+        wait_served(&server, 3).await;
+        assert!(
+            matches!(recovered.view, LimitsView::Available { .. }),
+            "the read resumes after Retry-After: {:?}",
+            recovered.view
+        );
+        assert_eq!(server.requests().len(), 3);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        // Timeout is bounded: the gated fixture cannot reply early, so the
+        // timeout fires regardless of scheduler stalls.
+        let timeout_gate = Arc::new(Notify::new());
+        let server = FakeServer::start(vec![
+            Reply::json(supported(10)).with_gate(Arc::clone(&timeout_gate)),
+        ])
+        .await;
+        let (_temp, mut bridge, handle) =
+            start_limits_driver("opencode-go:vendor/model", Some(server.base_url()), None).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        wait_requests(&server, 1).await;
+        let timed_out = wait_limits_settled(&mut bridge, 1).await;
+        let LimitsView::Failed { message } = timed_out.view else {
+            panic!("expected a timeout failure, got {:?}", timed_out.view);
+        };
+        assert!(message.contains("timed out"), "{message}");
+        timeout_gate.notify_one();
+        wait_served(&server, 1).await;
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        // Unsupported routes make zero requests: no subscription endpoint, and
+        // no credential to a project-controlled OpenRouter base URL.
+        let inactive = FakeServer::start(vec![Reply::json(supported(1))]).await;
+        let (_temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, Some(inactive.base_url())).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        let openrouter = wait_limits_settled(&mut bridge, 1).await;
+        assert_eq!(openrouter.route.as_deref(), Some("openrouter"));
+        let LimitsView::Unavailable { reason } = openrouter.view else {
+            panic!("expected unavailable, got {:?}", openrouter.view);
+        };
+        assert!(reason.contains("OpenRouter"), "{reason}");
+        assert!(
+            inactive.requests().is_empty(),
+            "OpenRouter limits must not be queried on panel open"
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::SelectModel(ModelRow::new(
+                "gpt-test",
+                Some("chatgpt".to_owned()),
+            )))
+            .unwrap();
+        let invalidated = wait_limits_until(&mut bridge, 1, |snapshot| {
+            matches!(
+                &snapshot.view,
+                LimitsView::Unavailable { reason } if reason.contains("model changed")
+            )
+        })
+        .await;
+        assert_eq!(invalidated.route.as_deref(), Some("chatgpt"));
+        loop {
+            let event = next_emitted(&mut bridge.event_rx).await;
+            if let UiEvent::Control(UiControl::ModelChanged { model, .. }) = event
+                && model == "gpt-test"
+            {
+                break;
+            }
+        }
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 2,
+            })
+            .unwrap();
+        let chatgpt = wait_limits_settled(&mut bridge, 2).await;
+        assert_eq!(chatgpt.route.as_deref(), Some("chatgpt"));
+        let LimitsView::Unavailable { reason } = chatgpt.view else {
+            panic!("expected unavailable, got {:?}", chatgpt.view);
+        };
+        assert!(reason.contains("ChatGPT"), "{reason}");
+        assert!(
+            inactive.requests().is_empty(),
+            "unsupported routes make no request"
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        // A late response from the previous account cannot appear after the
+        // credential changes, and the new panel reads the new account. The
+        // old reply stays gated until the credential change has been handled.
+        let old_gate = Arc::new(Notify::new());
+        let server = FakeServer::start(vec![
+            Reply::json(supported(30)).with_gate(Arc::clone(&old_gate)),
+            Reply::json(r#"{"data":[]}"#),
+            Reply::json(supported(5)),
+        ])
+        .await;
+        let (_temp, mut bridge, handle) =
+            start_limits_driver("opencode-go:vendor/model", Some(server.base_url()), None).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 1,
+            })
+            .unwrap();
+        let loading = wait_limits_generation(&mut bridge, 1).await;
+        assert_eq!(loading.view, LimitsView::Loading);
+        wait_requests(&server, 1).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::SaveApiKey {
+                provider: "opencode-go",
+                key: Secret::new("new-account-key"),
+            })
+            .unwrap();
+        let changed = wait_limits_until(&mut bridge, 1, |snapshot| {
+            matches!(
+                &snapshot.view,
+                LimitsView::Unavailable { reason } if reason.contains("account changed")
+            )
+        })
+        .await;
+        let LimitsView::Unavailable { reason } = changed.view else {
+            panic!(
+                "expected an explicit stale/unavailable label, got {:?}",
+                changed.view
+            );
+        };
+        assert!(reason.contains("account changed"), "{reason}");
+
+        fence_driver(&mut bridge).await;
+        wait_requests(&server, 2).await;
+        assert_eq!(server.requests()[1].path, "/v1/models");
+        wait_served(&server, 1).await;
+
+        old_gate.notify_one();
+        wait_served(&server, 2).await;
+        let after_old_response = bridge.limits_rx.borrow().clone();
+        assert_eq!(after_old_response.panel_generation, 1);
+        assert!(
+            matches!(after_old_response.view, LimitsView::Unavailable { .. }),
+            "the previous account's late response must not be published: {:?}",
+            after_old_response.view
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageLimits {
+                panel_generation: 2,
+            })
+            .unwrap();
+        let fresh = wait_limits_settled(&mut bridge, 2).await;
+        wait_requests(&server, 3).await;
+        wait_served(&server, 3).await;
+        let LimitsView::Available { windows } = fresh.view else {
+            panic!("expected the new account's limits, got {:?}", fresh.view);
+        };
+        assert_eq!(windows[0].used_percent, Some(5));
+        assert_eq!(server.requests().len(), 3);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
     }
 }

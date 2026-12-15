@@ -617,6 +617,11 @@ async fn handle_while_running(
             });
         }
         TuiCommand::SelectModel(model) => {
+            super::invalidate_usage_limits(
+                session,
+                runtime,
+                crate::metrics::limits::MODEL_CHANGED_REASON,
+            );
             events.send(AgentEvent::Warning {
                 message: format!(
                     "model `{}` will be applied at the next turn boundary",
@@ -684,6 +689,12 @@ async fn handle_while_running(
         // it is answered mid-turn instead of waiting for the boundary.
         TuiCommand::OpenMember { agent } => {
             super::open_member(session, runtime, agent, events).await;
+        }
+        TuiCommand::UsageLimits { panel_generation } => {
+            super::open_usage_limits(session, runtime, panel_generation);
+        }
+        TuiCommand::UsageLimitsClosed { panel_generation } => {
+            runtime.limits.close(panel_generation);
         }
         TuiCommand::ListSessions => {
             runtime
@@ -761,7 +772,15 @@ pub(super) async fn handle_turn_end(
     // the next request will pick it up.
     if let Some(model) = runtime.boundary.model.take() {
         runtime.warming.reset().await;
+        let before = (session.agent.model().to_owned(), session.selected_route());
         model::apply_model(session, &model, events, &runtime.lifecycle).await;
+        if (session.agent.model().to_owned(), session.selected_route()) != before {
+            super::invalidate_usage_limits(
+                session,
+                runtime,
+                crate::metrics::limits::MODEL_CHANGED_REASON,
+            );
+        }
     }
 
     if let Some(mode) = runtime.boundary.mode.take() {

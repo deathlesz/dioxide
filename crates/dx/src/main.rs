@@ -51,6 +51,7 @@ mod history;
 mod images;
 mod instructions;
 mod landing;
+mod metrics;
 mod model_select;
 mod private_state;
 mod project_fs;
