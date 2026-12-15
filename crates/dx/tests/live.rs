@@ -238,6 +238,7 @@ fn request(
         reasoning_value: None,
         session_id: Some("ses_dx-live-test".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
+        measurement: None,
     }
 }
 
@@ -548,7 +549,7 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
         // The ledger the footer and `dx usage` read keeps the same charge.
         let usage = project
             .command()
-            .args(["usage", "--json"])
+            .args(["usage", "--format", "json"])
             .output()
             .expect("run dx usage");
 
@@ -559,7 +560,19 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
         );
 
         let summary: Value = serde_json::from_slice(&usage.stdout).expect("usage JSON");
-        let ledger_spend = summary["cost_usd"].as_str().and_then(Decimal::parse);
+        let charges = &summary["totals"]["charges"];
+        let mut ledger_spend = None;
+
+        for source in [
+            "reported_usd",
+            "go_allowance",
+            "go_list_cost_fallback",
+            "legacy_unknown",
+        ] {
+            if let Some(amount) = charges[source]["value"].as_str().and_then(Decimal::parse) {
+                ledger_spend = Some(ledger_spend.map_or(amount, |sum: Decimal| sum.plus(amount)));
+            }
+        }
 
         assert_eq!(
             ledger_spend,

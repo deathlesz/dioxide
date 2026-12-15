@@ -6,12 +6,14 @@
 //! attempts. Costs use exact scaled integer arithmetic and missing values stay
 //! unknown.
 
+#[cfg(test)]
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use dx_core::journal::UsageRecord;
 use dx_core::metrics::{ChargeSource, ChargesBySource, RequestKey, effective_charge_source};
+use dx_core::usage::Usage;
 use serde::{Deserialize, Serialize};
 
 use crate::private_state;
@@ -66,6 +68,7 @@ impl LedgerEntry {
 /// Two lines sharing this identity describe one record. `session_id` and
 /// `request_id` stay in the key because they are what [`summarize`] merges on:
 /// lines that differ there are separate billable attempts and both survive.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RecordIdentity<'a> {
     v: u64,
@@ -81,6 +84,7 @@ struct RecordIdentity<'a> {
     charge_source: Option<ChargeSource>,
 }
 
+#[cfg(test)]
 impl<'a> From<&'a LedgerEntry> for RecordIdentity<'a> {
     fn from(entry: &'a LedgerEntry) -> Self {
         Self {
@@ -144,6 +148,7 @@ impl Default for UsageTotals {
 }
 
 impl UsageTotals {
+    #[cfg(test)]
     pub fn input_label(&self) -> String {
         match self.input_tokens {
             Some(value) if self.unknown_input == 0 => value.to_string(),
@@ -152,6 +157,7 @@ impl UsageTotals {
         }
     }
 
+    #[cfg(test)]
     pub fn output_label(&self) -> String {
         match self.output_tokens {
             Some(value) if self.unknown_output == 0 => value.to_string(),
@@ -160,6 +166,7 @@ impl UsageTotals {
         }
     }
 
+    #[cfg(test)]
     pub fn cost_label(&self) -> String {
         if self.unknown_cost > 0 {
             if self.cost_usd.is_zero() && self.requests > 0 && self.unknown_cost == self.requests {
@@ -173,6 +180,7 @@ impl UsageTotals {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub struct UsageSummary {
     pub totals: UsageTotals,
@@ -250,6 +258,7 @@ impl UsageLedger {
         result
     }
 
+    #[cfg(test)]
     pub fn entries(&self) -> Result<Vec<LedgerEntry>, String> {
         read_entries(&self.path)
     }
@@ -267,11 +276,18 @@ impl UsageLedger {
         let lock_path = self.lock.clone();
         let path = self.path.clone();
         let paths = paths.clone();
-
-        std::thread::spawn(move || rebuild_ledger(&lock_path, &path, &paths))
+        let entries = std::thread::spawn(move || rebuild_ledger(&lock_path, &path, &paths))
             .join()
             // A panicked rebuild replaced nothing, so the whole rebuild failed.
-            .map_err(|_| RebuildError::Scan("the usage ledger rebuild task panicked".to_owned()))?
+            .map_err(|_| {
+                RebuildError::Scan("the usage ledger rebuild task panicked".to_owned())
+            })??;
+
+        // A replacement can share a length and timestamp with the old ledger;
+        // the in-process snapshot cache is invalidated explicitly as well.
+        crate::metrics::invalidate_snapshots();
+
+        Ok(entries)
     }
 }
 
@@ -362,6 +378,7 @@ fn replace_entries(path: &Path, entries: &[LedgerEntry]) -> Result<(), String> {
         .map_err(|error| format!("cannot replace the usage ledger: {error}"))
 }
 
+#[cfg(test)]
 fn read_entries(path: &Path) -> Result<Vec<LedgerEntry>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -396,6 +413,7 @@ fn read_entries(path: &Path) -> Result<Vec<LedgerEntry>, String> {
 /// record: keep the first and merge nothing new. The identities borrow the
 /// entries, so the pass records the line numbers it keeps instead of copying
 /// every entry into a second, provisional list.
+#[cfg(test)]
 fn keep_first_of_each_record(entries: Vec<LedgerEntry>) -> Vec<LedgerEntry> {
     let mut seen = HashSet::new();
     let mut kept_indices = Vec::with_capacity(entries.len());
@@ -428,7 +446,43 @@ fn keep_first_of_each_record(entries: Vec<LedgerEntry>) -> Vec<LedgerEntry> {
         .collect()
 }
 
+/// Fill the fields a repeated record for one request identity left unknown.
+///
+/// Returns whether any field changed. Both the historical summary and the v1
+/// snapshot reducer merge through this one function so billing cannot drift.
+pub(crate) fn merge_entry(existing: &mut LedgerEntry, incoming: &LedgerEntry) -> bool {
+    let mut changed = false;
+
+    if existing.input_tokens.is_none() {
+        existing.input_tokens = incoming.input_tokens;
+        changed = true;
+    }
+
+    if existing.output_tokens.is_none() {
+        existing.output_tokens = incoming.output_tokens;
+        changed = true;
+    }
+
+    if existing.cost_usd.is_none() {
+        existing.cost_usd.clone_from(&incoming.cost_usd);
+        changed = true;
+    }
+
+    if existing.charge_source.is_none() {
+        existing.charge_source = incoming.charge_source;
+        changed = true;
+    }
+
+    if existing.generation_id.is_none() {
+        existing.generation_id.clone_from(&incoming.generation_id);
+        changed = true;
+    }
+
+    changed
+}
+
 /// Merge records for the same attempt and generation, then summarize.
+#[cfg(test)]
 pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
     let mut merged: BTreeMap<(String, String), LedgerEntry> = BTreeMap::new();
     let mut merged_records = 0_u64;
@@ -438,34 +492,7 @@ pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
 
         match merged.get_mut(&key) {
             Some(existing) => {
-                let mut changed = false;
-
-                if existing.input_tokens.is_none() {
-                    existing.input_tokens = entry.input_tokens;
-                    changed = true;
-                }
-
-                if existing.output_tokens.is_none() {
-                    existing.output_tokens = entry.output_tokens;
-                    changed = true;
-                }
-
-                if existing.cost_usd.is_none() {
-                    existing.cost_usd.clone_from(&entry.cost_usd);
-                    changed = true;
-                }
-
-                if existing.charge_source.is_none() {
-                    existing.charge_source = entry.charge_source;
-                    changed = true;
-                }
-
-                if existing.generation_id.is_none() {
-                    existing.generation_id.clone_from(&entry.generation_id);
-                    changed = true;
-                }
-
-                if changed {
+                if merge_entry(existing, entry) {
                     merged_records += 1;
                 }
             }
@@ -479,7 +506,7 @@ pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
     let mut generations: BTreeMap<String, u64> = BTreeMap::new();
 
     for entry in merged.values() {
-        let totals = totals_for(entry);
+        let totals = request_totals(entry);
 
         add_totals(&mut summary.totals, &totals);
         add_totals(
@@ -510,7 +537,11 @@ pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
     summary
 }
 
-fn totals_for(entry: &LedgerEntry) -> UsageTotals {
+/// Exact token and charge totals for one merged ledger entry.
+///
+/// Shared with the snapshot reducer so missing values and charge provenance
+/// follow the existing billing summary's rules.
+pub(crate) fn request_totals(entry: &LedgerEntry) -> UsageTotals {
     let mut totals = UsageTotals {
         requests: 1,
         input_tokens: entry.input_tokens,
@@ -542,6 +573,7 @@ fn totals_for(entry: &LedgerEntry) -> UsageTotals {
     totals
 }
 
+#[cfg(test)]
 fn add_totals(target: &mut UsageTotals, value: &UsageTotals) {
     target.requests += value.requests;
     target.input_tokens = add_optional(target.input_tokens, value.input_tokens);
@@ -553,6 +585,7 @@ fn add_totals(target: &mut UsageTotals, value: &UsageTotals) {
     target.charges.merge(&value.charges);
 }
 
+#[cfg(test)]
 fn add_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     match (left, right) {
         (None, None) => None,
@@ -562,73 +595,51 @@ fn add_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 
 /// Project every journaled usage record into one ledger entry list.
 ///
-/// This is a lock-free read: callers that write the projection use
+/// The scan is read-only and tolerant of torn tails and unlinked children via
+/// the shared history scanner. Callers that replace the ledger use
 /// [`UsageLedger::rebuild`], which holds the writer lock across this scan.
 pub fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, String> {
-    let reader = match std::fs::read_dir(&paths.sessions) {
-        Ok(reader) => reader,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("cannot list sessions: {error}")),
-    };
-    let mut ids = reader
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|name| SessionId::parse(name).is_ok())
-        .collect::<Vec<_>>();
-
-    ids.sort();
-
-    let mut entries = Vec::new();
-
-    for id in ids {
-        let session = SessionId::parse(&id).map_err(|error| error.to_string())?;
-
-        match crate::session::load_read_only(paths, &session) {
-            Ok(loaded) => {
-                entries.extend(
-                    loaded
-                        .usage
-                        .iter()
-                        .map(|usage| entry_from_record(&session, usage)),
-                );
-
-                let child_usage =
-                    crate::child_journal::load_usage(&paths.session_dir(session.as_str()));
-
-                entries.extend(
-                    child_usage
-                        .iter()
-                        .map(|usage| entry_from_record(&session, usage)),
-                );
-            }
-            Err(_error) => {
-                tracing::warn!(target: "dx::usage", "skipping unreadable session");
-            }
-        }
-    }
-
-    Ok(entries)
+    crate::metrics::history::rebuild_entries(paths)
 }
 
-fn entry_from_record(session: &SessionId, usage: &UsageRecord) -> LedgerEntry {
+pub(crate) fn entry_from_usage(
+    session_id: &str,
+    request_id: &str,
+    model: &str,
+    agent: &str,
+    kind: &str,
+    usage: &Usage,
+    recorded_at: u64,
+) -> LedgerEntry {
     LedgerEntry {
         v: 1,
-        session_id: session.as_str().to_owned(),
-        request_id: usage.request_id.clone(),
+        session_id: session_id.to_owned(),
+        request_id: request_id.to_owned(),
         generation_id: usage
-            .usage
             .generation_id
             .as_ref()
             .map(|id| id.as_str().to_owned()),
-        model: usage.model.clone(),
-        agent: usage.agent.clone(),
-        kind: usage.kind.clone(),
-        input_tokens: usage.usage.input_tokens,
-        output_tokens: usage.usage.output_tokens,
-        cost_usd: usage.usage.cost_usd.clone(),
-        charge_source: usage.usage.charge_source,
-        recorded_at: now_seconds(),
+        model: model.to_owned(),
+        agent: agent.to_owned(),
+        kind: kind.to_owned(),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cost_usd: usage.cost_usd.clone(),
+        charge_source: usage.charge_source,
+        recorded_at,
     }
+}
+
+fn entry_from_record(session: &SessionId, usage: &UsageRecord) -> LedgerEntry {
+    entry_from_usage(
+        session.as_str(),
+        &usage.request_id,
+        &usage.model,
+        &usage.agent,
+        &usage.kind,
+        &usage.usage,
+        now_seconds(),
+    )
 }
 
 fn now_seconds() -> u64 {
@@ -862,6 +873,7 @@ mod tests {
         assert_eq!(summary.totals.unknown_input, 1);
         assert_eq!(summary.totals.unknown_cost, 1);
         assert_eq!(summary.totals.input_label(), "unknown");
+        assert_eq!(summary.totals.output_label(), "2");
         assert_eq!(summary.totals.cost_label(), "unknown");
     }
 

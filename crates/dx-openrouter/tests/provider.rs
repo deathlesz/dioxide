@@ -23,6 +23,7 @@ fn request(prompt: &str) -> ProviderRequest {
         reasoning_value: None,
         session_id: Some("ses_test".to_owned()),
         cache_policy: dx_core::CachePolicy::Default,
+        measurement: None,
     }
 }
 

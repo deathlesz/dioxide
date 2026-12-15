@@ -21,6 +21,7 @@ use dx_core::content::ImageInput;
 use dx_core::context::Projection;
 use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttempt, UsageRecord};
 use dx_core::message::{Conversation, Message};
+use dx_core::metrics::MetricsSink;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::subagent::{ChildProfile, ChildStatus, RestoredMember, SpawnRequest};
@@ -556,6 +557,45 @@ impl JournalWriter {
     }
 }
 
+/// Root session ids that have a real directory under `paths.sessions`.
+///
+/// A missing sessions directory is empty. Symlinks and entries whose names are
+/// not session ids are skipped so history scans never follow a directory out
+/// of state or count an agent directory as a top-level session.
+pub(crate) fn root_session_ids(paths: &StatePaths) -> Result<Vec<SessionId>, String> {
+    let reader = match std::fs::read_dir(&paths.sessions) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot list sessions: {error}")),
+    };
+    let mut ids = Vec::new();
+
+    for entry in reader {
+        let entry = entry.map_err(|error| format!("cannot list sessions: {error}"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(id) = SessionId::parse(&name) else {
+            continue;
+        };
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot list sessions: {error}")),
+        };
+
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+
+        ids.push(id);
+    }
+
+    ids.sort();
+
+    Ok(ids)
+}
+
 /// The single writer for one session journal.
 ///
 /// The identifier exists from the moment the journal is requested; the journal
@@ -569,6 +609,8 @@ pub struct SessionJournal {
     /// Every usage record the root journals is cost the coordinator spent, so the
     /// tap is fed here rather than by a reader of the journal.
     spend: Mutex<Option<Arc<dyn crate::swarm_hub::SpendTap>>>,
+    /// Local measurement storage shared with this session's children.
+    metrics: Arc<dyn MetricsSink>,
 }
 
 impl std::fmt::Debug for SessionJournal {
@@ -618,10 +660,15 @@ impl SessionJournal {
         ledger: Option<Arc<UsageLedger>>,
     ) -> Result<Self, SessionError> {
         let canonical_root = std::fs::canonicalize(project_root)?;
+        let id = new_session_id();
+        let metrics = Arc::new(crate::metrics::SessionMetricsSink::at(
+            paths.metrics_path(id.as_str()),
+            id.as_str(),
+        ));
 
         Ok(Self {
             params: Arc::new(JournalParams {
-                id: new_session_id(),
+                id,
                 paths: paths.clone(),
                 project_root: canonical_root,
                 model,
@@ -632,6 +679,7 @@ impl SessionJournal {
             }),
             writer: Arc::new(JournalWriter::new(WriterState::Pending)),
             spend: Mutex::new(None),
+            metrics,
         })
     }
 
@@ -700,6 +748,10 @@ impl SessionJournal {
                 unsynced: false,
             }))),
             spend: Mutex::new(None),
+            metrics: Arc::new(crate::metrics::SessionMetricsSink::at(
+                paths.metrics_path(id.as_str()),
+                id.as_str(),
+            )),
         };
 
         Ok((journal, loaded))
@@ -718,6 +770,11 @@ impl SessionJournal {
 
     pub fn id(&self) -> &SessionId {
         &self.params.id
+    }
+
+    /// The measurement sink shared by this session and its child agents.
+    pub fn metrics_sink(&self) -> Arc<dyn MetricsSink> {
+        Arc::clone(&self.metrics)
     }
 
     pub fn failure(&self) -> Option<&str> {
@@ -2248,6 +2305,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         };
         let chat = dx_openai::messages::request_body(&request).unwrap();
         let responses = super::responses_request::body(&request).unwrap();

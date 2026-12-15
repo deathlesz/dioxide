@@ -114,14 +114,18 @@ impl Tool for FileTool {
             _ => tokio::task::yield_now().await,
         }
         self.log.lock().unwrap().push(format!("end {token}"));
-        let mut output =
-            ToolOutput::text("α".repeat(32768)).with_images(vec![crate::ImageInput::new(
-                "image/png",
-                "/secret/path".into(),
-                1,
-                1,
-                3,
-            )]);
+        let content = if token == "canary" {
+            "CANARY_RESULT".to_owned()
+        } else {
+            "α".repeat(32768)
+        };
+        let mut output = ToolOutput::text(content).with_images(vec![crate::ImageInput::new(
+            "image/png",
+            "/secret/path".into(),
+            1,
+            1,
+            3,
+        )]);
         if token == "process" {
             output.metadata = Some(json!({"process_id": "proc-1", "background": true}));
         }
@@ -180,6 +184,9 @@ impl Tool for McpTool {
             tokio::task::yield_now().await;
         }
         self.log.lock().unwrap().push(format!("end {token}"));
+        if self.name == "mcp__fake__fail" {
+            return Err(ToolError::Failed("CANARY_MCP_RESULT".to_owned()));
+        }
         Ok(ToolOutput::text("echo"))
     }
 }
@@ -821,10 +828,10 @@ impl AgentJournal for AuditJournal {
         Ok(())
     }
     async fn record_dispatch(&self, _: &ToolCall) -> Result<(), crate::journal::JournalError> {
-        unreachable!()
+        Ok(())
     }
     async fn record_tool_result(&self, _: &ToolResult) -> Result<(), crate::journal::JournalError> {
-        unreachable!()
+        Ok(())
     }
     async fn record_usage(
         &self,
@@ -1603,4 +1610,341 @@ async fn plan_offers_trusted_mcp_targets_and_hides_untrusted_ones() {
             ..
         }
     ));
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<crate::metrics::MeasurementV1>>,
+}
+
+impl crate::metrics::MetricsSink for RecordingSink {
+    fn record(&self, event: crate::metrics::MeasurementV1) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn flush(&self) {}
+}
+
+struct TurnProvider {
+    steps: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+}
+
+impl TurnProvider {
+    fn new(steps: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+        Self {
+            steps: Mutex::new(steps.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for TurnProvider {
+    async fn list_models(&self) -> Result<Vec<crate::provider::ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn stream(&self, _: ProviderRequest) -> crate::provider::ProviderStream {
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+
+        Box::pin(futures_util::stream::iter(step))
+    }
+}
+
+fn metrics_records(sink: &RecordingSink) -> Vec<crate::metrics::MeasurementV1> {
+    sink.events.lock().unwrap().clone()
+}
+
+fn tool_records(sink: &RecordingSink) -> Vec<crate::metrics::ToolMeasurement> {
+    metrics_records(sink)
+        .into_iter()
+        .filter_map(|event| match event {
+            crate::metrics::MeasurementV1::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .collect()
+}
+
+fn metrics_json(sink: &RecordingSink) -> String {
+    let records = metrics_records(sink);
+    serde_json::to_string(&records).expect("measurements serialize")
+}
+
+fn wrapper_step(_calls: Vec<Request>) -> Vec<Result<ProviderEvent, ProviderError>> {
+    vec![
+        Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
+            "outer",
+            codemode::NAME,
+            json!({"code":"run"}),
+        ))),
+        Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+    ]
+}
+
+fn text_step() -> Vec<Result<ProviderEvent, ProviderError>> {
+    vec![
+        Ok(ProviderEvent::TextDelta("done".to_owned())),
+        Ok(ProviderEvent::Finished(FinishReason::Stop)),
+    ]
+}
+
+fn install_metrics(
+    agent: &mut Agent,
+    journal: Arc<AuditJournal>,
+    sink: Arc<RecordingSink>,
+) -> Arc<RecordingSink> {
+    agent.set_journal(journal);
+    agent.set_owning_session_id("session-metrics");
+    agent.set_metrics_sink(Some(sink.clone()));
+    sink
+}
+
+#[tokio::test]
+async fn metrics_nested_outcomes() {
+    use crate::metrics::Outcome;
+
+    // Two concurrent nested calls under one codemode wrapper: one completes
+    // before the turn is cancelled, the other is cancelled while running.
+    let Fixture {
+        mut agent,
+        replies,
+        log,
+        controls,
+        ..
+    } = fixture(
+        Mode::Coding,
+        vec![call("read_file", "canary"), call("read_file", "hold")],
+    );
+    let journal = Arc::new(AuditJournal::default());
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    install_metrics(&mut agent, journal.clone(), sink.clone());
+    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
+
+    let (events, _seen) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let mut conversation = crate::Conversation::new();
+
+    conversation.push_user_text("go");
+
+    let run = agent.run(&mut conversation, &events, &cancel);
+    let trigger = async {
+        controls.entered.notified().await;
+        while replies.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(run, trigger) })
+            .await
+            .expect("metrics cancellation turn finishes");
+
+    assert!(matches!(outcome, Err(AgentError::Cancelled)));
+
+    let tools = tool_records(&sink);
+    let direct: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.parent_call_id.is_none())
+        .collect();
+    let nested: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.parent_call_id.is_some())
+        .collect();
+
+    assert_eq!(direct.len(), 1, "one outer codemode call: {tools:?}");
+    assert_eq!(direct[0].name, codemode::NAME);
+    assert_eq!(direct[0].envelope.outcome, Outcome::Cancelled);
+    assert_eq!(nested.len(), 2, "two nested observations: {tools:?}");
+    assert!(nested.iter().all(|tool| tool.name == "read_file"));
+    let mut nested_outcomes: Vec<_> = nested.iter().map(|tool| tool.envelope.outcome).collect();
+    nested_outcomes.sort_by_key(|outcome| outcome.as_str());
+    let mut expected = vec![Outcome::Ok, Outcome::Cancelled];
+    expected.sort_by_key(|outcome| outcome.as_str());
+    assert_eq!(nested_outcomes, expected);
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("canary"))
+    );
+    assert!(!metrics_json(&sink).contains("canary"));
+    assert!(!metrics_json(&sink).contains("CANARY_RESULT"));
+    assert!(!metrics_json(&sink).contains("/secret/path"));
+
+    // A resumed turn must not replay or re-measure the nested audit: the two
+    // live observations stay two, and no third nested call appears.
+    agent.set_provider(Arc::new(TurnProvider::new(vec![text_step()])));
+    agent
+        .run(&mut conversation, &events, &CancellationToken::new())
+        .await
+        .expect("resumed turn");
+    assert_eq!(
+        tool_records(&sink)
+            .iter()
+            .filter(|tool| tool.parent_call_id.is_some())
+            .count(),
+        2,
+        "resume must not synthesize a third nested call"
+    );
+
+    // A denied proposal is blocked, not dispatched.
+    let Fixture { mut agent, .. } =
+        fixture(Mode::Coding, vec![call("agent_wait", "CANARY_DENIED_ARGS")]);
+    let journal = Arc::new(AuditJournal::default());
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    install_metrics(&mut agent, journal, sink.clone());
+    agent.set_provider(Arc::new(TurnProvider::new(vec![
+        wrapper_step(vec![]),
+        text_step(),
+    ])));
+    let (events, _seen) = EventEmitter::channel();
+    agent
+        .run(
+            &mut crate::Conversation::new(),
+            &events,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("denied wrapper completes");
+    let tools = tool_records(&sink);
+    let denied = tools
+        .iter()
+        .find(|tool| tool.name == "agent_wait")
+        .expect("denied proposal measured");
+    assert!(!denied.dispatched);
+    assert_eq!(denied.envelope.outcome, Outcome::Denied);
+    assert!(
+        tools
+            .iter()
+            .filter(|tool| tool.dispatched)
+            .all(|tool| tool.name == codemode::NAME)
+    );
+    assert!(!metrics_json(&sink).contains("CANARY_DENIED_ARGS"));
+
+    // A missing terminal record is unresolved, never a success.
+    let Fixture { mut agent, .. } = fixture(Mode::Coding, vec![call("read_file", "missing")]);
+    let journal = Arc::new(AuditJournal {
+        fail_result: true,
+        ..AuditJournal::default()
+    });
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    install_metrics(&mut agent, journal, sink.clone());
+    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
+    let (events, _seen) = EventEmitter::channel();
+    let result = agent
+        .run(
+            &mut crate::Conversation::new(),
+            &events,
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(AgentError::Journal(_))));
+    let unresolved = tool_records(&sink)
+        .into_iter()
+        .find(|tool| tool.name == "read_file")
+        .expect("missing terminal record is observable");
+    assert!(unresolved.dispatched);
+    assert_eq!(unresolved.envelope.outcome, Outcome::Unresolved);
+
+    // A failed MCP call keeps its canonical name and is an error, not success.
+    let Fixture { mut agent, .. } = fixture_with(
+        Mode::Coding,
+        vec![call("mcp__fake__fail", "CANARY_MCP_ARGS")],
+        &[("mcp__fake__fail", None)],
+    );
+    let journal = Arc::new(AuditJournal::default());
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+    install_metrics(&mut agent, journal, sink.clone());
+    agent.set_provider(Arc::new(TurnProvider::new(vec![
+        wrapper_step(vec![]),
+        text_step(),
+    ])));
+    let (events, _seen) = EventEmitter::channel();
+    agent
+        .run(
+            &mut crate::Conversation::new(),
+            &events,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("failed MCP call does not fail the wrapper");
+    let failed = tool_records(&sink)
+        .into_iter()
+        .find(|tool| tool.name == "mcp__fake__fail")
+        .expect("failed MCP observation");
+    assert!(failed.dispatched);
+    assert_eq!(failed.envelope.outcome, Outcome::Error);
+    let rendered = metrics_json(&sink);
+    assert!(!rendered.contains("CANARY_MCP_ARGS"));
+    assert!(!rendered.contains("CANARY_MCP_RESULT"));
+}
+
+#[tokio::test]
+async fn metrics_nested_intent_during_cancelled_barrier_stays_dispatched() {
+    use crate::metrics::Outcome;
+
+    let Fixture {
+        mut agent,
+        log,
+        replies,
+        ..
+    } = fixture(
+        Mode::Coding,
+        vec![call("read_file", "a"), call("read_file", "b")],
+    );
+    let journal = Arc::new(AuditJournal {
+        gate: Some(SyncGate::new(1)),
+        ..AuditJournal::default()
+    });
+    let sink = Arc::new(RecordingSink {
+        events: Mutex::new(Vec::new()),
+    });
+
+    agent.set_journal(journal.clone());
+    agent.set_owning_session_id("session-metrics");
+    agent.set_metrics_sink(Some(sink.clone()));
+
+    let (events, _seen) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let parent = parent();
+    let stop = async {
+        let gate = journal.gate.as_ref().unwrap();
+        gate.entered.notified().await;
+        assert_eq!(journal.intents.lock().unwrap().len(), 2);
+        cancel.cancel();
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(agent.run_codemode(&parent, &events, &cancel), stop)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result.unwrap().status, ToolStatus::Indeterminate);
+    assert!(replies.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().is_empty());
+    assert!(
+        journal
+            .results
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|audit| audit.result.status == ToolStatus::NotExecuted),
+        "the journal audit outcome is preserved"
+    );
+    let tools = tool_records(&sink);
+    assert_eq!(tools.len(), 2);
+    for tool in &tools {
+        assert!(tool.parent_call_id.is_some());
+        assert!(tool.dispatched, "an intent was recorded before start");
+        assert_eq!(tool.envelope.outcome, Outcome::Cancelled);
+        assert!(tool.envelope.elapsed_ms.is_none());
+    }
 }

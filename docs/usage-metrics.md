@@ -9,6 +9,12 @@ context, and trend detail without replacing them.
 
 This document defines the public contract. Provider quota limits are separate
 from the offline snapshot and are documented with the limits implementation.
+`dx usage --format json [--session <id>]` is the offline export command: it
+prints exactly one `UsageSnapshotV1` for all locally recorded sessions by
+default, or for one session and its attributable children with `--session`.
+`--json` is accepted as shorthand for `--format json` and emits the same
+snapshot schema. `dx usage --rebuild` remains the separate ledger maintenance
+action.
 
 ## Conventions
 

@@ -41,6 +41,10 @@ impl StatePaths {
         self.session_dir(id).join("attachments")
     }
 
+    pub fn metrics_path(&self, id: &str) -> PathBuf {
+        self.session_dir(id).join("metrics.v1.jsonl")
+    }
+
     pub fn usage_ledger(&self) -> PathBuf {
         self.usage.join("ledger.jsonl")
     }
@@ -48,6 +52,16 @@ impl StatePaths {
     pub fn usage_lock(&self) -> PathBuf {
         self.usage.join("lock")
     }
+}
+
+/// Wall-clock Unix seconds for local sidecar records.
+pub(crate) fn unix_seconds() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 /// Create a directory with private permissions.

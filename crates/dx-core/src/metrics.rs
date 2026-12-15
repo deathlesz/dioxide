@@ -11,8 +11,13 @@
 pub mod context;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::usage::{Decimal, Total, Usage};
 
@@ -476,7 +481,7 @@ pub struct ToolMeasurement {
 }
 
 /// Which measurement area lost data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapMetric {
     Request,
@@ -487,7 +492,7 @@ pub enum GapMetric {
 }
 
 /// Why a measurement gap was recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapReason {
     /// A bounded queue dropped records.
@@ -566,6 +571,388 @@ pub struct NullMetrics;
 impl MetricsSink for NullMetrics {
     fn record(&self, _event: MeasurementV1) {}
     fn flush(&self) {}
+}
+
+/// Wall-clock Unix seconds for a record envelope.
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+struct ByteCounter {
+    bytes: u64,
+}
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialized JSON byte length of a value without building a serialized copy.
+///
+/// Tool arguments are bounded only by the provider transport's request limit,
+/// so measuring them must not allocate a second copy of a multi-megabyte value.
+pub fn json_byte_len(value: &serde_json::Value) -> Option<u64> {
+    let mut counter = ByteCounter { bytes: 0 };
+
+    serde_json::to_writer(&mut counter, value)
+        .ok()
+        .map(|()| counter.bytes)
+}
+
+fn elapsed_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Owning identity for measurements emitted by one local agent.
+///
+/// The owning session id is carried here explicitly and never inferred from a
+/// provider wire session id: child agents send `<root>-<agent>` on the wire but
+/// their measurements belong to the root session that holds the journal and
+/// ledger. The same context starts report requests as well as turn requests.
+#[derive(Clone)]
+pub struct MeasurementContext {
+    sink: Option<Arc<dyn MetricsSink>>,
+    session_id: String,
+    root_session_id: Option<String>,
+    agent: String,
+}
+
+impl Default for MeasurementContext {
+    fn default() -> Self {
+        Self {
+            sink: None,
+            session_id: String::new(),
+            root_session_id: None,
+            agent: String::new(),
+        }
+    }
+}
+
+impl MeasurementContext {
+    pub fn new(
+        sink: Option<Arc<dyn MetricsSink>>,
+        session_id: impl Into<String>,
+        root_session_id: Option<String>,
+        agent: impl Into<String>,
+    ) -> Self {
+        Self {
+            sink,
+            session_id: session_id.into(),
+            root_session_id,
+            agent: agent.into(),
+        }
+    }
+
+    pub fn sink(&self) -> Option<Arc<dyn MetricsSink>> {
+        self.sink.clone()
+    }
+
+    pub fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Start one logical request measurement.
+    ///
+    /// `request_id` is the same identity the journal and usage ledger record.
+    /// The route may be supplied now or later by the transport that serves the
+    /// request.
+    pub fn start_request(
+        &self,
+        request_id: impl Into<String>,
+        model: impl Into<String>,
+        purpose: Purpose,
+        turn: Option<u64>,
+        route: Option<String>,
+    ) -> Arc<RequestTracker> {
+        Arc::new(RequestTracker::new(
+            self.clone(),
+            request_id.into(),
+            model.into(),
+            purpose,
+            turn,
+            route,
+        ))
+    }
+
+    /// Build the common envelope this context stamps on one observation.
+    pub fn envelope(
+        &self,
+        turn: Option<u64>,
+        outcome: Outcome,
+        timestamp: Option<u64>,
+        elapsed_ms: Option<u64>,
+    ) -> MeasurementEnvelope {
+        MeasurementEnvelope {
+            schema_version: SCHEMA_VERSION,
+            session_id: self.session_id.clone(),
+            root_session_id: self.root_session_id.clone(),
+            agent: self.agent.clone(),
+            turn,
+            timestamp,
+            outcome,
+            elapsed_ms,
+        }
+    }
+
+    /// Queue one measurement when a sink is installed.
+    pub fn record(&self, event: MeasurementV1) {
+        if let Some(sink) = &self.sink {
+            sink.record(event);
+        }
+    }
+
+    /// Flush queued measurements without blocking an async worker.
+    pub async fn flush(&self) {
+        flush_sink(self.sink.clone()).await;
+    }
+}
+
+/// Flush a metrics sink on the blocking pool.
+///
+/// Callers invoke this only at explicit turn, session, stop, or shutdown
+/// boundaries; dispatch barriers never flush measurements.
+pub async fn flush_sink(sink: Option<Arc<dyn MetricsSink>>) {
+    if let Some(sink) = sink {
+        let _ = tokio::task::spawn_blocking(move || sink.flush()).await;
+    }
+}
+
+struct RequestState {
+    context: MeasurementContext,
+    request_id: String,
+    model: String,
+    purpose: Purpose,
+    turn: Option<u64>,
+    route: Option<String>,
+    timestamp: Option<u64>,
+    started_at: Instant,
+    first_delta_at: Option<Instant>,
+    context_bytes: Option<ContextBucketCounts>,
+    attempts: u32,
+    finished: bool,
+}
+
+/// Live observation of one logical model request.
+///
+/// Shared between the consumer (which knows the terminal outcome and provider
+/// usage) and the transport (which counts actual POST attempts and observes the
+/// first nonempty generated delta). Finishing is idempotent; a tracker dropped
+/// without a terminal outcome records `unresolved`, never success.
+pub struct RequestTracker {
+    state: Mutex<RequestState>,
+}
+
+impl fmt::Debug for RequestTracker {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        formatter
+            .debug_struct("RequestTracker")
+            .field("request_id", &state.request_id)
+            .field("model", &state.model)
+            .field("purpose", &state.purpose)
+            .finish()
+    }
+}
+
+impl RequestTracker {
+    fn new(
+        context: MeasurementContext,
+        request_id: String,
+        model: String,
+        purpose: Purpose,
+        turn: Option<u64>,
+        route: Option<String>,
+    ) -> Self {
+        let timestamp = Some(unix_seconds());
+
+        Self {
+            state: Mutex::new(RequestState {
+                context,
+                request_id,
+                model,
+                purpose,
+                turn,
+                route,
+                timestamp,
+                started_at: Instant::now(),
+                first_delta_at: None,
+                context_bytes: None,
+                attempts: 0,
+                finished: false,
+            }),
+        }
+    }
+
+    /// The sink this tracker reports to, when measurement storage is installed.
+    pub fn sink(&self) -> Option<Arc<dyn MetricsSink>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        state.context.sink.clone()
+    }
+
+    /// Count one actual transport send attempt for this logical request.
+    pub fn attempt_started(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if !state.finished {
+            state.attempts = state.attempts.saturating_add(1);
+        }
+    }
+
+    /// Observe a generated delta; only the first nonempty one fixes the start
+    /// of the generation window.
+    pub fn observe_delta(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if !state.finished && state.first_delta_at.is_none() {
+            state.first_delta_at = Some(Instant::now());
+        }
+    }
+
+    /// Record the billing route that actually served this request.
+    pub fn set_route(&self, route: &str) {
+        let route = route.trim();
+
+        if route.is_empty() {
+            return;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if !state.finished {
+            state.route = Some(route.to_owned());
+        }
+    }
+
+    /// Set the finalized submission's context bucket counts once.
+    ///
+    /// The first finalized body for the logical request wins; transport retries
+    /// reuse it instead of replacing it.
+    pub fn set_context(&self, context: ContextBucketCounts) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if state.finished || state.context_bytes.is_some() {
+            return false;
+        }
+
+        state.context_bytes = Some(context);
+
+        true
+    }
+
+    /// Finish the logical request and queue its single measurement record.
+    pub fn finish(&self, outcome: Outcome, usage: Option<&Usage>) {
+        let (sink, event) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            if state.finished {
+                return;
+            }
+
+            state.finished = true;
+
+            let now = Instant::now();
+            let elapsed = elapsed_ms(now.saturating_duration_since(state.started_at));
+            let first_delta = state
+                .first_delta_at
+                .map(|at| elapsed_ms(at.saturating_duration_since(state.started_at)));
+            let generation = state
+                .first_delta_at
+                .map(|at| elapsed_ms(now.saturating_duration_since(at)));
+            let measured = usage.map(MeasuredUsage::from).unwrap_or_default();
+            let generation_id = usage.and_then(|usage| {
+                usage
+                    .generation_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned())
+            });
+            let envelope = MeasurementEnvelope {
+                schema_version: SCHEMA_VERSION,
+                session_id: state.context.session_id.clone(),
+                root_session_id: state.context.root_session_id.clone(),
+                agent: state.context.agent.clone(),
+                turn: state.turn,
+                timestamp: state.timestamp,
+                outcome,
+                elapsed_ms: Some(elapsed),
+            };
+            let measurement = RequestMeasurement {
+                envelope,
+                request_id: state.request_id.clone(),
+                attempts: state.attempts,
+                generation_id,
+                route: state.route.clone(),
+                model: state.model.clone(),
+                purpose: state.purpose,
+                usage: measured,
+                first_delta_ms: first_delta,
+                generation_ms: generation,
+                context: state.context_bytes,
+            };
+
+            (
+                state.context.sink.clone(),
+                MeasurementV1::Request(Box::new(measurement)),
+            )
+        };
+
+        if let Some(sink) = sink {
+            sink.record(event);
+        }
+    }
+}
+
+impl Drop for RequestTracker {
+    fn drop(&mut self) {
+        let unfinished = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            !state.finished
+        };
+
+        if unfinished {
+            self.finish(Outcome::Unresolved, None);
+        }
+    }
 }
 
 /// Which collection this snapshot describes.
@@ -1069,8 +1456,8 @@ mod tests {
 
     use super::{
         ChargeSource, ChargesBySource, Coverage, GapMeasurement, GapMetric, GapReason,
-        MeasurementEnvelope, MeasurementV1, Outcome, RequestMeasurement, SCHEMA_VERSION,
-        ToolMeasurement, UsageSnapshotV1, count_billable_generations,
+        MeasurementEnvelope, MeasurementV1, MetricsSink, Outcome, RequestMeasurement,
+        SCHEMA_VERSION, ToolMeasurement, UsageSnapshotV1, count_billable_generations,
     };
     use crate::usage::{Decimal, Usage};
 
@@ -1373,5 +1760,89 @@ mod tests {
         assert_eq!(snapshot.trends.timezone, "UTC");
         assert_eq!(snapshot.trends.daily[0].bucket, "2026-12-14");
         assert_eq!(snapshot.trends.weekly[0].bucket, "2026-W51");
+    }
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<MeasurementV1>>,
+    }
+
+    impl MetricsSink for RecordingSink {
+        fn record(&self, event: MeasurementV1) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metrics_request_tracker_times_first_delta_and_generation() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sink = Arc::new(RecordingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let context = super::MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+        let tracker = context.start_request(
+            "req-1",
+            "vendor/model",
+            super::Purpose::Turn,
+            Some(1),
+            Some("openrouter".to_owned()),
+        );
+
+        tracker.attempt_started();
+        tracker.attempt_started();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tracker.observe_delta("");
+        assert!(tracker.set_context(super::ContextBucketCounts {
+            conversation: 12,
+            ..super::ContextBucketCounts::default()
+        }));
+        assert!(!tracker.set_context(super::ContextBucketCounts::default()));
+        tracker.observe_delta("hello");
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let usage = crate::usage::Usage {
+            input_tokens: Some(9),
+            output_tokens: Some(3),
+            cost_usd: Some("0.25".to_owned()),
+            charge_source: Some(ChargeSource::ReportedUsd),
+            generation_id: Some(crate::GenerationId::new("gen-1")),
+            ..crate::usage::Usage::default()
+        };
+        tracker.finish(super::Outcome::Ok, Some(&usage));
+        tracker.finish(super::Outcome::Error, None);
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let MeasurementV1::Request(request) = &events[0] else {
+            panic!("expected request measurement");
+        };
+        assert_eq!(request.attempts, 2);
+        assert_eq!(request.envelope.elapsed_ms, Some(30));
+        assert_eq!(request.first_delta_ms, Some(10));
+        assert_eq!(request.generation_ms, Some(20));
+        assert_eq!(request.route.as_deref(), Some("openrouter"));
+        assert_eq!(request.usage.charge_usd.as_deref(), Some("0.25"));
+        assert_eq!(request.generation_id.as_deref(), Some("gen-1"));
+        assert_eq!(request.context.expect("context").conversation, 12);
+    }
+
+    #[test]
+    fn metrics_json_byte_counter_matches_serialized_bounds() {
+        let large = serde_json::json!({
+            "path": "x".repeat(100 * 1024),
+            "token": "CANARY",
+        });
+        let expected = serde_json::to_vec(&large).expect("serialize").len() as u64;
+        let counted = super::json_byte_len(&large).expect("count");
+        assert_eq!(counted, expected);
+        assert!(
+            counted > 64 * 1024,
+            "direct arguments are not 64 KiB bounded"
+        );
     }
 }

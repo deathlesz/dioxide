@@ -42,6 +42,8 @@ pub struct StreamRequest<'a> {
     pub body: fn(&ProviderRequest) -> Result<serde_json::Value, ProviderError>,
     pub hooks: WireHooks,
     pub idle: Duration,
+    /// Billing route id recorded on request measurements when known.
+    pub route: Option<&'static str>,
 }
 
 /// Send one chat completion and forward every assembled event to `sender`.
@@ -49,6 +51,9 @@ pub async fn pump_stream(
     stream: StreamRequest<'_>,
     sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
 ) -> Result<(), ProviderError> {
+    if let Some(route) = stream.route {
+        stream.request.set_route(route);
+    }
     let idle = stream.idle;
     let body = (stream.body)(stream.request)?;
     let response = send(&stream, &body, sender).await?;
@@ -75,6 +80,7 @@ pub async fn pump_stream(
             .map_err(|error| ProviderError::MalformedStream(error.to_string()))?
         {
             for event in assembler.on_sse(&sse)? {
+                stream.request.observe_event(&event);
                 send_event(sender, event).await?;
             }
 
@@ -94,12 +100,14 @@ pub async fn pump_stream(
             .map_err(|error| ProviderError::MalformedStream(error.to_string()))?
         {
             for event in assembler.on_sse(&sse)? {
+                stream.request.observe_event(&event);
                 send_event(sender, event).await?;
             }
         }
     }
 
     for event in assembler.finish()? {
+        stream.request.observe_event(&event);
         send_event(sender, event).await?;
     }
 
@@ -133,6 +141,7 @@ async fn send(
         url,
         headers,
         secret,
+        request,
         hooks,
         idle,
         ..
@@ -141,6 +150,7 @@ async fn send(
 
     loop {
         attempt += 1;
+        request.begin_transport_attempt();
 
         // `send()` consumes the builder, so every attempt rebuilds it from the
         // one body, and no attempt can drift from the others.
@@ -163,11 +173,9 @@ async fn send(
             return Err(error);
         };
 
-        send_event(
-            sender,
-            ProviderEvent::Warning(retry_warning(&error, attempt + 1, delay)),
-        )
-        .await?;
+        let warning = ProviderEvent::Warning(retry_warning(&error, attempt + 1, delay));
+        request.observe_event(&warning);
+        send_event(sender, warning).await?;
         wait(sender, delay).await?;
     }
 }
@@ -231,6 +239,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         };
         let (sender, mut receiver) = mpsc::channel(32);
         let url = format!("{}/chat/completions", server.base_url());
@@ -245,6 +254,7 @@ mod tests {
                 body: request_body,
                 hooks: WireHooks::default(),
                 idle: STREAM_IDLE_TIMEOUT,
+                route: Some("openrouter"),
             },
             &sender,
         )
@@ -369,5 +379,97 @@ mod tests {
 
         assert_eq!(texts(&events), ["tail"], "{events:?}");
         assert_eq!(finishes(&events), 1, "{events:?}");
+    }
+    #[tokio::test]
+    async fn metrics_transport_attempts_count_retried_sends() {
+        use std::sync::{Arc, Mutex};
+
+        use dx_core::metrics::{MeasurementContext, MeasurementV1, MetricsSink, Outcome, Purpose};
+
+        struct RecordingSink {
+            events: Mutex<Vec<MeasurementV1>>,
+        }
+
+        impl MetricsSink for RecordingSink {
+            fn record(&self, event: MeasurementV1) {
+                self.events.lock().unwrap().push(event);
+            }
+
+            fn flush(&self) {}
+        }
+
+        let server = FakeServer::start(vec![
+            Reply::status(429, "{}").with_header("Retry-After", "0"),
+            Reply::sse(vec![format!(
+                "{}{}data: [DONE]\n\n",
+                text_frame("hello"),
+                sse_frame(
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"cost":0.25,"generation_id":"gen-1"}}"#
+                )
+            )
+            .into_bytes()]),
+        ])
+        .await;
+        let http =
+            dx_http::client::build_client(dx_http::client::ClientPolicy::PROXIED).expect("client");
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let context = MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+        let tracker = context.start_request("req-1", "vendor/model", Purpose::Turn, Some(1), None);
+        let request = ProviderRequest {
+            model: "vendor/model".into(),
+            system: String::new(),
+            messages: Vec::new().into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+            cache_policy: dx_core::CachePolicy::Default,
+            measurement: Some(Arc::clone(&tracker)),
+        };
+        let (sender, mut receiver) = mpsc::channel(32);
+        let url = format!("{}/chat/completions", server.base_url());
+        let secret = Secret::new("test-key");
+        let pumped = pump_stream(
+            StreamRequest {
+                http: &http,
+                url: &url,
+                headers: &[],
+                secret: &secret,
+                request: &request,
+                body: request_body,
+                hooks: WireHooks::default(),
+                idle: STREAM_IDLE_TIMEOUT,
+                route: Some("openrouter"),
+            },
+            &sender,
+        )
+        .await;
+
+        drop(sender);
+        while receiver.recv().await.is_some() {}
+        pumped.expect("retry succeeds");
+        tracker.finish(Outcome::Ok, None);
+
+        assert_eq!(server.requests().len(), 2, "two transport attempts");
+        let events = sink.events.lock().unwrap();
+        let MeasurementV1::Request(request) = events
+            .iter()
+            .find(|event| matches!(event, MeasurementV1::Request(_)))
+            .expect("request measurement")
+        else {
+            unreachable!()
+        };
+        assert_eq!(request.attempts, 2);
+        assert_eq!(request.route.as_deref(), Some("openrouter"));
+        assert!(request.first_delta_ms.is_some());
+        assert_eq!(request.envelope.agent, "root");
     }
 }

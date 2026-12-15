@@ -82,6 +82,7 @@ impl ChatGptClient {
     }
 
     async fn pump(&self, request: ProviderRequest, sender: &Sender) -> Result<(), ProviderError> {
+        request.set_route(PROVIDER_ID);
         let body = request::body(&request)?;
         let url = format!("{}/v1/responses", self.origin);
         let idle = STREAM_IDLE_TIMEOUT;
@@ -89,6 +90,7 @@ impl ChatGptClient {
         if sender.is_closed() {
             return Err(ProviderError::Cancelled);
         }
+        request.begin_transport_attempt();
         let response = tokio::time::timeout(
             idle,
             self.http
@@ -124,6 +126,7 @@ impl ChatGptClient {
             for frame in frames {
                 let (events, done) = state.event(&frame.data)?;
                 for event in events {
+                    request.observe_event(&event);
                     sender
                         .send(Ok(event))
                         .await
@@ -358,6 +361,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         }
     }
 
@@ -913,5 +917,100 @@ mod tests {
         assert!(key.len() <= 256, "{key:?} is {} bytes", key.len());
         assert!(key.starts_with("dx:aaa"), "{key:?}");
         assert!(key.is_char_boundary(key.len()), "{key:?}");
+    }
+    #[tokio::test]
+    async fn metrics_chatgpt_attempt_start_and_route() {
+        use std::sync::{Arc, Mutex};
+
+        use dx_core::metrics::{MeasurementContext, MeasurementV1, MetricsSink, Outcome, Purpose};
+
+        struct RecordingSink {
+            events: Mutex<Vec<MeasurementV1>>,
+        }
+
+        impl MetricsSink for RecordingSink {
+            fn record(&self, event: MeasurementV1) {
+                self.events.lock().unwrap().push(event);
+            }
+
+            fn flush(&self) {}
+        }
+
+        struct RefreshingCredentials;
+
+        #[async_trait::async_trait]
+        impl SubscriptionCredentials for RefreshingCredentials {
+            async fn access_token(&self) -> Result<dx_openai::Secret, dx_core::ProviderError> {
+                Err(dx_core::ProviderError::Auth("refresh failed".to_owned()))
+            }
+        }
+
+        let server = FakeServer::start(vec![]).await;
+        let failed_client = ChatGptClient::with_credentials(
+            &server.base_url(),
+            Arc::new(RefreshingCredentials),
+            &ProxyPolicy::default(),
+        )
+        .unwrap();
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let context = MeasurementContext::new(
+            Some(sink.clone()),
+            "session-a",
+            Some("session-a".to_owned()),
+            "root",
+        );
+        let tracker =
+            context.start_request("req-refresh", "gpt-5-mini", Purpose::Turn, Some(1), None);
+        let mut failed_request = request();
+
+        failed_request.measurement = Some(Arc::clone(&tracker));
+
+        let events: Vec<_> = failed_client.stream(failed_request).collect().await;
+
+        assert!(events.iter().any(Result::is_err));
+        tracker.finish(Outcome::Error, None);
+        {
+            let events = sink.events.lock().unwrap();
+            let MeasurementV1::Request(measurement) = &events[0] else {
+                panic!("request measurement");
+            };
+            assert_eq!(
+                measurement.attempts, 0,
+                "token refresh is not a generation attempt"
+            );
+            assert_eq!(measurement.route.as_deref(), Some(crate::PROVIDER_ID));
+        }
+
+        let server = FakeServer::start(vec![sse(&[
+            json!({"type":"response.output_text.delta","delta":"done"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2}}}),
+        ])])
+        .await;
+        let client = client(&server);
+        let tracker =
+            context.start_request("req-generation", "gpt-5-mini", Purpose::Turn, Some(1), None);
+        let mut request = request();
+
+        request.measurement = Some(Arc::clone(&tracker));
+
+        let events: Vec<_> = client.stream(request).map(Result::unwrap).collect().await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::TextDelta(_)))
+        );
+        tracker.finish(Outcome::Ok, None);
+        {
+            let events = sink.events.lock().unwrap();
+            let MeasurementV1::Request(measurement) = events.last().unwrap() else {
+                panic!("request measurement");
+            };
+            assert_eq!(measurement.attempts, 1);
+            assert_eq!(measurement.route.as_deref(), Some(crate::PROVIDER_ID));
+            assert!(measurement.first_delta_ms.is_some());
+        }
     }
 }

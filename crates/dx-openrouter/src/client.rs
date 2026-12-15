@@ -169,6 +169,7 @@ fn transport(
 fn chat_route() -> ChatRoute<'static> {
     ChatRoute {
         path: CHAT_PATH,
+        route: dx_core::route::OPENROUTER,
         body: wire::chat_body,
         headers: |_request| attribution_headers(),
         hooks: wire::hooks(),

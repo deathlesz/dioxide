@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use dx_core::event::UsageKind;
 use dx_core::journal::{AgentJournal, ModelAttempt, UsageRecord};
+use dx_core::metrics::{Outcome as MetricOutcome, Purpose, RequestTracker};
 use dx_core::provider::{Provider, ProviderEvent, ProviderRequest};
 use dx_core::usage::Usage;
 use futures_util::StreamExt;
@@ -37,9 +38,9 @@ pub(super) enum WarmingOutcome {
     Cancelled,
 }
 
-struct ActiveWarming {
-    cancel: CancellationToken,
-    task: tokio::task::JoinHandle<WarmingOutcome>,
+pub(super) struct ActiveWarming {
+    pub(super) cancel: CancellationToken,
+    pub(super) task: tokio::task::JoinHandle<WarmingOutcome>,
 }
 
 /// Driver-owned warming scheduler and in-flight task handle.
@@ -125,9 +126,18 @@ impl Warming {
         self.last_request_at = Some(Instant::now());
 
         let request_id = format!("warming-{}-{}", self.namespace, self.seq);
-        let request = session
+        let mut request = session
             .agent
             .warming_request(&session.conversation, &self.settings.prompt);
+        let tracker = session.agent.measurement_context().start_request(
+            request_id.clone(),
+            request.model.clone(),
+            Purpose::Warming,
+            None,
+            None,
+        );
+
+        request.measurement = Some(tracker);
 
         self.active = Some(spawn_warming(
             request_id,
@@ -210,7 +220,7 @@ pub(super) fn is_cache_miss(usage: &Usage) -> bool {
     false
 }
 
-fn spawn_warming(
+pub(super) fn spawn_warming(
     request_id: String,
     provider: Arc<dyn Provider>,
     request: ProviderRequest,
@@ -225,101 +235,142 @@ fn spawn_warming(
         max_output_tokens: request.max_output_tokens,
         message_count: request.messages.len(),
     };
+    let tracker = request.measurement.clone();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
 
     let task = tokio::spawn(async move {
-        let cancel = task_cancel;
+        let (outcome, usage) = run_warming_request(
+            attempt,
+            provider,
+            request,
+            journal,
+            events,
+            task_cancel,
+            tracker.clone(),
+        )
+        .await;
 
-        if cancel.is_cancelled() {
-            return WarmingOutcome::Cancelled;
-        }
-
-        if let Some(journal) = &journal {
-            if let Err(_error) = journal.record_model_attempt(&attempt).await {
-                tracing::warn!("warming attempt could not be journaled");
-
-                return WarmingOutcome::Failed;
-            }
-
-            if let Err(_error) = journal.sync().await {
-                tracing::warn!("warming attempt could not be synced");
-
-                return WarmingOutcome::Failed;
-            }
-        }
-
-        if cancel.is_cancelled() {
-            return WarmingOutcome::Cancelled;
-        }
-
-        let started = Instant::now();
-        let mut stream = provider.stream(request);
-        let mut last_usage: Option<Usage> = None;
-        let mut stream_error = None;
-
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                next = stream.next() => next,
+        if let Some(tracker) = &tracker {
+            let metric_outcome = match outcome {
+                WarmingOutcome::Warmed | WarmingOutcome::CacheMiss => MetricOutcome::Ok,
+                WarmingOutcome::Cancelled => MetricOutcome::Cancelled,
+                WarmingOutcome::Failed => MetricOutcome::Error,
             };
 
-            let Some(item) = next else { break };
-
-            match item {
-                Ok(ProviderEvent::Usage(usage)) => last_usage = Some(usage),
-                Ok(_) => {}
-                Err(error) => {
-                    stream_error = Some(error);
-                    break;
-                }
-            }
+            tracker.finish(metric_outcome, usage.as_ref());
         }
 
-        drop(stream);
+        let sink = tracker.as_ref().and_then(|tracker| tracker.sink());
 
-        // Account for any observed usage even on cancellation or stream error.
-        if let Some(usage) = last_usage.clone() {
-            let record = UsageRecord {
-                request_id: attempt.request_id,
-                model: attempt.model,
-                agent: attempt.agent,
-                kind: UsageKind::Warming.as_str().to_owned(),
-                usage,
-            };
+        dx_core::metrics::flush_sink(sink).await;
 
-            if let Some(journal) = &journal
-                && let Err(_error) = journal.record_usage(&record).await
-            {
-                tracing::warn!("could not record warming usage");
-            } else {
-                events.send(usage_event(&record));
-            }
-        }
-
-        if cancel.is_cancelled() {
-            return WarmingOutcome::Cancelled;
-        }
-
-        if let Some(error) = stream_error {
-            tracing::warn!(
-                category = dx_core::AgentError::Provider(error).diagnostic(),
-                elapsed_ms = started.elapsed().as_millis(),
-                "session warming request failed"
-            );
-
-            return WarmingOutcome::Failed;
-        }
-
-        if last_usage.as_ref().is_some_and(is_cache_miss) {
-            return WarmingOutcome::CacheMiss;
-        }
-
-        WarmingOutcome::Warmed
+        outcome
     });
 
     ActiveWarming { cancel, task }
+}
+
+async fn run_warming_request(
+    attempt: ModelAttempt,
+    provider: Arc<dyn Provider>,
+    request: ProviderRequest,
+    journal: Option<Arc<SessionJournal>>,
+    events: Events,
+    cancel: CancellationToken,
+    tracker: Option<Arc<RequestTracker>>,
+) -> (WarmingOutcome, Option<Usage>) {
+    if cancel.is_cancelled() {
+        return (WarmingOutcome::Cancelled, None);
+    }
+
+    if let Some(journal) = &journal {
+        if let Err(_error) = journal.record_model_attempt(&attempt).await {
+            tracing::warn!("warming attempt could not be journaled");
+
+            return (WarmingOutcome::Failed, None);
+        }
+
+        if let Err(_error) = journal.sync().await {
+            tracing::warn!("warming attempt could not be synced");
+
+            return (WarmingOutcome::Failed, None);
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return (WarmingOutcome::Cancelled, None);
+    }
+
+    let started = Instant::now();
+    let mut stream = provider.stream(request);
+    let mut last_usage: Option<Usage> = None;
+    let mut stream_error = None;
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            next = stream.next() => next,
+        };
+
+        let Some(item) = next else { break };
+
+        match item {
+            Ok(ProviderEvent::TextDelta(delta)) | Ok(ProviderEvent::ReasoningDelta(delta)) => {
+                if let Some(tracker) = &tracker {
+                    tracker.observe_delta(&delta);
+                }
+            }
+            Ok(ProviderEvent::Usage(usage)) => last_usage = Some(usage),
+            Ok(_) => {}
+            Err(error) => {
+                stream_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    drop(stream);
+
+    // Account for any observed usage even on cancellation or stream error.
+    if let Some(usage) = last_usage.clone() {
+        let record = UsageRecord {
+            request_id: attempt.request_id,
+            model: attempt.model,
+            agent: attempt.agent,
+            kind: UsageKind::Warming.as_str().to_owned(),
+            usage,
+        };
+
+        if let Some(journal) = &journal
+            && let Err(_error) = journal.record_usage(&record).await
+        {
+            tracing::warn!("could not record warming usage");
+        } else {
+            events.send(usage_event(&record));
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return (WarmingOutcome::Cancelled, last_usage);
+    }
+
+    if let Some(error) = stream_error {
+        tracing::warn!(
+            category = dx_core::AgentError::Provider(error).diagnostic(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "session warming request failed"
+        );
+
+        return (WarmingOutcome::Failed, last_usage);
+    }
+
+    if last_usage.as_ref().is_some_and(is_cache_miss) {
+        return (WarmingOutcome::CacheMiss, last_usage);
+    }
+
+    (WarmingOutcome::Warmed, last_usage)
 }
 
 #[cfg(test)]
@@ -506,6 +557,7 @@ mod tests {
             reasoning_value: None,
             session_id: Some(journal.id().to_string()),
             cache_policy: CachePolicy::Default,
+            measurement: None,
         };
 
         let active = super::spawn_warming(
@@ -581,6 +633,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: CachePolicy::Default,
+            measurement: None,
         };
 
         let mut warming = Warming::new(WarmingSettings::default());

@@ -15,7 +15,7 @@ use dx_core::agent::ConversationSnapshot;
 use dx_core::content::ImageInput;
 use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
 use dx_core::subagent::ChildStatus;
-use dx_tui::bridge::{TuiCommand, TuiEndpoints};
+use dx_tui::bridge::{TuiCommand, TuiEndpoints, UiControl};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::compose::Session;
@@ -128,6 +128,72 @@ fn open_usage_limits(session: &Session, runtime: &Runtime, panel_generation: u64
 /// Label any open panel's limits stale after a model, route, or account change.
 fn invalidate_usage_limits(session: &Session, runtime: &Runtime, reason: &'static str) {
     runtime.limits.invalidate(reason, session.selected_route());
+}
+
+/// Start one offline usage snapshot read for the open panel.
+///
+/// The read runs on the blocking pool and answers with a control message
+/// tagged by panel, request, and scope. A session-scoped request always reads
+/// the session the driver currently owns, regardless of the id the composer
+/// sent.
+fn request_usage_snapshot(
+    session: &Session,
+    runtime: &Runtime,
+    panel_generation: u64,
+    request_generation: u64,
+    scope: dx_core::metrics::UsageScope,
+    events: &Events,
+) {
+    let scope = match scope {
+        dx_core::metrics::UsageScope::AllTime => dx_core::metrics::UsageScope::AllTime,
+        dx_core::metrics::UsageScope::Session { .. } => {
+            let current = session
+                .current_session
+                .lock()
+                .map(|id| id.clone())
+                .unwrap_or_else(|poison| poison.into_inner().clone())
+                .or_else(|| {
+                    session
+                        .journal
+                        .as_ref()
+                        .map(|journal| journal.id().to_string())
+                });
+
+            match current {
+                Some(session_id) => dx_core::metrics::UsageScope::Session { session_id },
+                None => {
+                    events.control(UiControl::UsageSnapshot {
+                        panel_generation,
+                        request_generation,
+                        scope,
+                        result: Err("this session has not been recorded yet".to_owned()),
+                    });
+
+                    return;
+                }
+            }
+        }
+    };
+
+    let paths = runtime.paths.clone();
+    let reply_events = events.clone();
+    let reply_scope = scope.clone();
+
+    tokio::spawn(async move {
+        let loaded =
+            tokio::task::spawn_blocking(move || crate::metrics::load_snapshot(&paths, scope));
+        let result = match loaded.await {
+            Ok(result) => result.map(Box::new),
+            Err(error) => Err(format!("usage snapshot task failed: {error}")),
+        };
+
+        reply_events.control(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope: reply_scope,
+            result,
+        });
+    });
 }
 
 impl Runtime {
@@ -626,6 +692,7 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
     runtime.btw.stop().await;
     runtime.warming.stop_active().await;
     runtime.limits.shutdown();
+    crate::metrics::flush_journal(session.journal.as_ref()).await;
     discovery.catalog.abort();
     discovery.mcp.retire(&mut session, &events).await;
 
@@ -883,6 +950,22 @@ async fn handle_command(
 
             true
         }
+        TuiCommand::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+        } => {
+            request_usage_snapshot(
+                session,
+                runtime,
+                panel_generation,
+                request_generation,
+                scope,
+                events,
+            );
+
+            true
+        }
         TuiCommand::Swarm(command) => {
             swarm::command(session, runtime, discovery, command_rx, command, events).await;
 
@@ -1059,6 +1142,7 @@ mod tests {
     use crate::state::StatePaths;
     use dx_core::AgentJournal;
     use dx_tui::bridge::{UiControl, UiEvent};
+    use serde_json::json;
 
     /// A member runtime that starts a turn and never runs it.
     ///
@@ -2097,6 +2181,489 @@ mod tests {
     /// A pause the user caused is a decision, not a stall: the watchdog never
     /// chases a swarm they stopped, and the next post that moves the swarm takes
     /// the hold off.
+    fn measured_text_reply(
+        text: &str,
+        generation: &str,
+        cost: f64,
+        delay: std::time::Duration,
+    ) -> dx_openai::test_support::Reply {
+        use dx_openai::test_support::{Reply, sse_frame};
+
+        let text_frame = json!({
+            "id": generation,
+            "choices": [{ "index": 0, "delta": { "content": text } }]
+        });
+        let finish_frame = json!({
+            "id": generation,
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "cache_read_tokens": 20,
+                "cost": cost,
+                "generation_id": generation
+            }
+        });
+        let first = sse_frame(&text_frame.to_string()).into_bytes();
+        let second = format!(
+            "{}{}",
+            sse_frame(&finish_frame.to_string()),
+            sse_frame("[DONE]")
+        )
+        .into_bytes();
+
+        Reply::sse(vec![first, second]).with_delay(delay)
+    }
+
+    fn measured_no_text_reply(generation: &str, cost: f64) -> dx_openai::test_support::Reply {
+        use dx_openai::test_support::{Reply, sse_frame};
+
+        let finish_frame = json!({
+            "id": generation,
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 8,
+                "completion_tokens": 0,
+                "cost": cost,
+                "generation_id": generation
+            }
+        });
+        let body = format!(
+            "{}{}",
+            sse_frame(&finish_frame.to_string()),
+            sse_frame("[DONE]")
+        );
+
+        Reply::sse(vec![body.into_bytes()])
+    }
+
+    fn measured_partial_failure_reply(
+        generation: &str,
+        cost: f64,
+    ) -> dx_openai::test_support::Reply {
+        use dx_openai::test_support::{Reply, sse_frame};
+
+        let usage_frame = json!({
+            "id": generation,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 7,
+                "completion_tokens": 3,
+                "cost": cost,
+                "generation_id": generation
+            }
+        });
+
+        Reply::sse(vec![sse_frame(&usage_frame.to_string()).into_bytes()])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn metrics_request_lifecycle() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use dx_core::agent::AgentConfig;
+        use dx_core::metrics::{MeasurementV1, Outcome, Purpose};
+        use dx_core::policy::Policy;
+        use dx_core::provider::Provider;
+        use dx_core::subagent::ChildFactory;
+        use dx_core::tool::ToolRegistry;
+        use dx_core::{Agent, EventEmitter, Mode, ReasoningEffort, ToolContext};
+        use dx_openai::test_support::{FakeServer, Reply};
+        use dx_tui::bridge::BtwUpdate;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::usage::UsageLedger;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let server = FakeServer::start(vec![
+            Reply::status(429, "{}").with_header("Retry-After", "0"),
+            measured_text_reply(
+                "retry answer",
+                "gen-retry",
+                0.25,
+                std::time::Duration::from_millis(25),
+            ),
+            measured_no_text_reply("gen-empty", 0.02),
+            measured_partial_failure_reply("gen-partial", 0.03),
+            measured_text_reply(
+                "compact summary",
+                "gen-summary",
+                0.04,
+                std::time::Duration::ZERO,
+            ),
+            measured_text_reply(
+                "compact turn",
+                "gen-summary-turn",
+                0.045,
+                std::time::Duration::ZERO,
+            ),
+            measured_text_reply(
+                "after compaction",
+                "gen-after",
+                0.05,
+                std::time::Duration::ZERO,
+            ),
+            measured_text_reply("child answer", "gen-child", 0.06, std::time::Duration::ZERO),
+            measured_text_reply("side answer", "gen-btw", 0.07, std::time::Duration::ZERO),
+            measured_text_reply("warm answer", "gen-warm", 0.08, std::time::Duration::ZERO),
+        ])
+        .await;
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:test/model".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let session_id = journal.id().to_string();
+        let provider: Arc<dyn Provider> = Arc::new(
+            dx_openrouter::OpenRouterClient::with_base_url(server.base_url(), "test-key").unwrap(),
+        );
+        let compactor = Arc::new(crate::compaction::ModelCompactor::new(Arc::clone(
+            &provider,
+        )));
+        compactor.set_session_id(Some(session_id.clone()));
+
+        let mut config = AgentConfig::new("test/model", "you are a test agent");
+        config.agent_id = "root".to_owned();
+        config.session_id = session_id.clone();
+        config.owning_session_id = session_id.clone();
+        config.request_namespace = format!("{session_id}-metrics");
+        config.model.context_limit = None;
+        config.model.max_output_tokens = Some(20);
+
+        let mut agent = Agent::builder(
+            Arc::clone(&provider),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new(project.clone(), project.clone()),
+        )
+        .journal(Some(journal.clone() as Arc<dyn AgentJournal>))
+        .metrics_sink(Some(journal.metrics_sink()))
+        .compactor(compactor)
+        .build();
+        let (emitter, _events) = EventEmitter::channel();
+        let mut conversation = Conversation::new();
+
+        // One logical request with a permitted retry and one charged response.
+        conversation.push_user_text("first");
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("retry turn");
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "the retried logical request made two transport attempts"
+        );
+
+        // A response with no generated text still has one logical request.
+        conversation.push_user_text("second");
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("no-text turn");
+
+        // A stream failure with usage already observed stays an error with that
+        // partial usage.
+        conversation.push_user_text("third");
+        let failure = agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await;
+        assert!(matches!(
+            failure,
+            Err(dx_core::AgentError::Provider(
+                dx_core::ProviderError::IncompleteStream(_)
+            ))
+        ));
+
+        // Compaction is a separate purpose with its own logical request.
+        for index in 0..5 {
+            conversation.push_user_text(format!("history {index} {}", "x".repeat(12_000)));
+            conversation.push(Message::assistant(vec![Content::text("y".repeat(12_000))]));
+        }
+        conversation.push_user_text("after compaction");
+        agent.set_model_profile(dx_core::AgentModelProfile {
+            model: "test/model".to_owned(),
+            context_limit: Some(100_000),
+            max_output_tokens: Some(20),
+            compaction_threshold_percent: Some(1),
+            supports_images: None,
+            supports_reasoning: None,
+        });
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("compaction turn");
+
+        // A child agent writes into the same root sidecar, distinguished by its
+        // agent id and carrying the owning root session rather than its wire id.
+        let binding = Arc::new(std::sync::Mutex::new(crate::children::SessionBinding {
+            id: session_id.clone(),
+            journal: Some(journal.clone()),
+        }));
+        let registry = dx_core::AgentRegistry::new(dx_core::AgentLimits::default());
+        let (child_emitter, _child_events) = EventEmitter::channel();
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            child_emitter.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+        let runtime = Arc::new(crate::children::ChildRuntime {
+            provider: Arc::clone(&provider),
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(crate::children::RootView {
+                tools: Arc::new(ToolRegistry::new()),
+                system_coding: "coding rules".to_owned(),
+                system_plan: "plan rules".to_owned(),
+            })),
+            context: ToolContext::new(project.clone(), project.clone()),
+            max_output_tokens: 1_024,
+            roles: Arc::new(BTreeMap::new()),
+            settings: Arc::new(crate::children::tests::test_settings()),
+            paths: paths.clone(),
+            binding,
+            tasks: None,
+            ledger: Some(Arc::clone(&ledger)),
+            registry,
+            events: child_emitter.clone(),
+            wake,
+            swarm,
+        });
+        let factory =
+            crate::children::SessionChildFactory::new(runtime, dx_core::subagent::AgentId::root());
+        let mut request =
+            crate::children::tests::request(dx_core::subagent::Isolation::Shared, None);
+
+        request.session_id = session_id.clone();
+        request.prompt = "child work".to_owned();
+        request.profile.model = "test/model".to_owned();
+        request.profile.context_limit = 128_000;
+
+        let mut child = factory.build(&request).await.expect("child builds");
+
+        child.conversation.push_user_text("child work");
+        child
+            .agent
+            .run(
+                &mut child.conversation,
+                &child_emitter,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("child turn");
+        assert!(
+            !paths
+                .session_dir(&session_id)
+                .join("agents/a1/metrics.v1.jsonl")
+                .exists(),
+            "children share the root metrics file"
+        );
+
+        // `/btw` and warming are requests outside the agent turn; each has one
+        // logical observation and flushes at its own stop boundary.
+        let side_request = dx_core::ProviderRequest {
+            model: "test/model".into(),
+            system: "side".into(),
+            messages: vec![Message::user_text("side question")].into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: Some(session_id.clone()),
+            cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
+        };
+        let measurement = dx_core::metrics::MeasurementContext::new(
+            Some(journal.metrics_sink()),
+            session_id.clone(),
+            Some(session_id.clone()),
+            "root".to_owned(),
+        );
+        let (updates, mut side_updates) = tokio::sync::mpsc::unbounded_channel();
+        let mut sides = super::btw::SideQuestions::new(updates);
+        let (side_emitter, _side_events) = EventEmitter::channel();
+        let side_events = test_events(&side_emitter);
+
+        sides
+            .start(
+                1,
+                Arc::clone(&provider),
+                Some(side_request),
+                Some(journal.clone()),
+                &side_events,
+                measurement.clone(),
+            )
+            .await;
+        sides.active.take().unwrap().task.await.unwrap();
+        let mut finished = false;
+
+        while let Ok(update) = side_updates.try_recv() {
+            if matches!(update, BtwUpdate::Finished { .. }) {
+                finished = true;
+            }
+        }
+
+        assert!(finished, "the side request finished");
+        assert_eq!(
+            server.requests().len(),
+            9,
+            "retry, no-text, partial, two compaction segments, root, child, and side"
+        );
+
+        let warming_request = dx_core::ProviderRequest {
+            model: "test/model".into(),
+            system: "warm".into(),
+            messages: vec![Message::user_text("warm")].into(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: Some(session_id.clone()),
+            cache_policy: dx_core::CachePolicy::Default,
+            measurement: Some(measurement.start_request(
+                "warming-metrics-1".to_owned(),
+                "test/model".to_owned(),
+                Purpose::Warming,
+                None,
+                None,
+            )),
+        };
+        let (warming_emitter, _warming_events) = EventEmitter::channel();
+        let warming_events = test_events(&warming_emitter);
+        let active = super::warming::spawn_warming(
+            "warming-metrics-1".to_owned(),
+            Arc::clone(&provider),
+            warming_request,
+            Some(journal.clone()),
+            warming_events,
+        );
+
+        assert_eq!(
+            active.task.await.unwrap(),
+            super::warming::WarmingOutcome::Warmed
+        );
+
+        // Every source appears once and each logical request has one record.
+        let records = std::fs::read(paths.metrics_path(&session_id))
+            .expect("metrics sidecar exists")
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<MeasurementV1>(line).expect("measurement line"))
+            .collect::<Vec<_>>();
+        let requests = records
+            .iter()
+            .filter_map(|record| match record {
+                MeasurementV1::Request(request) => Some(request.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let request_ids = requests
+            .iter()
+            .map(|request| request.request_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(
+            request_ids.len(),
+            requests.len(),
+            "no logical request is duplicated"
+        );
+
+        let retry = requests
+            .iter()
+            .find(|request| request.request_id.ends_with("-1-1"))
+            .expect("first turn measurement");
+        assert_eq!(retry.attempts, 2);
+        assert_eq!(retry.envelope.outcome, Outcome::Ok);
+        assert_eq!(retry.purpose, Purpose::Turn);
+        assert_eq!(retry.route.as_deref(), Some("openrouter"));
+        assert_eq!(retry.envelope.session_id, session_id);
+        assert_eq!(
+            retry.envelope.root_session_id.as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(retry.usage.charge_usd.as_deref(), Some("0.25"));
+        assert_eq!(retry.generation_id.as_deref(), Some("gen-retry"));
+        assert!(retry.first_delta_ms.is_some());
+        assert!(retry.generation_ms.is_some());
+        assert!(retry.usage.input_tokens.is_some());
+
+        let no_text = requests
+            .iter()
+            .find(|request| request.request_id.ends_with("-2-1"))
+            .expect("no-text measurement");
+        assert_eq!(no_text.envelope.outcome, Outcome::Ok);
+        assert_eq!(no_text.first_delta_ms, None);
+        assert_eq!(no_text.generation_ms, None);
+        assert_eq!(no_text.usage.output_tokens, Some(0));
+
+        let partial = requests
+            .iter()
+            .find(|request| request.request_id.ends_with("-3-1"))
+            .expect("partial failure measurement");
+        assert_eq!(partial.envelope.outcome, Outcome::Error);
+        assert_eq!(partial.usage.input_tokens, Some(7));
+        assert_eq!(partial.usage.output_tokens, Some(3));
+
+        let compaction = requests
+            .iter()
+            .filter(|request| request.purpose == Purpose::Compaction)
+            .collect::<Vec<_>>();
+        assert_eq!(compaction.len(), 2, "history and split-turn segments");
+        for request in compaction {
+            assert_eq!(request.envelope.outcome, Outcome::Ok);
+            assert_eq!(request.envelope.agent, "root");
+            assert_eq!(request.route.as_deref(), Some("openrouter"));
+        }
+
+        let child_request = requests
+            .iter()
+            .filter(|request| request.envelope.agent == "a1")
+            .collect::<Vec<_>>();
+        assert_eq!(child_request.len(), 1);
+        assert_eq!(child_request[0].purpose, Purpose::Turn);
+        assert_eq!(child_request[0].envelope.session_id, session_id);
+        assert_eq!(
+            child_request[0].envelope.root_session_id.as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(child_request[0].envelope.outcome, Outcome::Ok);
+
+        let btw = requests
+            .iter()
+            .filter(|request| request.purpose == Purpose::Btw)
+            .collect::<Vec<_>>();
+        let warming = requests
+            .iter()
+            .filter(|request| request.purpose == Purpose::Warming)
+            .collect::<Vec<_>>();
+        assert_eq!(btw.len(), 1);
+        assert_eq!(warming.len(), 1);
+        assert_eq!(btw[0].envelope.outcome, Outcome::Ok);
+        assert_eq!(warming[0].envelope.outcome, Outcome::Ok);
+        assert_eq!(btw[0].route.as_deref(), Some("openrouter"));
+        assert_eq!(warming[0].route.as_deref(), Some("openrouter"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_swarm_the_user_paused_is_not_chased_by_the_watchdog() {
         use dx_core::EventEmitter;
@@ -3300,6 +3867,7 @@ mod tests {
                 None,
                 None,
                 &events,
+                dx_core::metrics::MeasurementContext::default(),
             )
             .await;
 
@@ -3401,6 +3969,7 @@ mod tests {
             reasoning_value: None,
             session_id: Some(journal.id().to_string()),
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         };
         sides
             .start(
@@ -3409,6 +3978,7 @@ mod tests {
                 Some(request),
                 Some(Arc::clone(&journal)),
                 &events,
+                dx_core::metrics::MeasurementContext::default(),
             )
             .await;
 
@@ -5563,6 +6133,229 @@ mod tests {
         };
         assert_eq!(windows[0].used_percent, Some(5));
         assert_eq!(server.requests().len(), 3);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// Wait for one tagged usage-snapshot reply from the driver.
+    async fn wait_usage_reply(
+        bridge: &mut dx_tui::bridge::TuiBridge,
+        panel: u64,
+        request: u64,
+    ) -> (
+        u64,
+        u64,
+        dx_core::metrics::UsageScope,
+        Result<Box<dx_core::metrics::UsageSnapshotV1>, String>,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let UiEvent::Control(UiControl::UsageSnapshot {
+                    panel_generation,
+                    request_generation,
+                    scope,
+                    result,
+                }) = next_emitted(&mut bridge.event_rx).await
+                    && panel_generation == panel
+                    && request_generation == request
+                {
+                    return (panel_generation, request_generation, scope, result);
+                }
+            }
+        })
+        .await
+        .expect("the usage snapshot reply is published")
+    }
+
+    #[tokio::test]
+    async fn metrics_usage_snapshot_wiring_rejects_a_stale_scope() {
+        use std::sync::Arc;
+
+        use dx_core::journal::{AgentJournal, UsageRecord};
+        use dx_core::metrics::UsageScope;
+        use dx_core::usage::Usage;
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl};
+        use dx_tui::state::{AppState, Header, UsagePanelScope};
+
+        use crate::session::SessionJournal;
+        use crate::state::StatePaths;
+        use crate::usage::UsageLedger;
+
+        let (temp, mut bridge, handle) =
+            start_limits_driver("openrouter:vendor/model", None, None).await;
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let project = temp.path().join("project");
+        let current_id = std::fs::read_dir(&paths.sessions)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join("journal.jsonl").is_file())
+            .expect("the started session journal")
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // An unrelated session on disk gives All time a different answer from
+        // the empty current session, using only a local fixture.
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let other = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model".to_owned()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        AgentJournal::record_usage(
+            &other,
+            &UsageRecord {
+                request_id: "other-request".to_owned(),
+                model: "openrouter:vendor/model".to_owned(),
+                agent: "root".to_owned(),
+                kind: "turn".to_owned(),
+                usage: Usage {
+                    input_tokens: Some(42),
+                    output_tokens: Some(5),
+                    cost_usd: Some("0.25".to_owned()),
+                    ..Usage::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        drop(other);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageSnapshot {
+                panel_generation: 1,
+                request_generation: 1,
+                scope: UsageScope::Session {
+                    session_id: current_id.clone(),
+                },
+            })
+            .unwrap();
+        let (panel, request, session_scope, session_result) =
+            wait_usage_reply(&mut bridge, 1, 1).await;
+        let session_snapshot = session_result.expect("the session snapshot loads");
+        assert_eq!(panel, 1);
+        assert_eq!(request, 1);
+        assert_eq!(
+            session_scope,
+            UsageScope::Session {
+                session_id: current_id.clone()
+            }
+        );
+        assert_eq!(session_snapshot.scope, session_scope);
+        assert_eq!(
+            session_snapshot.totals.logical_requests, 0,
+            "the current session has no recorded usage"
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::UsageSnapshot {
+                panel_generation: 1,
+                request_generation: 2,
+                scope: UsageScope::AllTime,
+            })
+            .unwrap();
+        let (_, all_request, all_scope, all_result) = wait_usage_reply(&mut bridge, 1, 2).await;
+        let all_snapshot = all_result.expect("the all-time snapshot loads");
+        assert_eq!(all_request, 2);
+        assert_eq!(all_scope, UsageScope::AllTime);
+        assert_eq!(all_snapshot.scope, UsageScope::AllTime);
+        assert!(
+            all_snapshot.totals.logical_requests >= 1,
+            "{all_snapshot:?}"
+        );
+        assert_eq!(all_snapshot.totals.input_tokens.value(), Some(42));
+
+        // The UI opens on Session, switches All time -> Session, and receives
+        // the older all-time answer late. The session view must stay put.
+        let (commands, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut tui = AppState::new(Header {
+            model: "openrouter:vendor/model".to_owned(),
+            mode: Mode::Coding,
+            session_id: current_id.clone(),
+            project_root: project.clone(),
+            launch_dir: project,
+            version: "0.1.0".to_owned(),
+            branch: None,
+        });
+        tui.open_usage_panel(&commands);
+        tui.apply_event(UiControl::UsageSnapshot {
+            panel_generation: panel,
+            request_generation: request,
+            scope: session_scope.clone(),
+            result: Ok(session_snapshot.clone()),
+        });
+        assert_eq!(
+            tui.usage_panel_snapshot()
+                .map(|snapshot| snapshot.totals.logical_requests),
+            Some(0)
+        );
+
+        tui.toggle_usage_scope(&commands);
+        tui.toggle_usage_scope(&commands);
+        assert_eq!(tui.usage_panel_scope(), Some(UsagePanelScope::Session));
+        let mut issued = Vec::new();
+        while let Ok(command) = received.try_recv() {
+            issued.push(command);
+        }
+        assert_eq!(issued.len(), 4, "{issued:?}");
+        assert!(issued.iter().all(|command| matches!(
+            command,
+            TuiCommand::UsageLimits { .. } | TuiCommand::UsageSnapshot { .. }
+        )));
+
+        // The switched-back session answer lands first; then the stale
+        // all-time reply arrives and must be ignored.
+        let current_request = issued
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                TuiCommand::UsageSnapshot {
+                    request_generation, ..
+                } => Some(*request_generation),
+                _ => None,
+            })
+            .expect("the latest snapshot request");
+        assert!(current_request > all_request);
+        tui.apply_event(UiControl::UsageSnapshot {
+            panel_generation: panel,
+            request_generation: current_request,
+            scope: session_scope,
+            result: Ok(session_snapshot),
+        });
+        let before_stale = tui
+            .usage_panel_snapshot()
+            .cloned()
+            .expect("the current session snapshot is on screen");
+
+        tui.apply_event(UiControl::UsageSnapshot {
+            panel_generation: 1,
+            request_generation: all_request,
+            scope: all_scope,
+            result: Ok(all_snapshot),
+        });
+        let view = tui
+            .usage_panel_snapshot()
+            .expect("the current session snapshot remains on screen");
+        assert_eq!(view, &before_stale);
+        assert_eq!(
+            view.totals.logical_requests, 0,
+            "a stale all-time response overwrote the session view"
+        );
 
         bridge.command_tx.send(TuiCommand::Quit).unwrap();
         handle.await.unwrap();

@@ -473,6 +473,7 @@ impl ChildFactory for SessionChildFactory {
             supports_reasoning: request.profile.supports_reasoning,
         };
         config.agent_id = request.id.as_str().to_owned();
+        config.owning_session_id = request.session_id.clone();
         // One conversation per child invocation. The parent's id alone would
         // give a provider one prompt-cache and attribution identity to every
         // child of that session, including the parent itself.
@@ -538,6 +539,7 @@ impl ChildFactory for SessionChildFactory {
         })?;
 
         let as_trait: Arc<dyn dx_core::journal::AgentJournal> = journal.clone();
+        let metrics_sink = self.runtime.journal().map(|journal| journal.metrics_sink());
 
         let resume = self.conversation_for(request)?;
         let usage = journal.usage();
@@ -553,6 +555,7 @@ impl ChildFactory for SessionChildFactory {
             self.runtime.settings.codemode_timeout,
         )
         .journal(Some(as_trait))
+        .metrics_sink(metrics_sink)
         .compactor(child_compactor(&provider, &wire_session))
         // The summary the member was compacted with belongs with the
         // conversation the journal replays: without it the restored member

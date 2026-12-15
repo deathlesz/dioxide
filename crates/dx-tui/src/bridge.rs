@@ -125,6 +125,17 @@ pub enum TuiCommand {
     UsageLimitsClosed {
         panel_generation: u64,
     },
+    /// Load one offline usage snapshot for the open panel.
+    ///
+    /// The driver reads local state off its own loop and answers with
+    /// [`UiControl::UsageSnapshot`], tagged with the panel generation, request
+    /// generation, and scope it belongs to. A response for another panel,
+    /// request, or scope is discarded.
+    UsageSnapshot {
+        panel_generation: u64,
+        request_generation: u64,
+        scope: dx_core::metrics::UsageScope,
+    },
     /// Start, budget, or finish the session's swarm. The board and the status
     /// report are drawn from state the TUI already holds, so they never travel.
     Swarm(SwarmCommand),
@@ -854,6 +865,16 @@ pub enum UiControl {
         posts: Vec<crate::state::PostView>,
         /// The integration branch the swarm's members land on, once one exists.
         integration_branch: Option<String>,
+    },
+    /// One offline usage snapshot for the `/usage` panel.
+    ///
+    /// Tagged with the panel generation, request generation, and scope the
+    /// read was for. The panel applies it only while all three still match.
+    UsageSnapshot {
+        panel_generation: u64,
+        request_generation: u64,
+        scope: dx_core::metrics::UsageScope,
+        result: Result<Box<dx_core::metrics::UsageSnapshotV1>, String>,
     },
 }
 

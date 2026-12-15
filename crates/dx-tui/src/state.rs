@@ -44,7 +44,8 @@ use history::PromptHistory;
 pub use login::{Login, LoginModal};
 pub use member::MemberView;
 pub use mention::{ComposerRoute, PromptRoute, route_composer, route_prompt};
-pub use overlays::{Overlays, PlanAction, PlanChoice};
+pub(crate) use overlays::UsagePanelData;
+pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
 use processes::Processes;
 use queue::Queue;
 pub use reasoning::{Reasoning, ReasoningSource};
@@ -1081,6 +1082,14 @@ impl AppState {
                     placement: CardPlacement::default(),
                 });
             }
+            UiControl::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+                result,
+            } => {
+                self.apply_usage_snapshot(panel_generation, request_generation, scope, result);
+            }
             UiControl::SwarmCard { name, task } => {
                 self.transcript.entries.push(Entry::MemberCard {
                     heading: format!("▸ swarm {name}"),
@@ -1110,6 +1119,10 @@ impl AppState {
 
     /// Drop every live block and per-session display state.
     fn reset_for_session(&mut self) {
+        // A usage panel measures the session it opened on, so a switch closes
+        // it without leaking its old snapshot into the next session. The run
+        // loop forwards its pending `UsageLimitsClosed` from the command side.
+        let _ = self.close_usage_panel_locally();
         // Totals belong to the session that recorded them; a switch starts
         // from zero and a resume replays its own journal into them.
         self.usage = UsageTotals::default();

@@ -4,7 +4,7 @@ mod codemode_broker;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -25,6 +25,10 @@ use crate::error::{AgentError, ProviderError};
 use crate::event::{AgentEvent, EventEmitter, UsageKind};
 use crate::journal::{AgentJournal, CompactionRecord, ModelAttempt, NullJournal, UsageRecord};
 use crate::message::{Conversation, Message};
+use crate::metrics::{
+    MeasurementContext, MeasurementV1, MetricsSink, Purpose, RequestTracker, ToolMeasurement,
+    json_byte_len, unix_seconds,
+};
 use crate::notice::Notice;
 use crate::policy::{Decision, Mode, Policy};
 use crate::provider::{
@@ -37,6 +41,7 @@ use crate::tool::{
     ToolStatus,
 };
 use crate::tool_search::{self, Activation, SearchScope};
+use crate::usage::Usage;
 
 /// The base system prompt the agent sends.
 ///
@@ -82,6 +87,9 @@ pub struct AgentConfig {
     /// Providers that need a stable per-conversation identifier on the wire use
     /// this; an empty string means the session has not been allocated yet.
     pub session_id: String,
+    /// The local session whose journal and metrics sidecar own this agent's
+    /// records. For a child this is the root session, never the wire id.
+    pub owning_session_id: String,
     /// One guidance line per conditional tool, keyed by tool name.
     ///
     /// Conditional tools are not in the static `<tools>` section, so the
@@ -106,6 +114,7 @@ impl AgentConfig {
             agent_id: "root".to_owned(),
             request_namespace: "run".to_owned(),
             session_id: String::new(),
+            owning_session_id: String::new(),
             conditional_guidance: Arc::new(BTreeMap::new()),
         }
     }
@@ -330,6 +339,8 @@ struct CompactionJob<'a> {
 struct JournalCompactionAccounting<'a> {
     journal: &'a dyn AgentJournal,
     events: &'a EventEmitter,
+    measurement: MeasurementContext,
+    turn: Option<u64>,
 }
 
 #[async_trait]
@@ -350,6 +361,16 @@ impl<'a> CompactionAccounting for JournalCompactionAccounting<'a> {
         self.events.send(usage_event(usage));
 
         Ok(())
+    }
+
+    fn request_metrics(&self, attempt: &ModelAttempt) -> Option<Arc<RequestTracker>> {
+        Some(self.measurement.start_request(
+            attempt.request_id.clone(),
+            attempt.model.clone(),
+            Purpose::Compaction,
+            self.turn,
+            None,
+        ))
     }
 }
 
@@ -373,6 +394,7 @@ pub struct Agent {
     steps: AtomicU32,
     compactions: AtomicU64,
     journal: Arc<dyn AgentJournal>,
+    metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
     projection: Mutex<Option<Projection>>,
     /// Provider-reported request size for the newest assistant message.
@@ -685,6 +707,7 @@ impl Agent {
             codemode_runner: None,
             codemode_timeout: crate::codemode::DEFAULT_TIMEOUT,
             journal: Arc::new(NullJournal),
+            metrics_sink: None,
             compactor: None,
             projection: None,
             reasoning: (ReasoningEffort::Default, ReasoningProfile::unknown()),
@@ -796,6 +819,7 @@ impl Agent {
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
             cache_policy: CachePolicy::Default,
+            measurement: None,
         }
     }
 
@@ -837,6 +861,7 @@ impl Agent {
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
             session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
             cache_policy: CachePolicy::Default,
+            measurement: None,
         }
     }
 
@@ -894,6 +919,38 @@ impl Agent {
 
     pub fn set_journal(&mut self, journal: Arc<dyn AgentJournal>) {
         self.journal = journal;
+    }
+
+    /// Replace the local measurement sink at a session or turn boundary.
+    pub fn set_metrics_sink(&mut self, sink: Option<Arc<dyn MetricsSink>>) {
+        self.metrics_sink = sink;
+    }
+
+    /// Set the local session whose journal and metrics own this agent's records.
+    pub fn set_owning_session_id(&mut self, session_id: impl Into<String>) {
+        self.config.owning_session_id = session_id.into();
+    }
+
+    /// The owning identity and optional sink used to start measurement records.
+    ///
+    /// The owning session is carried explicitly rather than inferred from the
+    /// provider wire session id, which for a child is `<root>-<agent>`.
+    pub fn measurement_context(&self) -> MeasurementContext {
+        let session = self.config.owning_session_id.clone();
+        let root = (!session.is_empty()).then(|| session.clone());
+
+        MeasurementContext::new(
+            self.metrics_sink.clone(),
+            session,
+            root,
+            self.config.agent_id.clone(),
+        )
+    }
+
+    fn current_turn(&self) -> Option<u64> {
+        let turn = self.turns.load(Ordering::Relaxed);
+
+        (turn > 0).then_some(turn)
     }
 
     /// Replace the provider used for the next request.
@@ -1329,7 +1386,7 @@ impl Agent {
         &self,
         outcome: Result<TurnOutcome, AgentError>,
     ) -> Result<TurnOutcome, AgentError> {
-        match self.journal.sync().await {
+        let result = match self.journal.sync().await {
             Ok(()) => outcome,
             // A turn whose records cannot be flushed never happened: report the
             // failure instead of work a crash could erase.
@@ -1337,7 +1394,11 @@ impl Agent {
                 Ok(_) => Err(AgentError::Journal(sync.0)),
                 Err(error) => Err(error),
             },
-        }
+        };
+
+        crate::metrics::flush_sink(self.metrics_sink.clone()).await;
+
+        result
     }
 
     async fn run_inner(
@@ -1479,6 +1540,13 @@ impl Agent {
                 projection.as_ref(),
             );
             let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
+            let tracker = self.measurement_context().start_request(
+                request_id.clone(),
+                self.config.model.model.clone(),
+                Purpose::Turn,
+                Some(turn),
+                None,
+            );
             let request = ProviderRequest {
                 model: self.config.model.model.clone(),
                 system,
@@ -1489,13 +1557,14 @@ impl Agent {
                 reasoning_value: self.reasoning_profile.provider_value(reasoning),
                 session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
                 cache_policy: CachePolicy::Default,
+                measurement: Some(Arc::clone(&tracker)),
             };
 
             let started = Instant::now();
             let span = tracing::warn_span!("step", %request_id);
             tracing::debug!(parent: &span, messages = attempt.message_count, tools = tool_specs.len(), "model request started");
             let result = self
-                .stream_step(request, &request_id, events, cancel)
+                .stream_step(request, &request_id, events, cancel, &tracker)
                 .instrument(span.clone())
                 .await;
             let elapsed_ms = started.elapsed().as_millis();
@@ -1678,6 +1747,16 @@ impl Agent {
                 Ok(tool) => tool,
                 Err(reason) => {
                     tracing::warn!(index, "tool dispatch denied");
+                    self.record_tool_observation(
+                        call,
+                        None,
+                        false,
+                        crate::metrics::Outcome::Denied,
+                        None,
+                        unix_seconds(),
+                        None,
+                        None,
+                    );
                     let result = ToolResult::denied(call, reason);
                     if let Err(error) = self
                         .journal_result(result, None, &calls[index + 1..], &mut results, events)
@@ -1692,6 +1771,18 @@ impl Agent {
 
             if let Err(error) = self.sync_intent(call, None).await {
                 // Neither this call nor the rest of the batch started.
+                for unreached in &calls[index..] {
+                    self.record_tool_observation(
+                        unreached,
+                        None,
+                        false,
+                        crate::metrics::Outcome::NotExecuted,
+                        None,
+                        unix_seconds(),
+                        None,
+                        None,
+                    );
+                }
                 answer_unreached(&calls[index..], &mut results, journal_failed());
                 outcome = outcome.escalate(BatchOutcome::Journal(error));
                 break;
@@ -1712,6 +1803,7 @@ impl Agent {
                 _ => "other",
             };
             let started = Instant::now();
+            let started_wall = unix_seconds();
             tracing::debug!(index, tool = name, "tool dispatch started");
 
             let invocation = if call.name == crate::codemode::NAME {
@@ -1720,6 +1812,31 @@ impl Agent {
                 match self.run_codemode(call, events, cancel).await {
                     Ok(result) => Invocation::plain(result),
                     Err(error) => {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                        self.record_tool_observation(
+                            call,
+                            None,
+                            true,
+                            crate::metrics::Outcome::Unresolved,
+                            Some(elapsed_ms),
+                            started_wall,
+                            None,
+                            None,
+                        );
+                        for unreached in &calls[index + 1..] {
+                            self.record_tool_observation(
+                                unreached,
+                                None,
+                                false,
+                                crate::metrics::Outcome::NotExecuted,
+                                None,
+                                unix_seconds(),
+                                None,
+                                None,
+                            );
+                        }
                         results.push(ToolResult::new(
                             call,
                             ToolStatus::Error,
@@ -1749,7 +1866,14 @@ impl Agent {
                 metadata: selected,
             } = invocation;
 
-            let elapsed_ms = started.elapsed().as_millis();
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let metric_outcome = tool_metric_outcome(result.status);
+            let has_tool_output = matches!(
+                result.status,
+                ToolStatus::Ok | ToolStatus::Error | ToolStatus::InputRequired
+            );
+            let result_bytes = has_tool_output.then(|| result.content.len() as u64);
+            let truncated = has_tool_output.then_some(result.truncated);
             if result.status == ToolStatus::Indeterminate {
                 tracing::info!(
                     index,
@@ -1791,10 +1915,31 @@ impl Agent {
                 )
                 .await
             {
+                self.record_tool_observation(
+                    call,
+                    None,
+                    true,
+                    crate::metrics::Outcome::Unresolved,
+                    Some(elapsed_ms),
+                    started_wall,
+                    None,
+                    None,
+                );
                 outcome = outcome.escalate(BatchOutcome::Journal(error));
 
                 break;
             }
+
+            self.record_tool_observation(
+                call,
+                None,
+                true,
+                metric_outcome,
+                Some(elapsed_ms),
+                started_wall,
+                result_bytes,
+                truncated,
+            );
 
             if let (Some(scope), Some(selected)) = (search_scope, selected) {
                 let mut activation = self
@@ -1911,6 +2056,18 @@ impl Agent {
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
         if let Err(error) = self.journal.record_tool_result(&result).await {
+            for call in unreached {
+                self.record_tool_observation(
+                    call,
+                    None,
+                    false,
+                    crate::metrics::Outcome::NotExecuted,
+                    None,
+                    unix_seconds(),
+                    None,
+                    None,
+                );
+            }
             results.push(result);
             answer_unreached(unreached, results, journal_failed());
 
@@ -1979,6 +2136,7 @@ impl Agent {
         request_id: &str,
         events: &EventEmitter,
         cancel: &CancellationToken,
+        tracker: &Arc<RequestTracker>,
     ) -> Result<StepOutput, AgentError> {
         let mut stream = self.provider.stream(request);
         let mut text = String::new();
@@ -1988,6 +2146,7 @@ impl Agent {
 
         let mut usage_seen = false;
         let mut context_tokens = None;
+        let mut last_usage: Option<Usage> = None;
 
         loop {
             let next = tokio::select! {
@@ -1995,6 +2154,7 @@ impl Agent {
                     events.send(AgentEvent::Error {
                         message: "turn cancelled while waiting for the model".to_owned(),
                     });
+                    tracker.finish(crate::metrics::Outcome::Cancelled, last_usage.as_ref());
 
                     return Err(AgentError::Cancelled);
                 }
@@ -2007,15 +2167,25 @@ impl Agent {
 
             match item {
                 Err(error) => {
+                    let outcome = if matches!(error.unclassified(), ProviderError::Cancelled) {
+                        crate::metrics::Outcome::Cancelled
+                    } else {
+                        crate::metrics::Outcome::Error
+                    };
+
+                    tracker.finish(outcome, last_usage.as_ref());
+
                     return Err(error.into());
                 }
                 Ok(ProviderEvent::ReasoningDelta(delta)) => {
+                    tracker.observe_delta(&delta);
                     events.send(AgentEvent::ReasoningDelta { text: delta });
                 }
                 Ok(ProviderEvent::Warning(message)) => {
                     events.send(AgentEvent::Warning { message });
                 }
                 Ok(ProviderEvent::TextDelta(delta)) => {
+                    tracker.observe_delta(&delta);
                     events.send(AgentEvent::TextDelta {
                         text: delta.clone(),
                     });
@@ -2024,6 +2194,8 @@ impl Agent {
                 Ok(ProviderEvent::ToolCallComplete(call)) => calls.push(call),
                 Ok(ProviderEvent::Continuation(next)) => {
                     if continuation.is_some() {
+                        tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
                         return Err(AgentError::Provider(ProviderError::MalformedStream(
                             "the provider sent more than one continuation for one response"
                                 .to_owned(),
@@ -2035,6 +2207,7 @@ impl Agent {
                 Ok(ProviderEvent::Usage(usage)) => {
                     usage_seen = true;
                     context_tokens = usage.context_tokens();
+                    last_usage = Some(usage.clone());
                     let record = UsageRecord {
                         request_id: request_id.to_owned(),
                         model: self.config.model.model.clone(),
@@ -2043,10 +2216,12 @@ impl Agent {
                         usage,
                     };
 
-                    self.journal
-                        .record_usage(&record)
-                        .await
-                        .map_err(|error| AgentError::Journal(error.0))?;
+                    if let Err(error) = self.journal.record_usage(&record).await {
+                        tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
+                        return Err(AgentError::Journal(error.0));
+                    }
+
                     events.send(usage_event(&record));
                 }
                 Ok(ProviderEvent::Finished(reason)) => finish = Some(reason),
@@ -2062,10 +2237,12 @@ impl Agent {
                 usage: crate::usage::Usage::default(),
             };
 
-            self.journal
-                .record_usage(&record)
-                .await
-                .map_err(|error| AgentError::Journal(error.0))?;
+            if let Err(error) = self.journal.record_usage(&record).await {
+                tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
+                return Err(AgentError::Journal(error.0));
+            }
+
             events.send(usage_event(&record));
         }
 
@@ -2073,10 +2250,14 @@ impl Agent {
             let message = "the provider stream ended without a finish reason; the response is \
                            incomplete";
 
+            tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
             return Err(AgentError::Provider(ProviderError::IncompleteStream(
                 message.to_owned(),
             )));
         };
+
+        tracker.finish(crate::metrics::Outcome::Ok, last_usage.as_ref());
 
         Ok(StepOutput {
             text,
@@ -2155,6 +2336,38 @@ impl Agent {
             supports_reasoning: self.config.model.supports_reasoning,
             reasoning_profile: self.reasoning_profile.clone(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_tool_observation(
+        &self,
+        call: &ToolCall,
+        parent: Option<&crate::CallId>,
+        dispatched: bool,
+        outcome: crate::metrics::Outcome,
+        elapsed_ms: Option<u64>,
+        timestamp: u64,
+        result_bytes: Option<u64>,
+        truncated: Option<bool>,
+    ) {
+        let context = self.measurement_context();
+
+        if !context.has_sink() {
+            return;
+        }
+
+        let measurement = ToolMeasurement {
+            envelope: context.envelope(self.current_turn(), outcome, Some(timestamp), elapsed_ms),
+            call_id: call.id.as_str().to_owned(),
+            parent_call_id: parent.map(|parent| parent.as_str().to_owned()),
+            name: call.name.clone(),
+            dispatched,
+            arguments_bytes: json_byte_len(&call.arguments),
+            result_bytes,
+            truncated,
+        };
+
+        context.record(MeasurementV1::Tool(measurement));
     }
 
     /// Clone the run context with a reporter scoped to this call.
@@ -2253,6 +2466,16 @@ impl Agent {
         let mut failure = None;
 
         for call in calls {
+            self.record_tool_observation(
+                call,
+                None,
+                false,
+                crate::metrics::Outcome::NotExecuted,
+                None,
+                unix_seconds(),
+                None,
+                None,
+            );
             let result = ToolResult::not_executed(call, reason);
 
             if let Err(error) = self.journal.record_tool_result(&result).await {
@@ -2410,6 +2633,8 @@ impl Agent {
         let accounting = JournalCompactionAccounting {
             journal: self.journal.as_ref(),
             events,
+            measurement: self.measurement_context(),
+            turn: self.current_turn(),
         };
         let output = match self
             .summarize_compaction(CompactionJob {
@@ -2694,6 +2919,7 @@ pub struct AgentBuilder {
     codemode_runner: Option<Arc<dyn crate::codemode::Runner>>,
     codemode_timeout: std::time::Duration,
     journal: Arc<dyn AgentJournal>,
+    metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
     projection: Option<Projection>,
     reasoning: (ReasoningEffort, ReasoningProfile),
@@ -2716,6 +2942,12 @@ impl AgentBuilder {
         if let Some(journal) = journal {
             self.journal = journal;
         }
+        self
+    }
+
+    /// Install the local measurement sink; `None` records nothing.
+    pub fn metrics_sink(mut self, sink: Option<Arc<dyn MetricsSink>>) -> Self {
+        self.metrics_sink = sink;
         self
     }
 
@@ -2756,6 +2988,7 @@ impl AgentBuilder {
             steps: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             journal: self.journal,
+            metrics_sink: self.metrics_sink,
             compactor: self.compactor,
             projection: Mutex::new(self.projection),
             usage_baseline: Mutex::new(None),
@@ -2911,6 +3144,17 @@ async fn invoke_tool(
             error.to_string(),
             false,
         )),
+    }
+}
+
+fn tool_metric_outcome(status: ToolStatus) -> crate::metrics::Outcome {
+    match status {
+        ToolStatus::Ok => crate::metrics::Outcome::Ok,
+        ToolStatus::Error => crate::metrics::Outcome::Error,
+        ToolStatus::Denied => crate::metrics::Outcome::Denied,
+        ToolStatus::Indeterminate => crate::metrics::Outcome::Cancelled,
+        ToolStatus::NotExecuted => crate::metrics::Outcome::NotExecuted,
+        ToolStatus::InputRequired => crate::metrics::Outcome::Other,
     }
 }
 

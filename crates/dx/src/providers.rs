@@ -481,6 +481,7 @@ impl RoutingProvider {
     }
 
     pub fn stream_with(&self, chosen: Route, request: ProviderRequest) -> ProviderStream {
+        request.set_route(chosen.id());
         let provider = self
             .clients
             .lock()
@@ -877,6 +878,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         };
         assert!(
             matches!(routing.stream_with(Route::ChatGpt, request.clone()).next().await,
@@ -978,6 +980,7 @@ mod tests {
             reasoning_value: None,
             session_id: None,
             cache_policy: dx_core::CachePolicy::Default,
+            measurement: None,
         };
 
         for (missing, routing) in [

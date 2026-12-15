@@ -696,6 +696,20 @@ async fn handle_while_running(
         TuiCommand::UsageLimitsClosed { panel_generation } => {
             runtime.limits.close(panel_generation);
         }
+        TuiCommand::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+        } => {
+            super::request_usage_snapshot(
+                session,
+                runtime,
+                panel_generation,
+                request_generation,
+                scope,
+                events,
+            );
+        }
         TuiCommand::ListSessions => {
             runtime
                 .lifecycle

@@ -14,6 +14,8 @@ use crate::codemode::{
     self, ARGUMENT_LIMIT, AuditCall, ImageMetadata, OUTPUT_LIMIT, Reply, Request, Worker,
     WorkerEvent,
 };
+use crate::metrics::Outcome as MetricOutcome;
+use crate::metrics::unix_seconds;
 use crate::tool::{Tool, truncate_output};
 use crate::tool_search::MAX_QUERY_BYTES;
 
@@ -125,7 +127,11 @@ impl Agent {
             }
         };
 
-        let cleanup = broker.finalize().await;
+        let stop_kind = match &stop {
+            Ok(stop) => stop.kind(),
+            Err(_) => StopKind::Failed,
+        };
+        let cleanup = broker.finalize(stop_kind).await;
         let stop = stop?;
         cleanup?;
         if let Stop::Complete(content) = stop {
@@ -155,6 +161,27 @@ enum Stop {
     Failed(&'static str),
 }
 
+#[derive(Clone, Copy)]
+enum StopKind {
+    Complete,
+    Cancelled,
+    Mode,
+    Timeout,
+    Failed,
+}
+
+impl Stop {
+    fn kind(&self) -> StopKind {
+        match self {
+            Self::Complete(_) => StopKind::Complete,
+            Self::Cancelled => StopKind::Cancelled,
+            Self::Mode => StopKind::Mode,
+            Self::Timeout => StopKind::Timeout,
+            Self::Failed(_) => StopKind::Failed,
+        }
+    }
+}
+
 struct Work {
     id: u32,
     call: ToolCall,
@@ -166,13 +193,25 @@ struct Work {
 struct Active {
     work: Work,
     started: Arc<AtomicBool>,
+    started_at: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    started_wall: u64,
+    intent_recorded: bool,
     /// The deferred-schema scope this call was dispatched with, so a successful
     /// nested `tool_search` activates exactly what it could see.
     search_scope: Option<SearchScope>,
 }
+struct ToolMetric {
+    dispatched: bool,
+    outcome: MetricOutcome,
+    elapsed_ms: Option<u64>,
+    timestamp: u64,
+    result_bytes: Option<u64>,
+    truncated: Option<bool>,
+}
 struct Outcome {
     audit: AuditCall,
     event: AgentEvent,
+    metric: ToolMetric,
 }
 
 struct StagedReply {
@@ -351,6 +390,9 @@ impl<'a> Broker<'a> {
                 Active {
                     work,
                     started: Arc::new(AtomicBool::new(false)),
+                    started_at: Arc::new(std::sync::Mutex::new(None)),
+                    started_wall: 0,
+                    intent_recorded: false,
                     search_scope: None,
                 },
             );
@@ -362,6 +404,9 @@ impl<'a> Broker<'a> {
                         .record_nested_dispatch(self.parent, &self.active[&id].work.call)
                         .await
                         .map_err(|error| AgentError::Journal(error.0))?;
+                    if let Some(active) = self.active.get_mut(&id) {
+                        active.intent_recorded = true;
+                    }
                     prepared.push((id, tool, search_scope));
                 }
                 Err(reason) => denied.push((id, reason)),
@@ -415,6 +460,8 @@ impl<'a> Broker<'a> {
         let active = self.active.get_mut(&id).expect("starting an active call");
         let call = &active.work.call;
         let started = Arc::clone(&active.started);
+        let started_at = Arc::clone(&active.started_at);
+        active.started_wall = unix_seconds();
         let agent = self.agent;
         let call = call.clone();
         let mut context = agent.tool_context_for(&call, self.events, Some(OUTPUT_LIMIT));
@@ -435,6 +482,10 @@ impl<'a> Broker<'a> {
                     "codemode stopped admission or the target became unavailable",
                 ))
             } else {
+                *started_at
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) =
+                    Some(tokio::time::Instant::now());
                 started.store(true, Ordering::Relaxed);
                 invoke_tool(tool.as_ref(), &call, &context).await
             };
@@ -444,8 +495,14 @@ impl<'a> Broker<'a> {
 
     async fn complete(&mut self, id: u32, invocation: Invocation) -> Result<Reply, AgentError> {
         let staged = self.stage_reply(id, invocation);
-        self.append_outcome(&staged.outcome).await?;
-        self.sync_nested().await?;
+        if let Err(error) = self.append_outcome(&staged.outcome).await {
+            self.record_unresolved(&staged.outcome);
+            return Err(error);
+        }
+        if let Err(error) = self.sync_nested().await {
+            self.record_unresolved(&staged.outcome);
+            return Err(error);
+        }
         Ok(self.publish_reply(staged).1)
     }
 
@@ -462,9 +519,19 @@ impl<'a> Broker<'a> {
         }
 
         for reply in &staged {
-            self.append_outcome(&reply.outcome).await?;
+            if let Err(error) = self.append_outcome(&reply.outcome).await {
+                for staged in &staged {
+                    self.record_unresolved(&staged.outcome);
+                }
+                return Err(error);
+            }
         }
-        self.sync_nested().await?;
+        if let Err(error) = self.sync_nested().await {
+            for staged in &staged {
+                self.record_unresolved(&staged.outcome);
+            }
+            return Err(error);
+        }
 
         Ok(staged
             .into_iter()
@@ -505,10 +572,27 @@ impl<'a> Broker<'a> {
             images,
             metadata,
         };
+        let started = active.started.load(Ordering::Relaxed);
+        let started_at = *active
+            .started_at
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let timestamp = if active.started_wall == 0 {
+            unix_seconds()
+        } else {
+            active.started_wall
+        };
+        let metric = live_metric(
+            active.intent_recorded,
+            started,
+            started_at,
+            timestamp,
+            &result,
+        );
 
         StagedReply {
             id,
-            outcome: self.outcome(active.work, result, process_id),
+            outcome: self.outcome(active.work, result, process_id, metric),
             reply,
             search_scope: active.search_scope,
         }
@@ -539,7 +623,13 @@ impl<'a> Broker<'a> {
         (staged.id, staged.reply)
     }
 
-    fn outcome(&self, work: Work, result: ToolResult, process_id: Option<String>) -> Outcome {
+    fn outcome(
+        &self,
+        work: Work,
+        result: ToolResult,
+        process_id: Option<String>,
+        metric: ToolMetric,
+    ) -> Outcome {
         let mut event = tool_result_event(&result, process_id);
         if let AgentEvent::ToolResult {
             parent_call_id,
@@ -559,7 +649,33 @@ impl<'a> Broker<'a> {
                 result,
             },
             event,
+            metric,
         }
+    }
+
+    fn record_metric(&self, metric: &ToolMetric, call: &ToolCall) {
+        self.agent.record_tool_observation(
+            call,
+            Some(self.parent),
+            metric.dispatched,
+            metric.outcome,
+            metric.elapsed_ms,
+            metric.timestamp,
+            metric.result_bytes,
+            metric.truncated,
+        );
+    }
+
+    fn record_unresolved(&self, outcome: &Outcome) {
+        let metric = ToolMetric {
+            dispatched: outcome.metric.dispatched,
+            outcome: MetricOutcome::Unresolved,
+            elapsed_ms: outcome.metric.elapsed_ms,
+            timestamp: outcome.metric.timestamp,
+            result_bytes: None,
+            truncated: None,
+        };
+        self.record_metric(&metric, &outcome.audit.call);
     }
 
     async fn append_outcome(&mut self, outcome: &Outcome) -> Result<(), AgentError> {
@@ -579,6 +695,7 @@ impl<'a> Broker<'a> {
     }
 
     fn publish_outcome(&mut self, outcome: Outcome) {
+        self.record_metric(&outcome.metric, &outcome.audit.call);
         self.effects
             .push((outcome.audit.call.name, outcome.audit.result.status));
         self.events.send(outcome.event);
@@ -589,10 +706,17 @@ impl<'a> Broker<'a> {
         work: Work,
         result: ToolResult,
         process_id: Option<String>,
+        metric: ToolMetric,
     ) -> Result<(), AgentError> {
-        let outcome = self.outcome(work, result, process_id);
-        self.append_outcome(&outcome).await?;
-        self.sync_nested().await?;
+        let outcome = self.outcome(work, result, process_id, metric);
+        if let Err(error) = self.append_outcome(&outcome).await {
+            self.record_unresolved(&outcome);
+            return Err(error);
+        }
+        if let Err(error) = self.sync_nested().await {
+            self.record_unresolved(&outcome);
+            return Err(error);
+        }
         self.publish_outcome(outcome);
         Ok(())
     }
@@ -609,11 +733,21 @@ impl<'a> Broker<'a> {
         Ok(Stop::Mode)
     }
 
-    async fn finalize(&mut self) -> Result<(), AgentError> {
+    async fn finalize(&mut self, stop: StopKind) -> Result<(), AgentError> {
         self.running.clear();
         let mut failure = None;
         for active in std::mem::take(&mut self.active).into_values() {
-            let result = if active.started.load(Ordering::Relaxed) {
+            let started = active.started.load(Ordering::Relaxed);
+            let started_at = *active
+                .started_at
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let timestamp = if active.started_wall == 0 {
+                unix_seconds()
+            } else {
+                active.started_wall
+            };
+            let result = if started {
                 ToolResult::new(
                     &active.work.call,
                     ToolStatus::Indeterminate,
@@ -623,13 +757,49 @@ impl<'a> Broker<'a> {
             } else {
                 ToolResult::not_executed(&active.work.call, "codemode stopped before dispatch")
             };
-            if let Err(error) = self.persist(active.work, result, None).await {
+            let (outcome, elapsed_ms, dispatched) = if started {
+                let outcome = match stop {
+                    StopKind::Cancelled => MetricOutcome::Cancelled,
+                    StopKind::Timeout | StopKind::Failed | StopKind::Mode => MetricOutcome::Error,
+                    StopKind::Complete => MetricOutcome::Unresolved,
+                };
+                let elapsed_ms = started_at
+                    .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                (outcome, elapsed_ms, active.intent_recorded || started)
+            } else {
+                let outcome = match stop {
+                    StopKind::Cancelled => MetricOutcome::Cancelled,
+                    _ => MetricOutcome::NotExecuted,
+                };
+                (outcome, None, active.intent_recorded)
+            };
+            let metric = ToolMetric {
+                dispatched,
+                outcome,
+                elapsed_ms,
+                timestamp,
+                result_bytes: None,
+                truncated: None,
+            };
+            if let Err(error) = self.persist(active.work, result, None, metric).await {
                 failure.get_or_insert(error);
             }
         }
         while let Some(work) = self.queued.pop_front() {
             let result = ToolResult::not_executed(&work.call, "codemode stopped before dispatch");
-            if let Err(error) = self.persist(work, result, None).await {
+            let outcome = match stop {
+                StopKind::Cancelled => MetricOutcome::Cancelled,
+                _ => MetricOutcome::NotExecuted,
+            };
+            let metric = ToolMetric {
+                dispatched: false,
+                outcome,
+                elapsed_ms: None,
+                timestamp: unix_seconds(),
+                result_bytes: None,
+                truncated: None,
+            };
+            if let Err(error) = self.persist(work, result, None, metric).await {
                 failure.get_or_insert(error);
             }
         }
@@ -661,6 +831,51 @@ impl<'a> Broker<'a> {
             let _ = write!(summary, " {name}: {status:?}.");
         }
         summary
+    }
+}
+
+fn live_metric(
+    intent_recorded: bool,
+    started: bool,
+    started_at: Option<tokio::time::Instant>,
+    timestamp: u64,
+    result: &ToolResult,
+) -> ToolMetric {
+    if result.status == ToolStatus::Denied && !intent_recorded {
+        return ToolMetric {
+            dispatched: false,
+            outcome: MetricOutcome::Denied,
+            elapsed_ms: None,
+            timestamp,
+            result_bytes: None,
+            truncated: None,
+        };
+    }
+
+    if result.status == ToolStatus::NotExecuted {
+        return ToolMetric {
+            dispatched: intent_recorded,
+            outcome: MetricOutcome::NotExecuted,
+            elapsed_ms: None,
+            timestamp,
+            result_bytes: None,
+            truncated: None,
+        };
+    }
+
+    let has_output = matches!(
+        result.status,
+        ToolStatus::Ok | ToolStatus::Error | ToolStatus::InputRequired
+    );
+
+    ToolMetric {
+        dispatched: intent_recorded || started,
+        outcome: super::tool_metric_outcome(result.status),
+        elapsed_ms: started_at
+            .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        timestamp,
+        result_bytes: has_output.then(|| result.content.len() as u64),
+        truncated: has_output.then_some(result.truncated),
     }
 }
 

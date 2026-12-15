@@ -64,6 +64,7 @@ pub(super) fn run_command(
         "/reasoning" => choose_reasoning(state, commands, argument),
         "/show-reasoning" => toggle_reasoning(state),
         "/process" => process_command(state, commands, argument),
+        "/usage" => state.open_usage_panel(commands),
         "/swarm" => swarm_command(state, commands, argument),
         "/quit" => state.should_quit = true,
         "/help" => open_palette(state),
@@ -1429,5 +1430,76 @@ mod tests {
             report.contains("t4 Run tests after t2, t3 [blocked]"),
             "/tasks lost the prerequisite list: {report}"
         );
+    }
+
+    #[test]
+    fn usage_opens_the_panel_and_requests_local_snapshot_and_limits() {
+        use crate::state::UsagePanelScope;
+        use dx_core::metrics::UsageScope;
+
+        let mut panel_state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let entries = panel_state.transcript.entries.clone();
+
+        run_command(&mut panel_state, &commands, "/usage");
+
+        assert!(panel_state.usage_panel_open());
+        assert_eq!(
+            panel_state.usage_panel_scope(),
+            Some(UsagePanelScope::Session)
+        );
+        assert_eq!(
+            panel_state.transcript.entries, entries,
+            "/usage wrote to the transcript"
+        );
+
+        let mut requests = Vec::new();
+        while let Ok(command) = received.try_recv() {
+            requests.push(command);
+        }
+
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let limits = requests
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageLimits { panel_generation } => Some(*panel_generation),
+                _ => None,
+            })
+            .expect("the limits request");
+        let (snapshot_generation, snapshot_scope) = requests
+            .iter()
+            .find_map(|command| match command {
+                TuiCommand::UsageSnapshot {
+                    panel_generation,
+                    request_generation,
+                    scope,
+                } => Some(((*panel_generation, *request_generation), scope.clone())),
+                _ => None,
+            })
+            .expect("the snapshot request");
+
+        assert_eq!(snapshot_generation.0, limits);
+        assert_eq!(
+            snapshot_scope,
+            UsageScope::Session {
+                session_id: "session-1".to_owned()
+            }
+        );
+        assert!(snapshot_generation.1 > 0);
+
+        // The command takes no arguments; a stray word is refused before any
+        // panel opens or request is sent.
+        let mut refused = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        run_command(&mut refused, &commands, "/usage extra");
+
+        assert!(!refused.usage_panel_open());
+        assert!(
+            refused.status.starts_with("usage: /usage"),
+            "{}",
+            refused.status
+        );
+        assert!(received.try_recv().is_err(), "a request was sent");
     }
 }
