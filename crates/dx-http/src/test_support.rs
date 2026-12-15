@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
 
 #[derive(Debug, Clone)]
 pub struct RequestRecord {
@@ -41,6 +42,9 @@ pub struct Reply {
     pub headers: Vec<(String, String)>,
     pub chunks: Vec<Vec<u8>>,
     pub delay: Duration,
+    /// Hold the response after the request is recorded until this gate is
+    /// notified, so a test can order commands against an in-flight reply.
+    pub gate: Option<Arc<Notify>>,
 }
 
 impl Reply {
@@ -51,6 +55,7 @@ impl Reply {
             headers: Vec::new(),
             chunks,
             delay: Duration::ZERO,
+            gate: None,
         }
     }
 
@@ -65,11 +70,18 @@ impl Reply {
             headers: Vec::new(),
             chunks: vec![body.into().into_bytes()],
             delay: Duration::ZERO,
+            gate: None,
         }
     }
 
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// Hold this reply after its request is recorded until `gate` is notified.
+    pub fn with_gate(mut self, gate: Arc<Notify>) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -91,6 +103,8 @@ pub fn chunked(payload: Vec<u8>, size: usize) -> Vec<Vec<u8>> {
 pub struct FakeServer {
     addr: SocketAddr,
     requests: Arc<Mutex<Vec<RequestRecord>>>,
+    arrivals: watch::Sender<usize>,
+    served: watch::Sender<usize>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -103,6 +117,10 @@ impl FakeServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
         let recorded = Arc::clone(&requests);
+        let (arrivals, _) = watch::channel(0usize);
+        let (served, _) = watch::channel(0usize);
+        let arrivals_task = arrivals.clone();
+        let served_task = served.clone();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -112,13 +130,16 @@ impl FakeServer {
 
                 let reply = queue.lock().expect("reply queue").pop_front();
                 let recorded = Arc::clone(&recorded);
+                let arrivals = arrivals_task.clone();
+                let served = served_task.clone();
 
                 let Some(reply) = reply else {
                     continue;
                 };
 
                 tokio::spawn(async move {
-                    let _ = serve(&mut stream, reply, recorded).await;
+                    let _ = serve(&mut stream, reply, recorded, arrivals).await;
+                    served.send_modify(|count| *count += 1);
                 });
             }
         });
@@ -126,6 +147,8 @@ impl FakeServer {
         Self {
             addr,
             requests,
+            arrivals,
+            served,
             handle,
         }
     }
@@ -136,6 +159,35 @@ impl FakeServer {
 
     pub fn requests(&self) -> Vec<RequestRecord> {
         self.requests.lock().expect("request log").clone()
+    }
+
+    /// Wait until at least `count` requests have been recorded.
+    pub async fn wait_for_requests(&self, count: usize) {
+        let mut received = self.arrivals.subscribe();
+
+        loop {
+            if *received.borrow_and_update() >= count {
+                return;
+            }
+
+            received
+                .changed()
+                .await
+                .expect("the fake server stays alive");
+        }
+    }
+
+    /// Wait until at least `count` responses have finished being served.
+    pub async fn wait_for_served(&self, count: usize) {
+        let mut served = self.served.subscribe();
+
+        loop {
+            if *served.borrow_and_update() >= count {
+                return;
+            }
+
+            served.changed().await.expect("the fake server stays alive");
+        }
     }
 }
 
@@ -149,11 +201,11 @@ async fn serve(
     stream: &mut TcpStream,
     reply: Reply,
     recorded: Arc<Mutex<Vec<RequestRecord>>>,
+    arrivals: watch::Sender<usize>,
 ) -> std::io::Result<()> {
     let (method, path, headers, body) = read_request(stream).await?;
 
     let parsed_body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-
     recorded.lock().expect("request log").push(RequestRecord {
         method,
         path,
@@ -165,6 +217,11 @@ async fn serve(
         body: parsed_body,
         raw_body: body,
     });
+    arrivals.send_modify(|count| *count += 1);
+
+    if let Some(gate) = reply.gate.clone() {
+        gate.notified().await;
+    }
 
     let reason = match reply.status {
         200 => "OK",
@@ -277,4 +334,81 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::Notify;
+
+    use super::{FakeServer, Reply};
+
+    async fn get(base_url: &str, path: &str) -> String {
+        let address = base_url
+            .strip_prefix("http://")
+            .expect("fake server base URL");
+        let mut stream = TcpStream::connect(address).await.expect("connect");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+
+        response
+    }
+
+    #[tokio::test]
+    async fn concurrent_gated_replies_finish_out_of_order_without_regressing_counts() {
+        let first_gate = Arc::new(Notify::new());
+        let second_gate = Arc::new(Notify::new());
+        let server = FakeServer::start(vec![
+            Reply::json("first").with_gate(Arc::clone(&first_gate)),
+            Reply::json("second").with_gate(Arc::clone(&second_gate)),
+        ])
+        .await;
+        let base = server.base_url();
+
+        let first = tokio::spawn({
+            let base = base.clone();
+            async move { get(&base, "/first").await }
+        });
+        server.wait_for_requests(1).await;
+        let second = tokio::spawn({
+            let base = base.clone();
+            async move { get(&base, "/second").await }
+        });
+        server.wait_for_requests(2).await;
+
+        // Complete the second gated reply while the first is still held.
+        second_gate.notify_one();
+        let second_response = second.await.expect("second request task");
+        assert!(second_response.ends_with("second"), "{second_response}");
+        server.wait_for_served(1).await;
+
+        first_gate.notify_one();
+        let first_response = first.await.expect("first request task");
+        assert!(first_response.ends_with("first"), "{first_response}");
+        server.wait_for_served(2).await;
+
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/first", "/second"]
+        );
+        // Re-observing both thresholds must not hang on a regressed watch count.
+        server.wait_for_requests(2).await;
+        server.wait_for_served(2).await;
+    }
 }

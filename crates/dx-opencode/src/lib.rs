@@ -11,4 +11,7 @@ mod client;
 mod models;
 mod wire;
 
-pub use client::{DEFAULT_BASE_URL, OpenCodeGoClient, PROVIDER_ID, USER_AGENT, session_header};
+pub use client::{
+    DEFAULT_BASE_URL, OpenCodeGoClient, PROVIDER_ID, USER_AGENT, UsageLimits, UsageWindow,
+    UsageWindowStatus, session_header,
+};

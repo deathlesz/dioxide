@@ -113,6 +113,18 @@ pub enum TuiCommand {
     OpenMember {
         agent: String,
     },
+    /// Read the selected subscription provider's current usage limits.
+    ///
+    /// Sent when the usage panel opens. The driver publishes progress and the
+    /// answer on [`TuiBridge::limits_rx`], tagged with `panel_generation` so a
+    /// response for a closed or replaced panel is discarded.
+    UsageLimits {
+        panel_generation: u64,
+    },
+    /// The usage panel closed: discard any limits read for this generation.
+    UsageLimitsClosed {
+        panel_generation: u64,
+    },
     /// Start, budget, or finish the session's swarm. The board and the status
     /// report are drawn from state the TUI already holds, so they never travel.
     Swarm(SwarmCommand),
@@ -359,6 +371,76 @@ pub struct McpServerRow {
 
 /// The lifetime identity of one side-answer panel within a TUI run.
 pub type BtwRequestId = u64;
+
+/// The unit a provider reports a usage limit window in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitUnit {
+    /// A whole-number percentage of the plan's allowance (0–100).
+    Percent,
+}
+
+impl LimitUnit {
+    /// The short suffix the panel shows beside a value.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Percent => "%",
+        }
+    }
+}
+
+/// Whether the provider reports a window as still usable or used up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitStatus {
+    Ok,
+    /// The provider reported the window as rate-limited.
+    RateLimited,
+    /// The provider did not report a status dx recognizes.
+    Unknown,
+}
+
+/// One usage window reported by a provider's quota endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitWindow {
+    /// The provider's window name: `rolling`, `weekly`, or `monthly`.
+    pub name: String,
+    /// The unit the provider reports used and remaining amounts in.
+    pub unit: LimitUnit,
+    /// Percentage used, exactly as reported, when present.
+    pub used_percent: Option<u8>,
+    /// Percentage remaining, when known; zero is distinct from absent.
+    pub remaining_percent: Option<u8>,
+    /// The provider's own status for the window.
+    pub status: LimitStatus,
+    /// When the window resets, as Unix seconds, when the provider reported it.
+    pub reset_at: Option<u64>,
+    /// When the reading was fetched, as Unix seconds.
+    pub fetched_at: u64,
+}
+
+/// The state of the active subscription's limits read for the usage panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LimitsView {
+    /// A fresh read is in flight.
+    #[default]
+    Loading,
+    /// The provider reported its windows.
+    Available { windows: Vec<LimitWindow> },
+    /// The route has no supported quota source, or cannot be read right now.
+    Unavailable { reason: String },
+    /// The read failed; the message is fixed and contains no response body.
+    Failed { message: String },
+}
+
+/// One limits answer tagged with the panel and route it belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LimitsSnapshot {
+    /// The generation an open usage panel chose for its limits request.
+    pub panel_generation: u64,
+    /// The canonical route id the read was for.
+    pub route: Option<String>,
+    /// The panel-visible result.
+    pub view: LimitsView,
+}
 
 /// One update from a `/btw` side request, streamed outside the agent loop.
 ///
@@ -819,8 +901,9 @@ impl From<UiControl> for UiEvent {
 ///   disk), `skills_rx`, `files_rx`, and `history_rx` (the cross-session prompt
 ///   ring). These apply on arrival, unversioned.
 ///
-/// `btw_rx` and `process_detail_rx` are per-request answers, not state
-/// snapshots, and are ordered by their request ids.
+/// `btw_rx`, `limits_rx` and `process_detail_rx` are per-request answers, not
+/// state snapshots. `btw_rx` and `process_detail_rx` are ordered by their
+/// request ids; `limits_rx` is tagged with the panel generation that asked.
 pub struct TuiBridge {
     pub command_tx: mpsc::UnboundedSender<TuiCommand>,
     pub event_rx: mpsc::UnboundedReceiver<UiEvent>,
@@ -829,6 +912,7 @@ pub struct TuiBridge {
     pub catalog_rx: watch::Receiver<CatalogSnapshot>,
     pub mcp_rx: watch::Receiver<McpSnapshot>,
     pub btw_rx: mpsc::UnboundedReceiver<BtwUpdate>,
+    pub limits_rx: watch::Receiver<LimitsSnapshot>,
     pub reasoning_rx: watch::Receiver<Versioned<ReasoningSnapshot>>,
     pub auth_rx: watch::Receiver<AuthSnapshot>,
     pub chatgpt_login_rx: watch::Receiver<Option<Secret>>,
@@ -852,6 +936,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
     let (catalog_tx, catalog_rx) = watch::channel(CatalogSnapshot::Pending);
     let (mcp_tx, mcp_rx) = watch::channel(McpSnapshot::Pending);
     let (btw_tx, btw_rx) = mpsc::unbounded_channel();
+    let (limits_tx, limits_rx) = watch::channel(LimitsSnapshot::default());
     let session_epoch = SessionEpoch::new();
     let (reasoning_tx, reasoning_rx) = session_epoch.scoped(ReasoningSnapshot::Pending);
     let (auth_tx, auth_rx) = watch::channel(AuthSnapshot::default());
@@ -875,6 +960,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
             catalog_rx,
             mcp_rx,
             btw_rx,
+            limits_rx,
             reasoning_rx,
             auth_rx,
             chatgpt_login_rx,
@@ -895,6 +981,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
             catalog_tx,
             mcp_tx,
             btw_tx,
+            limits_tx,
             reasoning_tx,
             auth_tx,
             chatgpt_login_tx,
@@ -921,6 +1008,7 @@ pub struct TuiEndpoints {
     pub catalog_tx: watch::Sender<CatalogSnapshot>,
     pub mcp_tx: watch::Sender<McpSnapshot>,
     pub btw_tx: mpsc::UnboundedSender<BtwUpdate>,
+    pub limits_tx: watch::Sender<LimitsSnapshot>,
     pub reasoning_tx: ScopedSender<ReasoningSnapshot>,
     pub auth_tx: watch::Sender<AuthSnapshot>,
     pub chatgpt_login_tx: watch::Sender<Option<Secret>>,
