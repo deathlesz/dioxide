@@ -3687,12 +3687,36 @@ mod tests {
         assert_eq!(state.catalog.models.len(), 2);
         assert_eq!(
             state.catalog.models[0].label(),
-            "deepseek-v4.1-flash [openrouter]"
+            "deepseek-v4.1-flash [OpenRouter]"
         );
         assert_eq!(
             state.catalog.models[1].label(),
-            "deepseek-v4.1-flash [opencode-go]"
+            "deepseek-v4.1-flash [OpenCode Go]"
         );
+    }
+
+    #[test]
+    fn friendly_names_are_shown_and_searchable_beside_the_slug() {
+        let mut state = state();
+        state.catalog.model_route = Some("opencode-go");
+        state.set_models(vec![
+            crate::bridge::ModelRow::new("deepseek-v4.1-flash", Some("opencode-go".into()))
+                .with_name(Some("DeepSeek V4.1 Flash 1214".into())),
+        ]);
+
+        assert_eq!(
+            state.catalog.models[0].label(),
+            "DeepSeek V4.1 Flash 1214 (deepseek-v4.1-flash) [OpenCode Go]"
+        );
+        assert_eq!(
+            state.model_display_name("deepseek-v4.1-flash"),
+            "DeepSeek V4.1 Flash 1214"
+        );
+        assert_eq!(state.model_display_name("missing"), "missing");
+
+        state.catalog.picker = Some(0);
+        type_filter(&mut state, "DeepSeek");
+        assert_eq!(state.picker_rows(), vec![0]);
     }
 
     #[test]

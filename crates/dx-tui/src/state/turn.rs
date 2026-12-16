@@ -89,7 +89,7 @@ impl AppState {
 
         Some(Entry::TurnSummary {
             mode: turn.mode,
-            model: turn.model,
+            model: self.model_display_name(&turn.model),
             duration,
             rate,
         })

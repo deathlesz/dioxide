@@ -20,7 +20,7 @@ pub(super) fn panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPa
     let width = usize::from(width.saturating_sub(u16::from(width > 1)));
     let theme = state.theme;
     let panel = &state.overlays.usage;
-    let full_body = build_body(panel, theme, width);
+    let full_body = build_body(panel, &state.catalog.models, theme, width);
     let mut body = Vec::new();
     let scopes = [UsagePanelScope::Session, UsagePanelScope::AllTime];
     let mut header = Line::styled(
@@ -122,7 +122,12 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
     "Esc close".to_owned()
 }
 
-fn build_body(panel: &crate::state::UsagePanel, theme: Theme, width: usize) -> Vec<Line<'static>> {
+fn build_body(
+    panel: &crate::state::UsagePanel,
+    models: &[crate::bridge::ModelRow],
+    theme: Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if panel.section == UsageSection::Overview {
         push_limits(&mut lines, panel, theme, width);
@@ -145,7 +150,7 @@ fn build_body(panel: &crate::state::UsagePanel, theme: Theme, width: usize) -> V
             ));
         }
         UsagePanelData::Ready(snapshot) => {
-            push_snapshot(&mut lines, snapshot, panel, theme, width);
+            push_snapshot(&mut lines, snapshot, models, panel, theme, width);
         }
     }
 
@@ -171,8 +176,7 @@ fn push_limits(
     let limits = &panel.limits;
     let provider = match limits.route.as_deref() {
         Some("openrouter") => return,
-        Some("opencode-go") => "OpenCode Go",
-        Some("chatgpt") => "ChatGPT",
+        Some(route) => dx_core::route::display_name(route),
         _ => "Subscription",
     };
     let view = if limits.panel_generation == panel.generation {
@@ -258,6 +262,7 @@ fn push_limits(
 fn push_snapshot(
     lines: &mut Vec<Line<'static>>,
     snapshot: &UsageSnapshotV1,
+    models: &[crate::bridge::ModelRow],
     panel: &crate::state::UsagePanel,
     theme: Theme,
     width: usize,
@@ -281,13 +286,10 @@ fn push_snapshot(
             theme,
             width,
             "Model",
-            snapshot.by_model.iter().map(|r| {
-                let name = match r.route.as_deref() {
-                    Some(route) if !route.is_empty() => format!("{route}:{}", r.model),
-                    _ => r.model.clone(),
-                };
-                (name, &r.totals)
-            }),
+            snapshot
+                .by_model
+                .iter()
+                .map(|row| (usage_model_label(row, models), &row.totals)),
         ),
         UsageSection::Agents => {
             push_agents(lines, theme, width, snapshot);
@@ -323,6 +325,33 @@ fn push_snapshot(
                 ));
             }
         }
+    }
+}
+
+/// Friendly model and provider names for a usage row, falling back to the
+/// recorded identifiers when the catalog no longer holds that model.
+fn usage_model_label(
+    row: &dx_core::metrics::ModelBreakdown,
+    models: &[crate::bridge::ModelRow],
+) -> String {
+    let route = row.route.as_deref().filter(|route| !route.is_empty());
+    let matched = models
+        .iter()
+        .find(|model| {
+            model.id == row.model
+                && match (model.provider.as_deref(), route) {
+                    (Some(provider), Some(route)) => provider == route,
+                    _ => true,
+                }
+        })
+        .or_else(|| models.iter().find(|model| model.id == row.model));
+    let name = matched
+        .map(crate::bridge::ModelRow::display_name)
+        .unwrap_or(&row.model);
+
+    match route {
+        Some(route) => format!("{} · {name}", dx_core::route::display_name(route)),
+        None => name.to_owned(),
     }
 }
 

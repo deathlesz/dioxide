@@ -1480,7 +1480,7 @@ async fn models_are_listed_as_text_lines() {
     // The provider column is what tells a duplicated id apart in a merged
     // catalog, so it is headed and populated on every row.
     assert!(stdout.contains("PROVIDER"), "{stdout}");
-    assert!(stdout.contains("openrouter"), "{stdout}");
+    assert!(stdout.contains("OpenRouter"), "{stdout}");
     assert!(
         stdout
             .lines()

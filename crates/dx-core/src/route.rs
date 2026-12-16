@@ -25,6 +25,18 @@ pub const ALL: [&str; 3] = [OPENROUTER, OPENCODE_GO, CHATGPT];
 /// common use for a hand-typed `/login opencode`.
 const ALIASES: &[(&str, &str)] = &[("opencode", OPENCODE_GO), ("opencode_go", OPENCODE_GO)];
 
+/// The human-friendly name shown for a route, falling back to the id.
+///
+/// Route ids stay the stable schema; this label is display-only.
+pub fn display_name(id: &str) -> &str {
+    match id {
+        OPENROUTER => "OpenRouter",
+        OPENCODE_GO => "OpenCode Go",
+        CHATGPT => "ChatGPT",
+        other => other,
+    }
+}
+
 /// The canonical route id a typed name names, or `None` for a name no route
 /// answers to.
 ///
@@ -47,6 +59,18 @@ pub fn resolve(typed: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_ids_have_friendly_display_names() {
+        for (id, expected) in [
+            (OPENROUTER, "OpenRouter"),
+            (OPENCODE_GO, "OpenCode Go"),
+            (CHATGPT, "ChatGPT"),
+            ("custom", "custom"),
+        ] {
+            assert_eq!(display_name(id), expected, "{id}");
+        }
+    }
 
     #[test]
     fn typed_route_names_resolve_to_one_canonical_id() {

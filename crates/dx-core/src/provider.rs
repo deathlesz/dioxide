@@ -358,6 +358,17 @@ pub struct ModelInfo {
     pub completion_price: Option<String>,
 }
 
+impl ModelInfo {
+    /// The provider-supplied human label, falling back to the model id.
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
 #[async_trait]

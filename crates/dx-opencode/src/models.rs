@@ -25,6 +25,8 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<ModelInfo>, ProviderError> {
 struct ModelEntry {
     id: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     canonical_id: Option<String>,
     #[serde(default)]
     limit: Option<Limits>,
@@ -97,10 +99,14 @@ enum PriceValue {
 
 impl ModelEntry {
     fn into_info(self) -> ModelInfo {
-        // `canonical_id` names the upstream model the Go id aliases; the
-        // Go id is what requests must use, so it stays the identity and
-        // the canonical name only fills in a missing display name.
-        let name = self.canonical_id.filter(|name| !name.is_empty());
+        // `name` is the provider's friendly label. When it is absent,
+        // `canonical_id` names the upstream model the Go id aliases; the Go id
+        // is what requests must use, so it stays the identity either way.
+        let name = self
+            .name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.canonical_id.filter(|name| !name.is_empty()));
         let context_length = self
             .limit
             .as_ref()
@@ -174,6 +180,7 @@ mod tests {
         let body = serde_json::json!({
             "data": [{
                 "id": "kimi-k3",
+                "name": "Kimi K3",
                 "canonical_id": "moonshotai/kimi-k3",
                 "limit": { "context": 262144, "output": 32768 },
                 "capabilities": { "reasoning": { "effort": ["high", "medium", "low"] } },
@@ -195,7 +202,8 @@ mod tests {
         let model = &models[0];
 
         assert_eq!(model.id, "kimi-k3");
-        assert_eq!(model.name.as_deref(), Some("moonshotai/kimi-k3"));
+        assert_eq!(model.name.as_deref(), Some("Kimi K3"));
+        assert_eq!(model.display_name(), "Kimi K3");
         assert_eq!(model.context_length, Some(262_144));
         assert_eq!(model.max_output_tokens, Some(32_768));
         assert_eq!(model.supports_images, Some(true));
@@ -208,6 +216,15 @@ mod tests {
                 .as_ref()
                 .is_some_and(|profile| profile.supports(dx_core::ReasoningEffort::High))
         );
+    }
+
+    #[test]
+    fn a_missing_name_falls_back_to_the_canonical_id() {
+        let models = parse(br#"{"data":[{"id":"kimi-k3","canonical_id":"moonshotai/kimi-k3"}]}"#)
+            .expect("catalogue");
+
+        assert_eq!(models[0].name.as_deref(), Some("moonshotai/kimi-k3"));
+        assert_eq!(models[0].display_name(), "moonshotai/kimi-k3");
     }
 
     #[test]

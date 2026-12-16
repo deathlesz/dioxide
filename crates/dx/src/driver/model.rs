@@ -146,7 +146,10 @@ pub(super) async fn seed_catalog(
         let models = session
             .model_catalog
             .iter()
-            .map(|model| ModelRow::new(model.id.clone(), model.provider.clone()))
+            .map(|model| {
+                ModelRow::new(model.id.clone(), model.provider.clone())
+                    .with_name(model.name.clone())
+            })
             .collect();
         let _ = catalog.snapshot_tx.send(CatalogSnapshot::Loaded { models });
     } else {
@@ -175,7 +178,10 @@ fn publish_catalog(
             let model_rows = catalog
                 .models
                 .iter()
-                .map(|model| ModelRow::new(model.id.clone(), model.provider.clone()))
+                .map(|model| {
+                    ModelRow::new(model.id.clone(), model.provider.clone())
+                        .with_name(model.name.clone())
+                })
                 .collect::<Vec<_>>();
 
             // A provider whose catalog failed is reported and its models are

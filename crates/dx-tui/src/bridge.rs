@@ -319,6 +319,8 @@ pub enum ReasoningSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ModelRow {
     pub id: String,
+    /// The provider-supplied human name, when the provider has one.
+    pub name: Option<String>,
     /// A canonical route id such as `openrouter`, `opencode-go`, or
     /// `chatgpt`; `None` when the driver published no provenance (a test, or a
     /// catalog from a single-provider build).
@@ -329,26 +331,77 @@ impl ModelRow {
     pub fn new(id: impl Into<String>, provider: Option<String>) -> Self {
         Self {
             id: id.into(),
+            name: None,
             provider,
         }
     }
 
-    /// The row as the picker renders it: the id plus the source in brackets.
+    /// Attach the provider's friendly model name, ignoring blank values.
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        self
+    }
+
+    /// The friendly model name, falling back to the id when none was supplied.
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// The friendly provider label, when the row knows its route.
+    pub fn provider_label(&self) -> Option<String> {
+        self.provider
+            .as_deref()
+            .filter(|provider| !provider.is_empty())
+            .map(provider_label)
+    }
+
+    /// The row as shown outside the picker: friendly name, slug when it adds
+    /// information, and the friendly provider in brackets.
     pub fn label(&self) -> String {
-        match self.provider.as_deref() {
-            Some(route::CHATGPT) => format!("{} [ChatGPT (subscription)]", self.id),
-            Some(provider) if !provider.is_empty() => format!("{} [{}]", self.id, provider),
-            _ => self.id.clone(),
+        let display = self.display_name();
+        let mut label = display.to_owned();
+        if display != self.id {
+            label.push_str(" (");
+            label.push_str(&self.id);
+            label.push(')');
         }
+        if let Some(provider) = self.provider_label() {
+            label.push_str(" [");
+            label.push_str(&provider);
+            label.push(']');
+        }
+        label
     }
 
     /// What the fuzzy filter matches against, so `/model opencode` narrows to
-    /// the Go catalog.
+    /// the Go catalog and typing a friendly name finds its model.
     pub fn filter_text(&self) -> String {
-        match &self.provider {
-            Some(provider) => format!("{} {}", self.id, provider),
-            None => self.id.clone(),
+        let mut text = self.display_name().to_owned();
+        if self.display_name() != self.id {
+            text.push(' ');
+            text.push_str(&self.id);
         }
+        if let Some(provider) = &self.provider {
+            text.push(' ');
+            text.push_str(provider);
+            let friendly = provider_label(provider);
+            if friendly != *provider {
+                text.push(' ');
+                text.push_str(&friendly);
+            }
+        }
+        text
+    }
+}
+
+/// The human-friendly label for a provider route, including the ChatGPT
+/// subscription distinction the picker already shows.
+pub(crate) fn provider_label(provider: &str) -> String {
+    match provider {
+        route::CHATGPT => "ChatGPT (subscription)".to_owned(),
+        other => dx_core::route::display_name(other).to_owned(),
     }
 }
 

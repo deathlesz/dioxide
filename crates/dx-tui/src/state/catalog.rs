@@ -92,10 +92,33 @@ impl AppState {
         }
     }
 
+    /// The catalog row for `id`, preferring the active route when the same id
+    /// is offered by more than one provider.
+    pub fn model_row(&self, id: &str) -> Option<&ModelRow> {
+        self.catalog
+            .models
+            .iter()
+            .find(|model| {
+                model.id == id
+                    && self
+                        .catalog
+                        .model_route
+                        .is_some_and(|route| model.provider.as_deref() == Some(route))
+            })
+            .or_else(|| self.catalog.models.iter().find(|model| model.id == id))
+    }
+
+    /// Friendly model label for display; unknown ids fall back to the slug.
+    pub fn model_display_name(&self, id: &str) -> String {
+        self.model_row(id)
+            .map(|model| model.display_name().to_owned())
+            .unwrap_or_else(|| id.to_owned())
+    }
+
     /// Model rows matching the typed filter, best match first.
     ///
-    /// The filter matches the id *and* the provider name, so `/model opencode`
-    /// narrows to the Go catalog. The sort is stable and empty filters score
+    /// The filter matches the friendly model name, the id, and the provider's
+    /// id and label, so `/model opencode` narrows to the Go catalog. The sort is stable and empty filters score
     /// every model equally, so the catalog order survives until the user types.
     pub fn picker_rows(&self) -> Vec<usize> {
         let mut rows = self

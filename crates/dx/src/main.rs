@@ -1727,7 +1727,7 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
                 terminal_safe_line(&catalog_model_pin(model)),
                 terminal_safe_line(match model.provider.as_deref() {
                     Some("chatgpt") => "ChatGPT (subscription)",
-                    Some(provider) => provider,
+                    Some(provider) => dx_core::route::display_name(provider),
                     None => "-",
                 }),
                 model

@@ -786,13 +786,14 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             let selected = board.roster_index(&rows);
             let first = (selected + 1).saturating_sub(height);
             for (i, row) in rows.iter().enumerate().skip(first).take(height) {
+                let model = state.model_display_name(&row.model);
                 body.push(Line::styled(
                     drawer_row(
                         width,
                         &format!("{} {}", row.glyph(), row.label()),
                         &row.status,
                         row.elapsed_ms,
-                        &row.model,
+                        &model,
                     ),
                     row_style(theme, i == selected),
                 ));
@@ -1243,20 +1244,43 @@ fn render_picker(frame: &mut Frame, area: Rect, state: &AppState, selected: usiz
                         "  "
                     };
                     let style = row_style(theme, chosen);
-                    let source = model
-                        .provider
-                        .as_deref()
-                        .filter(|source| !source.is_empty());
-                    let suffix = source.map_or_else(String::new, |source| format!(" [{source}]"));
+                    let dim = Style::default().fg(theme.dim);
+                    let suffix = model
+                        .provider_label()
+                        .map_or_else(String::new, |provider| format!(" [{provider}]"));
                     let suffix = elide(&suffix, width.saturating_sub(3));
-                    let room = width.saturating_sub(2 + Span::raw(&suffix).width());
+                    let suffix_width = Span::raw(&suffix).width();
+                    let room = width.saturating_sub(2 + suffix_width);
+                    let name = model.display_name();
 
-                    Line::from(vec![
-                        Span::styled(marker, style),
-                        Span::styled(elide_model_id(&model.id, room), style),
-                        Span::styled(suffix, Style::default().fg(theme.dim)),
-                    ])
-                    .style(style)
+                    if name == model.id {
+                        Line::from(vec![
+                            Span::styled(marker, style),
+                            Span::styled(elide_model_id(&model.id, room), style),
+                            Span::styled(suffix, dim),
+                        ])
+                        .style(style)
+                    } else {
+                        // Show the provider's friendly name and its slug side by
+                        // side, keeping both legible when the popup is narrow.
+                        let slug_room = room.saturating_sub(Span::raw(name).width().min(room / 2));
+                        let slug = if slug_room >= 5 {
+                            let id = elide_model_id(&model.id, slug_room - 3);
+                            format!(" ({id})")
+                        } else {
+                            String::new()
+                        };
+                        let slug_width = Span::raw(&slug).width();
+                        let name_room = room.saturating_sub(slug_width);
+
+                        Line::from(vec![
+                            Span::styled(marker, style),
+                            Span::styled(elide(name, name_room), style),
+                            Span::styled(slug, dim),
+                            Span::styled(suffix, dim),
+                        ])
+                        .style(style)
+                    }
                 })
                 .collect()
         },
@@ -2620,26 +2644,30 @@ fn composer_identity(state: &AppState, width: usize) -> Line<'static> {
     let theme = &state.theme;
     let dim = Style::default().fg(theme.dim);
     let mode = mode_title(state.header.mode);
-    let model = state.header.model.trim();
-    let (model, style) = if model.is_empty() {
-        ("no model", dim)
+    let raw_model = state.header.model.trim();
+    let (model, style) = if raw_model.is_empty() {
+        ("no model".to_owned(), dim)
     } else {
-        (model, Style::default().fg(theme.fg))
+        (
+            state.model_display_name(raw_model),
+            Style::default().fg(theme.fg),
+        )
     };
     let model_room = width.saturating_sub(mode.len() + 3);
-    let mut provider = state
-        .catalog
-        .model_route
-        .map_or_else(String::new, |route| format!(" · {route}"));
+    let mut provider = state.catalog.model_route.map_or_else(String::new, |route| {
+        format!(" · {}", dx_core::route::display_name(route))
+    });
     let mut effort = if state.reasoning.effort == dx_core::provider::ReasoningEffort::Default {
         String::new()
     } else {
         format!(" · {}", state.reasoning.effort.label())
     };
-    if Span::raw(model).width() + provider.chars().count() + effort.chars().count() > model_room {
+    if Span::raw(&model).width() + Span::raw(&provider).width() + Span::raw(&effort).width()
+        > model_room
+    {
         effort.clear();
     }
-    if Span::raw(model).width() + provider.chars().count() > model_room {
+    if Span::raw(&model).width() + Span::raw(&provider).width() > model_room {
         provider.clear();
     }
 
@@ -2650,7 +2678,7 @@ fn composer_identity(state: &AppState, width: usize) -> Line<'static> {
     if model_room != 0 {
         spans.extend([
             Span::styled(" · ", dim),
-            Span::styled(elide(model, model_room), style),
+            Span::styled(elide(&model, model_room), style),
             Span::styled(provider, dim),
             Span::styled(effort, Style::default().fg(theme.warning)),
         ]);
@@ -2888,11 +2916,7 @@ fn render_login(frame: &mut Frame, area: Rect, state: &AppState, login: &crate::
 
 /// The provider name an API-key prompt shows.
 fn provider_name(provider: &str) -> &str {
-    match provider {
-        "openrouter" => "OpenRouter",
-        "opencode-go" => "OpenCode Go",
-        other => other,
-    }
+    dx_core::route::display_name(provider)
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -3402,7 +3426,7 @@ mod tests {
             assert!(
                 screen
                     .lines()
-                    .any(|row| row.contains("> vendor/15-") && row.contains("-15 [openrouter]")),
+                    .any(|row| row.contains("> vendor/15-") && row.contains("-15 [OpenRouter]")),
                 "{screen}"
             );
             assert!(screen.contains("Esc close"), "{screen}");

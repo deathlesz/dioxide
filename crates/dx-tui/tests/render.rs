@@ -363,6 +363,33 @@ fn captured_shell_text_is_clean_and_dim() {
 }
 
 #[test]
+fn a_turn_summary_uses_the_friendly_model_name() {
+    let mut app = state();
+    app.catalog.model_route = Some("opencode-go");
+    app.catalog.models = vec![
+        dx_tui::bridge::ModelRow::new("deepseek-v4.1-flash", Some("opencode-go".into()))
+            .with_name(Some("DeepSeek V4.1 Flash 1214".into())),
+    ];
+    app.header.model = "deepseek-v4.1-flash".into();
+    app.apply_event(AgentEvent::TurnStarted { turn: 1 });
+    app.apply_event(AgentEvent::TextCompleted {
+        text: "done".into(),
+    });
+    app.apply_event(AgentEvent::TurnFinished {
+        reason: TurnFinishReason::Stop,
+        turn: 1,
+    });
+
+    let screen = draw(&mut app, 100, 24);
+
+    assert!(
+        screen.contains("Coding · DeepSeek V4.1 Flash 1214"),
+        "{screen}"
+    );
+    assert!(!screen.contains("deepseek-v4.1-flash"), "{screen}");
+}
+
+#[test]
 fn a_turn_summary_reports_duration_and_rate_only_when_available() {
     use dx_core::policy::Mode;
     use std::time::Duration;
@@ -503,6 +530,23 @@ fn the_dashboard_shows_composer_identity_and_a_one_row_footer() {
     assert!(screen.contains("? commands"), "{screen}");
     assert!(!screen.contains("ctrl+o expand"), "{screen}");
     assert!(!screen.contains("↑? ↓?"), "{screen}");
+}
+
+#[test]
+fn the_composer_uses_friendly_model_and_provider_names() {
+    let mut app = state();
+    app.catalog.model_route = Some("opencode-go");
+    app.catalog.models = vec![
+        dx_tui::bridge::ModelRow::new("deepseek-v4.1-flash", Some("opencode-go".into()))
+            .with_name(Some("DeepSeek V4.1 Flash 1214".into())),
+    ];
+    app.header.model = "deepseek-v4.1-flash".into();
+
+    let screen = draw(&mut app, 120, 30);
+
+    assert!(screen.contains("DeepSeek V4.1 Flash 1214"), "{screen}");
+    assert!(screen.contains("OpenCode Go"), "{screen}");
+    assert!(!screen.contains(" · opencode-go"), "{screen}");
 }
 
 #[test]
@@ -2714,19 +2758,22 @@ fn an_image_caption_stays_readable_on_a_narrow_terminal() {
 }
 
 #[test]
-fn the_picker_shows_each_rows_provider_in_brackets() {
+fn the_picker_shows_friendly_model_and_provider_names_with_the_slug() {
     let mut app = state();
 
     app.catalog.models = vec![
-        dx_tui::bridge::ModelRow::new("vendor/sol", Some("openrouter".to_owned())),
+        dx_tui::bridge::ModelRow::new("vendor/sol", Some("openrouter".to_owned()))
+            .with_name(Some("Sol Pro".to_owned())),
         dx_tui::bridge::ModelRow::new("kimi-k3", Some("opencode-go".to_owned())),
     ];
     app.catalog.picker = Some(0);
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("vendor/sol [openrouter]"), "{screen}");
-    assert!(screen.contains("kimi-k3 [opencode-go]"), "{screen}");
+    assert!(screen.contains("Sol Pro (vendor/sol)"), "{screen}");
+    assert!(screen.contains("[OpenRouter]"), "{screen}");
+    assert!(screen.contains("kimi-k3 [OpenCode Go]"), "{screen}");
+    assert!(!screen.contains("[opencode-go]"), "{screen}");
 }
 
 /// A codemode call the journal dispatched and never answered still shows its
@@ -4194,17 +4241,21 @@ fn usage_tabs_render_each_scope() {
     for field in ["Go allowance", "Go list cost", "Legacy cost", "Unavailable"] {
         assert!(!screen.contains(field), "{screen}");
     }
-    assert!(!screen.contains("openrouter:vendor/model-a"));
+    assert!(!screen.contains("OpenRouter · vendor/model-a"));
     assert!(!screen.contains("Snapshot ") && !screen.contains("Coverage details"));
+    app.catalog.models = vec![
+        dx_tui::bridge::ModelRow::new("vendor/model-a", Some("openrouter".into()))
+            .with_name(Some("Vendor Model A".into())),
+    ];
     app.step_usage_section(true);
     let models = draw(&mut app, 180, 80);
     assert!(
-        models.contains("openrouter:vendor/model-a") && !models.contains("reviewer"),
+        models.contains("OpenRouter · Vendor Model A") && !models.contains("reviewer"),
         "{models}"
     );
     let positions: Vec<_> = models
         .lines()
-        .filter(|l| l.contains("openrouter:"))
+        .filter(|l| l.contains("OpenRouter ·"))
         // draw emits one symbol per cell, including the continuation of 界.
         .map(|l| l.split_once("42K+").unwrap().0.chars().count())
         .collect();
