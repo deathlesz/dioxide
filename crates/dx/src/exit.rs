@@ -19,5 +19,11 @@ pub const INPUT_REQUIRED: i32 = 3;
 /// the run as a failure.
 pub const BUDGET_EXHAUSTED: i32 = 4;
 
-/// The run was interrupted by the user.
+/// The run was interrupted by the user (SIGINT / Ctrl-C).
 pub const INTERRUPTED: i32 = 130;
+
+/// The run was terminated by SIGHUP.
+pub const HUNG_UP: i32 = 129;
+
+/// The run was terminated by SIGTERM.
+pub const TERMINATED: i32 = 143;

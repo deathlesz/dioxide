@@ -82,6 +82,8 @@ struct Behaviour {
     /// Answer `initialize` with a session id and hold the session's `DELETE`.
     termination: Option<Termination>,
     read_only_hint: Option<bool>,
+    /// Record a `tools/call` and never answer it.
+    hang_tool_call: bool,
 }
 
 /// A held session termination.
@@ -233,6 +235,14 @@ async fn serve(
             termination.hold().await;
 
             return terminate(stream).await;
+        }
+
+        if behaviour.hang_tool_call && request["method"] == "tools/call" {
+            // Keep the connection open and never send a response, so the
+            // caller must enforce its own deadline.
+            tokio::time::sleep(Duration::from_secs(300)).await;
+
+            return Ok(());
         }
 
         let mut response = respond(&request);
@@ -828,6 +838,56 @@ async fn codemode_overlap_requires_plan_trust_and_a_tool_read_only_hint() {
         );
         hub.stop_all().await;
     }
+}
+
+#[tokio::test]
+async fn a_hanging_remote_tool_call_times_out_instead_of_blocking_the_turn() {
+    let fixture = fixture(Behaviour {
+        hang_tool_call: true,
+        ..Behaviour::default()
+    })
+    .await;
+    let mut ctx = context();
+    ctx.default_timeout = Duration::from_millis(150);
+    let mut warnings = Vec::new();
+    let hub = McpHub::start(
+        vec![remote(fixture.url(), None, &[])],
+        &ctx,
+        Duration::from_secs(5),
+        &mut warnings,
+    )
+    .await;
+
+    assert_eq!(hub.state("remote"), Some(&ServerState::Ready { tools: 1 }));
+    let tool = hub.tools().pop().expect("the lookup tool");
+    let call = ToolCall::new(
+        "call-1",
+        "mcp__remote__lookup",
+        json!({ "query": "anything" }),
+    );
+    let started = std::time::Instant::now();
+
+    let error = tokio::time::timeout(Duration::from_secs(3), tool.execute(&call, &ctx))
+        .await
+        .expect("the call must be bounded by its timeout")
+        .expect_err("a server that never answers is an error");
+
+    assert!(
+        error.to_string().contains("did not answer") && error.to_string().contains("within 150 ms"),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the timeout took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        fixture
+            .methods()
+            .iter()
+            .any(|method| method == "tools/call"),
+        "the server received the call that timed out"
+    );
 }
 
 #[tokio::test]

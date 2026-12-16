@@ -181,12 +181,23 @@ impl Tool for McpTool {
         let request =
             CallToolRequestParams::new(self.remote_name.clone()).with_arguments(arguments);
 
-        let result = client.call_tool(request).await.map_err(|error| {
-            ToolError::Failed(format!(
-                "MCP server `{}` could not run `{}`: {error}",
-                self.server, self.remote_name
-            ))
-        })?;
+        let timeout = ctx.default_timeout;
+        let result = tokio::time::timeout(timeout, client.call_tool(request))
+            .await
+            .map_err(|_| {
+                ToolError::Failed(format!(
+                    "MCP server `{}` did not answer `{}` within {} ms",
+                    self.server,
+                    self.remote_name,
+                    timeout.as_millis()
+                ))
+            })?
+            .map_err(|error| {
+                ToolError::Failed(format!(
+                    "MCP server `{}` could not run `{}`: {error}",
+                    self.server, self.remote_name
+                ))
+            })?;
 
         finish(result, ctx.max_output_bytes)
     }

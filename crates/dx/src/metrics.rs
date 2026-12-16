@@ -18,10 +18,37 @@ use std::sync::Arc;
 
 use crate::session::SessionJournal;
 
-/// Flush the selected session's measurement sink at an explicit boundary.
+/// Flush the selected session's measurement sink and journal at a shutdown or
+/// session-switch boundary.
+///
+/// The journal barrier is bounded: a stalled filesystem may delay exit only up
+/// to this limit and a failure is reported rather than trapping the process.
+const JOURNAL_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Flush the selected session's measurement sink and sync its journal.
+///
+/// Every shutdown path calls this after pausing members and stopping managed
+/// work, so state records written through the buffered append (member pauses,
+/// reports, rosters, and swarm records) are put on disk before exit.
 pub(crate) async fn flush_journal(journal: Option<&Arc<SessionJournal>>) {
     if let Some(journal) = journal {
         dx_core::metrics::flush_sink(Some(journal.metrics_sink())).await;
+
+        match tokio::time::timeout(JOURNAL_SYNC_TIMEOUT, journal.sync()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    session = journal.id().as_str(),
+                    "could not flush the session journal at shutdown: {error}"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    session = journal.id().as_str(),
+                    "timed out flushing the session journal at shutdown"
+                );
+            }
+        }
     }
 }
 

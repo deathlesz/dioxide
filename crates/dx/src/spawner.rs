@@ -93,7 +93,16 @@ impl SpawnerState {
 
         // The previous session's members must not outlive the switch: their
         // state changes and reports would be journaled into the new session.
+        let previous_journal = self.runtime.journal();
         self.pause_members().await;
+        if let Some(journal) = previous_journal
+            && let Err(error) = journal.sync().await
+        {
+            tracing::warn!(
+                session = journal.id().as_str(),
+                "cannot sync the session journal before switching: {error}"
+            );
+        }
         self.registry.abandon_all();
 
         // Kept beside the binding: `switch_session` takes the journal, and the
@@ -634,7 +643,8 @@ impl SessionSpawner {
                     && !routing.provider_authenticated(pin.route)
                 {
                     return Err(format!(
-                        "`{raw}` needs a credential for {}; run /login {} first",
+                        "`{raw}` needs a credential for {}; run `dx login {}` or `/login {}` first",
+                        pin.route.id(),
                         pin.route.id(),
                         pin.route.id()
                     ));
@@ -2773,6 +2783,7 @@ mod member_tests {
             .expect("the member starts");
 
         assert_eq!(state.registry.working(), 1, "one member is running");
+        let barriers = journal.barriers_for_test();
 
         // What `/new` does: adopt a session that has no roster of its own.
         state
@@ -2784,6 +2795,10 @@ mod member_tests {
             member_states(&paths, &journal),
             vec!["paused".to_owned()],
             "the interruption is recorded in the journal the member belonged to"
+        );
+        assert!(
+            journal.barriers_for_test() > barriers,
+            "the pause record must be synced before the session switch"
         );
 
         let handles = launcher

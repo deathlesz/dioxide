@@ -18,6 +18,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long teardown waits for the reader thread to notice the stop flag.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// The terminal input channel closed while the interface was still running.
+///
+/// This is different from having no event queued yet: the reader thread is gone,
+/// so no later keystroke can arrive and the interface must stop instead of
+/// waiting forever without input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputClosed;
+
 /// A single owner of the terminal event reader, with an awaitable receiver.
 pub(crate) struct EventReader {
     rx: mpsc::UnboundedReceiver<Event>,
@@ -34,7 +42,7 @@ impl EventReader {
     /// frame from being drawn while the source is still being built. It is not
     /// a correctness fix — a keystroke written before the source exists stays
     /// queued in the terminal and is read once the source is.
-    pub(crate) fn spawn() -> Self {
+    pub(crate) fn spawn() -> std::io::Result<Self> {
         let _ = event::poll(Duration::ZERO);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -73,10 +81,13 @@ impl EventReader {
                         }
                     }
                 }
-            })
-            .ok();
+            })?;
 
-        Self { rx, stop, handle }
+        Ok(Self {
+            rx,
+            stop,
+            handle: Some(handle),
+        })
     }
 
     /// A reader backed by an explicit channel, for tests that drive the loop
@@ -96,8 +107,15 @@ impl EventReader {
     }
 
     /// Take an already queued event without waiting.
-    pub(crate) fn try_recv(&mut self) -> Option<Event> {
-        self.rx.try_recv().ok()
+    ///
+    /// `Ok(None)` means the queue is empty but the reader is still alive;
+    /// `Err(InputClosed)` means no later event can ever arrive.
+    pub(crate) fn try_recv(&mut self) -> Result<Option<Event>, InputClosed> {
+        match self.rx.try_recv() {
+            Ok(event) => Ok(Some(event)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(InputClosed),
+        }
     }
 
     /// Ask the reader to stop and wait for it, detaching if it does not.
@@ -144,11 +162,16 @@ mod tests {
 
         tx.send(event.clone()).unwrap();
 
-        assert_eq!(reader.try_recv(), Some(event.clone()));
-        assert_eq!(reader.try_recv(), None);
+        assert_eq!(reader.try_recv(), Ok(Some(event.clone())));
+        assert_eq!(reader.try_recv(), Ok(None));
 
         drop(tx);
 
+        assert_eq!(
+            reader.try_recv(),
+            Err(super::InputClosed),
+            "a dropped sender is distinguishable from an empty queue"
+        );
         assert_eq!(reader.recv().await, None, "a dropped sender ends input");
     }
 

@@ -11,20 +11,24 @@
 //! without a screen of the child's conversation passing through the parent.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttempt, UsageRecord};
+use dx_core::journal::{
+    AgentJournal, CompactionRecord, JournalError, ModelAttempt, ReasoningRecord, UsageRecord,
+};
 use dx_core::message::Message;
 use dx_core::subagent::AgentId;
 use dx_core::tool::{ToolCall, ToolResult};
 use dx_core::usage::Usage;
 
+use crate::session::MAX_JOURNAL_BYTES;
 #[cfg(test)]
 use crate::session::journal_read::RecordScan;
+use crate::session::load::{ChildTailRepair, child_tail_repair};
 use crate::state::{ensure_private_dir, ensure_private_file};
 use crate::usage::{Decimal, UsageLedger};
 
@@ -52,6 +56,9 @@ struct Line<'a, T: serde::Serialize> {
 /// lets the live event for the same request merge without counting twice.
 pub struct ChildView {
     pub nested_audit: Vec<dx_core::codemode::AuditCall>,
+    /// Display-only reasoning blocks replayed ahead of the messages they
+    /// preceded; never part of `conversation`.
+    pub reasoning_history: Vec<dx_core::event::HistoryReasoning>,
     /// The member's conversation as its transcript view shows it.
     pub conversation: dx_core::message::Conversation,
     /// Every usage record the journal carries, in the order it recorded them.
@@ -166,7 +173,10 @@ impl ChildJournal {
     /// repeat side effects. A journal that does not exist is a member that never
     /// ran a turn, so the conversation starts empty.
     pub fn load_resume(session_dir: &Path, agent: &str) -> Result<ChildResume, JournalError> {
-        let (path, bytes) = Self::read(session_dir, agent)?;
+        let path = Self::path_for(session_dir, agent);
+        // Reopen for append only after any torn final record has been repaired,
+        // so the next record cannot be concatenated onto a partial line.
+        let bytes = repair_tail(&path)?;
 
         crate::session::load::replay_child_resume(&bytes).map_err(|error| {
             JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
@@ -189,7 +199,7 @@ impl ChildJournal {
         working: bool,
     ) -> Result<ChildView, JournalError> {
         let (path, bytes) = Self::read(session_dir, agent)?;
-        let (conversation, nested_audit) =
+        let (conversation, nested_audit, reasoning_history) =
             crate::session::load::replay_child_journal_for_view(&bytes, working).map_err(
                 |error| JournalError::new(format!("cannot rebuild {}: {error}", path.display())),
             )?;
@@ -197,6 +207,7 @@ impl ChildJournal {
         Ok(ChildView {
             conversation,
             nested_audit,
+            reasoning_history,
             usage: scanned_usage(&bytes),
         })
     }
@@ -205,16 +216,7 @@ impl ChildJournal {
     /// that never ran a turn, so it reads as empty.
     fn read(session_dir: &Path, agent: &str) -> Result<(PathBuf, Vec<u8>), JournalError> {
         let path = Self::path_for(session_dir, agent);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(JournalError::new(format!(
-                    "cannot read {}: {error}",
-                    path.display()
-                )));
-            }
-        };
+        let bytes = read_bounded(&path)?;
 
         Ok((path, bytes))
     }
@@ -294,6 +296,7 @@ fn ensure_open(file: &Mutex<Option<File>>, path: &Path) -> Result<(), JournalErr
         ensure_private_file(path).map_err(|error| {
             JournalError::new(format!("cannot create {}: {error}", path.display()))
         })?;
+        repair_pending_tail(path)?;
 
         let opened = OpenOptions::new()
             .create(true)
@@ -307,6 +310,155 @@ fn ensure_open(file: &Mutex<Option<File>>, path: &Path) -> Result<(), JournalErr
     }
 
     Ok(())
+}
+
+/// Read a child journal through the same memory bound as the root journal.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, JournalError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(JournalError::new(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+
+    file.take(MAX_JOURNAL_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| JournalError::new(format!("cannot read {}: {error}", path.display())))?;
+
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(JournalError::new(format!(
+            "session journal {} is larger than the {MAX_JOURNAL_BYTES}-byte load limit; archive or delete it to resume",
+            path.display()
+        )));
+    }
+
+    Ok(bytes)
+}
+
+/// Sync the journal file and the three ancestor directories that publish it.
+fn sync_directories(path: &Path) -> std::io::Result<()> {
+    for dir in path.ancestors().skip(1).take(3) {
+        File::open(dir)?.sync_all()?;
+    }
+
+    Ok(())
+}
+
+/// Repair a child journal's torn tail if its last byte is not a newline.
+///
+/// A journal already ending on a record boundary needs no read or rewrite, so
+/// the common append path does not scan an existing transcript.
+fn repair_pending_tail(path: &Path) -> Result<(), JournalError> {
+    let mut probe = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(JournalError::new(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+
+    if probe.metadata().map(|meta| meta.len()).unwrap_or(0) == 0 {
+        return Ok(());
+    }
+
+    probe
+        .seek(SeekFrom::End(-1))
+        .map_err(|error| JournalError::new(format!("cannot read {}: {error}", path.display())))?;
+    let mut last = [0_u8; 1];
+    probe
+        .read_exact(&mut last)
+        .map_err(|error| JournalError::new(format!("cannot read {}: {error}", path.display())))?;
+
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+
+    let _ = repair_tail(path)?;
+
+    Ok(())
+}
+
+/// Validate and repair the unterminated final record of a child journal.
+///
+/// A complete record missing only its newline is terminated. A torn write is
+/// truncated to the previous record boundary. Complete JSON that this build
+/// cannot decode is left alone so the strict replay reports it instead of
+/// silently losing a record. The repaired file and its directories are synced
+/// before the caller appends or replays it.
+fn repair_tail(path: &Path) -> Result<Vec<u8>, JournalError> {
+    let bytes = read_bounded(path)?;
+
+    if bytes.is_empty() {
+        return Ok(bytes);
+    }
+
+    let accepted = match child_tail_repair(&bytes) {
+        ChildTailRepair::Clean => return Ok(bytes),
+        ChildTailRepair::Terminate => {
+            let mut file = OpenOptions::new().write(true).open(path).map_err(|error| {
+                JournalError::new(format!("cannot open {}: {error}", path.display()))
+            })?;
+            file.seek(SeekFrom::End(0)).map_err(|error| {
+                JournalError::new(format!("cannot repair {}: {error}", path.display()))
+            })?;
+            file.write_all(b"\n").map_err(|error| {
+                JournalError::new(format!("cannot repair {}: {error}", path.display()))
+            })?;
+            file.sync_data().map_err(|error| {
+                JournalError::new(format!("cannot sync {}: {error}", path.display()))
+            })?;
+            sync_directories(path).map_err(|error| {
+                JournalError::new(format!("cannot sync {}: {error}", path.display()))
+            })?;
+
+            return Ok(bytes);
+        }
+        ChildTailRepair::Truncate(accepted) => accepted,
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| JournalError::new(format!("cannot open {}: {error}", path.display())))?;
+    file.set_len(accepted as u64)
+        .map_err(|error| JournalError::new(format!("cannot repair {}: {error}", path.display())))?;
+    file.sync_data()
+        .map_err(|error| JournalError::new(format!("cannot sync {}: {error}", path.display())))?;
+    sync_directories(path)
+        .map_err(|error| JournalError::new(format!("cannot sync {}: {error}", path.display())))?;
+
+    Ok(bytes[..accepted].to_vec())
+}
+
+/// Put the child journal file and the directories publishing it on disk.
+async fn sync_child_journal(
+    file: &std::sync::Arc<Mutex<Option<File>>>,
+    path: &Path,
+) -> Result<(), JournalError> {
+    let file = std::sync::Arc::clone(file);
+    let path = path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let guard = file.lock().unwrap_or_else(|poison| poison.into_inner());
+        let file = guard
+            .as_ref()
+            .ok_or_else(|| JournalError::new("no child journal to sync"))?;
+        let failure = |error| JournalError::new(format!("cannot sync {}: {error}", path.display()));
+        file.sync_data().map_err(failure)?;
+        sync_directories(&path).map_err(failure)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| JournalError::new(format!("the journal sync stopped: {error}")))?
 }
 
 /// Append one rendered record to the open file, and flush it.
@@ -335,6 +487,10 @@ impl AgentJournal for ChildJournal {
         }
 
         self.record("message", &Record { message }).await
+    }
+
+    async fn record_reasoning(&self, reasoning: &ReasoningRecord) -> Result<(), JournalError> {
+        self.record("reasoning", reasoning).await
     }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
@@ -458,38 +614,18 @@ impl AgentJournal for ChildJournal {
     }
 
     async fn sync_nested(&self) -> Result<(), JournalError> {
-        let file = std::sync::Arc::clone(&self.file);
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let guard = file.lock().unwrap_or_else(|poison| poison.into_inner());
-            let file = guard
-                .as_ref()
-                .ok_or_else(|| JournalError::new("no child journal to sync"))?;
-            let failure =
-                |error| JournalError::new(format!("cannot sync {}: {error}", path.display()));
-            file.sync_data().map_err(failure)?;
-            // Publish journal.jsonl, agents/<id>, and the agents directory
-            // itself. The session directory is published by the root journal.
-            for dir in path.ancestors().skip(1).take(3) {
-                File::open(dir)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(failure)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|error| JournalError::new(format!("the journal sync stopped: {error}")))?
+        sync_child_journal(&self.file, &self.path).await
     }
 
-    /// Ordinary child records keep their existing append/flush behavior.
+    /// Make every record written so far durable.
     ///
-    /// It has no separate barrier because it is the member's own record: a
-    /// restored member replays this file through [`Self::load_resume`],
-    /// and every record is written with one buffered append that flushes, so the
-    /// append is the whole contract. The root journal keeps the roster and the
-    /// reports, and this file keeps the conversation they describe.
+    /// A child's top-level dispatch intent and outcome use this barrier before
+    /// the tool runs or the result is returned, so an OS crash or power loss
+    /// cannot lose the record after a side effect. The file and the three
+    /// directories that publish it are synced, exactly like a nested call's
+    /// separate barrier.
     async fn sync(&self) -> Result<(), JournalError> {
-        Ok(())
+        sync_child_journal(&self.file, &self.path).await
     }
 }
 
@@ -978,6 +1114,172 @@ mod tests {
             & 0o777;
 
         assert_eq!(mode, 0o600, "a child journal is owner-only");
+    }
+
+    #[tokio::test]
+    async fn a_torn_child_tail_is_repaired_before_the_next_append() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+        let path = ChildJournal::path_for(dir.path(), "a1");
+
+        journal
+            .record_message(&Message::user_text("before"))
+            .await
+            .expect("message");
+        append_raw(
+            &path,
+            "{\"v\":1,\"at\":2,\"kind\":\"message\",\"record\":{\"message\":",
+        );
+        drop(journal);
+
+        // The in-memory replay ignores a torn tail, and the repair removes it
+        // from the file before a new writer can append onto the partial line.
+        let resumed = ChildJournal::load_resume(dir.path(), "a1").expect("resume");
+
+        assert_eq!(resumed.conversation.messages().len(), 1);
+        assert!(std::fs::read(&path).expect("read").ends_with(b"\n"));
+        assert_eq!(lines(&path).len(), 1);
+
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+
+        journal
+            .record_message(&Message::user_text("after"))
+            .await
+            .expect("append after torn tail");
+        drop(journal);
+
+        let resumed = ChildJournal::load_resume(dir.path(), "a1").expect("reload");
+        let texts: Vec<String> = resumed
+            .conversation
+            .messages()
+            .iter()
+            .map(Message::text)
+            .collect();
+
+        assert_eq!(texts, ["before", "after"]);
+        assert_eq!(lines(&path).len(), 2, "every record remains a JSON line");
+    }
+
+    #[tokio::test]
+    async fn a_complete_unterminated_child_record_is_terminated_before_append() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+        let path = ChildJournal::path_for(dir.path(), "a1");
+
+        journal
+            .record_message(&Message::user_text("before"))
+            .await
+            .expect("message");
+        drop(journal);
+
+        let bytes = std::fs::read(&path).expect("read");
+        let without_newline = bytes.strip_suffix(b"\n").expect("newline").to_vec();
+
+        std::fs::write(&path, &without_newline).expect("strip newline");
+
+        // Replay keeps the complete record and terminates it in place.
+        let resumed = ChildJournal::load_resume(dir.path(), "a1").expect("resume");
+
+        assert_eq!(resumed.conversation.messages().len(), 1);
+        assert!(std::fs::read(&path).expect("read").ends_with(b"\n"));
+
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+
+        journal
+            .record_message(&Message::user_text("after"))
+            .await
+            .expect("append after complete unterminated record");
+        drop(journal);
+
+        let resumed = ChildJournal::load_resume(dir.path(), "a1").expect("reload");
+        let texts: Vec<String> = resumed
+            .conversation
+            .messages()
+            .iter()
+            .map(Message::text)
+            .collect();
+
+        assert_eq!(texts, ["before", "after"]);
+        assert_eq!(lines(&path).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_child_journal_refuses_an_unknown_version() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = ChildJournal::path_for(dir.path(), "a1");
+
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(
+            &path,
+            "{\"v\":9,\"at\":2,\"kind\":\"message\",\"record\":{\"message\":{\"role\":\"user\",\"content\":[{\"kind\":\"text\",\"text\":\"future\"}]}}}\n",
+        )
+        .expect("write future version");
+
+        let error = ChildJournal::load_resume(dir.path(), "a1")
+            .err()
+            .expect("future version");
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported child journal version 9"),
+            "{error}"
+        );
+
+        let error = ChildJournal::load_view(dir.path(), "a1", false)
+            .err()
+            .expect("view");
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported child journal version 9"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_journal_read_is_bounded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = ChildJournal::path_for(dir.path(), "a1");
+
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+
+        let file = std::fs::File::create(&path).expect("create");
+
+        file.set_len(crate::session::MAX_JOURNAL_BYTES + 1)
+            .expect("sparse over-limit journal");
+        drop(file);
+
+        let error = ChildJournal::load_view(dir.path(), "a1", false)
+            .err()
+            .expect("too large");
+
+        assert!(error.to_string().contains("larger than"), "{error}");
+
+        let error = ChildJournal::load_resume(dir.path(), "a1")
+            .err()
+            .expect("too large");
+
+        assert!(error.to_string().contains("larger than"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_top_level_child_sync_barrier_refuses_an_unreachable_journal() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = ChildJournal::new(dir.path(), "s1", "a1", None);
+
+        journal
+            .record_message(&Message::user_text("intent"))
+            .await
+            .expect("recorded");
+        std::fs::rename(dir.path().join("agents"), dir.path().join("moved"))
+            .expect("move directory");
+
+        assert!(
+            journal.sync().await.is_err(),
+            "the top-level barrier must sync the file and its publishing directories"
+        );
     }
 
     #[tokio::test]

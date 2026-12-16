@@ -81,6 +81,19 @@ pub fn build_client_with_proxy(
         .map_err(|error| ProviderError::Transport(error.to_string()))
 }
 
+/// How long establishing a connection may take when a caller has no tighter
+/// deadline of its own.
+///
+/// A remote endpoint that accepts no connection would otherwise hold a request
+/// or MCP startup open indefinitely on a network that silently drops packets.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long one response read may stall before the HTTP stack gives up.
+///
+/// This is a per-read timeout, not a total request deadline: a streaming model
+/// response may keep arriving for much longer as long as bytes keep arriving.
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Start an HTTP client builder with dx's bundled Mozilla trust roots.
 pub fn tls_client_builder() -> reqwest::ClientBuilder {
     let mut roots = rustls::RootCertStore::empty();
@@ -91,7 +104,10 @@ pub fn tls_client_builder() -> reqwest::ClientBuilder {
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    reqwest::Client::builder().use_preconfigured_tls(tls)
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
 }
 
 /// Receiver half of a streamed completion tied to its HTTP pump.
