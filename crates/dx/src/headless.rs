@@ -326,9 +326,15 @@ impl<W: Write> Renderer<W> {
                 state,
                 exit_code,
             } => {
+                self.close_text()?;
+
+                let exit = exit_code
+                    .map(|code| format!(", exit {code}"))
+                    .unwrap_or_default();
+
                 writeln!(
                     self.out,
-                    "[{}: {}, exit {exit_code:?}]",
+                    "[{}: {}{exit}]",
                     terminal_safe_line(process_id),
                     terminal_safe_line(state.as_str())
                 )?;
@@ -375,17 +381,22 @@ impl<W: Write> Renderer<W> {
                 )?;
 
                 if let Some(path) = worktree {
-                    let path = terminal_safe_line(path);
+                    let path_label = terminal_safe_line(path);
                     let branch_label =
                         terminal_safe_line(branch.as_deref().unwrap_or("(detached)"));
-                    let branch_ref = terminal_safe_line(branch.as_deref().unwrap_or("HEAD"));
+                    let quoted_path = terminal_safe_line(&shell_quote(path));
+                    let quoted_branch =
+                        terminal_safe_line(&shell_quote(branch.as_deref().unwrap_or("HEAD")));
 
                     writeln!(
                         self.out,
-                        "[{} worktree {path} on branch {branch_label}]",
+                        "[{} worktree {path_label} on branch {branch_label}]",
                         terminal_safe_line(agent)
                     )?;
-                    writeln!(self.out, "[inspect: git -C {path} diff {branch_ref}]")?;
+                    writeln!(
+                        self.out,
+                        "[inspect: git -C {quoted_path} diff {quoted_branch}]"
+                    )?;
                 }
 
                 if !summary.trim().is_empty() {
@@ -889,6 +900,25 @@ mod writer_tests {
     }
 }
 
+/// Quote one shell argument portably when it holds anything beyond safe
+/// unquoted characters, so printed inspect commands copy-paste correctly.
+fn shell_quote(text: &str) -> String {
+    let safe = !text.is_empty()
+        && text.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-'
+                )
+        });
+
+    if safe {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! What the headless renderer prints, per event and per format.
@@ -1068,13 +1098,36 @@ mod tests {
                 "input required (question): which file?\n",
             ),
             (
-                "a process status carries the exit code as written",
+                "a process status shows the exit code without a debug wrapper",
                 vec![AgentEvent::ProcessStatus {
                     process_id: "p1".to_owned(),
                     state: ProcessState::Exited,
                     exit_code: Some(0),
                 }],
-                "[p1: exited, exit Some(0)]\n",
+                "[p1: exited, exit 0]\n",
+            ),
+            (
+                "a running process status omits an absent exit code",
+                vec![AgentEvent::ProcessStatus {
+                    process_id: "p1".to_owned(),
+                    state: ProcessState::Running,
+                    exit_code: None,
+                }],
+                "[p1: running]\n",
+            ),
+            (
+                "a process status closes the answer line it interrupted",
+                vec![
+                    AgentEvent::TextDelta {
+                        text: "still working".to_owned(),
+                    },
+                    AgentEvent::ProcessStatus {
+                        process_id: "p1".to_owned(),
+                        state: ProcessState::Running,
+                        exit_code: None,
+                    },
+                ],
+                "still working\n[p1: running]\n",
             ),
             (
                 "a child that started names its role and isolation",
@@ -1143,6 +1196,23 @@ mod tests {
                 "[a1 sleeping after 3 step(s) in 1200 ms]\n\
              [a1 worktree /tmp/tree on branch dx/a1]\n\
              [inspect: git -C /tmp/tree diff dx/a1]\n\
+             edited two files\n",
+            ),
+            (
+                "a worktree path and branch with spaces are shell-quoted in the inspect hint",
+                vec![AgentEvent::AgentFinished {
+                    agent: "a1".to_owned(),
+                    role: "worker".to_owned(),
+                    status: ChildStatus::Sleeping,
+                    summary: "edited two files".to_owned(),
+                    steps: 3,
+                    worktree: Some("/tmp/my tree".to_owned()),
+                    branch: Some("dx/a 1".to_owned()),
+                    elapsed_ms: 1_200,
+                }],
+                "[a1 sleeping after 3 step(s) in 1200 ms]\n\
+             [a1 worktree /tmp/my tree on branch dx/a 1]\n\
+             [inspect: git -C '/tmp/my tree' diff 'dx/a 1']\n\
              edited two files\n",
             ),
             (

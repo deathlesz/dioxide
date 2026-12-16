@@ -379,15 +379,35 @@ fn describe_initialize_error(config: &ServerConfig, error: ClientInitializeError
     if looks_like_oauth(&detail) {
         return format!(
             "server `{}` requires interactive OAuth, which dx does not implement; configure a \
-             static token with `bearer_token_env` instead ({detail})",
-            config.name
+             static token with `bearer_token_env` instead ({})",
+            config.name,
+            bounded_detail(&detail)
         );
     }
 
     format!(
-        "server `{}` failed to initialize over {transport}: {detail}",
-        config.name
+        "server `{}` failed to initialize over {transport}: {}",
+        config.name,
+        bounded_detail(&detail)
     )
+}
+
+/// Longest server-provided initialization detail kept in an error message.
+const DETAIL_LIMIT: usize = 1_500;
+
+/// Bound an untrusted server detail on a character boundary.
+fn bounded_detail(text: &str) -> String {
+    if text.len() <= DETAIL_LIMIT {
+        return text.to_owned();
+    }
+
+    let mut end = DETAIL_LIMIT;
+
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    format!("{}…", &text[..end])
 }
 
 /// Whether a failure is the server demanding an interactive OAuth flow.
@@ -403,7 +423,7 @@ fn looks_like_oauth(detail: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_oauth, validate_endpoint};
+    use super::{DETAIL_LIMIT, bounded_detail, looks_like_oauth, validate_endpoint};
 
     #[test]
     fn credentialed_https_and_literal_loopback_endpoints_are_accepted() {
@@ -418,6 +438,17 @@ mod tests {
             );
         }
         assert!(validate_endpoint("remote", "http://example.test/mcp", false).is_ok());
+    }
+
+    #[test]
+    fn oversized_server_details_are_bounded_on_a_character_boundary() {
+        let huge = format!("é{}", "x".repeat(4_000));
+        let bounded = bounded_detail(&huge);
+
+        assert!(bounded.len() <= DETAIL_LIMIT + '…'.len_utf8());
+        assert!(bounded.ends_with('…'));
+        assert!(bounded.starts_with('é'));
+        assert_eq!(bounded_detail("short"), "short");
     }
 
     #[test]

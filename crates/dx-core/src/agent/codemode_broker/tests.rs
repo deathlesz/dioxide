@@ -1544,6 +1544,16 @@ async fn worker_failure_marks_dispatched_calls_indeterminate_and_queued_ones_not
         "the worker failure is the reported reason: {}",
         result.content
     );
+    assert!(
+        result.content.contains("edit_file: outcome unknown"),
+        "the uncertain nested call is named in plain language: {}",
+        result.content
+    );
+    assert!(
+        !result.content.contains("Indeterminate"),
+        "an internal status name leaked into the result: {}",
+        result.content
+    );
     let outcomes: Vec<_> = journal
         .results
         .lock()

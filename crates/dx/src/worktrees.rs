@@ -173,7 +173,7 @@ impl GitWorktrees {
         if !output.status.success() {
             return Err(WorktreeError::Failed(format!(
                 "git status failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                git_error(&output.stderr)
             )));
         }
 
@@ -204,7 +204,7 @@ impl GitWorktrees {
         if !output.status.success() {
             return Err(format!(
                 "git for-each-ref failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                git_error(&output.stderr)
             ));
         }
 
@@ -286,7 +286,7 @@ impl GitWorktrees {
         if !output.status.success() {
             return Err(WorktreeError::Failed(format!(
                 "git worktree add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                git_error(&output.stderr)
             )));
         }
 
@@ -482,7 +482,7 @@ impl Worktrees for GitWorktrees {
         if !output.status.success() {
             return Err(WorktreeError::Failed(format!(
                 "git worktree remove failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                git_error(&output.stderr)
             )));
         }
 
@@ -779,10 +779,18 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|error| format!("cannot run git: {error}"))?;
 
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        return Err(git_error(&output.stderr));
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Longest git stderr kept in one error message.
+const GIT_ERROR_LIMIT: usize = 1_500;
+
+/// The bounded stderr text of a failed git command.
+fn git_error(stderr: &[u8]) -> String {
+    bounded(String::from_utf8_lossy(stderr).trim(), GIT_ERROR_LIMIT)
 }
 
 /// How much of `git diff --stat` text a [`Landing`] carries.
@@ -802,9 +810,18 @@ impl GitCall {
         self.code == Some(0)
     }
 
-    /// The message a failed command produces, with its stderr.
+    /// The message a failed command produces, with its stderr when any.
     fn refused(&self, what: &str) -> String {
-        format!("{what}: {}", self.stderr.trim())
+        let stderr = self.stderr.trim();
+
+        if !stderr.is_empty() {
+            return format!("{what}: {stderr}");
+        }
+
+        match self.code {
+            Some(code) => format!("{what} (exit {code})"),
+            None => format!("{what} (terminated by signal)"),
+        }
     }
 }
 
@@ -835,10 +852,12 @@ async fn git_call(dir: &Path, settings: &[&str], args: &[&str]) -> Result<GitCal
             )
         })?;
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
     Ok(GitCall {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        stderr: bounded(stderr.trim(), GIT_ERROR_LIMIT),
     })
 }
 
@@ -1152,7 +1171,7 @@ pub(crate) mod tests {
     use dx_core::subagent::{AgentId, Worktree};
     use dx_core::worktree::{LandError, WorktreeError, Worktrees};
 
-    use super::{GitWorktrees, SessionWorktrees, bounded};
+    use super::{GitCall, GitWorktrees, SessionWorktrees, bounded, git_error};
 
     /// Run one git command with the developer's global configuration ignored.
     ///
@@ -1906,6 +1925,47 @@ pub(crate) mod tests {
         assert!(cut.len() <= 1_000 + 4, "{} bytes", cut.len());
         assert!(cut.ends_with('…'), "the cut is marked: {cut:?}");
         assert!(cut.starts_with("→→→\n"));
+    }
+
+    #[test]
+    fn git_failures_keep_only_a_bounded_stderr_summary() {
+        let stderr = format!("fatal: remote error: {}\n", "x".repeat(4_000));
+        let trimmed = stderr.trim();
+        let failure = GitCall {
+            code: Some(128),
+            stdout: String::new(),
+            stderr: bounded(trimmed, super::GIT_ERROR_LIMIT),
+        };
+
+        let refused = failure.refused("git merge failed");
+
+        assert!(
+            refused.starts_with("git merge failed: fatal: remote error: "),
+            "{refused}"
+        );
+        assert!(refused.len() <= "git merge failed: ".len() + 1_500 + "\n…".len());
+        assert!(refused.ends_with('…'), "{refused}");
+        assert!(git_error(stderr.as_bytes()).ends_with('…'));
+
+        let silent = GitCall {
+            code: Some(128),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            silent.refused("git merge failed"),
+            "git merge failed (exit 128)"
+        );
+
+        let signalled = GitCall {
+            code: None,
+            stdout: String::new(),
+            stderr: "  \n".to_owned(),
+        };
+        assert_eq!(
+            signalled.refused("git merge failed"),
+            "git merge failed (terminated by signal)"
+        );
     }
 
     /// A landing only moves the branch it was started for. A worktree that was

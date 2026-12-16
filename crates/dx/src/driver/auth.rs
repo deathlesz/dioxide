@@ -204,7 +204,7 @@ async fn chatgpt_login(
                 Some(TuiCommand::ChatGptCancel) => return Some(Err(Error::Cancelled)),
                 Some(TuiCommand::ChatGptOpenBrowser) => {
                     if chatgpt_auth::open_browser(&url).await.is_err() {
-                        events.send(AgentEvent::Warning { message: "Could not launch the browser; open the sign-in link manually.".into() });
+                        events.send(AgentEvent::Warning { message: "could not launch the browser; open the sign-in link manually.".into() });
                     }
                 }
                 Some(TuiCommand::ChatGptPaste(value)) => {

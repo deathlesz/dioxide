@@ -422,14 +422,37 @@ fn run_git(directory: Option<&Path>, args: &[&str]) -> Result<String, InstallErr
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Longest git stderr kept in one install error, so a chatty remote cannot
+/// flood the terminal or bury the guidance.
+const MAX_GIT_ERROR_BYTES: usize = 1_500;
+
 fn git_failure(operation: &str, stderr: &[u8], status: std::process::ExitStatus) -> String {
-    let message = String::from_utf8_lossy(stderr).trim().to_owned();
+    let raw = String::from_utf8_lossy(stderr);
+    let message = raw.trim();
 
     if message.is_empty() {
         format!("{operation} failed ({status})")
     } else {
-        format!("{operation} failed: {message}")
+        format!(
+            "{operation} failed: {}",
+            bounded_bytes(message, MAX_GIT_ERROR_BYTES)
+        )
     }
+}
+
+/// Cut `text` to at most `limit` bytes on a character boundary.
+fn bounded_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+
+    let mut end = limit;
+
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    format!("{}…", &text[..end])
 }
 
 fn resolve_revision(repo: &Path, revision: &str) -> Result<String, InstallError> {
@@ -610,7 +633,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        InstallError, InstallOptions, UpdateOutcome, destination_root, install, run_git, update,
+        InstallError, InstallOptions, UpdateOutcome, destination_root, git_failure, install,
+        run_git, update,
     };
     use crate::config::{SkillRoot, SkillSource};
     use crate::skills::SkillCatalog;
@@ -778,6 +802,27 @@ mod tests {
         assert!(installed.path.join("references/checklist.md").is_file());
         assert!(!installed.path.join("README.md").exists());
         assert!(!installed.path.join("skills").exists());
+    }
+
+    #[test]
+    fn a_git_failure_keeps_a_bounded_stderr_summary() {
+        let status = std::process::Command::new("bash")
+            .args(["-c", "exit 1"])
+            .status()
+            .expect("a failing status");
+        let stderr = format!("fatal: remote error: {}\n", "x".repeat(4_000));
+        let message = git_failure("git clone", stderr.as_bytes(), status);
+
+        assert!(
+            message.starts_with("git clone failed: fatal: remote error: "),
+            "{message}"
+        );
+        assert!(
+            message.len() <= "git clone failed: ".len() + 1_500 + "…".len(),
+            "{}",
+            message.len()
+        );
+        assert!(message.ends_with('…'), "{message}");
     }
 
     #[test]

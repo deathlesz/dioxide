@@ -69,7 +69,9 @@ pub(crate) enum Error {
     Reconnect,
     #[error("OpenAI did not confirm the expected ChatGPT account or permissions")]
     Identity,
-    #[error("ChatGPT credential service did not complete the request: {0}")]
+    #[error(
+        "ChatGPT credential service could not complete the request: {0}; try again, or run `dx login chatgpt` if it persists"
+    )]
     Service(String),
 }
 
@@ -907,7 +909,7 @@ fn push_bounded(input: &mut Secret, text: &str) {
 /// Open the sign-in link, telling the terminal when no helper is available.
 async fn launch_browser(url: &str) {
     if open_browser(url).await.is_err() {
-        println!("Could not launch the browser; open the link manually.\r");
+        println!("could not launch the browser; open the sign-in link manually.\r");
     }
 }
 

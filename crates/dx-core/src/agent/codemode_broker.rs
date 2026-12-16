@@ -812,14 +812,14 @@ impl<'a> Broker<'a> {
             count(ToolStatus::NotExecuted),
             count(ToolStatus::Indeterminate)
         );
-        for (name, status) in self
+        for (name, _) in self
             .effects
             .iter()
             .filter(|(_, status)| *status == ToolStatus::Indeterminate)
             .take(4)
         {
             use std::fmt::Write as _;
-            let _ = write!(summary, " {name}: {status:?}.");
+            let _ = write!(summary, " {name}: outcome unknown.");
         }
         summary
     }

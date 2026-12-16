@@ -267,7 +267,10 @@ pub fn is_known_provider(provider: &str) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error("{path} is not a readable credentials file ({source}); delete it and run /login again")]
+    #[error(
+        "{path} is not a readable credentials file ({source}); delete it and sign in again with \
+         `dx login <provider>` or `/login`"
+    )]
     Malformed {
         path: PathBuf,
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -812,6 +815,8 @@ mod tests {
         assert!(matches!(error, AuthError::Malformed { .. }));
         assert!(message.contains("auth.json"), "{message}");
         assert!(message.contains("delete it"), "{message}");
+        assert!(message.contains("`dx login <provider>`"), "{message}");
+        assert!(message.contains("`/login`"), "{message}");
     }
 
     #[test]

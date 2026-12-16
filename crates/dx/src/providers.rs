@@ -515,7 +515,8 @@ fn unavailable(route: Route) -> ProviderError {
     match route {
         Route::ChatGpt => subscription_unavailable(),
         Route::OpenRouter | Route::OpencodeGo => ProviderError::Auth(format!(
-            "no {} credential is configured; run /login {} and try again",
+            "no {} credential is configured; run `dx login {}` or `/login {}` and try again",
+            route.id(),
             route.id(),
             route.id()
         )),
