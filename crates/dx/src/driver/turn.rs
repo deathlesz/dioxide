@@ -229,27 +229,29 @@ pub(super) async fn handoff(
     run(session, runtime, discovery, command_rx, events).await;
 }
 
-/// `TuiCommand::ActivateSkill`: load the skill, then run the argument it came
-/// with, if any.
+/// `TuiCommand::ActivateSkill`: load the skill with its value substituted, then
+/// run one turn from the skill-bearing conversation when a value was supplied.
 pub(super) async fn activate_skill_command(
     session: &mut Session,
     runtime: &mut Runtime,
     discovery: &mut Discovery,
     command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
     name: String,
-    prompt: Option<String>,
+    value: Option<String>,
     events: &Events,
 ) {
-    if !activate_skill(session, &name, events).await {
+    let value = value.filter(|value| !value.trim().is_empty());
+
+    if !activate_skill(session, &name, value.as_deref(), events).await {
         return;
     }
 
-    let Some(prompt) = prompt.filter(|prompt| !prompt.trim().is_empty()) else {
+    if value.is_none() {
         return;
-    };
+    }
 
     if let Some(pending) = discovery.pending() {
-        runtime.queue.add(prompt, &session.journal, events).await;
+        runtime.pending_skill_turn = true;
         events.send(AgentEvent::Warning {
             message: pending.message().to_owned(),
         });
@@ -257,20 +259,17 @@ pub(super) async fn activate_skill_command(
         return;
     }
 
-    if !submit_prompt(
-        session,
-        runtime,
-        prompt,
-        &[],
-        None,
-        dx_core::event::UserMessageSource::Submitted,
-        events,
-    )
-    .await
-    {
-        return;
-    }
+    run(session, runtime, discovery, command_rx, events).await;
+}
 
+/// Run the turn a skill value asked for once startup discovery has settled.
+pub(super) async fn run_pending_skill_turn(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    discovery: &mut Discovery,
+    command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
+    events: &Events,
+) {
     run(session, runtime, discovery, command_rx, events).await;
 }
 
@@ -279,7 +278,12 @@ pub(super) async fn activate_skill_command(
 /// The message is replayed on resume; `history_entries` rebuilds the same
 /// `Skill` card the live event produces instead of echoing the instructions as
 /// prose.
-async fn activate_skill(session: &mut Session, name: &str, events: &Events) -> bool {
+async fn activate_skill(
+    session: &mut Session,
+    name: &str,
+    value: Option<&str>,
+    events: &Events,
+) -> bool {
     let document = match session.skills.load(name) {
         Ok(document) => document,
         Err(message) => {
@@ -288,11 +292,19 @@ async fn activate_skill(session: &mut Session, name: &str, events: &Events) -> b
             return false;
         }
     };
-    let (text, truncated) = dx_tools::skill::format_skill(
+    let (text, truncated) = match dx_tools::skill::format_skill(
         &document,
         dx_tools::SkillLoadSource::User,
+        value,
         session.max_output_bytes,
-    );
+    ) {
+        Ok(formatted) => formatted,
+        Err(message) => {
+            events.send(AgentEvent::Error { message });
+
+            return false;
+        }
+    };
 
     if truncated {
         events.send(AgentEvent::Warning {
@@ -401,7 +413,10 @@ async fn submit_prompt(
         return false;
     }
 
-    let message = Message::user_with_images(Some(text.clone()), images.clone());
+    let mut message = Message::user_with_images(Some(text.clone()), images.clone());
+    if source == dx_core::event::UserMessageSource::Swarm {
+        message = message.with_source(dx_core::message::MessageSource::Swarm);
+    }
     let queued = queue_id.is_some();
 
     if let Some(journal) = &session.journal {
@@ -675,9 +690,19 @@ async fn handle_while_running(
                 message: "finish the current turn before switching sessions".to_owned(),
             });
         }
+        TuiCommand::Fork => {
+            events.send(AgentEvent::Warning {
+                message: "finish the current turn before forking".to_owned(),
+            });
+        }
         TuiCommand::Handoff => {
             events.send(AgentEvent::Warning {
                 message: "finish the current turn before handing off".to_owned(),
+            });
+        }
+        TuiCommand::Rewind { .. } => {
+            events.send(AgentEvent::Warning {
+                message: "finish the current turn before rewinding".to_owned(),
             });
         }
         TuiCommand::Btw { id, question } => {

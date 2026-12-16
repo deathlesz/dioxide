@@ -60,6 +60,9 @@ pub struct Session {
     pub agent: Agent,
     pub conversation: Conversation,
     pub nested_audit: Vec<dx_core::codemode::AuditCall>,
+    /// Display-only reasoning restored alongside `conversation`; never part of
+    /// the messages sent to a provider.
+    pub reasoning_history: Vec<dx_core::event::HistoryReasoning>,
     pub processes: Arc<ManagedProcesses>,
     /// Skills discovered from the configured roots for this process.
     pub skills: Arc<SkillCatalog>,
@@ -636,6 +639,7 @@ async fn build_with(
         agent,
         conversation,
         nested_audit: Vec::new(),
+        reasoning_history: Vec::new(),
         processes: tools.processes,
         skills: tools.skills,
         mcp: dx_mcp::McpHub::new(),

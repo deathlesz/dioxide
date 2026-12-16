@@ -2,6 +2,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use clap::Parser;
@@ -43,6 +44,7 @@ mod codemode;
 mod compaction;
 mod compose;
 mod config;
+mod doctor;
 mod driver;
 mod exit;
 mod files;
@@ -153,6 +155,7 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         Some(Command::Usage(args)) => run_usage(args, paths),
         Some(Command::Skills(args)) => run_skills(&cli, args, paths),
         Some(Command::Trust(args)) => run_trust(args, paths),
+        Some(Command::Doctor(args)) => doctor::run(&cli, args, paths).await,
     }
 }
 
@@ -784,7 +787,10 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         .unwrap_or_default();
     let _ = endpoints.auth_tx.send(auth_sources.snapshot());
 
-    session.nested_audit = loaded.map(|loaded| loaded.nested_audit).unwrap_or_default();
+    if let Some(loaded) = loaded {
+        session.nested_audit = loaded.nested_audit;
+        session.reasoning_history = loaded.reasoning_history;
+    }
     let driver = tokio::spawn(driver::drive(session, endpoints, init));
 
     // The interface waits on the driver's end as well as its events: a driver
@@ -823,6 +829,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
 
     match result {
         Ok(()) => exit::SUCCESS,
+        Err(dx_tui::TuiError::Terminated(code)) => code,
         Err(error) => {
             eprintln!("dx: terminal interface failed: {error}");
 
@@ -870,6 +877,8 @@ struct HeadlessTurn {
     /// Why a swarm run stopped. `None` for a plain run, whose last turn's own
     /// outcome is the whole story.
     stop: Option<crate::swarm_headless::SwarmStop>,
+    /// Exit code implied by the signal that interrupted the run, when one did.
+    termination: Option<i32>,
 }
 
 async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
@@ -892,7 +901,7 @@ async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
 
-    headless_exit_code(turn.outcome, turn.write_error, turn.stop)
+    headless_exit_code(turn.outcome, turn.write_error, turn.stop, turn.termination)
 }
 
 /// Resolve the settings, instructions, skills, and prompt a headless run needs.
@@ -957,8 +966,14 @@ fn headless_inputs(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> Result<Head
         let (text, truncated) = dx_tools::skill::format_skill(
             &document,
             dx_tools::SkillLoadSource::User,
+            None,
             settings.max_output_bytes,
-        );
+        )
+        .map_err(|message| {
+            eprintln!("dx: {message}");
+
+            exit::USAGE
+        })?;
 
         if truncated {
             eprintln!("dx: warning: skill `{name}` was truncated to fit the output limit");
@@ -1191,10 +1206,14 @@ async fn record_headless_prompt(
         run.session.conversation.push(message);
     }
 
-    let message = match swarm_prompt {
+    let from_swarm = swarm_prompt.is_some();
+    let mut message = match swarm_prompt {
         Some(prompt) => Message::user_with_images(Some(prompt), images),
         None => Message::user_with_images(Some(std::mem::take(&mut run.prompt)), images),
     };
+    if from_swarm {
+        message = message.with_source(dx_core::message::MessageSource::Swarm);
+    }
 
     if let Err(error) = run
         .journal
@@ -1244,6 +1263,41 @@ async fn open_headless_swarm(
 /// caller only maps the result to an exit code. Writing runs on its own thread,
 /// so neither a slow nor a stalled stdout keeps the loop from handling
 /// cancellation.
+/// The first termination signal (SIGINT, SIGTERM, or SIGHUP), as the process
+/// exit code 128 + signal number.
+async fn termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+            std::future::pending::<()>().await;
+            unreachable!()
+        };
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            std::future::pending::<()>().await;
+            unreachable!()
+        };
+        let Ok(mut hangup) = signal(SignalKind::hangup()) else {
+            std::future::pending::<()>().await;
+            unreachable!()
+        };
+
+        tokio::select! {
+            _ = interrupt.recv() => exit::INTERRUPTED,
+            _ = terminate.recv() => exit::TERMINATED,
+            _ = hangup.recv() => exit::HUNG_UP,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+
+        exit::INTERRUPTED
+    }
+}
+
 async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     let HeadlessRun {
         session,
@@ -1258,6 +1312,7 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
 
     let swarm_run = swarm.is_some();
     let cancel = CancellationToken::new();
+    let termination = Arc::new(AtomicI32::new(0));
     let mut write_error: Option<i32> = None;
 
     let output = match OutputWriter::stdout(*format) {
@@ -1274,11 +1329,13 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     // never interrupt the journal write after a member was marked paused.
     let interrupts = {
         let cancel = cancel.clone();
+        let signal_code = Arc::clone(&termination);
 
         tokio::spawn(async move {
-            while tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
-            }
+            let code = termination_signal().await;
+
+            signal_code.store(code, Ordering::Relaxed);
+            cancel.cancel();
         })
     };
 
@@ -1387,10 +1444,13 @@ async fn headless_turn(run: &mut HeadlessRun) -> Result<HeadlessTurn, i32> {
     settle_warm_catalog(warm_refresh.take(), *catalog_deadline).await;
     crate::metrics::flush_journal(session.journal.as_ref()).await;
 
+    let code = termination.load(Ordering::Relaxed);
+
     Ok(HeadlessTurn {
         outcome,
         write_error,
         stop,
+        termination: (code != 0).then_some(code),
     })
 }
 
@@ -1478,7 +1538,12 @@ fn headless_exit_code(
     outcome: Result<TurnOutcome, AgentError>,
     write_error: Option<i32>,
     stop: Option<crate::swarm_headless::SwarmStop>,
+    termination: Option<i32>,
 ) -> i32 {
+    if let Some(code) = termination {
+        return code;
+    }
+
     if let Some(code) = write_error {
         return code;
     }
@@ -1577,18 +1642,20 @@ async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
 
     // A provider whose catalog failed is reported, but the other one's models
     // remain usable, so this is not fatal unless nothing at all came back.
-    for warning in &catalog.warnings {
-        eprintln!("dx: warning: {warning}");
-    }
-
     if catalog.models.is_empty() {
-        if let Some(warning) = catalog.warnings.first() {
-            eprintln!("dx: {warning}");
-        } else {
+        if catalog.warnings.is_empty() {
             eprintln!("dx: the model catalog is empty");
+        } else {
+            for warning in &catalog.warnings {
+                eprintln!("dx: {warning}");
+            }
         }
 
         return exit::FAILURE;
+    }
+
+    for warning in &catalog.warnings {
+        eprintln!("dx: warning: {warning}");
     }
 
     report_provider_warning(&routing);
@@ -2781,11 +2848,22 @@ mod tests {
                 );
 
                 assert_eq!(
-                    headless_exit_code(outcome, write_error, stop),
+                    headless_exit_code(outcome, write_error, stop, None),
                     expected,
                     "{described}"
                 );
             }
+
+            assert_eq!(
+                headless_exit_code(
+                    Err(AgentError::Cancelled),
+                    Some(exit::FAILURE),
+                    Some(crate::swarm_headless::SwarmStop::Interrupted),
+                    Some(143),
+                ),
+                143,
+                "a termination signal owns the exit code after graceful cleanup"
+            );
         }
     }
     #[cfg(test)]

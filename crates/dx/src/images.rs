@@ -307,6 +307,24 @@ pub fn attach_sniffed(
     store(paths, session, bytes, &image)
 }
 
+/// Copy a stored image into another session's attachment directory.
+///
+/// A fork gives its copied conversation its own image files, so the fork stays
+/// readable after the source session is removed. The bytes are read under the
+/// same encoded-size limit as any other attachment and stored with private
+/// permissions in the target session.
+pub fn copy_for_session(
+    paths: &StatePaths,
+    session: &SessionId,
+    source: &ImageInput,
+    max_encoded_bytes: usize,
+) -> Result<ImageInput, String> {
+    let bytes = read_bounded(&source.path, max_encoded_bytes)?;
+    let image = validate(&bytes, Some(&source.media_type), max_encoded_bytes)?;
+
+    store(paths, session, &bytes, &image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EMPTY_IMAGE, ImageFormat, validate};

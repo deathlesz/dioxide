@@ -8,8 +8,9 @@
 //! repairs only an incomplete trailing record; malformed earlier records are
 //! reported instead of discarded.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,8 +20,10 @@ use async_trait::async_trait;
 use dx_core::board::Post;
 use dx_core::content::ImageInput;
 use dx_core::context::Projection;
-use dx_core::journal::{AgentJournal, CompactionRecord, JournalError, ModelAttempt, UsageRecord};
-use dx_core::message::{Conversation, Message};
+use dx_core::journal::{
+    AgentJournal, CompactionRecord, JournalError, ModelAttempt, ReasoningRecord, UsageRecord,
+};
+use dx_core::message::{Conversation, Message, Role};
 use dx_core::metrics::MetricsSink;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
@@ -101,6 +104,9 @@ pub struct SessionHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSession {
     pub nested_audit: Vec<dx_core::codemode::AuditCall>,
+    /// Display-only reasoning blocks replayed ahead of the messages they
+    /// preceded; never part of `conversation`.
+    pub reasoning_history: Vec<dx_core::event::HistoryReasoning>,
     pub header: SessionHeader,
     pub conversation: Conversation,
     /// The last committed summary projection, if any.
@@ -143,6 +149,9 @@ pub enum JournalRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_id: Option<String>,
     },
+    /// Display-only provider reasoning for transcript replay. It is never part
+    /// of the conversation the model sees.
+    Reasoning(ReasoningRecord),
     Settings {
         model: Option<String>,
         mode: Mode,
@@ -183,6 +192,21 @@ pub enum JournalRecord {
         arguments: Option<serde_json::Value>,
     },
     Compaction(CompactionRecord),
+    /// The user rewound the conversation to an earlier ordinary prompt,
+    /// dropping that prompt and everything after it. The journal stays
+    /// append-only: replay truncates its active conversation at this record,
+    /// while usage, audit, and earlier records remain for history.
+    Rewind {
+        /// 0-based ordinal among ordinary user prompts at rewind time.
+        user_index: usize,
+        /// Active journaled `Message` records kept before the selected prompt.
+        keep_messages: usize,
+        /// Active conversation messages kept (the selected prompt's index).
+        keep_conversation: usize,
+        /// The selected prompt's text, returned to the composer and kept for
+        /// audit.
+        prompt: String,
+    },
     Usage {
         record: UsageRecord,
     },
@@ -271,6 +295,120 @@ pub enum JournalRecord {
         name: String,
         spent_usd: String,
     },
+}
+
+/// Records that replay to `conversation`, its nested audit, and its projection.
+///
+/// A fork journal starts a new session from the active branch rather than
+/// cloning the source journal's history. Assistant tool calls are written with
+/// their dispatch and result records so replay rebuilds the same tool messages
+/// instead of synthesizing unknown outcomes. Nested audit calls survive only
+/// when their parent call is still in `conversation`, and a projection covering
+/// messages the conversation no longer has is dropped.
+pub(crate) fn fork_records(
+    conversation: &Conversation,
+    nested_audit: &[dx_core::codemode::AuditCall],
+    reasoning_history: &[dx_core::event::HistoryReasoning],
+    projection: Option<&Projection>,
+    model: &str,
+) -> Vec<JournalRecord> {
+    let mut records = Vec::new();
+    let messages = conversation.messages();
+    let mut reasoning_index = 0;
+    let mut emit_reasoning = |up_to: usize, records: &mut Vec<JournalRecord>| {
+        while let Some(block) = reasoning_history.get(reasoning_index)
+            && block.before_message <= up_to
+        {
+            if !block.text.trim().is_empty() {
+                records.push(JournalRecord::Reasoning(ReasoningRecord {
+                    text: block.text.clone(),
+                }));
+            }
+
+            reasoning_index += 1;
+        }
+    };
+    let mut index = 0;
+
+    while index < messages.len() {
+        emit_reasoning(index, &mut records);
+        let message = &messages[index];
+
+        if message.role == Role::Assistant {
+            records.push(JournalRecord::Message {
+                queue_id: None,
+                message: message.clone(),
+            });
+
+            for call in message.tool_calls() {
+                records.push(JournalRecord::Dispatch {
+                    call: call.clone(),
+                    parent_call_id: None,
+                });
+            }
+
+            index += 1;
+
+            // The replay synthesizes one tool-result message per assistant
+            // batch from dispatch/result evidence, so the conversation's own
+            // tool-result messages become evidence records here.
+            while index < messages.len() && messages[index].role == Role::Tool {
+                emit_reasoning(index, &mut records);
+                let tool_message = &messages[index];
+
+                for result in tool_message.results() {
+                    records.push(JournalRecord::ToolResult {
+                        result: result.clone(),
+                        parent_call_id: None,
+                        arguments: None,
+                    });
+                }
+
+                index += 1;
+            }
+        } else {
+            records.push(JournalRecord::Message {
+                queue_id: None,
+                message: message.clone(),
+            });
+            index += 1;
+        }
+    }
+
+    emit_reasoning(usize::MAX, &mut records);
+
+    let active_parents: HashSet<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|call| call.id.clone())
+        .collect();
+
+    for call in nested_audit
+        .iter()
+        .filter(|call| active_parents.contains(&call.parent_call_id))
+    {
+        records.push(JournalRecord::Dispatch {
+            call: call.call.clone(),
+            parent_call_id: Some(call.parent_call_id.clone()),
+        });
+        records.push(JournalRecord::ToolResult {
+            result: call.result.clone(),
+            parent_call_id: Some(call.parent_call_id.clone()),
+            arguments: Some(call.call.arguments.clone()),
+        });
+    }
+
+    if let Some(projection) = projection.filter(|p| p.covered_messages <= conversation.len()) {
+        records.push(JournalRecord::Compaction(CompactionRecord {
+            summary: projection.summary.clone(),
+            covered_messages: projection.covered_messages,
+            model: model.to_owned(),
+            chunks: 0,
+        }));
+    }
+
+    records
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -846,6 +984,29 @@ impl SessionJournal {
         self.sync().await
     }
 
+    /// Append a batch of records as one write and put them on the disk together.
+    ///
+    /// A fork materializes its copied conversation this way: the records are
+    /// rendered before the journal is claimed, and one barrier publishes them.
+    pub async fn append_records_durable(
+        &self,
+        records: Vec<JournalRecord>,
+    ) -> Result<(), SessionError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        let at = now_seconds();
+        let mut rendered = Vec::new();
+
+        for record in records {
+            rendered.extend(render_line(at, record)?);
+        }
+
+        self.persist(Some(rendered)).await?;
+        self.sync().await
+    }
+
     /// Put every record written so far on the disk.
     ///
     /// This is the step barrier: it flushes the journal, and the usage ledger
@@ -967,6 +1128,35 @@ impl SessionJournal {
             .await
     }
 
+    /// Record a rewind as one durable transition.
+    ///
+    /// Attachment removals are written before the rewind record so a partial
+    /// write never truncates the conversation without also forgetting the
+    /// images that belonged to the dropped prefix.
+    pub async fn record_rewind(
+        &self,
+        user_index: usize,
+        keep_messages: usize,
+        keep_conversation: usize,
+        prompt: String,
+        removed_attachments: Vec<String>,
+    ) -> Result<(), SessionError> {
+        for path in removed_attachments {
+            self.append(JournalRecord::AttachmentRemoved { path })
+                .await?;
+        }
+
+        self.append(JournalRecord::Rewind {
+            user_index,
+            keep_messages,
+            keep_conversation,
+            prompt,
+        })
+        .await?;
+
+        self.sync().await
+    }
+
     pub async fn queue_add(&self, id: String, text: String) -> Result<(), SessionError> {
         self.append_durable(JournalRecord::QueueAdded { id, text })
             .await
@@ -1025,6 +1215,12 @@ impl AgentJournal for SessionJournal {
         })
         .await
         .map_err(JournalError::from)
+    }
+
+    async fn record_reasoning(&self, reasoning: &ReasoningRecord) -> Result<(), JournalError> {
+        self.append(JournalRecord::Reasoning(reasoning.clone()))
+            .await
+            .map_err(JournalError::from)
     }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
@@ -1131,7 +1327,15 @@ fn create_open_journal(params: &JournalParams) -> Result<OpenJournal, SessionErr
     }
 
     let lock = lock_writer(&params.paths, id)?;
-    let file = open_private_append(&params.paths.journal_path(id))?;
+    let journal_path = params.paths.journal_path(id);
+    let file = open_private_append(&journal_path)?;
+
+    // Publish the new journal file and its session directory entries before
+    // the header is written, so a power loss cannot leave the directory missing
+    // a journal whose records were later synced.
+    for dir in journal_path.ancestors().skip(1).take(2) {
+        File::open(dir)?.sync_all()?;
+    }
 
     Ok(OpenJournal {
         file,
@@ -1230,10 +1434,7 @@ pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSessio
 /// Bytes read from the front of a journal before the scan widens its window.
 const SUMMARY_PREFIX_BYTES: u64 = 256 * 1024;
 
-/// Bytes read from the end of a journal to find its newest message timestamp.
-const SUMMARY_TAIL_BYTES: u64 = 64 * 1024;
-
-/// Largest window either scan tries before it gives up.
+/// Largest window the summary scan tries before it gives up.
 const SUMMARY_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Longest session title kept before eliding.
@@ -1307,13 +1508,16 @@ fn summary_for(paths: &StatePaths, id: &SessionId) -> Option<SessionListing> {
     let stored_root = PathBuf::from(scan.project_root);
     let project_root = std::fs::canonicalize(&stored_root).unwrap_or(stored_root);
 
+    let last_message_at = if scan.last_message_at > 0 {
+        scan.last_message_at
+    } else {
+        file_modified_at(&path)
+    };
+
     Some(SessionListing {
         id: id.clone(),
         created_at: scan.created_at,
-        last_message_at: scan
-            .last_message_at
-            .max(tail_message_at(&path).unwrap_or_default())
-            .max(scan.created_at),
+        last_message_at: last_message_at.max(scan.created_at),
         project_root,
         title,
     })
@@ -1323,27 +1527,32 @@ fn summary_for(paths: &StatePaths, id: &SessionId) -> Option<SessionListing> {
 struct PrefixScan {
     created_at: u64,
     project_root: String,
-    /// The first user prompt found, verbatim.
+    /// The first active user prompt found, verbatim.
     prompt: Option<String>,
-    /// Unix seconds of the newest message inside the scanned window.
+    /// Unix seconds of the newest active message, or zero when every record
+    /// predates per-record timestamps.
     last_message_at: u64,
 }
 
-/// Read the header and the first user prompt of a journal.
+/// Read the header, active prompt, and newest timestamp of a journal.
 ///
 /// The first pass reads a bounded prefix for speed. A prefix may hold only
-/// assistant and tool records, so a journal without a prompt there widens the
-/// window instead of concluding that it has none. `None` means the journal
-/// cannot be summarized at all.
+/// assistant and tool records, or a rewind can drop the prompt seen there, so
+/// the scan widens until it has read the whole journal (or its byte cap).
+/// `None` means the journal cannot be summarized at all.
 fn scan_prefix(path: &Path, id: &SessionId) -> Option<PrefixScan> {
     let length = std::fs::metadata(path).ok()?.len().max(1);
     let mut window = SUMMARY_PREFIX_BYTES;
 
     loop {
-        if let Some((scan, complete)) = read_prefix(path, window, length, id)
-            && (scan.prompt.is_some() || complete)
-        {
-            return Some(scan);
+        if let Some((scan, complete)) = read_prefix(path, window, length, id) {
+            if complete {
+                return Some(scan);
+            }
+
+            if window >= length || window >= SUMMARY_MAX_BYTES {
+                return scan.prompt.is_some().then_some(scan);
+            }
         }
 
         if window >= length || window >= SUMMARY_MAX_BYTES {
@@ -1368,8 +1577,7 @@ fn read_prefix(
     let mut scan = journal_read::RecordScan::new(file, window.min(length));
     let mut line = Vec::new();
     let mut header: Option<(u64, String)> = None;
-    let mut prompt = None;
-    let mut last_message_at = 0;
+    let mut active: SummaryState = SummaryState::default();
 
     loop {
         match scan.read_record(&mut line) {
@@ -1378,22 +1586,25 @@ fn read_prefix(
             Err(_) => return None,
         }
 
-        observe_record(
-            serde_json::from_slice::<JournalLine>(&line).ok()?,
-            id,
-            &mut header,
-            &mut prompt,
-            &mut last_message_at,
-        )?;
+        let Some(record) = serde_json::from_slice::<JournalLine>(&line).ok() else {
+            // Summaries are best-effort: a damaged tail after a prompt must not
+            // hide a session that can still be listed and resumed. Before the
+            // first prompt there is nothing safe to summarize.
+            if active.prompts.is_empty() {
+                return None;
+            }
 
-        if prompt.is_some() {
             break;
-        }
+        };
+
+        observe_record(record, id, &mut header, &mut active)?;
     }
 
     let complete = window >= length && !scan.truncated();
 
     let (created_at, project_root) = header?;
+    let prompt = active.prompts.into_iter().next().map(|(_, text)| text);
+    let last_message_at = active.ats.iter().copied().max().unwrap_or(0);
 
     Some((
         PrefixScan {
@@ -1406,12 +1617,20 @@ fn read_prefix(
     ))
 }
 
+/// Active message timestamps and prompt candidates a summary scan replays.
+#[derive(Default)]
+struct SummaryState {
+    /// Timestamp of every active message record, in active order.
+    ats: Vec<u64>,
+    /// Active prompt candidates keyed by message position.
+    prompts: Vec<(usize, String)>,
+}
+
 fn observe_record(
     record: JournalLine,
     id: &SessionId,
     header: &mut Option<(u64, String)>,
-    prompt: &mut Option<String>,
-    last_message_at: &mut u64,
+    active: &mut SummaryState,
 ) -> Option<()> {
     match record.record {
         JournalRecord::Header {
@@ -1429,11 +1648,20 @@ fn observe_record(
         JournalRecord::Message { message, .. } => {
             header.as_ref()?;
 
-            *last_message_at = (*last_message_at).max(record.at);
+            let position = active.ats.len();
+            active.ats.push(record.at);
 
-            if prompt.is_none() && journal_read::is_prompt(&message) {
-                *prompt = Some(message.text());
+            if journal_read::is_prompt(&message) {
+                active.prompts.push((position, message.text()));
             }
+        }
+        JournalRecord::Rewind { keep_messages, .. } => {
+            header.as_ref()?;
+
+            active.ats.truncate(keep_messages.min(active.ats.len()));
+            active
+                .prompts
+                .retain(|(position, _)| *position < keep_messages);
         }
         _ => {}
     }
@@ -1441,50 +1669,13 @@ fn observe_record(
     Some(())
 }
 
-/// Unix seconds of the newest `message` record at the end of a journal.
-///
-/// Only the tail is read, and only the `at` and `kind` fields are decoded, so a
-/// multi-megabyte journal is summarized without being parsed. Journals written
-/// before records carried a timestamp fall back to the file's modification
-/// time, which is the closest available estimate.
-fn tail_message_at(path: &Path) -> Option<u64> {
-    let mut window = SUMMARY_TAIL_BYTES;
-
-    loop {
-        if let Some(at) = read_tail(path, window) {
-            return Some(at);
-        }
-
-        if window >= SUMMARY_MAX_BYTES {
-            break;
-        }
-
-        window = window.saturating_mul(4);
-    }
-
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-
-    Some(
-        modified
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or_default(),
-    )
-}
-
-fn read_tail(path: &Path, window: u64) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    let start = length.saturating_sub(window);
-
-    file.seek(SeekFrom::Start(start)).ok()?;
-
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-
-    // A window that starts mid-file begins mid-record, so its first line says
-    // nothing about the newest message.
-    journal_read::newest_message_at(&bytes, start > 0)
+fn file_modified_at(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
 }
 
 /// The first non-blank line of `text`, whitespace collapsed, elided to a title.
@@ -2110,6 +2301,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_oversized_journal_is_refused_without_truncation() {
+        let (_dir, project, state, ledger) = fixture();
+        let id = SessionId::parse("oversized-session").unwrap();
+        let dir = state.session_dir(id.as_str());
+        let path = state.journal_path(id.as_str());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::MAX_JOURNAL_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .expect_err("over the load limit");
+
+        assert!(matches!(error, SessionError::TooLarge { .. }), "{error}");
+        assert!(error.to_string().contains("archive or delete"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            super::MAX_JOURNAL_BYTES + 1,
+            "a refused journal must not be modified"
+        );
+    }
+
+    #[tokio::test]
     async fn a_second_writer_is_refused() {
         let (_dir, project, state, ledger) = fixture();
         let journal = SessionJournal::create(
@@ -2175,6 +2391,95 @@ mod tests {
             .expect_err("corruption");
 
         assert!(matches!(error, SessionError::Corrupt { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_complete_schema_invalid_tail_is_reported_without_being_truncated() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        let path = state.journal_path(id.as_str());
+
+        journal.record_user_message("kept").await.unwrap();
+        drop(journal);
+
+        let unknown = br#"{"v":1,"at":3,"kind":"not_a_record"}"#;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(unknown).unwrap();
+        drop(file);
+
+        let before = std::fs::read(&path).unwrap();
+        let error = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .expect_err("unknown schema");
+
+        assert!(
+            matches!(error, SessionError::Corrupt { line: 4, .. }),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a complete but incompatible record is not treated as a torn write"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_journal_syncs_buffered_session_records_before_shutdown() {
+        let (_dir, project, state, ledger) = fixture();
+        let journal = Arc::new(
+            SessionJournal::create(
+                &state,
+                &project,
+                None,
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let id = journal.id().clone();
+        let barriers = journal.barriers_for_test();
+
+        journal
+            .record_user_message("buffered before shutdown")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            journal.barriers_for_test(),
+            barriers,
+            "an ordinary append is not itself durable"
+        );
+
+        crate::metrics::flush_journal(Some(&journal)).await;
+
+        assert!(
+            journal.barriers_for_test() > barriers,
+            "shutdown must pay the journal barrier after buffered records"
+        );
+        drop(journal);
+
+        let (reopened, loaded) = SessionJournal::open(&state, &id, &project, ledger)
+            .await
+            .expect("reopen");
+
+        assert_eq!(loaded.conversation.messages().len(), 1);
+        drop(reopened);
     }
 
     #[tokio::test]
@@ -3492,5 +3797,236 @@ mod summary_tests {
 
         assert!(has_prompt(&conversation));
         assert_eq!(title_from_prompt(&conversation), "now review it");
+    }
+
+    /// Fork synthesis copies the retained branch. Dropped audit parents and a
+    /// projection covering dropped messages do not leak into the new journal,
+    /// which is what makes a fork after a rewind start from the retained state.
+    #[test]
+    fn fork_records_copy_the_retained_conversation_audit_and_projection() {
+        use dx_core::codemode::AuditCall;
+        use dx_core::context::Projection;
+        use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
+
+        use super::{fork_records, render_line};
+
+        let call = ToolCall::new(
+            "kept",
+            "read_file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        );
+        let result = ToolResult::new(&call, ToolStatus::Ok, "contents", false);
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::user_text("first prompt"));
+        conversation.push(Message::assistant(vec![
+            dx_core::Content::text("checking"),
+            dx_core::Content::ToolCall(call.clone()),
+        ]));
+        conversation.push(Message::tool_results([result.clone()]));
+        conversation.push(Message::user_text("second prompt"));
+        conversation.push(Message::assistant(vec![dx_core::Content::text("done")]));
+
+        let audit_call = |parent: &str, id: &str| {
+            let call = ToolCall::new(
+                id,
+                "read_file",
+                serde_json::json!({ "path": format!("{id}.txt") }),
+            );
+            let result = ToolResult::new(&call, ToolStatus::Ok, id, false);
+
+            AuditCall {
+                pending: false,
+                parent_call_id: dx_core::CallId::from(parent),
+                call,
+                result,
+            }
+        };
+        let audit = vec![
+            audit_call("kept", "nested-kept"),
+            audit_call("dropped", "nested-dropped"),
+        ];
+        let stale_projection = Projection {
+            summary: "old summary".to_owned(),
+            covered_messages: 10,
+        };
+        let records = fork_records(
+            &conversation,
+            &audit,
+            &[],
+            Some(&stale_projection),
+            "vendor/model-a",
+        );
+        let mut bytes = Vec::new();
+
+        bytes.extend(
+            render_line(
+                1,
+                JournalRecord::Header {
+                    session_id: "fork-1".to_owned(),
+                    project_root: project(&tempfile::TempDir::new().unwrap())
+                        .display()
+                        .to_string(),
+                    created_at: 1,
+                    model: Some("openrouter:vendor/model-a".to_owned()),
+                    mode: Mode::Coding,
+                },
+            )
+            .unwrap(),
+        );
+        for record in records {
+            bytes.extend(render_line(2, record).unwrap());
+        }
+
+        let loaded = super::load::load_from_bytes(&bytes, None).unwrap();
+
+        assert_eq!(loaded.conversation, conversation);
+        assert_eq!(loaded.nested_audit.len(), 1);
+        assert_eq!(loaded.nested_audit[0].call.id.as_str(), "nested-kept");
+        assert_eq!(loaded.nested_audit[0].result.content, "nested-kept");
+        assert_eq!(
+            loaded.projection, None,
+            "a stale projection must be dropped"
+        );
+
+        let projection = Projection {
+            summary: "valid summary".to_owned(),
+            covered_messages: 2,
+        };
+        let records = fork_records(
+            &conversation,
+            &audit,
+            &[],
+            Some(&projection),
+            "vendor/model-a",
+        );
+        let mut bytes = Vec::new();
+
+        bytes.extend(
+            render_line(
+                1,
+                JournalRecord::Header {
+                    session_id: "fork-2".to_owned(),
+                    project_root: project(&tempfile::TempDir::new().unwrap())
+                        .display()
+                        .to_string(),
+                    created_at: 1,
+                    model: Some("openrouter:vendor/model-a".to_owned()),
+                    mode: Mode::Coding,
+                },
+            )
+            .unwrap(),
+        );
+        for record in records {
+            bytes.extend(render_line(2, record).unwrap());
+        }
+
+        let loaded = super::load::load_from_bytes(&bytes, None).unwrap();
+
+        assert_eq!(loaded.projection, Some(projection));
+    }
+
+    #[test]
+    fn a_rewind_takes_the_title_from_the_active_prompt_not_a_dropped_one() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+
+        write_journal_at(
+            &paths,
+            "session-rewound",
+            vec![
+                (10, header("session-rewound", &root, 10)),
+                (20, user("dropped prompt")),
+                (30, assistant("reply")),
+                (40, user("second")),
+                (
+                    50,
+                    JournalRecord::Rewind {
+                        user_index: 1,
+                        keep_messages: 2,
+                        keep_conversation: 2,
+                        prompt: "second".to_owned(),
+                    },
+                ),
+                (
+                    60,
+                    JournalRecord::Rewind {
+                        user_index: 0,
+                        keep_messages: 0,
+                        keep_conversation: 0,
+                        prompt: "dropped prompt".to_owned(),
+                    },
+                ),
+                (70, user("fresh title")),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listing(&listings, "session-rewound").title, "fresh title");
+        assert_eq!(listing(&listings, "session-rewound").last_message_at, 70);
+    }
+
+    #[test]
+    fn the_newest_message_timestamp_ignores_the_dropped_tail() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+
+        write_journal_at(
+            &paths,
+            "session-drop-tail",
+            vec![
+                (10, header("session-drop-tail", &root, 10)),
+                (20, user("kept prompt")),
+                (30, assistant("kept reply")),
+                (40, user("dropped tail")),
+                (
+                    50,
+                    JournalRecord::Rewind {
+                        user_index: 1,
+                        keep_messages: 2,
+                        keep_conversation: 2,
+                        prompt: "dropped tail".to_owned(),
+                    },
+                ),
+            ],
+        );
+
+        let listings = summaries(&paths);
+
+        assert_eq!(listing(&listings, "session-drop-tail").title, "kept prompt");
+        assert_eq!(listing(&listings, "session-drop-tail").last_message_at, 30);
+    }
+
+    #[test]
+    fn a_session_emptied_by_rewind_is_not_listed() {
+        let dir = TempDir::new().unwrap();
+        let paths = paths(&dir);
+        let project = project(&dir);
+        let root = project.to_str().unwrap().to_owned();
+
+        write_journal_at(
+            &paths,
+            "session-empty",
+            vec![
+                (10, header("session-empty", &root, 10)),
+                (20, user("gone")),
+                (
+                    30,
+                    JournalRecord::Rewind {
+                        user_index: 0,
+                        keep_messages: 0,
+                        keep_conversation: 0,
+                        prompt: "gone".to_owned(),
+                    },
+                ),
+            ],
+        );
+
+        assert!(summaries(&paths).is_empty());
     }
 }

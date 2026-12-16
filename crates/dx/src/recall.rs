@@ -229,6 +229,8 @@ struct ScannedLine {
     created_at: u64,
     #[serde(default)]
     mode: Option<Mode>,
+    #[serde(default)]
+    keep_messages: Option<usize>,
 }
 
 enum ScanOutcome {
@@ -249,6 +251,7 @@ struct ScannedJournal {
 }
 
 struct ScannedMessage {
+    position: usize,
     at: u64,
     role: RecallRole,
     text: String,
@@ -271,8 +274,8 @@ fn scan_journal(
     let mut scan = RecordScan::new(file, budget);
     let mut line = Vec::new();
     let mut header: Option<(PathBuf, Mode, u64)> = None;
-    let mut messages = Vec::new();
-    let mut title = None;
+    let mut messages: Vec<ScannedMessage> = Vec::new();
+    let mut active_messages = 0usize;
 
     // A record cut by the byte budget says nothing about the rest of the
     // journal, and a crash can leave the same shape at the end of a file, so
@@ -322,6 +325,9 @@ fn scan_journal(
                 ));
             }
             "message" => {
+                let position = active_messages;
+                active_messages += 1;
+
                 let Some(message) = record.message else {
                     continue;
                 };
@@ -342,11 +348,8 @@ fn scan_journal(
                     continue;
                 }
 
-                if message.role == Role::User && title.is_none() {
-                    title = title_from_text(&text);
-                }
-
                 messages.push(ScannedMessage {
+                    position,
                     at: record.at,
                     role: match message.role {
                         Role::Assistant => RecallRole::Assistant,
@@ -354,6 +357,14 @@ fn scan_journal(
                     },
                     text,
                 });
+            }
+            "rewind" => {
+                let Some(keep) = record.keep_messages else {
+                    continue;
+                };
+
+                active_messages = keep.min(active_messages);
+                messages.retain(|message| message.position < keep);
             }
             _ => {}
         }
@@ -364,6 +375,11 @@ fn scan_journal(
     let Some((project_root, mode, created_at)) = header else {
         return ScanOutcome::Skipped { bytes_read };
     };
+
+    let title = messages
+        .iter()
+        .find(|message| message.role == RecallRole::User)
+        .and_then(|message| title_from_text(&message.text));
 
     ScanOutcome::Scanned(ScannedJournal {
         project_root,
@@ -1173,5 +1189,124 @@ mod tests {
             .collect::<String>();
 
         assert_eq!(super::tokenize(&distinct).len(), 12);
+    }
+
+    #[test]
+    fn recall_forgets_messages_and_titles_a_rewind_dropped() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("project");
+        let lines = [
+            serde_json::json!({
+                "v": 1,
+                "at": 1,
+                "kind": "header",
+                "session_id": "rewound",
+                "project_root": project.display().to_string(),
+                "created_at": 1,
+                "model": null,
+                "mode": "coding",
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 2,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "oldtitle token" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 3,
+                "kind": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "kind": "text", "text": "droppedword reply" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 4,
+                "kind": "rewind",
+                "user_index": 0,
+                "keep_messages": 0,
+                "keep_conversation": 0,
+                "prompt": "oldtitle token",
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 5,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "fresh needle" }],
+                },
+            })
+            .to_string(),
+        ];
+
+        fixture.write(&paths, "rewound", &format!("{}\n", lines.join("\n")));
+
+        let recall = JournalRecall::new(paths.clone(), RecallLimits::default());
+        let dropped = recall
+            .search(&request(&project, "droppedword"))
+            .expect("search");
+        let old_prompt = recall
+            .search(&request(&project, "oldtitle"))
+            .expect("search");
+        let kept = recall.search(&request(&project, "needle")).expect("search");
+
+        assert!(dropped.hits.is_empty(), "{dropped:?}");
+        assert!(old_prompt.hits.is_empty(), "{old_prompt:?}");
+        assert_eq!(kept.hits.len(), 1, "{kept:?}");
+        assert_eq!(kept.hits[0].title, "fresh needle");
+
+        // A session whose every prompt was rewound has no title to resume by.
+        let empty = [
+            serde_json::json!({
+                "v": 1,
+                "at": 1,
+                "kind": "header",
+                "session_id": "emptied",
+                "project_root": project.display().to_string(),
+                "created_at": 1,
+                "model": null,
+                "mode": "coding",
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 2,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "goneword prompt" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 3,
+                "kind": "rewind",
+                "user_index": 0,
+                "keep_messages": 0,
+                "keep_conversation": 0,
+                "prompt": "goneword prompt",
+            })
+            .to_string(),
+        ];
+
+        fixture.write(&paths, "emptied", &format!("{}\n", empty.join("\n")));
+
+        let report = JournalRecall::new(paths, RecallLimits::default())
+            .search(&request(&project, "goneword"))
+            .expect("search");
+
+        assert!(report.hits.is_empty(), "{report:?}");
     }
 }

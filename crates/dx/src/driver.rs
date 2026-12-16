@@ -35,6 +35,7 @@ pub(crate) mod mode;
 mod model;
 mod processes;
 mod queue;
+mod rewind;
 mod session;
 mod swarm;
 mod turn;
@@ -104,6 +105,9 @@ struct Runtime {
     snapshot: ConversationSnapshot,
     /// Set when the journal cannot accept another write; reported once.
     reported_journal_failure: bool,
+    /// A skill with a value was activated while startup discovery still ran;
+    /// its turn begins as soon as the tool list is complete.
+    pending_skill_turn: bool,
     /// Set when the user cancelled a turn.
     ///
     /// A cancel must leave the session idle until the user speaks again. Without
@@ -379,15 +383,19 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         frontend: Frontend::new(history_tx, files_tx, skills_tx, provider_failures),
         snapshot: ConversationSnapshot::default(),
         reported_journal_failure: false,
+        pending_skill_turn: false,
         cancelled_by_user: false,
         quit: false,
     };
 
     // The session this run opens with is published through the same block every
-    // transition uses, so the first frame and a resumed session agree.
+    // transition uses, so the first frame and a resumed session agree. The
+    // restored audit and reasoning stay on the session so a later rewind keeps
+    // the entries that belong to the retained prefix.
     let transcript = frontend::history_entries_with_audit(
         &session.conversation,
-        std::mem::take(&mut session.nested_audit),
+        session.nested_audit.clone(),
+        &session.reasoning_history,
     );
     lifecycle::publish(
         &mut runtime,
@@ -509,6 +517,23 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
         discovery.catalog.gated = discovery.catalog.result.is_some() && !session.catalog_warm();
         let journal_failed = runtime.report_journal_failure(&session, &events);
         let journal = session.journal.clone();
+
+        if runtime.pending_skill_turn && discovery.pending().is_none() {
+            runtime.pending_skill_turn = false;
+
+            if !journal_failed {
+                turn::run_pending_skill_turn(
+                    &mut session,
+                    &mut runtime,
+                    &mut discovery,
+                    &mut command_rx,
+                    &events,
+                )
+                .await;
+
+                continue;
+            }
+        }
 
         if !journal_failed
             && runtime.processes.notify_on_exit()
@@ -730,8 +755,10 @@ async fn handle_command(
             | TuiCommand::Steer(_)
             | TuiCommand::Btw { .. }
             | TuiCommand::Handoff
+            | TuiCommand::Fork
             | TuiCommand::ActivateSkill { .. }
-            | TuiCommand::Queue(_) => {
+            | TuiCommand::Queue(_)
+            | TuiCommand::Rewind { .. } => {
                 let cause = session
                     .journal
                     .as_ref()
@@ -895,6 +922,16 @@ async fn handle_command(
 
             true
         }
+        TuiCommand::Fork => {
+            session::fork_command(session, runtime, discovery, events).await;
+
+            true
+        }
+        TuiCommand::Rewind { user_index } => {
+            rewind::command(session, runtime, discovery, user_index, events).await;
+
+            true
+        }
         TuiCommand::ResumeSession(id) => {
             let before = (session.agent.model().to_owned(), session.selected_route());
             session::resume_command(session, runtime, discovery, &id, events).await;
@@ -976,9 +1013,9 @@ async fn handle_command(
 
             true
         }
-        TuiCommand::ActivateSkill { name, prompt } => {
+        TuiCommand::ActivateSkill { name, value } => {
             turn::activate_skill_command(
-                session, runtime, discovery, command_rx, name, prompt, events,
+                session, runtime, discovery, command_rx, name, value, events,
             )
             .await;
 
@@ -1118,13 +1155,18 @@ fn member_history(
     .map_err(|error| error.to_string())?;
 
     Ok((
-        frontend::history_entries_with_audit(&view.conversation, view.nested_audit),
+        frontend::history_entries_with_audit(
+            &view.conversation,
+            view.nested_audit,
+            &view.reasoning_history,
+        ),
         view.usage,
     ))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use dx_core::agent::{TurnFinish, TurnOutcome};
@@ -1141,7 +1183,7 @@ mod tests {
     use crate::session::{LoadedSession, QueuedInput, SessionJournal};
     use crate::state::StatePaths;
     use dx_core::AgentJournal;
-    use dx_tui::bridge::{UiControl, UiEvent};
+    use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
     use serde_json::json;
 
     /// A member runtime that starts a turn and never runs it.
@@ -2998,6 +3040,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_view_rebuilds_every_reasoning_block_from_its_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&Message::user_text("check the parser"))
+            .await
+            .unwrap();
+        journal
+            .record_reasoning(&dx_core::ReasoningRecord {
+                text: "first thought".to_owned(),
+            })
+            .await
+            .unwrap();
+        journal
+            .record_message(&Message::assistant(vec![dx_core::Content::text(
+                "first answer",
+            )]))
+            .await
+            .unwrap();
+        journal
+            .record_reasoning(&dx_core::ReasoningRecord {
+                text: "second thought".to_owned(),
+            })
+            .await
+            .unwrap();
+        journal
+            .record_message(&Message::assistant(vec![dx_core::Content::text(
+                "second answer",
+            )]))
+            .await
+            .unwrap();
+
+        let (entries, _usage) = super::member_history(&paths, "session-1", "a2", false).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.role, entry.text.as_str()))
+            .collect();
+
+        assert_eq!(
+            rows,
+            vec![
+                (dx_core::event::HistoryRole::User, "check the parser"),
+                (dx_core::event::HistoryRole::Reasoning, "first thought"),
+                (dx_core::event::HistoryRole::Assistant, "first answer"),
+                (dx_core::event::HistoryRole::Reasoning, "second thought"),
+                (dx_core::event::HistoryRole::Assistant, "second answer"),
+            ],
+            "a member view lost reasoning for earlier messages: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_root_transcript_shows_reasoning_before_each_message() {
+        use dx_core::event::{HistoryReasoning, HistoryRole};
+
+        let mut conversation = Conversation::new();
+
+        conversation.push(Message::user_text("hi"));
+        conversation.push(Message::assistant(vec![dx_core::Content::text("one")]));
+        conversation.push(Message::assistant(vec![dx_core::Content::text("two")]));
+
+        let reasoning = vec![
+            HistoryReasoning {
+                before_message: 1,
+                text: "first thought".to_owned(),
+            },
+            HistoryReasoning {
+                before_message: 2,
+                text: "second thought".to_owned(),
+            },
+            HistoryReasoning {
+                before_message: 3,
+                text: "trailing thought".to_owned(),
+            },
+        ];
+        let entries =
+            super::frontend::history_entries_with_audit(&conversation, Vec::new(), &reasoning);
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.role, entry.text.as_str()))
+            .collect();
+
+        assert_eq!(
+            rows,
+            vec![
+                (HistoryRole::User, "hi"),
+                (HistoryRole::Reasoning, "first thought"),
+                (HistoryRole::Assistant, "one"),
+                (HistoryRole::Reasoning, "second thought"),
+                (HistoryRole::Assistant, "two"),
+                (HistoryRole::Reasoning, "trailing thought"),
+            ],
+            "the resumed root transcript lost or reordered reasoning: {entries:?}"
+        );
+        assert!(
+            conversation
+                .messages()
+                .iter()
+                .all(|message| !message.text().contains("thought")),
+            "reasoning entered the restored conversation"
+        );
+    }
+
+    #[tokio::test]
     async fn a_member_view_reports_why_it_has_nothing_to_show() {
         use std::io::Write as _;
 
@@ -4208,7 +4362,8 @@ mod tests {
             truncated: false,
         };
         let (text, _) =
-            dx_tools::skill::format_skill(&document, dx_tools::SkillLoadSource::User, 4096);
+            dx_tools::skill::format_skill(&document, dx_tools::SkillLoadSource::User, None, 4096)
+                .expect("a skill without a value formats");
 
         Message::user_text(text)
     }
@@ -4292,6 +4447,25 @@ mod tests {
         assert_eq!(entries[0].text, "also check the lexer");
         assert_eq!(entries[1].role, HistoryRole::User);
         assert_eq!(entries[1].text, "a legacy steer");
+    }
+
+    #[test]
+    fn swarm_instructions_render_as_information_not_a_user_prompt() {
+        let mut conversation = Conversation::new();
+
+        conversation.push(
+            Message::user_text("Start swarm \"audit\" for: check the parser")
+                .with_source(dx_core::message::MessageSource::Swarm),
+        );
+        conversation.push(Message::user_text("actual prompt"));
+
+        let entries = history_entries(&conversation);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, HistoryRole::Info);
+        assert!(entries[0].text.starts_with("Start swarm"));
+        assert_eq!(entries[1].role, HistoryRole::User);
+        assert_eq!(entries[1].text, "actual prompt");
     }
 
     #[test]
@@ -6376,5 +6550,2533 @@ mod tests {
 
         bridge.command_tx.send(TuiCommand::Quit).unwrap();
         handle.await.unwrap();
+    }
+
+    fn fork_fixture(
+        temp: &tempfile::TempDir,
+    ) -> (
+        crate::config::Settings,
+        crate::state::StatePaths,
+        std::path::PathBuf,
+    ) {
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config_paths = crate::config::ConfigPaths {
+            system: vec![],
+            system_dirs: vec![],
+            user: temp.path().join("user.toml"),
+            project: project.join("project.toml"),
+            explicit: None,
+        };
+        let settings = crate::config::resolve(
+            crate::root::RootInfo {
+                path: project.clone(),
+                source: crate::root::RootSource::LaunchDir,
+            },
+            project.clone(),
+            &config_paths,
+            &crate::config::CliOverrides::default(),
+            &crate::config::EnvSource::Map(std::collections::BTreeMap::new()),
+            false,
+            (
+                &crate::config::ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+                crate::trust::ProjectTrust::Restricted,
+            ),
+        )
+        .unwrap();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+
+        (settings, paths, project)
+    }
+
+    /// A four-by-four PNG whose bytes are enough to pass image validation.
+    fn fork_png() -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+
+        bytes.extend_from_slice(&13_u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&4_u32.to_be_bytes());
+        bytes.extend_from_slice(&4_u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.extend_from_slice(b"IEND");
+
+        bytes
+    }
+
+    struct ForkDriver<'a> {
+        settings: &'a crate::config::Settings,
+        paths: &'a StatePaths,
+        project: &'a std::path::Path,
+        ledger: &'a Arc<crate::usage::UsageLedger>,
+        queued: Vec<QueuedInput>,
+        queue_paused: bool,
+    }
+
+    impl<'a> ForkDriver<'a> {
+        fn new(
+            settings: &'a crate::config::Settings,
+            paths: &'a StatePaths,
+            project: &'a std::path::Path,
+            ledger: &'a Arc<crate::usage::UsageLedger>,
+        ) -> Self {
+            Self {
+                settings,
+                paths,
+                project,
+                ledger,
+                queued: Vec::new(),
+                queue_paused: false,
+            }
+        }
+
+        fn with_queue(mut self, queued: Vec<QueuedInput>, paused: bool) -> Self {
+            self.queued = queued;
+            self.queue_paused = paused;
+            self
+        }
+    }
+
+    async fn spawn_fork_driver(
+        driver: ForkDriver<'_>,
+        journal: Arc<SessionJournal>,
+        conversation: Conversation,
+        projection: Option<dx_core::context::Projection>,
+        mode: dx_core::Mode,
+        configure: impl FnOnce(&mut crate::compose::Session),
+    ) -> (dx_tui::bridge::TuiBridge, tokio::task::JoinHandle<()>) {
+        use dx_core::EventEmitter;
+
+        let session_id = journal.id().to_string();
+        let (emitter, event_rx) = EventEmitter::channel();
+        let mut session = crate::compose::build_interactive(crate::compose::SessionInputs {
+            settings: driver.settings,
+            instructions: &Default::default(),
+            questions: None,
+            model: Some("openrouter:vendor/model-a".to_owned()),
+            mode,
+            conversation,
+            projection,
+            journal: Some(journal),
+            recall: None,
+            agents: None,
+        })
+        .await
+        .unwrap();
+
+        configure(&mut session);
+
+        let (bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: driver.paths.clone(),
+                ledger: Arc::clone(driver.ledger),
+                project_root: driver.project.to_owned(),
+                queued: driver.queued,
+                queue_paused: driver.queue_paused,
+                attachments: vec![],
+                session_id,
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: true,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        (bridge, handle)
+    }
+
+    /// Wait for a session transition block and return the new session id plus
+    /// every event from `SessionChanged` through the closing reasoning effort.
+    async fn fork_transition_block(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+        from: &str,
+    ) -> (String, Vec<dx_tui::bridge::UiEvent>) {
+        let mut block = Vec::new();
+        let mut id = None;
+
+        loop {
+            let event = next_emitted(rx).await;
+
+            if block.is_empty() {
+                if let dx_tui::bridge::UiEvent::Control(dx_tui::bridge::UiControl::SessionChanged {
+                    session_id,
+                }) = &event
+                    && session_id != from
+                {
+                    id = Some(session_id.clone());
+                    block.push(event);
+                }
+
+                continue;
+            }
+
+            let closes = matches!(
+                &event,
+                dx_tui::bridge::UiEvent::Control(
+                    dx_tui::bridge::UiControl::ReasoningEffortChanged { .. }
+                )
+            );
+            block.push(event);
+
+            if closes {
+                return (id.expect("the block opened with a session id"), block);
+            }
+        }
+    }
+
+    fn fork_restored_entries(
+        block: &[dx_tui::bridge::UiEvent],
+    ) -> Vec<dx_core::event::HistoryEntry> {
+        block
+            .iter()
+            .find_map(|event| match event {
+                dx_tui::bridge::UiEvent::Control(dx_tui::bridge::UiControl::HistoryRestored {
+                    entries,
+                }) => Some(entries.clone()),
+                _ => None,
+            })
+            .expect("a transition restores its history")
+    }
+
+    fn fork_journal_kinds(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fork_creates_an_independent_copy_and_releases_the_source() {
+        use crate::session::{JournalRecord, SessionId, summaries};
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::TuiCommand;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("first prompt"),
+            })
+            .await
+            .unwrap();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::assistant(vec![Content::text("first reply")]),
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+        let expected_entries = history_entries(&loaded.conversation);
+        let source_path = paths.journal_path(source_id.as_str());
+        let original_bytes = std::fs::read(&source_path).unwrap();
+
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            loaded.conversation.clone(),
+            loaded.projection.clone(),
+            Mode::Coding,
+            |_| {},
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        let (fork_id, fork_block) =
+            fork_transition_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        assert_ne!(fork_id, source_id.as_str());
+        assert_eq!(
+            fork_restored_entries(&fork_block),
+            expected_entries,
+            "the fork must restore the copied transcript"
+        );
+        let mut empty_queue = false;
+        while !empty_queue {
+            empty_queue = matches!(
+                next_emitted(&mut bridge.event_rx).await,
+                dx_tui::bridge::UiEvent::Control(dx_tui::bridge::UiControl::QueueUpdated {
+                    items,
+                    paused: false,
+                }) if items.is_empty()
+            );
+        }
+
+        // The source lock is released with the switch, while the driver keeps
+        // running on the fork.
+        let (reopened, reopened_loaded) =
+            SessionJournal::open(&paths, &source_id, &project, Arc::clone(&ledger))
+                .await
+                .unwrap();
+        assert_eq!(reopened_loaded.conversation, loaded.conversation);
+        drop(reopened);
+
+        // Fork of a fork works and keeps the same copied conversation.
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        let (fork2_id, fork2_block) = fork_transition_block(&mut bridge.event_rx, &fork_id).await;
+        assert_ne!(fork2_id, fork_id);
+        assert_ne!(fork2_id, source_id.as_str());
+        assert_eq!(fork_restored_entries(&fork2_block), expected_entries);
+
+        let (reopened_fork, fork_loaded) = SessionJournal::open(
+            &paths,
+            &SessionId::parse(&fork_id).unwrap(),
+            &project,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fork_loaded.conversation, loaded.conversation);
+        drop(reopened_fork);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(
+            std::fs::read(&source_path).unwrap(),
+            original_bytes,
+            "the source journal bytes must stay unchanged"
+        );
+
+        let fork2_path = paths.journal_path(&fork2_id);
+        let fork1_path = paths.journal_path(&fork_id);
+        assert_ne!(fork1_path, source_path);
+        assert_ne!(fork2_path, source_path);
+        assert_ne!(fork2_path, fork1_path);
+        assert!(!fork1_path.is_symlink() && !fork2_path.is_symlink());
+
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &std::path::Path| std::fs::metadata(path).unwrap().ino();
+
+        assert_ne!(inode(&fork1_path), inode(&source_path));
+        assert_ne!(inode(&fork2_path), inode(&fork1_path));
+
+        for id in [source_id.as_str(), fork_id.as_str(), fork2_id.as_str()] {
+            let (journal, fork_loaded) = SessionJournal::open(
+                &paths,
+                &SessionId::parse(id).unwrap(),
+                &project,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(fork_loaded.conversation, loaded.conversation, "{id}");
+            if id != source_id.as_str() {
+                assert!(fork_loaded.usage.is_empty());
+                assert!(fork_loaded.queued.is_empty());
+                assert!(fork_loaded.attachments.is_empty());
+                assert!(fork_loaded.tasks.is_empty());
+                assert!(fork_loaded.members.is_empty());
+                assert!(fork_loaded.swarm.is_none());
+            }
+            drop(journal);
+        }
+
+        let wanted = [
+            source_id.as_str().to_owned(),
+            fork_id.clone(),
+            fork2_id.clone(),
+        ];
+        let mut titles = summaries(&paths)
+            .into_iter()
+            .filter(|listing| wanted.contains(&listing.id.to_string()))
+            .map(|listing| listing.title)
+            .collect::<Vec<_>>();
+
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["first prompt"; 3],
+            "duplicate titles are expected for forked sessions and pinned here"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_copies_evidence_images_audit_and_projection_without_side_state() {
+        use crate::session::{JournalRecord, SessionId};
+        use dx_core::journal::{ModelAttempt, UsageRecord};
+        use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
+        use dx_core::{Continuation, Mode, ReasoningEffort, Usage};
+        use dx_tui::bridge::TuiCommand;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut settings, paths, project) = fork_fixture(&temp);
+        settings.reasoning_effort = ReasoningEffort::High;
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        let source_user_image =
+            crate::images::attach_bytes(&paths, &source_id, &fork_png(), Some("image/png"), 1024)
+                .unwrap();
+        let source_result_image =
+            crate::images::attach_bytes(&paths, &source_id, &fork_png(), Some("image/png"), 1024)
+                .unwrap();
+        let pending_image =
+            crate::images::attach_bytes(&paths, &source_id, &fork_png(), Some("image/png"), 1024)
+                .unwrap();
+        let outer_call = ToolCall::new(
+            "outer-1",
+            "read_file",
+            serde_json::json!({ "path": "src/lib.rs" }),
+        );
+        let outer_result = ToolResult::new(&outer_call, ToolStatus::Ok, "file contents", false)
+            .with_images(vec![source_result_image.clone()]);
+        let nested_call = ToolCall::new(
+            "nested-1",
+            "read_file",
+            serde_json::json!({ "path": "nested.txt" }),
+        );
+        let nested_result = ToolResult::new(&nested_call, ToolStatus::Ok, "nested contents", false);
+        let continuation = Continuation::new(
+            "openrouter",
+            "vendor/model-a",
+            serde_json::json!({ "opaque": "signature" }),
+        );
+        let user_message = Message::user_with_images(
+            Some("first prompt".to_owned()),
+            vec![source_user_image.clone()],
+        );
+
+        for record in [
+            JournalRecord::Settings {
+                model: Some("vendor/model-a".to_owned()),
+                mode: Mode::Plan,
+                reasoning_effort: ReasoningEffort::High,
+                provider: Some("openrouter".to_owned()),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: user_message,
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::assistant(vec![
+                    Content::text("checking"),
+                    Content::ToolCall(outer_call.clone()),
+                    Content::continuation(continuation.clone()),
+                ]),
+            },
+            JournalRecord::Dispatch {
+                call: outer_call.clone(),
+                parent_call_id: None,
+            },
+            JournalRecord::ToolResult {
+                result: outer_result.clone(),
+                parent_call_id: None,
+                arguments: None,
+            },
+            JournalRecord::Dispatch {
+                call: nested_call.clone(),
+                parent_call_id: Some(outer_call.id.clone()),
+            },
+            JournalRecord::ToolResult {
+                result: nested_result,
+                parent_call_id: Some(outer_call.id.clone()),
+                arguments: Some(nested_call.arguments.clone()),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::assistant(vec![Content::text("final answer")]),
+            },
+            JournalRecord::Compaction(dx_core::CompactionRecord {
+                summary: "earlier summary".to_owned(),
+                covered_messages: 2,
+                model: "vendor/model-a".to_owned(),
+                chunks: 1,
+            }),
+        ] {
+            source.append(record).await.unwrap();
+        }
+
+        // Side state that a fork must not inherit.
+        for record in [
+            JournalRecord::Usage {
+                record: UsageRecord {
+                    request_id: "req-1".to_owned(),
+                    model: "vendor/model-a".to_owned(),
+                    agent: "root".to_owned(),
+                    kind: "turn".to_owned(),
+                    usage: Usage {
+                        input_tokens: Some(10),
+                        cost_usd: Some("0.50".to_owned()),
+                        ..Default::default()
+                    },
+                },
+            },
+            JournalRecord::ModelAttempt(ModelAttempt {
+                request_id: "req-1".to_owned(),
+                model: "vendor/model-a".to_owned(),
+                agent: "root".to_owned(),
+                step: 1,
+                max_output_tokens: None,
+                message_count: 2,
+            }),
+            JournalRecord::QueueAdded {
+                id: "queued-1".to_owned(),
+                text: "follow up".to_owned(),
+            },
+            JournalRecord::Attachment {
+                attachment: pending_image.clone(),
+            },
+            JournalRecord::Task(dx_core::TaskRecord::Created {
+                id: None,
+                title: "a task".to_owned(),
+                deps: Vec::new(),
+            }),
+            JournalRecord::SwarmStarted {
+                name: "audit".to_owned(),
+                task: "audit it".to_owned(),
+                budget_usd: "5".to_owned(),
+                at_ms: 1_000,
+            },
+            JournalRecord::SwarmFinished {
+                name: "audit".to_owned(),
+                spent_usd: "0".to_owned(),
+            },
+            JournalRecord::AgentFinished {
+                agent: "a1".to_owned(),
+                status: "paused".to_owned(),
+                steps: 1,
+                elapsed_ms: 10,
+                worktree: None,
+                summary: "member report".to_owned(),
+            },
+        ] {
+            source.append(record).await.unwrap();
+        }
+        source.sync().await.unwrap();
+
+        let source_loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+
+        assert_eq!(source_loaded.mode, Mode::Plan);
+        assert_eq!(source_loaded.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(source_loaded.provider.as_deref(), Some("openrouter"));
+        assert_eq!(source_loaded.model.as_deref(), Some("vendor/model-a"));
+        assert_eq!(source_loaded.nested_audit.len(), 1);
+        assert!(source_loaded.projection.is_some());
+        assert_eq!(source_loaded.queued.len(), 1);
+        assert_eq!(source_loaded.attachments.len(), 1);
+        assert_eq!(source_loaded.usage.len(), 1);
+
+        let source_path = paths.journal_path(source_id.as_str());
+        let original_bytes = std::fs::read(&source_path).unwrap();
+        let source_conversation = source_loaded.conversation.clone();
+
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            source_loaded.conversation.clone(),
+            source_loaded.projection.clone(),
+            Mode::Plan,
+            |_| {},
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        let (fork_id, fork_block) =
+            fork_transition_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        assert!(
+            fork_block.iter().any(|event| matches!(
+                event,
+                dx_tui::bridge::UiEvent::Control(dx_tui::bridge::UiControl::ModeChanged {
+                    mode: Mode::Plan,
+                    ..
+                })
+            )),
+            "the fork must preserve the source mode: {fork_block:?}"
+        );
+        assert!(
+            fork_block.iter().any(|event| matches!(
+                event,
+                dx_tui::bridge::UiEvent::Control(dx_tui::bridge::UiControl::ModelChanged {
+                    model,
+                    ..
+                }) if model == "vendor/model-a"
+            )),
+            "the fork must preserve the source model: {fork_block:?}"
+        );
+        assert!(
+            fork_block.iter().any(|event| matches!(
+                event,
+                dx_tui::bridge::UiEvent::Control(
+                    dx_tui::bridge::UiControl::ReasoningEffortChanged { effort }
+                ) if *effort == ReasoningEffort::High
+            )),
+            "the fork must preserve the source effort: {fork_block:?}"
+        );
+        let restored_entries = fork_restored_entries(&fork_block);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(std::fs::read(&source_path).unwrap(), original_bytes);
+        assert!(
+            pending_image.path.exists(),
+            "the source session's pending attachment stays untouched"
+        );
+
+        let (fork_journal, fork_loaded) = SessionJournal::open(
+            &paths,
+            &SessionId::parse(&fork_id).unwrap(),
+            &project,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fork_loaded.header.id.as_str(), fork_id);
+        assert_eq!(fork_loaded.mode, Mode::Plan);
+        assert_eq!(fork_loaded.model.as_deref(), Some("vendor/model-a"));
+        assert_eq!(fork_loaded.provider.as_deref(), Some("openrouter"));
+        assert_eq!(fork_loaded.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(fork_loaded.projection, source_loaded.projection);
+        assert_eq!(fork_loaded.nested_audit, source_loaded.nested_audit);
+        assert!(fork_loaded.usage.is_empty());
+        assert!(fork_loaded.queued.is_empty());
+        assert!(fork_loaded.attachments.is_empty());
+        assert!(fork_loaded.tasks.is_empty());
+        assert!(fork_loaded.members.is_empty());
+        assert!(fork_loaded.swarm.is_none());
+
+        let fork_conversation = &fork_loaded.conversation;
+        assert_eq!(
+            fork_conversation.messages().len(),
+            source_conversation.messages().len()
+        );
+        let source_user = &source_conversation.messages()[0];
+        let fork_user = &fork_conversation.messages()[0];
+        assert_eq!(fork_user.role, dx_core::Role::User);
+        assert_eq!(fork_user.text(), source_user.text());
+        let source_image = source_user.images().next().expect("source user image");
+        let fork_image = fork_user.images().next().expect("fork user image");
+        assert_ne!(fork_image.path, source_image.path);
+        assert!(fork_image.path.starts_with(paths.attachment_dir(&fork_id)));
+        assert_eq!(fork_image.media_type, source_image.media_type);
+        assert_eq!(
+            (fork_image.width, fork_image.height, fork_image.bytes),
+            (source_image.width, source_image.height, source_image.bytes)
+        );
+        assert_eq!(
+            std::fs::read(&fork_image.path).unwrap(),
+            std::fs::read(&source_image.path).unwrap()
+        );
+
+        let source_assistant = &source_conversation.messages()[1];
+        let fork_assistant = &fork_conversation.messages()[1];
+        assert_eq!(fork_assistant.text(), source_assistant.text());
+        assert_eq!(
+            fork_assistant.continuation(),
+            Some(&continuation),
+            "provider continuation state must survive the fork"
+        );
+        assert_eq!(
+            fork_assistant
+                .tool_calls()
+                .next()
+                .map(|call| call.id.clone()),
+            Some(outer_call.id.clone())
+        );
+
+        let source_tool = &source_conversation.messages()[2];
+        let fork_tool = &fork_conversation.messages()[2];
+        let source_result = source_tool.results().next().expect("source result");
+        let fork_result = fork_tool.results().next().expect("fork result");
+        assert_eq!(fork_result.call_id, source_result.call_id);
+        assert_eq!(fork_result.status, ToolStatus::Ok);
+        assert_eq!(fork_result.content, source_result.content);
+        let source_result_image = source_result.images.first().expect("source result image");
+        let fork_result_image = fork_result.images.first().expect("fork result image");
+        assert_ne!(fork_result_image.path, source_result_image.path);
+        assert!(
+            fork_result_image
+                .path
+                .starts_with(paths.attachment_dir(&fork_id))
+        );
+        assert_eq!(
+            std::fs::read(&fork_result_image.path).unwrap(),
+            std::fs::read(&source_result_image.path).unwrap()
+        );
+        assert_eq!(
+            fork_conversation.messages()[3],
+            source_conversation.messages()[3]
+        );
+
+        assert_eq!(
+            restored_entries,
+            super::frontend::history_entries_with_audit(
+                &fork_loaded.conversation,
+                fork_loaded.nested_audit.clone(),
+                &fork_loaded.reasoning_history,
+            ),
+            "the restored transcript must match the forked session state"
+        );
+
+        let kinds = fork_journal_kinds(&paths.journal_path(&fork_id));
+        let allowed = [
+            "header",
+            "settings",
+            "message",
+            "dispatch",
+            "tool_result",
+            "compaction",
+        ];
+
+        assert!(
+            kinds.iter().all(|kind| allowed.contains(&kind.as_str())),
+            "unexpected inherited records: {kinds:?}"
+        );
+        assert_eq!(kinds.iter().filter(|kind| *kind == "header").count(), 1);
+        assert_eq!(kinds.iter().filter(|kind| *kind == "settings").count(), 1);
+        assert!(kinds.iter().any(|kind| kind == "compaction"));
+        assert!(kinds.iter().any(|kind| kind == "dispatch"));
+        assert!(kinds.iter().any(|kind| kind == "tool_result"));
+        drop(fork_journal);
+    }
+
+    struct BlockingProvider;
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for BlockingProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            Box::pin(futures_util::stream::pending::<
+                Result<dx_core::ProviderEvent, dx_core::ProviderError>,
+            >())
+        }
+    }
+
+    struct CapturedRequest {
+        model: String,
+        session_id: Option<String>,
+        reasoning: dx_core::ReasoningEffort,
+        messages: Vec<Message>,
+    }
+
+    struct CaptureProvider {
+        requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for CaptureProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(CapturedRequest {
+                    model: request.model.clone(),
+                    session_id: request.session_id.clone(),
+                    reasoning: request.reasoning,
+                    messages: request.messages.as_ref().clone(),
+                });
+
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(dx_core::ProviderEvent::TextDelta("forked reply".to_owned())),
+                Ok(dx_core::ProviderEvent::Finished(
+                    dx_core::FinishReason::Stop,
+                )),
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_refusal_reasons_cover_swarm_children_queue_steering_and_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = mode_test_session(temp.path()).await;
+        let state = session.agents.as_ref().unwrap();
+
+        state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").unwrap(),
+            )
+            .await
+            .unwrap();
+        let message = super::session::fork_refusal(&session, false).unwrap();
+
+        assert!(
+            message.contains("swarm `audit-the-parser` is active"),
+            "{message}"
+        );
+        drop(session);
+
+        let temp = tempfile::tempdir().unwrap();
+        let (session, _) = session_with_a_working_member(temp.path(), false).await;
+        let message = super::session::fork_refusal(&session, false).unwrap();
+
+        assert!(message.contains("working child agents"), "{message}");
+        drop(session);
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mode_test_session(temp.path()).await;
+
+        session.conversation.push_user_text("hello");
+        assert!(super::session::fork_refusal(&session, false).is_none());
+
+        let message = super::session::fork_refusal(&session, true).unwrap();
+        assert!(
+            message.contains("follow-up messages are queued"),
+            "{message}"
+        );
+
+        session.agent.steer("pending steer");
+        let message = super::session::fork_refusal(&session, false).unwrap();
+        assert!(message.contains("pending steering"), "{message}");
+        let _ = session.agent.take_pending_steering();
+
+        session.conversation.clear();
+        let message = super::session::fork_refusal(&session, false).unwrap();
+        assert!(message.contains("no messages yet"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_while_a_turn_is_running() {
+        use crate::session::JournalRecord;
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("first prompt"),
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            loaded.conversation,
+            loaded.projection,
+            Mode::Coding,
+            |session| session.agent.set_provider(Arc::new(BlockingProvider)),
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "work".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                next_emitted(&mut bridge.event_rx).await,
+                UiEvent::Agent(dx_core::AgentEvent::TurnStarted { .. })
+            ) {
+                break;
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(dx_core::AgentEvent::Warning { message })
+                    if message.contains("finish the current turn before forking") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                    panic!("a fork was accepted while a turn was running")
+                }
+                _ => {}
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Cancel).unwrap();
+        loop {
+            if matches!(
+                next_emitted(&mut bridge.event_rx).await,
+                UiEvent::Agent(dx_core::AgentEvent::TurnFinished { .. })
+            ) {
+                break;
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let ids = std::fs::read_dir(&paths.sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, vec![source_id.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_while_a_restored_swarm_is_active() {
+        use crate::session::{JournalRecord, summaries};
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let source_id = source.id().to_string();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("swarm session"),
+            })
+            .await
+            .unwrap();
+        source
+            .append(JournalRecord::SwarmStarted {
+                name: "audit".to_owned(),
+                task: "audit the parser".to_owned(),
+                budget_usd: "5".to_owned(),
+                at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+        drop(source);
+
+        let other = SessionJournal::create(
+            &paths,
+            &project,
+            Some("openrouter:vendor/model-a".into()),
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let other_id = other.id().to_string();
+        let (mut bridge, handle) = start_driver_with_agents(
+            &settings,
+            &paths,
+            &project,
+            &ledger,
+            Arc::new(other),
+            Conversation::new(),
+            None,
+        )
+        .await;
+        published_block(&mut bridge.event_rx, &other_id).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::ResumeSession(source_id.clone()))
+            .unwrap();
+        published_block(&mut bridge.event_rx, &source_id).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(dx_core::AgentEvent::Warning { message })
+                    if message.contains("swarm `audit` is active") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { session_id })
+                    if session_id != source_id =>
+                {
+                    panic!("a fork was accepted while the swarm was active")
+                }
+                _ => {}
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let listed = summaries(&paths)
+            .into_iter()
+            .map(|listing| listing.id.to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(listed, vec![source_id]);
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_queued_followups_and_an_empty_conversation() {
+        use crate::session::{JournalRecord, summaries};
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("first prompt"),
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger).with_queue(
+                vec![QueuedInput {
+                    id: "later-id".to_owned(),
+                    text: "later".to_owned(),
+                }],
+                true,
+            ),
+            Arc::clone(&source),
+            loaded.conversation,
+            loaded.projection,
+            Mode::Coding,
+            |_| {},
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(dx_core::AgentEvent::Warning { message })
+                    if message.contains("follow-up messages are queued") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                    panic!("a fork was accepted with queued follow-ups")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let listed = summaries(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, source_id);
+
+        // An empty conversation has nothing to copy, so it does not create a
+        // hidden session either.
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let empty = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let empty_id = empty.id().clone();
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&empty),
+            Conversation::new(),
+            None,
+            Mode::Coding,
+            |_| {},
+        )
+        .await;
+        drop(empty);
+        published_block(&mut bridge.event_rx, empty_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(dx_core::AgentEvent::Warning { message })
+                    if message.contains("nothing to fork") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                    panic!("an empty conversation was forked")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert!(summaries(&paths).is_empty());
+        let dirs = std::fs::read_dir(&paths.sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(dirs, vec![empty_id.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn fork_refuses_a_blocked_journal_and_leaves_no_fork() {
+        use crate::session::{JournalRecord, summaries};
+        use dx_core::{AgentEvent, Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("first prompt"),
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            loaded.conversation,
+            loaded.projection,
+            Mode::Coding,
+            |_| {},
+        )
+        .await;
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        source.fail_next_write_for_test();
+        bridge
+            .command_tx
+            .send(TuiCommand::Queue("blocked".to_owned()))
+            .unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(AgentEvent::Error { message })
+                    if message.contains("Session writes are blocked") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(AgentEvent::Warning { message })
+                    if message.contains("Session writes are blocked") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                    panic!("a fork was accepted with a blocked journal")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+        drop(source);
+
+        let listed = summaries(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, source_id);
+    }
+
+    #[tokio::test]
+    async fn fork_fails_cleanly_when_an_image_can_not_be_copied() {
+        use crate::session::{JournalRecord, summaries};
+        use dx_core::{AgentEvent, ImageInput, Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, paths, project) = fork_fixture(&temp);
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        let missing = ImageInput::new("image/png", temp.path().join("missing.png"), 1, 1, 10);
+        source
+            .append(JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_with_images(Some("with image".to_owned()), vec![missing]),
+            })
+            .await
+            .unwrap();
+        source.sync().await.unwrap();
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+        let source_path = paths.journal_path(source_id.as_str());
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            loaded.conversation,
+            loaded.projection,
+            Mode::Coding,
+            |_| {},
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(AgentEvent::Error { message })
+                    if message.contains("cannot fork session") =>
+                {
+                    break;
+                }
+                UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                    panic!("a fork was accepted even though an image was missing")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+        let listed = summaries(&paths);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, source_id);
+        let dirs = std::fs::read_dir(&paths.sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(dirs, vec![source_id.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn fork_updates_the_provider_session_id_for_the_next_request() {
+        use crate::session::{JournalRecord, SessionId};
+        use dx_core::{Mode, ReasoningEffort};
+        use dx_tui::bridge::{TuiCommand, UiEvent};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut settings, paths, project) = fork_fixture(&temp);
+        settings.reasoning_effort = ReasoningEffort::High;
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let source = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model-a".into()),
+                Mode::Coding,
+                ReasoningEffort::High,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let source_id = source.id().clone();
+        for record in [
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("first prompt"),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::assistant(vec![Content::text("first reply")]),
+            },
+        ] {
+            source.append(record).await.unwrap();
+        }
+        source.sync().await.unwrap();
+        let loaded = crate::session::load_read_only(&paths, &source_id).unwrap();
+        let source_path = paths.journal_path(source_id.as_str());
+        let source_bytes = std::fs::read(&source_path).unwrap();
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<CapturedRequest>::new()));
+        let capture = Arc::clone(&requests);
+        let (mut bridge, handle) = spawn_fork_driver(
+            ForkDriver::new(&settings, &paths, &project, &ledger),
+            Arc::clone(&source),
+            loaded.conversation,
+            loaded.projection,
+            Mode::Coding,
+            move |session| {
+                session
+                    .agent
+                    .set_provider(Arc::new(CaptureProvider { requests: capture }));
+            },
+        )
+        .await;
+        drop(source);
+        published_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge.command_tx.send(TuiCommand::Fork).unwrap();
+        let (fork_id, _) = fork_transition_block(&mut bridge.event_rx, source_id.as_str()).await;
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "next question".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            match next_emitted(&mut bridge.event_rx).await {
+                UiEvent::Agent(dx_core::AgentEvent::TurnFinished { .. }) => break,
+                UiEvent::Agent(dx_core::AgentEvent::Error { message }) => {
+                    panic!("the turn after the fork failed: {message}")
+                }
+                _ => {}
+            }
+        }
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        {
+            let captured = requests.lock().unwrap();
+            assert_eq!(captured.len(), 1, "the next turn made one request");
+            let request = &captured[0];
+
+            assert_eq!(request.session_id.as_deref(), Some(fork_id.as_str()));
+            assert_ne!(Some(fork_id.as_str()), Some(source_id.as_str()));
+            assert_eq!(request.model, "vendor/model-a");
+            assert_eq!(request.reasoning, ReasoningEffort::High);
+            assert_eq!(
+                request.messages.first().map(Message::text),
+                Some("first prompt".to_owned())
+            );
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.text() == "first reply"),
+                "the copied prefix is part of the request"
+            );
+            assert_eq!(
+                request.messages.last().map(Message::text),
+                Some("next question".to_owned())
+            );
+        }
+
+        assert_eq!(
+            std::fs::read(&source_path).unwrap(),
+            source_bytes,
+            "the source journal must not receive the forked turn"
+        );
+
+        let (_, fork_loaded) = SessionJournal::open(
+            &paths,
+            &SessionId::parse(&fork_id).unwrap(),
+            &project,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fork_loaded.conversation.messages().len(), 4);
+        assert_eq!(
+            fork_loaded.conversation.messages()[2].text(),
+            "next question"
+        );
+        assert_eq!(
+            fork_loaded.conversation.messages()[3].text(),
+            "forked reply"
+        );
+    }
+
+    struct RecordingProvider {
+        requests: std::sync::Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl RecordingProvider {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<Message>> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for RecordingProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            unreachable!("the test selects its model up front");
+        }
+
+        fn stream(&self, request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push(request.messages.iter().cloned().collect());
+
+            let answer: Vec<Result<dx_core::ProviderEvent, dx_core::ProviderError>> = vec![Ok(
+                dx_core::ProviderEvent::Finished(dx_core::FinishReason::Stop),
+            )];
+
+            Box::pin(futures_util::stream::iter(answer))
+        }
+    }
+
+    struct PendingProvider;
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for PendingProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            unreachable!("the test selects its model up front");
+        }
+
+        fn stream(&self, _request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct HangingCatalogProvider;
+
+    #[async_trait::async_trait]
+    impl dx_core::Provider for HangingCatalogProvider {
+        async fn list_models(&self) -> Result<Vec<dx_core::ModelInfo>, dx_core::ProviderError> {
+            std::future::pending::<()>().await;
+
+            unreachable!("the catalog fetch never finishes")
+        }
+
+        fn stream(&self, _request: dx_core::ProviderRequest) -> dx_core::ProviderStream {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct RewindFixture {
+        temp: tempfile::TempDir,
+        project: std::path::PathBuf,
+        paths: StatePaths,
+        ledger: Arc<crate::usage::UsageLedger>,
+        id: crate::session::SessionId,
+        journal: Arc<SessionJournal>,
+        loaded: LoadedSession,
+    }
+
+    async fn rewind_fixture(records: Vec<crate::session::JournalRecord>) -> RewindFixture {
+        use crate::session::JournalRecord;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().to_owned();
+        let paths = StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let ledger = Arc::new(crate::usage::UsageLedger::open(&paths));
+        let journal = Arc::new(
+            SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:test/model".into()),
+                dx_core::Mode::Coding,
+                dx_core::ReasoningEffort::Default,
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap(),
+        );
+        let id = journal.id().clone();
+
+        for record in records {
+            if let JournalRecord::Attachment { attachment } = record {
+                journal.record_attachment(attachment).await.unwrap();
+            } else {
+                journal.append(record).await.unwrap();
+            }
+        }
+        journal.sync().await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &id).unwrap();
+
+        RewindFixture {
+            temp,
+            project,
+            paths,
+            ledger,
+            id,
+            journal,
+            loaded,
+        }
+    }
+
+    fn user_record(text: &str) -> crate::session::JournalRecord {
+        crate::session::JournalRecord::Message {
+            queue_id: None,
+            message: Message::user_text(text),
+        }
+    }
+
+    fn assistant_record(text: &str) -> crate::session::JournalRecord {
+        crate::session::JournalRecord::Message {
+            queue_id: None,
+            message: Message::assistant(vec![Content::text(text)]),
+        }
+    }
+
+    fn reasoning_record(text: &str) -> crate::session::JournalRecord {
+        crate::session::JournalRecord::Reasoning(dx_core::ReasoningRecord {
+            text: text.to_owned(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_rewind_driver(
+        temp_path: &std::path::Path,
+        project: &std::path::Path,
+        paths: &StatePaths,
+        ledger: Arc<crate::usage::UsageLedger>,
+        id: &crate::session::SessionId,
+        journal: Arc<SessionJournal>,
+        loaded: &LoadedSession,
+        provider: Arc<dyn dx_core::Provider>,
+        queued: Vec<QueuedInput>,
+        queue_paused: bool,
+        attachments: Vec<dx_core::content::ImageInput>,
+    ) -> (dx_tui::bridge::TuiBridge, tokio::task::JoinHandle<()>) {
+        let mut session = mode_test_session(temp_path).await;
+        session.journal = Some(Arc::clone(&journal));
+        session.conversation = loaded.conversation.clone();
+        session.reasoning_history = loaded.reasoning_history.clone();
+        session.nested_audit = loaded.nested_audit.clone();
+        session
+            .agent
+            .set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+        session.agent.set_session_id(id.to_string());
+        session.agent.set_owning_session_id(id.to_string());
+        session.agent.set_projection(loaded.projection.clone());
+        session.agent.set_provider(provider);
+        let (emitter, event_rx) = dx_core::event::EventEmitter::channel();
+        let (bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: paths.clone(),
+                ledger,
+                project_root: project.to_owned(),
+                queued,
+                queue_paused,
+                attachments,
+                session_id: id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        (bridge, handle)
+    }
+
+    async fn next_rewind_event(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+    ) -> dx_tui::bridge::UiEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a driver event arrived")
+            .expect("the event stream stays open")
+    }
+
+    async fn initial_history(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+    ) -> Vec<dx_core::event::HistoryEntry> {
+        loop {
+            if let UiEvent::Control(UiControl::HistoryRestored { entries }) =
+                next_rewind_event(rx).await
+            {
+                return entries;
+            }
+        }
+    }
+
+    async fn until_rewound(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+    ) -> (Vec<dx_core::event::HistoryEntry>, String) {
+        loop {
+            if let UiEvent::Control(UiControl::Rewound { entries, prompt }) =
+                next_rewind_event(rx).await
+            {
+                return (entries, prompt);
+            }
+        }
+    }
+
+    async fn until_warning(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+        needle: &str,
+    ) -> String {
+        loop {
+            if let UiEvent::Agent(dx_core::AgentEvent::Warning { message }) =
+                next_rewind_event(rx).await
+                && message.contains(needle)
+            {
+                return message;
+            }
+        }
+    }
+
+    async fn until_turn_finished(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::UiEvent>,
+    ) {
+        loop {
+            if matches!(
+                next_rewind_event(rx).await,
+                UiEvent::Agent(dx_core::AgentEvent::TurnFinished { .. })
+            ) {
+                return;
+            }
+        }
+    }
+
+    fn history_rows(entries: &[dx_core::event::HistoryEntry]) -> Vec<(HistoryRole, String)> {
+        entries
+            .iter()
+            .map(|entry| (entry.role, entry.text.clone()))
+            .collect()
+    }
+
+    fn conversation_texts(conversation: &Conversation) -> Vec<String> {
+        conversation.messages().iter().map(Message::text).collect()
+    }
+
+    fn journal_bytes(paths: &StatePaths, id: &crate::session::SessionId) -> Vec<u8> {
+        std::fs::read(paths.journal_path(id.as_str())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rewind_truncates_and_the_next_request_sees_only_the_retained_prefix() {
+        use crate::session::JournalRecord;
+
+        let fixture = rewind_fixture(vec![
+            user_record("first"),
+            assistant_record("reply one"),
+            user_record("second"),
+            assistant_record("reply two"),
+            JournalRecord::Usage {
+                record: dx_core::journal::UsageRecord {
+                    request_id: "request-1".to_owned(),
+                    model: "test/model".to_owned(),
+                    agent: "root".to_owned(),
+                    kind: "turn".to_owned(),
+                    usage: dx_core::usage::Usage::default(),
+                },
+            },
+        ])
+        .await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider.clone(),
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        let initial = initial_history(&mut bridge.event_rx).await;
+        assert_eq!(
+            history_rows(&initial),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Assistant, "reply one".to_owned()),
+                (HistoryRole::User, "second".to_owned()),
+                (HistoryRole::Assistant, "reply two".to_owned()),
+            ]
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 1 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(prompt, "second");
+        assert_eq!(
+            history_rows(&entries),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Assistant, "reply one".to_owned()),
+            ]
+        );
+
+        let now = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&now.conversation),
+            vec!["first", "reply one"]
+        );
+        assert_eq!(now.usage.len(), 1, "usage history survives a rewind");
+
+        let raw = journal_bytes(&fixture.paths, &fixture.id);
+        let text = String::from_utf8(raw).unwrap();
+
+        assert!(text.contains("\"kind\":\"rewind\""), "{text}");
+        assert!(text.contains("reply two"), "the journal stays append-only");
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "third".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        until_turn_finished(&mut bridge.event_rx).await;
+
+        let requests = provider.requests();
+        let last = requests.last().expect("a provider request was sent");
+        let texts = last.iter().map(Message::text).collect::<Vec<_>>();
+
+        assert_eq!(texts, vec!["first", "reply one", "third"]);
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "reply one", "third"]
+        );
+        assert!(
+            loaded
+                .usage
+                .iter()
+                .any(|record| record.request_id == "request-1"),
+            "the usage recorded before the rewind was dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_to_oldest_leaves_an_empty_conversation_and_empty_entries() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider.clone(),
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert!(entries.is_empty(), "{entries:?}");
+        assert_eq!(prompt, "first");
+
+        let now = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert!(now.conversation.is_empty());
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "again".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        until_turn_finished(&mut bridge.event_rx).await;
+
+        let requests = provider.requests();
+        let last = requests.last().expect("a provider request was sent");
+
+        assert_eq!(
+            last.iter().map(Message::text).collect::<Vec<_>>(),
+            vec!["again"]
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(conversation_texts(&loaded.conversation), vec!["again"]);
+    }
+
+    #[tokio::test]
+    async fn multiple_rewinds_share_the_same_prefix_and_survive_resume() {
+        let fixture = rewind_fixture(vec![
+            user_record("first"),
+            assistant_record("one"),
+            user_record("second"),
+            assistant_record("two"),
+            user_record("third"),
+            assistant_record("three"),
+        ])
+        .await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider.clone(),
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 2 })
+            .unwrap();
+        let (first_entries, first_prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(first_prompt, "third");
+        assert_eq!(
+            history_rows(&first_entries),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Assistant, "one".to_owned()),
+                (HistoryRole::User, "second".to_owned()),
+                (HistoryRole::Assistant, "two".to_owned()),
+            ]
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 1 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(prompt, "second");
+        assert_eq!(
+            history_rows(&entries),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Assistant, "one".to_owned()),
+            ]
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+        let replayed = history_entries(&loaded.conversation);
+
+        assert_eq!(history_rows(&replayed), history_rows(&entries));
+
+        let RewindFixture {
+            temp,
+            project,
+            paths,
+            ledger,
+            id,
+            journal,
+            loaded,
+        } = fixture;
+
+        drop(journal);
+        let (resumed_journal, resumed) =
+            SessionJournal::open(&paths, &id, &project, Arc::clone(&ledger))
+                .await
+                .unwrap();
+        let (mut bridge, handle) = spawn_rewind_driver(
+            temp.path(),
+            &project,
+            &paths,
+            Arc::clone(&ledger),
+            &id,
+            Arc::new(resumed_journal),
+            &resumed,
+            provider,
+            loaded.queued.clone(),
+            loaded.queue_paused,
+            loaded.attachments.clone(),
+        )
+        .await;
+
+        let restored = initial_history(&mut bridge.event_rx).await;
+
+        assert_eq!(history_rows(&restored), history_rows(&entries));
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        let (empty_entries, empty_prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert!(empty_entries.is_empty(), "{empty_entries:?}");
+        assert_eq!(empty_prompt, "first");
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&paths, &id).unwrap();
+
+        assert!(loaded.conversation.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_counts_only_ordinary_user_prompts() {
+        use crate::session::JournalRecord;
+        use dx_core::content::ImageInput;
+        use dx_core::message::MessageSource;
+
+        let image = ImageInput::new("image/png", PathBuf::from("/state/shot.png"), 1, 1, 10);
+        let fixture = rewind_fixture(vec![
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text("Start swarm \"audit\" for: check")
+                    .with_source(MessageSource::Swarm),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_text(
+                    "<agent_notice agent=\"a1\" status=\"completed\">\nreport\n</agent_notice>",
+                ),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_with_images(None, vec![image.clone()]),
+            },
+            user_record("first"),
+            assistant_record("one"),
+            user_record("second"),
+        ])
+        .await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        let initial = initial_history(&mut bridge.event_rx).await;
+
+        assert_eq!(initial[0].role, HistoryRole::Info);
+        assert_eq!(initial[1].role, HistoryRole::Info);
+        assert_eq!(initial[2].role, HistoryRole::User);
+        assert!(initial[2].text.is_empty());
+        assert_eq!(initial[2].images, vec![image.clone()]);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(prompt, "first");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[0].role, HistoryRole::Info);
+        assert_eq!(entries[1].role, HistoryRole::Info);
+        assert_eq!(entries[2].images, vec![image]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.text != "first" && entry.text != "second")
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_drops_selected_images_but_not_draft_attachments() {
+        use crate::session::JournalRecord;
+        use dx_core::content::ImageInput;
+
+        let first = ImageInput::new("image/png", PathBuf::from("/state/one.png"), 1, 1, 2);
+        let second = ImageInput::new("image/png", PathBuf::from("/state/two.png"), 1, 1, 3);
+        let draft = ImageInput::new("image/png", PathBuf::from("/state/draft.png"), 1, 1, 4);
+        let fixture = rewind_fixture(vec![
+            JournalRecord::Attachment {
+                attachment: first.clone(),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_with_images(Some("first".to_owned()), vec![first.clone()]),
+            },
+            assistant_record("reply one"),
+            JournalRecord::Attachment {
+                attachment: second.clone(),
+            },
+            JournalRecord::Message {
+                queue_id: None,
+                message: Message::user_with_images(Some("second".to_owned()), vec![second.clone()]),
+            },
+            JournalRecord::Attachment {
+                attachment: draft.clone(),
+            },
+        ])
+        .await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            fixture.loaded.attachments.clone(),
+        )
+        .await;
+
+        let initial = initial_history(&mut bridge.event_rx).await;
+
+        assert_eq!(initial[0].images, vec![first.clone()]);
+        assert_eq!(initial[2].images, vec![second.clone()]);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 1 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(prompt, "second");
+        assert_eq!(history_rows(&entries)[0].1, "first");
+        assert_eq!(entries[0].images, vec![first]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.images != vec![second.clone()])
+        );
+
+        let now = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&now.conversation),
+            vec!["first", "reply one"]
+        );
+        assert_eq!(now.attachments, vec![draft.clone()]);
+        assert!(
+            !now.conversation
+                .messages()
+                .iter()
+                .flat_map(Message::images)
+                .any(|image| image.path == second.path),
+            "the dropped prompt's image was retained"
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(loaded.attachments, vec![draft]);
+    }
+
+    #[tokio::test]
+    async fn rewind_keeps_retained_reasoning_and_drops_dropped_reasoning() {
+        let fixture = rewind_fixture(vec![
+            user_record("first"),
+            reasoning_record("kept thought"),
+            assistant_record("one"),
+            user_record("second"),
+            reasoning_record("dropped thought"),
+            assistant_record("two"),
+        ])
+        .await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        let initial = initial_history(&mut bridge.event_rx).await;
+
+        assert_eq!(
+            history_rows(&initial),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Reasoning, "kept thought".to_owned()),
+                (HistoryRole::Assistant, "one".to_owned()),
+                (HistoryRole::User, "second".to_owned()),
+                (HistoryRole::Reasoning, "dropped thought".to_owned()),
+                (HistoryRole::Assistant, "two".to_owned()),
+            ]
+        );
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 1 })
+            .unwrap();
+        let (entries, prompt) = until_rewound(&mut bridge.event_rx).await;
+
+        assert_eq!(prompt, "second");
+        assert_eq!(
+            history_rows(&entries),
+            vec![
+                (HistoryRole::User, "first".to_owned()),
+                (HistoryRole::Reasoning, "kept thought".to_owned()),
+                (HistoryRole::Assistant, "one".to_owned()),
+            ]
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            loaded.reasoning_history,
+            vec![dx_core::event::HistoryReasoning {
+                before_message: 1,
+                text: "kept thought".to_owned(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_an_ordinal_out_of_range_without_changing_anything() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        let before = journal_bytes(&fixture.paths, &fixture.id);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 5 })
+            .unwrap();
+        let message = until_warning(&mut bridge.event_rx, "no user message at index 5").await;
+
+        assert!(message.contains("cannot rewind"), "{message}");
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(journal_bytes(&fixture.paths, &fixture.id), before);
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "one"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_while_a_turn_is_running() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            Arc::new(PendingProvider),
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        bridge
+            .command_tx
+            .send(TuiCommand::Submit {
+                prompt: "running".to_owned(),
+                attachments: Vec::new(),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                next_rewind_event(&mut bridge.event_rx).await,
+                UiEvent::Agent(dx_core::AgentEvent::TurnStarted { .. })
+            ) {
+                break;
+            }
+        }
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        until_warning(
+            &mut bridge.event_rx,
+            "finish the current turn before rewinding",
+        )
+        .await;
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+        let raw = String::from_utf8(journal_bytes(&fixture.paths, &fixture.id)).unwrap();
+
+        assert!(!raw.contains("\"kind\":\"rewind\""), "{raw}");
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "one", "running"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_while_discovery_is_pending() {
+        let fixture = rewind_fixture(vec![user_record("first")]).await;
+        let mut session = mode_test_session(fixture.temp.path()).await;
+
+        session.has_credentials = true;
+        session.catalog = crate::compose::CatalogState::Pending;
+        session.conversation = fixture.loaded.conversation.clone();
+        session.journal = Some(Arc::clone(&fixture.journal));
+        session.agent.set_provider(Arc::new(HangingCatalogProvider));
+        let (emitter, event_rx) = dx_core::event::EventEmitter::channel();
+        let (mut bridge, endpoints) = dx_tui::bridge::bridge();
+        let handle = tokio::spawn(super::drive(
+            session,
+            endpoints,
+            super::DriverInit {
+                emitter,
+                event_rx,
+                paths: fixture.paths.clone(),
+                ledger: Arc::clone(&fixture.ledger),
+                project_root: fixture.project.clone(),
+                queued: Vec::new(),
+                queue_paused: false,
+                attachments: Vec::new(),
+                session_id: fixture.id.to_string(),
+                max_image_encoded_bytes: 1024,
+                notify_on_exit: false,
+                sources: crate::AuthSources::default(),
+            },
+        ));
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        let message = until_warning(&mut bridge.event_rx, "cannot rewind: waiting for model").await;
+
+        assert!(message.contains("metadata"), "{message}");
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(conversation_texts(&loaded.conversation), vec!["first"]);
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_while_the_follow_up_queue_is_held() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let held = QueuedInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            text: "held".to_owned(),
+        };
+        fixture
+            .journal
+            .queue_add(held.id.clone(), held.text.clone())
+            .await
+            .unwrap();
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &loaded,
+            provider,
+            loaded.queued.clone(),
+            loaded.queue_paused,
+            loaded.attachments.clone(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        let before = journal_bytes(&fixture.paths, &fixture.id);
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        until_warning(
+            &mut bridge.event_rx,
+            "cannot rewind while follow-up messages are queued",
+        )
+        .await;
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(journal_bytes(&fixture.paths, &fixture.id), before);
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(loaded.queued, vec![held]);
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "one"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_when_its_journal_write_fails() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        let before = journal_bytes(&fixture.paths, &fixture.id);
+
+        fixture.journal.fail_next_write_for_test();
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        let message = until_warning(&mut bridge.event_rx, "cannot rewind:").await;
+
+        assert!(
+            message.contains("injected journal write failure"),
+            "{message}"
+        );
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(journal_bytes(&fixture.paths, &fixture.id), before);
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "one"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_refuses_after_the_journal_has_failed() {
+        let fixture = rewind_fixture(vec![user_record("first"), assistant_record("one")]).await;
+        let provider = Arc::new(RecordingProvider::new());
+        let (mut bridge, handle) = spawn_rewind_driver(
+            fixture.temp.path(),
+            &fixture.project,
+            &fixture.paths,
+            Arc::clone(&fixture.ledger),
+            &fixture.id,
+            Arc::clone(&fixture.journal),
+            &fixture.loaded,
+            provider,
+            Vec::new(),
+            false,
+            Vec::new(),
+        )
+        .await;
+
+        initial_history(&mut bridge.event_rx).await;
+        let before = journal_bytes(&fixture.paths, &fixture.id);
+
+        fixture.journal.fail_next_write_for_test();
+        bridge
+            .command_tx
+            .send(TuiCommand::Queue("trigger".to_owned()))
+            .unwrap();
+        loop {
+            if let UiEvent::Agent(dx_core::AgentEvent::Error { message }) =
+                next_rewind_event(&mut bridge.event_rx).await
+                && message.contains("could not record the queued follow-up")
+            {
+                break;
+            }
+        }
+
+        bridge
+            .command_tx
+            .send(TuiCommand::Rewind { user_index: 0 })
+            .unwrap();
+        until_warning(&mut bridge.event_rx, "Session writes are blocked").await;
+
+        bridge.command_tx.send(TuiCommand::Quit).unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(journal_bytes(&fixture.paths, &fixture.id), before);
+        let loaded = crate::session::load_read_only(&fixture.paths, &fixture.id).unwrap();
+
+        assert_eq!(
+            conversation_texts(&loaded.conversation),
+            vec!["first", "one"]
+        );
     }
 }

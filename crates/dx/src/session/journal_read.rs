@@ -8,15 +8,10 @@
 
 use std::io::{self, BufRead, BufReader, Read};
 
-use dx_core::message::{Message, Role};
-use serde::Deserialize;
+use dx_core::message::{Message, MessageSource, Role};
 
 /// The opening of the skill wrapper the skill tool journals as a user message.
 const SKILL_MESSAGE_PREFIX: &str = "<skill name=\"";
-
-/// The openings of the notices dx queues as user messages.
-const AGENT_NOTICE_PREFIX: &str = "<agent_notice ";
-const PROCESS_NOTICE_PREFIX: &str = "<process_notice ";
 
 /// Records in a journal already read into memory, numbered from one.
 ///
@@ -150,8 +145,10 @@ pub(crate) enum PromptClass {
     Typed,
     /// A loaded skill body, journaled as a user message by the skill tool.
     Skill,
-    /// A queued child-agent or managed-process notice.
+    /// A queued child-agent, board, or managed-process notice.
     Notice,
+    /// Instructions dx wrote to start a coordinator swarm.
+    Swarm,
     /// No text a reader can use.
     Empty,
 }
@@ -170,11 +167,19 @@ pub(crate) fn prompt_class(message: &Message) -> Option<PromptClass> {
         return Some(PromptClass::Empty);
     }
 
+    if matches!(message.source(), Some(MessageSource::Delivered)) {
+        return None;
+    }
+
+    if matches!(message.source(), Some(MessageSource::Swarm)) {
+        return Some(PromptClass::Swarm);
+    }
+
     if text.starts_with(SKILL_MESSAGE_PREFIX) {
         return Some(PromptClass::Skill);
     }
 
-    if text.starts_with(AGENT_NOTICE_PREFIX) || text.starts_with(PROCESS_NOTICE_PREFIX) {
+    if dx_core::notice::is_notice(&text) {
         return Some(PromptClass::Notice);
     }
 
@@ -185,45 +190,19 @@ pub(crate) fn prompt_class(message: &Message) -> Option<PromptClass> {
 ///
 /// A loaded skill wrapper does not count: resuming a session holding only one
 /// would show no request. A queued notice does, because it woke the agent and
-/// produced a reply.
+/// produced a reply. Swarm instructions are listed too, so a session started
+/// with `/swarm` stays resumable.
 pub(crate) fn is_prompt(message: &Message) -> bool {
     matches!(
         prompt_class(message),
-        Some(PromptClass::Typed | PromptClass::Notice)
+        Some(PromptClass::Typed | PromptClass::Notice | PromptClass::Swarm)
     )
 }
 
-/// The newest `message` record's timestamp in a window of a journal's tail.
-///
-/// `starts_mid_record` says the window begins inside a record, so its first
-/// line is a partial record and says nothing. Only the fields a timestamp needs
-/// are decoded, so a record written by a newer dx still contributes one.
-pub(crate) fn newest_message_at(bytes: &[u8], starts_mid_record: bool) -> Option<u64> {
-    let lines = bytes.split(|byte| *byte == b'\n').collect::<Vec<_>>();
-
-    for (position, raw) in lines.iter().enumerate().rev() {
-        if starts_mid_record && position == 0 {
-            break;
-        }
-
-        let Ok(shim) = serde_json::from_slice::<TimestampShim>(raw) else {
-            continue;
-        };
-
-        if shim.kind == "message" && shim.at > 0 {
-            return Some(shim.at);
-        }
-    }
-
-    None
-}
-
-/// The subset of a journal record the newest-message scan needs.
-#[derive(Deserialize)]
-struct TimestampShim {
-    #[serde(default)]
-    at: u64,
-    kind: String,
+/// Whether `message` is an ordinary prompt the user typed, matching the
+/// transcript's user entries.
+pub(crate) fn is_ordinary_prompt(message: &Message) -> bool {
+    prompt_class(message) == Some(PromptClass::Typed)
 }
 
 #[cfg(test)]
@@ -233,7 +212,7 @@ mod tests {
     use dx_core::message::Message;
 
     use super::{
-        PromptClass, RecordScan, is_prompt, lenient_records, newest_message_at, prompt_class,
+        PromptClass, RecordScan, is_ordinary_prompt, is_prompt, lenient_records, prompt_class,
         records, unterminated_record,
     };
 
@@ -354,6 +333,12 @@ mod tests {
                 Some(PromptClass::Notice),
                 true,
             ),
+            (
+                "board notice",
+                "<board_notice swarm=\"s\">\npost\n</board_notice>",
+                Some(PromptClass::Notice),
+                true,
+            ),
             ("blank", " \n\t", Some(PromptClass::Empty), false),
         ];
 
@@ -362,28 +347,26 @@ mod tests {
 
             assert_eq!(prompt_class(&message), expected, "{name}");
             assert_eq!(is_prompt(&message), prompt, "{name}");
+            assert_eq!(
+                is_ordinary_prompt(&message),
+                expected == Some(PromptClass::Typed),
+                "{name}"
+            );
         }
 
+        let swarm = Message::user_text("Start swarm \"audit\"")
+            .with_source(dx_core::message::MessageSource::Swarm);
+        let delivered = Message::delivered_user_text("heard you");
+
+        assert_eq!(prompt_class(&swarm), Some(PromptClass::Swarm));
+        assert!(is_prompt(&swarm));
+        assert!(!is_ordinary_prompt(&swarm));
+        assert_eq!(prompt_class(&delivered), None);
+        assert!(!is_prompt(&delivered));
+        assert!(!is_ordinary_prompt(&delivered));
         assert_eq!(prompt_class(&Message::system_text("instruction")), None);
         assert!(!is_prompt(&Message::assistant(vec![
             dx_core::content::Content::text("reply")
         ])));
-    }
-
-    #[test]
-    fn the_newest_message_timestamp_skips_a_partial_first_line() {
-        let tail = b"{\"kind\":\"message\",\"at\":7}\n{\"kind\":\"message\",\"at\":9}\n";
-
-        assert_eq!(newest_message_at(tail, false), Some(9));
-        assert_eq!(newest_message_at(tail, true), Some(9));
-
-        let single = b"{\"kind\":\"message\",\"at\":7}\n";
-
-        assert_eq!(newest_message_at(single, true), None);
-        assert_eq!(newest_message_at(b"{not json}\n", false), None);
-        assert_eq!(
-            newest_message_at(b"{\"kind\":\"header\",\"at\":9}\n", false),
-            None
-        );
     }
 }

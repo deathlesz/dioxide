@@ -66,7 +66,8 @@ fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
 
     let mut scan = RecordScan::new(file, HISTORY_JOURNAL_BYTES);
     let mut line = Vec::new();
-    let mut prompts = Vec::new();
+    let mut prompts: Vec<(usize, String)> = Vec::new();
+    let mut active_messages = 0usize;
     let mut in_project = false;
 
     // A record cut by the byte budget, or by a crash, says nothing usable, so
@@ -94,6 +95,9 @@ fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
                 in_project = true;
             }
             "message" if in_project => {
+                let position = active_messages;
+                active_messages += 1;
+
                 let Some(message) = record.message else {
                     continue;
                 };
@@ -104,13 +108,21 @@ fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
                     continue;
                 }
 
-                prompts.push(message.text().trim().to_owned());
+                prompts.push((position, message.text().trim().to_owned()));
+            }
+            "rewind" if in_project => {
+                let Some(keep) = record.keep_messages else {
+                    continue;
+                };
+
+                active_messages = keep.min(active_messages);
+                prompts.retain(|(position, _)| *position < keep);
             }
             _ => {}
         }
     }
 
-    prompts
+    prompts.into_iter().map(|(_, text)| text).collect()
 }
 
 /// Drop exact repeats, keeping the newest occurrence.
@@ -131,6 +143,8 @@ struct ScannedLine {
     message: Option<dx_core::Message>,
     #[serde(default)]
     project_root: Option<String>,
+    #[serde(default)]
+    keep_messages: Option<usize>,
 }
 
 #[cfg(test)]
@@ -332,6 +346,88 @@ mod tests {
         assert_eq!(
             prompt_history(&paths, &project, None),
             vec!["same".to_owned()]
+        );
+    }
+
+    #[test]
+    fn prompt_history_forgets_prompts_a_rewind_dropped() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let project = fixture.project("mine");
+        let lines = [
+            serde_json::json!({
+                "v": 1,
+                "at": 1,
+                "kind": "header",
+                "session_id": "session-a",
+                "project_root": project.display().to_string(),
+                "created_at": 1,
+                "model": null,
+                "mode": "coding",
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 2,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "kept" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 3,
+                "kind": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "kind": "text", "text": "reply" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 4,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "dropped" }],
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 5,
+                "kind": "rewind",
+                "user_index": 1,
+                "keep_messages": 1,
+                "keep_conversation": 1,
+                "prompt": "dropped",
+            })
+            .to_string(),
+            serde_json::json!({
+                "v": 1,
+                "at": 6,
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": [{ "kind": "text", "text": "replacement" }],
+                },
+            })
+            .to_string(),
+        ];
+
+        std::fs::create_dir_all(paths.session_dir("session-a")).expect("session dir");
+        std::fs::write(
+            paths.journal_path("session-a"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .expect("journal");
+
+        assert_eq!(
+            prompt_history(&paths, &project, None),
+            vec!["replacement".to_owned(), "kept".to_owned()]
         );
     }
 }

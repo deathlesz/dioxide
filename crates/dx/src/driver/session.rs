@@ -5,16 +5,23 @@
 //! here. Installing and publishing it is [`super::lifecycle`]'s job, so both
 //! paths end with the same handles and the same events.
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use dx_core::codemode::AuditCall;
+use dx_core::content::{Content, ImageInput};
+use dx_core::context::Projection;
 use dx_core::event::AgentEvent;
+use dx_core::message::{Conversation, Message};
 use dx_core::policy::Mode;
 
 use super::events::Events;
 use super::lifecycle::{self, Adoption};
 use super::{Discovery, Runtime, mode};
 use crate::compose::Session;
-use crate::session::{SessionId, SessionJournal};
+use crate::session::{SessionError, SessionId, SessionJournal};
+use crate::state::StatePaths;
 
 /// `TuiCommand::NewSession`: start a fresh journal, keeping the current model.
 pub(super) async fn new_command(
@@ -37,6 +44,318 @@ pub(super) async fn resume_command(
     events: &Events,
 ) {
     resume_session(session, runtime, discovery, raw, events).await;
+}
+
+/// `TuiCommand::Fork`: copy the active conversation into a new independent
+/// session and switch to it.
+pub(super) async fn fork_command(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    discovery: &mut Discovery,
+    events: &Events,
+) {
+    fork_session(session, runtime, discovery, events).await;
+}
+
+/// Why the active session cannot be forked right now, if it cannot.
+///
+/// The caller handles a missing or failed journal separately, because that is
+/// an I/O condition rather than a session shape. Every condition here leaves
+/// the source session active and untouched.
+pub(super) fn fork_refusal(session: &Session, queued: bool) -> Option<String> {
+    if let Some(swarm) = mode::active_swarm(session) {
+        return Some(format!(
+            "cannot fork while swarm `{swarm}` is active; finish it with /swarm finish"
+        ));
+    }
+
+    if session
+        .agents
+        .as_ref()
+        .is_some_and(|state| state.registry.working() != 0)
+    {
+        return Some(
+            "wait for the working child agents to end their turns (or pause them), then retry \
+             /fork"
+                .to_owned(),
+        );
+    }
+
+    if queued {
+        return Some(
+            "cannot fork while follow-up messages are queued; dequeue them first".to_owned(),
+        );
+    }
+
+    if session.agent.has_pending_steering() {
+        return Some("wait for pending steering messages before forking".to_owned());
+    }
+
+    if session.conversation.is_empty() {
+        return Some("nothing to fork: this session has no messages yet".to_owned());
+    }
+
+    None
+}
+
+struct ForkedSession {
+    conversation: Conversation,
+    nested_audit: Vec<AuditCall>,
+    reasoning_history: Vec<dx_core::event::HistoryReasoning>,
+    projection: Option<Projection>,
+    records: Vec<crate::session::JournalRecord>,
+}
+
+async fn fork_session(
+    session: &mut Session,
+    runtime: &mut Runtime,
+    discovery: &mut Discovery,
+    events: &Events,
+) {
+    let Some(source_journal) = session.journal.clone() else {
+        events.send(AgentEvent::Warning {
+            message: "cannot fork: this session has no journal".to_owned(),
+        });
+        return;
+    };
+
+    if let Some(cause) = source_journal.failure() {
+        events.send(AgentEvent::Warning {
+            message: format!("Session writes are blocked: {cause}"),
+        });
+        return;
+    }
+
+    if let Some(message) = fork_refusal(session, !runtime.queue.is_empty()) {
+        events.send(AgentEvent::Warning { message });
+        return;
+    }
+
+    // Flush the source before reading its nested audit so the fork copies what
+    // the active conversation already recorded.
+    if let Err(error) = source_journal.sync().await {
+        events.send(AgentEvent::Warning {
+            message: format!("cannot fork: the session journal could not be synced: {error}"),
+        });
+        return;
+    }
+
+    let source_id = source_journal.id().clone();
+    let (source_audit, source_reasoning) =
+        match crate::session::load_read_only(&runtime.paths, &source_id) {
+            Ok(loaded) => (loaded.nested_audit, loaded.reasoning_history),
+            Err(SessionError::NotFound(_)) => (
+                session.nested_audit.clone(),
+                session.reasoning_history.clone(),
+            ),
+            Err(error) => {
+                events.send(AgentEvent::Warning {
+                    message: format!("cannot fork: cannot read the session journal: {error}"),
+                });
+                return;
+            }
+        };
+
+    let model = session.agent.model().to_owned();
+    let effort = session.agent.reasoning_effort();
+    let pending = match SessionJournal::pending(
+        &runtime.paths,
+        &runtime.project_root,
+        Some(format!("{}:{model}", session.selected_route().id())),
+        session.mode,
+        effort,
+        None,
+        Some(Arc::clone(&runtime.ledger)),
+    ) {
+        Ok(journal) => journal,
+        Err(error) => {
+            events.send(AgentEvent::Error {
+                message: format!("cannot fork session: {error}"),
+            });
+            return;
+        }
+    };
+    let target_id = pending.id().clone();
+
+    let prepared = prepare_fork(
+        session,
+        &source_audit,
+        &source_reasoning,
+        &runtime.paths,
+        &target_id,
+        runtime.attachments.max_encoded_bytes(),
+    );
+
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            drop(pending);
+            let _ = std::fs::remove_dir_all(runtime.paths.session_dir(target_id.as_str()));
+            events.send(AgentEvent::Error {
+                message: format!("cannot fork session: {error}"),
+            });
+            return;
+        }
+    };
+
+    if let Err(error) = pending.append_records_durable(prepared.records).await {
+        drop(pending);
+        let _ = std::fs::remove_dir_all(runtime.paths.session_dir(target_id.as_str()));
+        events.send(AgentEvent::Error {
+            message: format!("cannot fork session: {error}"),
+        });
+        return;
+    }
+
+    runtime.btw.stop().await;
+    runtime.warming.reset().await;
+    crate::metrics::flush_journal(session.journal.as_ref()).await;
+    discovery.mcp.stop_for_session_switch(session, events).await;
+
+    drop(source_journal);
+    session.journal = None;
+    runtime.snapshot.clear();
+
+    let journal = Arc::new(pending);
+
+    lifecycle::adopt(
+        runtime,
+        session,
+        Adoption {
+            id: target_id.to_string(),
+            journal,
+            projection: prepared.projection,
+            conversation: prepared.conversation,
+            nested_audit: prepared.nested_audit,
+            reasoning_history: prepared.reasoning_history,
+            // A fork starts a clean branch: the task graph, pending input,
+            // roster, swarm, and spend belong to the session it left behind.
+            tasks: Vec::new(),
+            queued: Vec::new(),
+            queue_paused: false,
+            attachments: Vec::new(),
+            usage: Vec::new(),
+            members: Vec::new(),
+            swarm: None,
+            // The fork keeps the current model, mode, and effort.
+            reasoning: false,
+        },
+        events,
+    )
+    .await;
+}
+
+fn prepare_fork(
+    session: &Session,
+    source_audit: &[AuditCall],
+    source_reasoning: &[dx_core::event::HistoryReasoning],
+    paths: &StatePaths,
+    target_id: &SessionId,
+    max_encoded_bytes: usize,
+) -> Result<ForkedSession, String> {
+    let mut copied = HashMap::new();
+    let mut conversation = Conversation::new();
+
+    for message in session.conversation.messages() {
+        let mut message = message.clone();
+        rewrite_message_images(
+            &mut message,
+            paths,
+            target_id,
+            max_encoded_bytes,
+            &mut copied,
+        )?;
+        conversation.push(message);
+    }
+
+    let active_parents: HashSet<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|call| call.id.clone())
+        .collect();
+    let mut nested_audit: Vec<AuditCall> = source_audit
+        .iter()
+        .filter(|call| active_parents.contains(&call.parent_call_id))
+        .cloned()
+        .collect();
+
+    for call in &mut nested_audit {
+        for image in &mut call.result.images {
+            *image = copy_rewritten_image(image, paths, target_id, max_encoded_bytes, &mut copied)?;
+        }
+    }
+
+    let mut projection = session.agent.projection();
+    if projection
+        .as_ref()
+        .is_some_and(|projection| projection.covered_messages > conversation.len())
+    {
+        projection = None;
+    }
+
+    let reasoning_history: Vec<dx_core::event::HistoryReasoning> = source_reasoning
+        .iter()
+        .filter(|block| block.before_message <= conversation.len())
+        .cloned()
+        .collect();
+    let records = crate::session::fork_records(
+        &conversation,
+        &nested_audit,
+        &reasoning_history,
+        projection.as_ref(),
+        session.agent.model(),
+    );
+
+    Ok(ForkedSession {
+        conversation,
+        nested_audit,
+        reasoning_history,
+        projection,
+        records,
+    })
+}
+
+fn rewrite_message_images(
+    message: &mut Message,
+    paths: &StatePaths,
+    target_id: &SessionId,
+    max_encoded_bytes: usize,
+    copied: &mut HashMap<PathBuf, ImageInput>,
+) -> Result<(), String> {
+    for content in &mut message.content {
+        match content {
+            Content::Image(image) => {
+                *image = copy_rewritten_image(image, paths, target_id, max_encoded_bytes, copied)?;
+            }
+            Content::ToolResult(result) => {
+                for image in &mut result.images {
+                    *image =
+                        copy_rewritten_image(image, paths, target_id, max_encoded_bytes, copied)?;
+                }
+            }
+            Content::Text { .. } | Content::ToolCall(_) | Content::Continuation(_) => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_rewritten_image(
+    image: &ImageInput,
+    paths: &StatePaths,
+    target_id: &SessionId,
+    max_encoded_bytes: usize,
+    copied: &mut HashMap<PathBuf, ImageInput>,
+) -> Result<ImageInput, String> {
+    if let Some(rewritten) = copied.get(&image.path) {
+        return Ok(rewritten.clone());
+    }
+
+    let rewritten = crate::images::copy_for_session(paths, target_id, image, max_encoded_bytes)?;
+    copied.insert(image.path.clone(), rewritten.clone());
+
+    Ok(rewritten)
 }
 
 pub(super) async fn new_session(
@@ -99,6 +418,7 @@ pub(super) async fn new_session(
                     projection: None,
                     conversation: dx_core::message::Conversation::new(),
                     nested_audit: Vec::new(),
+                    reasoning_history: Vec::new(),
                     // Nothing in a fresh session has happened yet, so the
                     // spawner and the task tools move to an empty graph.
                     tasks: Vec::new(),
@@ -286,6 +606,7 @@ async fn resume_session(
                     projection: loaded.projection.clone(),
                     conversation: loaded.conversation,
                     nested_audit: loaded.nested_audit,
+                    reasoning_history: loaded.reasoning_history,
                     tasks: loaded.tasks,
                     queued: loaded.queued,
                     queue_paused: loaded.queue_paused,

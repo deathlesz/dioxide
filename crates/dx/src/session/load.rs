@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use dx_core::CallId;
 use dx_core::content::ImageInput;
 use dx_core::context::Projection;
-use dx_core::journal::UsageRecord;
+use dx_core::event::HistoryReasoning;
+use dx_core::journal::{ReasoningRecord, UsageRecord};
 use dx_core::message::{Conversation, Message, Role};
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
@@ -62,7 +63,12 @@ pub(super) fn load_from_bytes(
     let mut scan = scan_records(bytes)?;
     let project_root = check_project_root(&scan, current_root)?;
     let members = restore_members(&scan.members);
-    let replayed = replay_messages(scan.messages, &mut scan.original_ids);
+    let mut replayed = replay_messages(scan.messages, &mut scan.original_ids);
+    append_trailing_reasoning(
+        &mut replayed.reasoning,
+        replayed.conversation.messages().len(),
+        std::mem::take(&mut scan.pending_reasoning),
+    );
     check_projection(scan.projection.as_ref(), &replayed.conversation)?;
     let pending = pending_inputs(scan.queue, scan.attachments, &replayed.conversation);
 
@@ -75,6 +81,7 @@ pub(super) fn load_from_bytes(
             mode: scan.mode,
         },
         conversation: replayed.conversation,
+        reasoning_history: replayed.reasoning,
         nested_audit: scan.audit.stopped(),
         projection: scan.projection,
         model: scan.model,
@@ -106,6 +113,10 @@ pub(super) fn load_from_path(
 
 /// Validate the accepted prefix before changing the journal. A valid record
 /// without a final newline is retained and terminated; only a torn tail is cut.
+///
+/// A final record that is complete JSON but does not match this build's schema
+/// or version is not treated as a torn write: the strict load below reports it
+/// instead of silently discarding a complete record.
 pub(super) fn repair_trailing(
     file: &mut File,
     path: &Path,
@@ -116,6 +127,7 @@ pub(super) fn repair_trailing(
 
     if let Some((start, tail)) = journal_read::unterminated_record(&bytes)
         && serde_json::from_slice::<JournalLine>(tail).is_err()
+        && serde_json::from_slice::<serde_json::Value>(tail).is_err()
     {
         if start == 0 {
             return Err(SessionError::Corrupt {
@@ -136,6 +148,38 @@ pub(super) fn repair_trailing(
     file.sync_data()?;
 
     Ok(loaded)
+}
+
+/// What repair must do to a child journal's trailing record before appending.
+///
+/// A child journal has no header record, so a torn first record can simply be
+/// cut. Only malformed bytes are treated as a torn write: complete JSON that
+/// fails this build's schema or version is left for the strict replay to report.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChildTailRepair {
+    Clean,
+    /// The final record is complete but lacks its newline; terminate it.
+    Terminate,
+    /// The final record is a torn write; truncate to this byte offset.
+    Truncate(usize),
+}
+
+/// Classify the unterminated tail of a child journal.
+pub(crate) fn child_tail_repair(bytes: &[u8]) -> ChildTailRepair {
+    let Some((start, tail)) = journal_read::unterminated_record(bytes) else {
+        return ChildTailRepair::Clean;
+    };
+
+    if child_line(tail).is_ok() {
+        return ChildTailRepair::Terminate;
+    }
+
+    if serde_json::from_slice::<serde_json::Value>(tail).is_err() {
+        return ChildTailRepair::Truncate(start);
+    }
+
+    // Complete JSON that this build cannot decode is not a torn write.
+    ChildTailRepair::Clean
 }
 
 /// Read a journal through the resume/listing memory bound.
@@ -197,6 +241,9 @@ struct JournalScan {
     members: BTreeMap<AgentId, MemberReplay>,
     audit: NestedReplay,
     swarm: Option<Swarm>,
+    /// Display-only reasoning recorded since the last message record, waiting
+    /// to be attached to the message that follows it.
+    pending_reasoning: Vec<String>,
     records: u64,
 }
 
@@ -250,6 +297,7 @@ impl JournalScan {
             tasks: Vec::new(),
             members: BTreeMap::new(),
             swarm: None,
+            pending_reasoning: Vec::new(),
             records: 1,
         })
     }
@@ -275,11 +323,18 @@ impl JournalScan {
                     .extend(message.tool_calls().map(|call| call.id.clone()));
                 self.original_ids
                     .extend(message.results().map(|result| result.call_id.clone()));
+                let reasoning = std::mem::take(&mut self.pending_reasoning);
                 self.messages.push(RecordedMessage {
                     message,
                     at,
                     evidence: BTreeMap::new(),
+                    reasoning,
                 });
+            }
+            JournalRecord::Reasoning(ReasoningRecord { text }) => {
+                if !text.trim().is_empty() {
+                    self.pending_reasoning.push(text);
+                }
             }
             JournalRecord::Settings {
                 model: selected,
@@ -361,6 +416,12 @@ impl JournalScan {
                     covered_messages: record.covered_messages,
                 });
             }
+            JournalRecord::Rewind {
+                user_index,
+                keep_messages,
+                keep_conversation,
+                prompt,
+            } => self.apply_rewind(user_index, keep_messages, keep_conversation, &prompt)?,
             JournalRecord::Attachment { attachment } => {
                 if !self
                     .attachments
@@ -536,6 +597,87 @@ impl JournalScan {
     fn current_swarm(&mut self, name: &str) -> Option<&mut Swarm> {
         self.swarm.as_mut().filter(|swarm| swarm.name() == name)
     }
+
+    /// Truncate the active conversation at a durable rewind record.
+    ///
+    /// The explicit counts are authoritative so a later change to prompt
+    /// classification cannot reinterpret an old journal. The ordinal, target
+    /// text, and conversation count are still checked against the records the
+    /// caller actually has, so a corrupt history is refused rather than
+    /// resumed against the wrong prefix.
+    fn apply_rewind(
+        &mut self,
+        user_index: usize,
+        keep_messages: usize,
+        keep_conversation: usize,
+        prompt: &str,
+    ) -> Result<(), SessionError> {
+        let targets = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                journal_read::is_ordinary_prompt(&entry.message).then_some(index)
+            })
+            .collect::<Vec<_>>();
+
+        let Some(&target) = targets.get(user_index) else {
+            return Err(SessionError::Corrupt {
+                line: 0,
+                message: format!(
+                    "rewind names user prompt {user_index}, but the active conversation has {} prompts",
+                    targets.len()
+                ),
+            });
+        };
+
+        if target != keep_messages {
+            return Err(SessionError::Corrupt {
+                line: 0,
+                message: format!(
+                    "rewind keeps {keep_messages} messages, but user prompt {user_index} is message {target}"
+                ),
+            });
+        }
+
+        if self.messages[keep_messages].message.text() != prompt {
+            return Err(SessionError::Corrupt {
+                line: 0,
+                message: format!("rewind prompt text does not match user prompt {user_index}"),
+            });
+        }
+
+        let kept_conversation: usize = self.messages[..keep_messages]
+            .iter()
+            .map(|entry| conversation_span(&entry.message))
+            .sum();
+
+        if kept_conversation != keep_conversation {
+            return Err(SessionError::Corrupt {
+                line: 0,
+                message: format!(
+                    "rewind keeps {keep_conversation} conversation messages, but {kept_conversation} precede user prompt {user_index}"
+                ),
+            });
+        }
+
+        let kept_calls = kept_call_ids(
+            self.messages[..keep_messages]
+                .iter()
+                .map(|entry| &entry.message),
+        );
+        self.pending_reasoning.clear();
+        self.messages.truncate(keep_messages);
+        self.audit.retain_parents(&kept_calls);
+
+        if let Some(projection) = &self.projection
+            && projection.covered_messages > keep_conversation
+        {
+            self.projection = None;
+        }
+
+        Ok(())
+    }
 }
 
 /// The roster a resume restores.
@@ -563,6 +705,26 @@ fn restore_members(members: &BTreeMap<AgentId, MemberReplay>) -> Vec<RestoredMem
 /// value that does not parse counts as zero, the same way an unknown cost does.
 fn journaled_usd(value: &str) -> Decimal {
     Decimal::parse(value).unwrap_or_else(Decimal::zero)
+}
+
+/// How many conversation messages replaying one recorded message contributes.
+///
+/// An assistant message with tool calls is followed by one synthesized
+/// `Role::Tool` message carrying their recovered results.
+fn conversation_span(message: &Message) -> usize {
+    1 + usize::from(message.role == Role::Assistant && message.tool_calls().next().is_some())
+}
+
+/// Every tool-call id a kept conversation message mentions.
+fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<CallId> {
+    let mut ids = HashSet::new();
+
+    for message in messages {
+        ids.extend(message.tool_calls().map(|call| call.id.clone()));
+        ids.extend(message.results().map(|result| result.call_id.clone()));
+    }
+
+    ids
 }
 
 /// Rebuild a member's conversation and the summary projection it continues from.
@@ -600,21 +762,32 @@ pub(crate) fn replay_child_resume(bytes: &[u8]) -> Result<ChildResume, String> {
 pub(crate) fn replay_child_journal_for_view(
     bytes: &[u8],
     working: bool,
-) -> Result<(Conversation, Vec<dx_core::codemode::AuditCall>), String> {
+) -> Result<
+    (
+        Conversation,
+        Vec<dx_core::codemode::AuditCall>,
+        Vec<HistoryReasoning>,
+    ),
+    String,
+> {
     let mut scan = child_messages(bytes)?;
-    let conversation = replay_with(
+    let mut replayed = replay_with(
         scan.messages,
         &mut scan.original_ids,
         |evidence, call, repeated| evidence.recover_for_view(call, repeated, working),
-    )
-    .conversation;
+    );
+    append_trailing_reasoning(
+        &mut replayed.reasoning,
+        replayed.conversation.messages().len(),
+        std::mem::take(&mut scan.pending_reasoning),
+    );
 
     if !working {
         for call in &mut scan.audit.calls {
             call.pending = false;
         }
     }
-    Ok((conversation, scan.audit.calls))
+    Ok((replayed.conversation, scan.audit.calls, replayed.reasoning))
 }
 
 #[derive(Default)]
@@ -622,6 +795,9 @@ struct ChildScan {
     messages: Vec<RecordedMessage>,
     original_ids: HashSet<CallId>,
     audit: NestedReplay,
+    /// Display-only reasoning recorded since the last message record, waiting
+    /// to be attached to the message that follows it.
+    pending_reasoning: Vec<String>,
     /// Every compaction the journal recorded, in journal order.
     projections: Vec<Projection>,
 }
@@ -657,6 +833,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     let mut original_ids: HashSet<CallId> = HashSet::new();
     let mut audit = NestedReplay::default();
     let mut projections = Vec::new();
+    let mut pending_reasoning = Vec::new();
 
     for (number, raw) in journal_read::records(accepted) {
         let line = child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
@@ -665,11 +842,18 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
             ChildLine::Message(message) => {
                 original_ids.extend(message.tool_calls().map(|call| call.id.clone()));
                 original_ids.extend(message.results().map(|result| result.call_id.clone()));
+                let reasoning = std::mem::take(&mut pending_reasoning);
                 messages.push(RecordedMessage {
                     message,
                     at: 0,
                     evidence: BTreeMap::new(),
+                    reasoning,
                 });
+            }
+            ChildLine::Reasoning(text) => {
+                if !text.trim().is_empty() {
+                    pending_reasoning.push(text);
+                }
             }
             ChildLine::Dispatch(call, Some(parent)) => audit.dispatched(parent, call),
             ChildLine::Dispatch(call, None) => {
@@ -716,6 +900,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
         messages,
         original_ids,
         audit,
+        pending_reasoning,
         projections,
     })
 }
@@ -732,6 +917,34 @@ impl NestedReplay {
             call.pending = false;
         }
         self.calls
+    }
+
+    /// Keep only nested calls whose parent chain still exists in the kept
+    /// conversation, rebuilding the lookup table for records that follow.
+    fn retain_parents(&mut self, kept: &HashSet<CallId>) {
+        let mut alive = kept.clone();
+        loop {
+            let before = alive.len();
+
+            for call in &self.calls {
+                if alive.contains(&call.parent_call_id) {
+                    alive.insert(call.call.id.clone());
+                }
+            }
+
+            if alive.len() == before {
+                break;
+            }
+        }
+
+        self.calls
+            .retain(|call| alive.contains(&call.parent_call_id));
+        self.index.clear();
+
+        for (index, call) in self.calls.iter().enumerate() {
+            self.index
+                .insert((call.parent_call_id.clone(), call.call.id.clone()), index);
+        }
     }
 
     fn dispatched(&mut self, parent: CallId, call: ToolCall) {
@@ -786,6 +999,7 @@ impl NestedReplay {
 /// One record of a child journal, as far as resuming its conversation and audit needs it.
 enum ChildLine {
     Message(Message),
+    Reasoning(String),
     Dispatch(ToolCall, Option<CallId>),
     ToolResult(ToolResult, Option<CallId>, Option<serde_json::Value>),
     /// A committed compaction: the summary a resumed member continues from.
@@ -797,11 +1011,16 @@ enum ChildLine {
 fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
     #[derive(Deserialize)]
     struct Envelope {
+        v: u64,
         kind: String,
         record: serde_json::Value,
     }
 
     let envelope = serde_json::from_slice::<Envelope>(raw).map_err(|error| error.to_string())?;
+
+    if envelope.v != JOURNAL_VERSION {
+        return Err(format!("unsupported child journal version {}", envelope.v));
+    }
 
     #[derive(Deserialize)]
     struct MessageRecord {
@@ -833,6 +1052,8 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
     let decoded = match envelope.kind.as_str() {
         "message" => serde_json::from_value::<MessageRecord>(envelope.record)
             .map(|record| ChildLine::Message(record.message)),
+        "reasoning" => serde_json::from_value::<ReasoningRecord>(envelope.record)
+            .map(|record| ChildLine::Reasoning(record.text)),
         "dispatch" => serde_json::from_value::<DispatchRecord>(envelope.record)
             .map(|record| ChildLine::Dispatch(record.call, record.parent_call_id)),
         "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record).map(|record| {
@@ -946,6 +1167,8 @@ struct RecordedMessage {
     message: Message,
     at: u64,
     evidence: BTreeMap<CallId, ToolEvidence>,
+    /// Display-only reasoning blocks recorded immediately before this message.
+    reasoning: Vec<String>,
 }
 
 /// What the journal recorded about one tool call: where it was dispatched, and
@@ -1045,6 +1268,26 @@ impl ToolEvidence {
 struct ReplayedConversation {
     conversation: Conversation,
     last_message_at: u64,
+    /// Display-only reasoning blocks, ordered and anchored to the message they
+    /// preceded. They are not part of `conversation`.
+    reasoning: Vec<HistoryReasoning>,
+}
+
+/// Place reasoning recorded after the last message at the end of the replayed
+/// conversation.
+fn append_trailing_reasoning(
+    reasoning: &mut Vec<HistoryReasoning>,
+    before_message: usize,
+    pending: Vec<String>,
+) {
+    for text in pending {
+        if !text.trim().is_empty() {
+            reasoning.push(HistoryReasoning {
+                before_message,
+                text,
+            });
+        }
+    }
 }
 
 /// Rebuild the conversation, giving every assistant tool call its outcome.
@@ -1073,6 +1316,7 @@ fn replay_with(
 ) -> ReplayedConversation {
     let mut conversation = Conversation::new();
     let mut last_message_at = 0;
+    let mut reasoning = Vec::new();
 
     let mut seen_ids = HashSet::new();
     let mut ordinal = 0;
@@ -1081,8 +1325,20 @@ fn replay_with(
         mut message,
         at,
         mut evidence,
+        reasoning: blocks,
     } in messages
     {
+        let before_message = conversation.messages().len();
+
+        for text in blocks {
+            if !text.trim().is_empty() {
+                reasoning.push(HistoryReasoning {
+                    before_message,
+                    text,
+                });
+            }
+        }
+
         let mut results = Vec::new();
 
         if message.role == Role::Assistant {
@@ -1134,6 +1390,7 @@ fn replay_with(
     ReplayedConversation {
         conversation,
         last_message_at,
+        reasoning,
     }
 }
 
@@ -1243,9 +1500,10 @@ mod tests {
         }
         let root = super::load_from_bytes(root.join("\n").as_bytes(), None).unwrap();
         let child = child.join("\n");
-        let (child_view, child_audit) =
+        let (child_view, child_audit, _) =
             super::replay_child_journal_for_view(child.as_bytes(), false).unwrap();
-        let (_, live_audit) = super::replay_child_journal_for_view(child.as_bytes(), true).unwrap();
+        let (_, live_audit, _) =
+            super::replay_child_journal_for_view(child.as_bytes(), true).unwrap();
         assert!(live_audit[0].pending);
         assert!(!live_audit[1].pending);
         let conversations = [
@@ -1363,7 +1621,7 @@ mod tests {
 
         let bytes = lines.join("\n");
         let started = std::time::Instant::now();
-        let (conversation, _) =
+        let (conversation, _, _) =
             super::replay_child_journal_for_view(bytes.as_bytes(), true).unwrap();
         let elapsed = started.elapsed();
         let results = conversation
@@ -1421,7 +1679,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let (working, _) =
+        let (working, _, _) =
             super::replay_child_journal_for_view(unanswered.as_bytes(), true).unwrap();
         assert!(
             calls(&working).is_empty(),
@@ -1429,7 +1687,7 @@ mod tests {
             calls(&working)
         );
 
-        let (stopped, _) =
+        let (stopped, _, _) =
             super::replay_child_journal_for_view(unanswered.as_bytes(), false).unwrap();
         let results = calls(&stopped);
         assert_eq!(results.len(), 1, "{results:?}");
@@ -1442,7 +1700,7 @@ mod tests {
 
         // An answered call keeps its result in a view.
         let answered = [assistant, dispatch, result].join("\n");
-        let (view, _) = super::replay_child_journal_for_view(answered.as_bytes(), true).unwrap();
+        let (view, _, _) = super::replay_child_journal_for_view(answered.as_bytes(), true).unwrap();
         let results = calls(&view);
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].status, ToolStatus::Ok);
@@ -1457,6 +1715,108 @@ mod tests {
             results[0].content.contains("no unambiguous result"),
             "{}",
             results[0].content
+        );
+    }
+
+    #[test]
+    fn root_replay_keeps_reasoning_for_every_message_in_order() {
+        let reasoning = |at: u64, text: &str| {
+            format!(r#"{{"v":1,"at":{at},"kind":"reasoning","text":"{text}"}}"#)
+        };
+        let body = [
+            line(HEADER),
+            line(USER),
+            line(&reasoning(3, "first thought")),
+            line(
+                r#"{"v":1,"at":4,"kind":"message","message":{"role":"assistant","content":[{"kind":"text","text":"first answer"}]}}"#,
+            ),
+            line(&reasoning(5, "second thought")),
+            line(
+                r#"{"v":1,"at":6,"kind":"message","message":{"role":"assistant","content":[{"kind":"text","text":"second answer"}]}}"#,
+            ),
+            line(&reasoning(7, "trailing thought")),
+        ]
+        .concat();
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a journal with reasoning");
+
+        assert_eq!(loaded.conversation.messages().len(), 3);
+        assert_eq!(
+            loaded.reasoning_history,
+            vec![
+                dx_core::event::HistoryReasoning {
+                    before_message: 1,
+                    text: "first thought".to_owned(),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 2,
+                    text: "second thought".to_owned(),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 3,
+                    text: "trailing thought".to_owned(),
+                },
+            ]
+        );
+        assert!(
+            loaded
+                .conversation
+                .messages()
+                .iter()
+                .all(|message| !message.text().contains("thought")),
+            "reasoning must never enter the replayed conversation"
+        );
+    }
+
+    #[test]
+    fn child_replay_keeps_reasoning_for_every_message_in_order() {
+        let bytes = [
+            child_record(
+                "message",
+                r#"{"message":{"role":"user","content":[{"kind":"text","text":"hi"}]}}"#,
+            ),
+            child_record("reasoning", r#"{"text":"first thought"}"#),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"first answer"}]}}"#,
+            ),
+            child_record("reasoning", r#"{"text":"second thought"}"#),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"second answer"}]}}"#,
+            ),
+            child_record("reasoning", r#"{"text":"trailing thought"}"#),
+        ]
+        .join("\n");
+
+        let (conversation, _audit, reasoning) =
+            super::replay_child_journal_for_view(bytes.as_bytes(), false)
+                .expect("a child journal with reasoning replays");
+
+        assert_eq!(conversation.messages().len(), 3);
+        assert_eq!(
+            reasoning,
+            vec![
+                dx_core::event::HistoryReasoning {
+                    before_message: 1,
+                    text: "first thought".to_owned(),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 2,
+                    text: "second thought".to_owned(),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 3,
+                    text: "trailing thought".to_owned(),
+                },
+            ]
+        );
+        assert!(
+            conversation
+                .messages()
+                .iter()
+                .all(|message| !message.text().contains("thought")),
+            "reasoning must never enter the child conversation"
         );
     }
 
@@ -1481,8 +1841,9 @@ mod tests {
         ]
         .join("\n");
 
-        let (view, _audit) = super::replay_child_journal_for_view(bytes.as_bytes(), false)
-            .expect("a compaction record does not break the view");
+        let (view, _audit, _reasoning) =
+            super::replay_child_journal_for_view(bytes.as_bytes(), false)
+                .expect("a compaction record does not break the view");
 
         assert_eq!(view.messages().len(), 2, "the view shows every message");
 
@@ -1964,5 +2325,356 @@ mod tests {
         let loaded = load_from_bytes(body.as_bytes(), None).expect("an old journal");
 
         assert!(loaded.members.is_empty());
+    }
+
+    #[test]
+    fn a_torn_child_tail_never_replays_evidence() {
+        use dx_core::tool::ToolStatus;
+
+        let assistant = child_record(
+            "message",
+            r#"{"message":{"role":"assistant","content":[{"kind":"tool_call","id":"c","name":"write_file","arguments":{"path":"a"}}]}}"#,
+        );
+        let dispatch = child_record(
+            "dispatch",
+            r#"{"call":{"id":"c","name":"write_file","arguments":{"path":"a"}}}"#,
+        );
+        let result = child_record(
+            "tool_result",
+            r#"{"result":{"call_id":"c","name":"write_file","status":"ok","content":"done","truncated":false}}"#,
+        );
+
+        let statuses = |bytes: &[u8]| {
+            let resumed = super::replay_child_resume(bytes).expect("replay");
+            resumed
+                .conversation
+                .messages()
+                .iter()
+                .flat_map(dx_core::Message::results)
+                .map(|result| result.status)
+                .collect::<Vec<_>>()
+        };
+
+        // A torn result leaves the durable dispatch intent as the only evidence.
+        let torn_result = format!(
+            "{}\n{}\n{}",
+            assistant,
+            dispatch,
+            &result[..result.len() / 2]
+        );
+        assert_eq!(
+            statuses(torn_result.as_bytes()),
+            [ToolStatus::Indeterminate]
+        );
+
+        // A torn dispatch means the intent was never durable, so nothing ran.
+        let torn_dispatch = format!("{}\n{}", assistant, &dispatch[..dispatch.len() / 2]);
+        assert_eq!(
+            statuses(torn_dispatch.as_bytes()),
+            [ToolStatus::NotExecuted]
+        );
+    }
+
+    #[test]
+    fn only_malformed_bytes_are_classified_as_a_torn_child_tail() {
+        use super::{ChildTailRepair, child_tail_repair};
+
+        let complete = child_record(
+            "message",
+            r#"{"message":{"role":"user","content":[{"kind":"text","text":"hi"}]}}"#,
+        );
+
+        assert_eq!(child_tail_repair(&[]), ChildTailRepair::Clean);
+        assert_eq!(child_tail_repair(b"{}\n"), ChildTailRepair::Clean);
+        assert_eq!(
+            child_tail_repair(complete.as_bytes()),
+            ChildTailRepair::Terminate
+        );
+        assert_eq!(
+            child_tail_repair(&complete.as_bytes()[..complete.len() / 2]),
+            ChildTailRepair::Truncate(0)
+        );
+
+        let future = complete.replace(r#""v":1"#, r#""v":9"#);
+        assert_eq!(
+            child_tail_repair(future.as_bytes()),
+            ChildTailRepair::Clean,
+            "a complete record from another version is reported, not silently cut"
+        );
+    }
+
+    fn user_json(at: u64, text: &str) -> String {
+        serde_json::json!({
+            "v": 1,
+            "at": at,
+            "kind": "message",
+            "message": {
+                "role": "user",
+                "content": [{ "kind": "text", "text": text }],
+            }
+        })
+        .to_string()
+    }
+
+    fn assistant_json(at: u64, id: &str, text: &str) -> String {
+        let mut content = vec![serde_json::json!({ "kind": "text", "text": text })];
+
+        if !id.is_empty() {
+            content.push(serde_json::json!({
+                "kind": "tool_call",
+                "id": id,
+                "name": "codemode",
+                "arguments": { "code": "return 1" }
+            }));
+        }
+
+        serde_json::json!({
+            "v": 1,
+            "at": at,
+            "kind": "message",
+            "message": { "role": "assistant", "content": content },
+        })
+        .to_string()
+    }
+
+    fn reasoning_json(at: u64, text: &str) -> String {
+        serde_json::json!({
+            "v": 1,
+            "at": at,
+            "kind": "reasoning",
+            "text": text,
+        })
+        .to_string()
+    }
+
+    fn rewind_json(
+        user_index: usize,
+        keep_messages: usize,
+        keep_conversation: usize,
+        prompt: &str,
+    ) -> String {
+        serde_json::json!({
+            "v": 1,
+            "at": 30,
+            "kind": "rewind",
+            "user_index": user_index,
+            "keep_messages": keep_messages,
+            "keep_conversation": keep_conversation,
+            "prompt": prompt,
+        })
+        .to_string()
+    }
+
+    fn journal(records: &[String]) -> String {
+        records.iter().map(|record| line(record)).collect()
+    }
+
+    #[test]
+    fn a_rewind_drops_the_selected_prompt_and_everything_after_it() {
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            assistant_json(3, "", "one"),
+            user_json(4, "second"),
+            assistant_json(5, "", "two"),
+            rewind_json(1, 2, 2, "second"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("a rewound journal");
+        let texts = loaded
+            .conversation
+            .messages()
+            .iter()
+            .map(dx_core::Message::text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(texts, vec!["first", "one"]);
+    }
+
+    #[test]
+    fn several_rewinds_apply_in_order_and_after_new_turns() {
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            assistant_json(3, "", "one"),
+            user_json(4, "second"),
+            assistant_json(5, "", "two"),
+            user_json(6, "third"),
+            assistant_json(7, "", "three"),
+            rewind_json(2, 4, 4, "third"),
+            user_json(8, "fourth"),
+            assistant_json(9, "", "four"),
+            rewind_json(1, 2, 2, "second"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("two rewinds");
+        let texts = loaded
+            .conversation
+            .messages()
+            .iter()
+            .map(dx_core::Message::text)
+            .collect::<Vec<_>>();
+
+        assert_eq!(texts, vec!["first", "one"]);
+    }
+
+    #[test]
+    fn a_rewind_clears_or_keeps_the_compaction_projection_by_coverage() {
+        let compaction = |covered: usize| {
+            serde_json::json!({
+                "v": 1,
+                "at": 3,
+                "kind": "compaction",
+                "summary": "summary",
+                "covered_messages": covered,
+                "model": "m",
+                "chunks": 1,
+            })
+            .to_string()
+        };
+        let base = [
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            assistant_json(3, "", "one"),
+            user_json(4, "second"),
+            assistant_json(5, "", "two"),
+        ];
+
+        let mut clearing = base.to_vec();
+        clearing.push(compaction(3));
+        clearing.push(rewind_json(1, 2, 2, "second"));
+        let loaded = load_from_bytes(journal(&clearing).as_bytes(), None).expect("cleared");
+
+        assert!(loaded.projection.is_none());
+
+        let mut keeping = base.to_vec();
+        keeping.push(compaction(2));
+        keeping.push(rewind_json(1, 2, 2, "second"));
+        let loaded = load_from_bytes(journal(&keeping).as_bytes(), None).expect("kept");
+
+        assert_eq!(
+            loaded
+                .projection
+                .map(|projection| projection.covered_messages),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_rewind_drops_reasoning_of_dropped_messages_and_keeps_retained_reasoning() {
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            reasoning_json(3, "kept thought"),
+            assistant_json(4, "", "one"),
+            user_json(5, "second"),
+            reasoning_json(6, "dropped thought"),
+            assistant_json(7, "", "two"),
+            reasoning_json(8, "trailing thought"),
+            rewind_json(1, 2, 2, "second"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("rewound reasoning");
+
+        assert_eq!(
+            loaded.reasoning_history,
+            vec![dx_core::event::HistoryReasoning {
+                before_message: 1,
+                text: "kept thought".to_owned(),
+            }]
+        );
+        assert_eq!(loaded.conversation.messages().len(), 2);
+    }
+
+    #[test]
+    fn a_rewind_prunes_nested_audit_of_dropped_calls_and_keeps_retained_ones() {
+        let dispatch = |parent: Option<&str>, id: &str| {
+            let mut value = serde_json::json!({
+                "v": 1,
+                "at": 6,
+                "kind": "dispatch",
+                "call": {
+                    "id": id,
+                    "name": if parent.is_some() { "read_file" } else { "codemode" },
+                    "arguments": { "path": "a" }
+                }
+            });
+
+            if let Some(parent) = parent {
+                value["parent_call_id"] = serde_json::json!(parent);
+            }
+
+            value.to_string()
+        };
+        let result = |parent: &str, id: &str| {
+            serde_json::json!({
+                "v": 1,
+                "at": 7,
+                "kind": "tool_result",
+                "parent_call_id": parent,
+                "result": {
+                    "call_id": id,
+                    "name": "read_file",
+                    "status": "ok",
+                    "content": "ok",
+                    "truncated": false
+                }
+            })
+            .to_string()
+        };
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            assistant_json(3, "outer-one", "one"),
+            dispatch(None, "outer-one"),
+            dispatch(Some("outer-one"), "nested-kept"),
+            result("outer-one", "nested-kept"),
+            user_json(4, "second"),
+            assistant_json(5, "outer-two", "two"),
+            dispatch(None, "outer-two"),
+            dispatch(Some("outer-two"), "nested-dropped"),
+            result("outer-two", "nested-dropped"),
+            rewind_json(1, 2, 3, "second"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None).expect("rewound audit");
+        let audit_ids = loaded
+            .nested_audit
+            .iter()
+            .map(|call| call.call.id.as_str().to_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(audit_ids, vec!["nested-kept"]);
+        assert_eq!(loaded.conversation.messages().len(), 3);
+    }
+
+    #[test]
+    fn a_rewind_record_that_disagrees_with_the_journal_is_refused() {
+        let base = [
+            HEADER.to_owned(),
+            user_json(2, "first"),
+            assistant_json(3, "", "one"),
+            user_json(4, "second"),
+            assistant_json(5, "", "two"),
+        ];
+        let cases = [
+            ("ordinal out of range", rewind_json(4, 2, 2, "second")),
+            ("keep_messages mismatch", rewind_json(1, 1, 2, "second")),
+            ("prompt mismatch", rewind_json(1, 2, 2, "other")),
+            ("keep_conversation mismatch", rewind_json(1, 2, 3, "second")),
+        ];
+
+        for (name, record) in cases {
+            let mut records = base.to_vec();
+
+            records.push(record);
+
+            let error = load_from_bytes(journal(&records).as_bytes(), None).expect_err(name);
+
+            assert!(
+                matches!(error, SessionError::Corrupt { .. }),
+                "{name}: {error}"
+            );
+        }
     }
 }

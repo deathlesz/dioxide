@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dx_core::content::ImageInput;
 use dx_core::event::{
-    AgentEvent, HistoryEntry, HistoryRole, ProviderFailureSender, SequencedEvent, UsageKind,
+    AgentEvent, HistoryEntry, HistoryReasoning, HistoryRole, ProviderFailureSender, SequencedEvent,
+    UsageKind,
 };
 use dx_core::journal::UsageRecord;
 use dx_core::tool::ToolStatus;
@@ -115,6 +116,7 @@ impl Frontend {
                 description: skill.description.clone(),
                 source: skill.source.label().to_owned(),
                 commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
+                accepts_value: skill.accepts_value,
             })
             .collect();
 
@@ -382,6 +384,11 @@ fn provider_failure_message(route: &str, category: dx_core::error::ProviderFailu
             "The provider blocked this request under its policy or eligibility rules.",
             "Review the route's policy or account settings.",
         ),
+        ProviderFailure::ContextOverflow => (
+            "Context overflow",
+            "The provider rejected the request because it exceeds the model context window.",
+            "Compact or start a new session, or choose a model with a larger window.",
+        ),
     };
 
     format!("{headline} · {route}\n{explanation} {next}")
@@ -423,6 +430,7 @@ pub(super) fn usage_event(record: &UsageRecord) -> AgentEvent {
 pub(super) fn history_entries_with_audit(
     conversation: &dx_core::message::Conversation,
     audit: Vec<dx_core::codemode::AuditCall>,
+    reasoning: &[HistoryReasoning],
 ) -> Vec<HistoryEntry> {
     let mut by_parent = HashMap::<_, Vec<_>>::new();
     for call in audit {
@@ -432,7 +440,7 @@ pub(super) fn history_entries_with_audit(
             .push(call);
     }
 
-    let mut entries = history_entries(conversation);
+    let mut entries = history_entries_with_reasoning(conversation, reasoning);
     for entry in &mut entries {
         if entry.tool.as_deref() == Some(dx_core::codemode::NAME)
             && let Some(id) = &entry.call_id
@@ -445,8 +453,17 @@ pub(super) fn history_entries_with_audit(
     entries
 }
 
+#[cfg(test)]
 pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> Vec<HistoryEntry> {
+    history_entries_with_reasoning(conversation, &[])
+}
+
+fn history_entries_with_reasoning(
+    conversation: &dx_core::message::Conversation,
+    reasoning: &[HistoryReasoning],
+) -> Vec<HistoryEntry> {
     let mut entries = Vec::new();
+    let mut reasoning_cursor = 0;
     let mut arguments = HashMap::new();
     // A call the conversation holds no result for was still running when the
     // journal was read, which is how a member view opens mid-call. It renders
@@ -458,7 +475,9 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
         .map(|result| result.call_id.as_str().to_owned())
         .collect::<HashSet<_>>();
 
-    for message in conversation.messages() {
+    for (index, message) in conversation.messages().iter().enumerate() {
+        emit_reasoning_entries(&mut entries, reasoning, &mut reasoning_cursor, index);
+
         match message.role {
             dx_core::message::Role::User => {
                 let text = message.text();
@@ -499,6 +518,23 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         running: false,
                         delivery_id: message.delivery_id().map(str::to_owned),
                     });
+                } else if message.source() == Some(dx_core::message::MessageSource::Swarm) {
+                    // Instructions dx wrote for a coordinator swarm are not a
+                    // prompt the user typed, so a resumed transcript must not
+                    // echo them as one.
+                    entries.push(HistoryEntry {
+                        nested_audit: Vec::new(),
+                        role: HistoryRole::Info,
+                        text,
+                        images: Vec::new(),
+                        tool: None,
+                        arguments: None,
+                        status: None,
+                        truncated: false,
+                        call_id: None,
+                        running: false,
+                        delivery_id: None,
+                    });
                 } else if let Some(name) = skill_name(&text) {
                     let name = name.to_owned();
 
@@ -515,11 +551,15 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
                         running: false,
                         delivery_id: None,
                     });
-                } else if !text.is_empty() || !images.is_empty() {
+                } else if !text.trim().is_empty() || !images.is_empty() {
                     entries.push(HistoryEntry {
                         nested_audit: Vec::new(),
                         role: HistoryRole::User,
-                        text,
+                        text: if text.trim().is_empty() {
+                            String::new()
+                        } else {
+                            text
+                        },
                         images,
                         tool: None,
                         arguments: None,
@@ -599,7 +639,41 @@ pub(super) fn history_entries(conversation: &dx_core::message::Conversation) -> 
         }
     }
 
+    emit_reasoning_entries(&mut entries, reasoning, &mut reasoning_cursor, usize::MAX);
+
     entries
+}
+
+/// Emit the restored reasoning blocks anchored before `before_message`.
+fn emit_reasoning_entries(
+    entries: &mut Vec<HistoryEntry>,
+    reasoning: &[HistoryReasoning],
+    cursor: &mut usize,
+    before_message: usize,
+) {
+    while let Some(item) = reasoning.get(*cursor) {
+        if item.before_message > before_message {
+            break;
+        }
+
+        if !item.text.trim().is_empty() {
+            entries.push(HistoryEntry {
+                nested_audit: Vec::new(),
+                role: HistoryRole::Reasoning,
+                text: item.text.clone(),
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+                call_id: None,
+                running: false,
+                delivery_id: None,
+            });
+        }
+
+        *cursor += 1;
+    }
 }
 
 /// The skill name at the start of a journaled skill message.

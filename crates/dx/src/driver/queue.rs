@@ -138,6 +138,10 @@ impl Attachments {
         self.pending.clear();
     }
 
+    pub(super) fn max_encoded_bytes(&self) -> usize {
+        self.max_encoded_bytes
+    }
+
     /// Stable identity of a pending image: its stored path.
     fn id(image: &ImageInput) -> String {
         image.path.display().to_string()

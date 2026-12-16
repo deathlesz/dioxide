@@ -121,6 +121,7 @@ pub(super) struct Adoption {
     pub projection: Option<dx_core::context::Projection>,
     pub conversation: dx_core::message::Conversation,
     pub nested_audit: Vec<dx_core::codemode::AuditCall>,
+    pub reasoning_history: Vec<dx_core::event::HistoryReasoning>,
     pub tasks: Vec<dx_core::task::TaskRecord>,
     pub queued: Vec<QueuedInput>,
     pub queue_paused: bool,
@@ -186,6 +187,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
         projection,
         conversation,
         nested_audit,
+        reasoning_history,
         tasks,
         queued,
         queue_paused,
@@ -203,6 +205,9 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     session.agent.set_owning_session_id(id.clone());
     session.agent.set_projection(projection);
     session.agent.set_session_id(id.clone());
+    session
+        .agent
+        .set_request_namespace(format!("{id}-{}", uuid::Uuid::new_v4()));
     if let Some(state) = &session.agents {
         state
             .rebind(Some(Arc::clone(&journal)), &tasks, members, swarm)
@@ -210,6 +215,8 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     }
 
     session.conversation = conversation;
+    session.nested_audit = nested_audit;
+    session.reasoning_history = reasoning_history;
     session.journal = Some(journal);
     // Re-points recall, the image directory, and the process generation at the
     // session every later record belongs to.
@@ -222,7 +229,11 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
 
     Publication {
         id,
-        transcript: history_entries_with_audit(&session.conversation, nested_audit),
+        transcript: history_entries_with_audit(
+            &session.conversation,
+            session.nested_audit.clone(),
+            &session.reasoning_history,
+        ),
         usage,
         attachments,
         reasoning,

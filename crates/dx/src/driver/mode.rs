@@ -121,7 +121,7 @@ pub(crate) fn startup_target(
 }
 
 /// The swarm whose mode lock is in force, if one is active.
-fn active_swarm(session: &Session) -> Option<String> {
+pub(super) fn active_swarm(session: &Session) -> Option<String> {
     session
         .agents
         .as_ref()
