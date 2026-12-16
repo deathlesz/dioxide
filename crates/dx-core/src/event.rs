@@ -35,6 +35,9 @@ pub enum UserMessageSource {
 pub enum HistoryRole {
     User,
     Assistant,
+    /// Display-only provider reasoning restored from the journal ahead of the
+    /// message or turn it preceded.
+    Reasoning,
     Tool,
     Info,
     /// A message another agent or the user delivered to a member, which a
@@ -70,7 +73,8 @@ impl ProcessState {
 /// One entry from an existing session, rendered by a frontend on resume.
 ///
 /// This travels on a frontend's own bus and is never serialized: the journal
-/// stores messages and tool results, not this rendering of them.
+/// stores messages, tool results, and display-only reasoning, not this
+/// rendering of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub nested_audit: Vec<crate::codemode::AuditCall>,
@@ -93,6 +97,18 @@ pub struct HistoryEntry {
     /// journal recorded one. It lets the view merge the live event for the
     /// same delivery without matching on its text.
     pub delivery_id: Option<String>,
+}
+
+/// One display-only reasoning block restored from a journal, placed before the
+/// conversation message at `before_message`.
+///
+/// It is display state only: the stored reasoning never becomes a conversation
+/// message and is never sent back to a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryReasoning {
+    /// Number of conversation messages that precede this reasoning block.
+    pub before_message: usize,
+    pub text: String,
 }
 
 /// Why a usage record was written.
@@ -235,8 +251,9 @@ pub enum AgentEvent {
         model: String,
         step: u32,
     },
-    /// Display-only reasoning text from the provider. It is never written to
-    /// the journal or inserted into the conversation.
+    /// Display-only reasoning text from the provider. It is journaled as its
+    /// own display-only record for transcript replay, but never inserted into
+    /// the conversation or sent back to a provider.
     ReasoningDelta {
         text: String,
     },

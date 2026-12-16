@@ -32,5 +32,9 @@ tokio = { workspace = true, features = ["test-util"] }
 name = "metrics"
 harness = false
 
+[[bench]]
+name = "prompt"
+harness = false
+
 [lints]
 workspace = true

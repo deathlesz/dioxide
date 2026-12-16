@@ -63,6 +63,16 @@ impl UsageRecord {
     }
 }
 
+/// Display-only provider reasoning retained for transcript replay.
+///
+/// The agent emits it as [`crate::event::AgentEvent::ReasoningDelta`] and
+/// journals it at content boundaries. It is never a conversation message and
+/// never travels in a provider request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningRecord {
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub summary: String,
@@ -75,6 +85,14 @@ pub struct CompactionRecord {
 #[async_trait]
 pub trait AgentJournal: Send + Sync {
     async fn record_message(&self, message: &Message) -> Result<(), JournalError>;
+
+    /// Record display-only reasoning for transcript replay.
+    ///
+    /// Journals that keep only conversation state leave this as a no-op; the
+    /// reasoning still reaches live frontends through its event.
+    async fn record_reasoning(&self, _reasoning: &ReasoningRecord) -> Result<(), JournalError> {
+        Ok(())
+    }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError>;
 

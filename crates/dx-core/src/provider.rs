@@ -311,7 +311,8 @@ impl ReasoningProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderEvent {
-    /// Display-only reasoning text. It never enters the conversation.
+    /// Display-only reasoning text. It never enters the conversation, though
+    /// the agent journals it as display-only for transcript replay.
     ReasoningDelta(String),
     TextDelta(String),
     ToolCallComplete(ToolCall),

@@ -31,6 +31,7 @@ use crate::metrics::{
 };
 use crate::notice::Notice;
 use crate::policy::{Decision, Mode, Policy};
+use crate::prompt::{compose_system, conditional_tools_section};
 use crate::provider::{
     CachePolicy, FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
     ReasoningProfile,
@@ -779,7 +780,14 @@ impl Agent {
 
         messages.push(side_question(question));
 
-        let system = with_summary(self.system_prompt().to_owned(), projection.as_ref());
+        let system = compose_system(
+            self.system_prompt(),
+            None,
+            "",
+            projection
+                .as_ref()
+                .map(|projection| projection.summary.as_str()),
+        );
 
         self.build_side_request(system, messages)
     }
@@ -794,7 +802,14 @@ impl Agent {
 
         messages.push(side_question(question));
 
-        let system = with_summary(self.system_prompt().to_owned(), projection.as_ref());
+        let system = compose_system(
+            self.system_prompt(),
+            None,
+            "",
+            projection
+                .as_ref()
+                .map(|projection| projection.summary.as_str()),
+        );
 
         Some(self.build_side_request(system, messages))
     }
@@ -839,17 +854,18 @@ impl Agent {
 
         messages.push(Message::user_text(prompt));
 
-        let mut base_system = self.system_prompt().to_owned();
-
-        if let Some((previous, mode)) = self.peek_mode_change()
-            && let Some(section) = crate::policy::mode_change_section(previous, mode)
-        {
-            base_system.push_str("\n\n");
-            base_system.push_str(&section);
-        }
-
+        let notice = self
+            .peek_mode_change()
+            .and_then(|(previous, mode)| crate::policy::mode_change_section(previous, mode));
         let (tools, conditional) = self.offered_tools(&caller);
-        let system = with_summary(format!("{base_system}{conditional}"), projection.as_ref());
+        let system = compose_system(
+            self.system_prompt(),
+            notice.as_deref(),
+            &conditional,
+            projection
+                .as_ref()
+                .map(|projection| projection.summary.as_str()),
+        );
         let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
 
         ProviderRequest {
@@ -1021,6 +1037,14 @@ impl Agent {
         self.clear_usage_baseline();
     }
 
+    /// Point request identities at a different session.
+    ///
+    /// Local request records keep their own namespace so a switch to another
+    /// session cannot reuse ids that already named requests in this process.
+    pub fn set_request_namespace(&mut self, namespace: impl Into<String>) {
+        self.config.request_namespace = namespace.into();
+    }
+
     pub fn supports_reasoning(&self) -> Option<bool> {
         self.config.model.supports_reasoning
     }
@@ -1181,26 +1205,23 @@ impl Agent {
             specs.insert(index, spec);
         }
 
-        let conditional = if lines.is_empty() {
-            lines
-        } else {
-            format!(
-                "\n\n<conditional_tools>\nThese tools are available right now:{lines}\n\
-                 </conditional_tools>"
-            )
-        };
-
-        (specs, conditional)
+        (specs, conditional_tools_section(&lines))
     }
 
     fn add_tool_guidance(&self, spec: &ToolSpec, lines: &mut String) {
-        let guidance = self
-            .config
-            .conditional_guidance
-            .get(&spec.name)
-            .cloned()
-            .unwrap_or_else(|| first_sentence(&spec.description));
-        lines.push_str(&format!("\n- `{}`: {guidance}", spec.name));
+        let fallback;
+        let guidance = match self.config.conditional_guidance.get(&spec.name) {
+            Some(guidance) => guidance.as_str(),
+            None => {
+                fallback = first_sentence(&spec.description);
+                fallback.as_str()
+            }
+        };
+
+        lines.push_str("\n- `");
+        lines.push_str(&spec.name);
+        lines.push_str("`: ");
+        lines.push_str(guidance);
     }
 
     fn searchable_tools<'a>(&'a self, caller: &'a AgentId) -> impl Iterator<Item = &'a dyn Tool> {
@@ -1216,20 +1237,6 @@ impl Agent {
 
     fn search_scope(&self, caller: &AgentId) -> Option<SearchScope> {
         SearchScope::new(self.searchable_tools(caller).map(Tool::spec))
-    }
-
-    /// The system prompt for the next request, with a pending switch notice.
-    fn request_system(&self) -> String {
-        let mut system = self.system_prompt().to_owned();
-
-        if let Some((previous, mode)) = self.take_mode_change()
-            && let Some(section) = crate::policy::mode_change_section(previous, mode)
-        {
-            system.push_str("\n\n");
-            system.push_str(&section);
-        }
-
-        system
     }
 
     /// Ask the running turn to stop dispatching at the next safe boundary.
@@ -1269,8 +1276,13 @@ impl Agent {
         self.steering.delivered_board()
     }
 
-    fn has_steering(&self) -> bool {
+    /// Whether a mid-turn steer is waiting to be delivered.
+    pub fn has_pending_steering(&self) -> bool {
         self.steering.has_pending()
+    }
+
+    fn has_steering(&self) -> bool {
+        self.has_pending_steering()
     }
 
     fn take_steering(&self) -> Vec<SteerInput> {
@@ -1423,6 +1435,7 @@ impl Agent {
             })
             .collect();
         let mut step = 0;
+        let mut overflow_recoveries = 0_u32;
 
         loop {
             if self
@@ -1494,96 +1507,152 @@ impl Agent {
                 result?;
             }
 
-            let projection = self.projection();
-            let messages = Self::request_messages(conversation, projection.as_ref());
+            // The budget a request carries starts from the model profile. A
+            // provider overflow that compaction cannot fix lowers it for a
+            // bounded retry, so a request rejected by `input + max_tokens >
+            // window` still has a chance to run.
+            let mut request_output_tokens = self.config.model.max_output_tokens;
+            let mode_change = self
+                .take_mode_change()
+                .and_then(|(previous, mode)| crate::policy::mode_change_section(previous, mode));
+            let system_estimate_tokens = estimate_tokens(&system_for_estimate);
+            let tool_estimate_tokens = estimate_tools(&tool_specs);
+            let (step_output, span, elapsed_ms) = loop {
+                let projection = self.projection();
+                let messages = Self::request_messages(conversation, projection.as_ref());
 
-            self.check_image_support(&messages, events)?;
+                self.check_image_support(&messages, events)?;
 
-            step += 1;
+                step += 1;
 
-            self.steps.store(step, Ordering::Relaxed);
+                self.steps.store(step, Ordering::Relaxed);
 
-            let request_id = format!("{}-{}-{}", self.config.request_namespace, turn, step);
-            let attempt = ModelAttempt {
-                request_id: request_id.clone(),
-                model: self.config.model.model.clone(),
-                agent: self.config.agent_id.clone(),
-                step,
-                max_output_tokens: self.config.model.max_output_tokens,
-                message_count: messages.len(),
-            };
+                let request_id = format!("{}-{}-{}", self.config.request_namespace, turn, step);
+                let attempt = ModelAttempt {
+                    request_id: request_id.clone(),
+                    model: self.config.model.model.clone(),
+                    agent: self.config.agent_id.clone(),
+                    step,
+                    max_output_tokens: request_output_tokens,
+                    message_count: messages.len(),
+                };
 
-            self.journal
-                .record_model_attempt(&attempt)
-                .await
-                .map_err(|error| AgentError::Journal(error.0))?;
+                self.journal
+                    .record_model_attempt(&attempt)
+                    .await
+                    .map_err(|error| AgentError::Journal(error.0))?;
 
-            // The step boundary: everything the previous step recorded, and
-            // this attempt, is durable before the request can be billed.
-            self.journal
-                .sync()
-                .await
-                .map_err(|error| AgentError::Journal(error.0))?;
+                // The step boundary: everything the previous step recorded, and
+                // this attempt, is durable before the request can be billed.
+                self.journal
+                    .sync()
+                    .await
+                    .map_err(|error| AgentError::Journal(error.0))?;
 
-            // Capture the same projection used to build these messages, so a
-            // later compaction cannot pair a new summary with this older list.
-            // The request below sends this very allocation.
-            if let Some(snapshot) = &self.snapshot {
-                snapshot.publish(Arc::clone(&messages), projection.clone());
-            }
+                // Capture the same projection used to build these messages, so
+                // a later compaction cannot pair a new summary with this older
+                // list. The request below sends this very allocation.
+                if let Some(snapshot) = &self.snapshot {
+                    snapshot.publish(Arc::clone(&messages), projection.clone());
+                }
 
-            events.send(AgentEvent::ModelStarted {
-                model: self.config.model.model.clone(),
-                step,
-            });
+                events.send(AgentEvent::ModelStarted {
+                    model: self.config.model.model.clone(),
+                    step,
+                });
 
-            let system = with_summary(
-                format!("{}{}", self.request_system(), conditional),
-                projection.as_ref(),
-            );
-            let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
-            let tracker = self.measurement_context().start_request(
-                request_id.clone(),
-                self.config.model.model.clone(),
-                Purpose::Turn,
-                Some(turn),
-                None,
-            );
-            let request = ProviderRequest {
-                model: self.config.model.model.clone(),
-                system,
-                messages,
-                tools: tool_specs.clone(),
-                max_output_tokens: self.config.model.max_output_tokens,
-                reasoning,
-                reasoning_value: self.reasoning_profile.provider_value(reasoning),
-                session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
-                cache_policy: CachePolicy::Default,
-                measurement: Some(Arc::clone(&tracker)),
-                automatic_retries: true,
-            };
+                let summary = projection
+                    .as_ref()
+                    .map(|projection| projection.summary.as_str());
+                let system = if mode_change.is_none() && summary.is_none() {
+                    system_for_estimate.clone()
+                } else {
+                    compose_system(
+                        self.system_prompt(),
+                        mode_change.as_deref(),
+                        &conditional,
+                        summary,
+                    )
+                };
+                let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
+                let tracker = self.measurement_context().start_request(
+                    request_id.clone(),
+                    self.config.model.model.clone(),
+                    Purpose::Turn,
+                    Some(turn),
+                    None,
+                );
+                let request = ProviderRequest {
+                    model: self.config.model.model.clone(),
+                    system,
+                    messages,
+                    tools: tool_specs.clone(),
+                    max_output_tokens: request_output_tokens,
+                    reasoning,
+                    reasoning_value: self.reasoning_profile.provider_value(reasoning),
+                    session_id: Some(self.config.session_id.clone()).filter(|id| !id.is_empty()),
+                    cache_policy: CachePolicy::Default,
+                    measurement: Some(Arc::clone(&tracker)),
+                    automatic_retries: true,
+                };
 
-            let started = Instant::now();
-            let span = tracing::warn_span!("step", %request_id);
-            tracing::debug!(parent: &span, messages = attempt.message_count, tools = tool_specs.len(), "model request started");
-            let result = self
-                .stream_step(request, &request_id, events, cancel, &tracker)
-                .instrument(span.clone())
-                .await;
-            let elapsed_ms = started.elapsed().as_millis();
-            let step_output = match result {
-                Ok(output) => output,
-                Err(error) => {
-                    if !matches!(error, AgentError::Cancelled | AgentError::Stopped) {
-                        tracing::warn!(
-                            parent: &span,
-                            elapsed_ms,
-                            status = error.upstream_status(),
-                            category = error.diagnostic(),
-                            "model request failed"
+                let started = Instant::now();
+                let step_span = tracing::warn_span!("step", %request_id);
+                tracing::debug!(parent: &step_span, messages = attempt.message_count, tools = request.tools.len(), "model request started");
+                let result = self
+                    .stream_step(request, &request_id, events, cancel, &tracker)
+                    .instrument(step_span.clone())
+                    .await;
+                let elapsed_ms = started.elapsed().as_millis();
+
+                match result {
+                    Ok(output) => break (output, step_span, elapsed_ms),
+                    Err(error) => {
+                        if !matches!(error, AgentError::Cancelled | AgentError::Stopped) {
+                            tracing::warn!(
+                                parent: &step_span,
+                                elapsed_ms,
+                                status = error.upstream_status(),
+                                category = error.diagnostic(),
+                                "model request failed"
+                            );
+                        }
+
+                        let overflow = matches!(
+                            &error,
+                            AgentError::Provider(provider) if provider.is_context_overflow()
                         );
+                        let can_retry = overflow
+                            && overflow_recoveries < MAX_CONTEXT_OVERFLOW_RECOVERIES
+                            && self
+                                .config
+                                .max_steps
+                                .is_none_or(|limit| step < limit.max(1))
+                            && !cancel.is_cancelled();
+
+                        if !can_retry {
+                            if overflow {
+                                return Err(AgentError::ContextOverflow(format!(
+                                    "the provider rejected the request because it exceeded the model \
+                                     context window ({error})"
+                                )));
+                            }
+
+                            return Err(error);
+                        }
+
+                        overflow_recoveries += 1;
+                        self.recover_context_overflow(
+                            conversation,
+                            &tool_specs,
+                            &system_for_estimate,
+                            events,
+                            cancel,
+                            &mut request_output_tokens,
+                            &error,
+                        )
+                        .await?;
                     }
-                    return Err(error);
                 }
             };
             let StepOutput {
@@ -1630,8 +1699,7 @@ impl Agent {
             }
 
             if let Some(tokens) = context_tokens {
-                let prefix_tokens = estimate_tools(&tool_specs)
-                    .saturating_add(estimate_tokens(&system_for_estimate));
+                let prefix_tokens = tool_estimate_tokens.saturating_add(system_estimate_tokens);
                 self.set_usage_baseline(conversation.len(), tokens, prefix_tokens);
             }
 
@@ -2128,11 +2196,37 @@ impl Agent {
         }
     }
 
+    /// Journal accumulated display-only reasoning at a content boundary.
+    ///
+    /// Whitespace-only text renders nothing and is dropped; every other block
+    /// is stored verbatim so a replay keeps the first character.
+    async fn persist_reasoning(&self, text: &str) -> Result<(), crate::journal::JournalError> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+
+        self.journal
+            .record_reasoning(&crate::journal::ReasoningRecord {
+                text: text.to_owned(),
+            })
+            .await
+    }
+
+    /// Keep partial reasoning on a failed or cancelled stream without
+    /// replacing the error that ended it.
+    async fn persist_reasoning_best_effort(&self, text: &str) {
+        if let Err(error) = self.persist_reasoning(text).await {
+            tracing::warn!(%error, "could not journal display-only reasoning");
+        }
+    }
+
     /// Stream one model response into its text, tool calls, and continuation.
     ///
     /// One usage row is journaled per request, even when the provider reports
-    /// none. A stream that ends without a finish reason is an incomplete
-    /// response, never a retry.
+    /// none. Display-only reasoning is journaled at content boundaries so a
+    /// restored transcript shows it in place; it never enters the conversation.
+    /// A stream that ends without a finish reason is an incomplete response,
+    /// never a retry.
     async fn stream_step(
         &self,
         request: ProviderRequest,
@@ -2143,6 +2237,7 @@ impl Agent {
     ) -> Result<StepOutput, AgentError> {
         let mut stream = self.provider.stream(request);
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut continuation: Option<Continuation> = None;
         let mut finish: Option<FinishReason> = None;
@@ -2154,6 +2249,7 @@ impl Agent {
         loop {
             let next = tokio::select! {
                 () = cancel.cancelled() => {
+                    self.persist_reasoning_best_effort(&reasoning).await;
                     events.send(AgentEvent::Error {
                         message: "turn cancelled while waiting for the model".to_owned(),
                     });
@@ -2176,18 +2272,37 @@ impl Agent {
                         crate::metrics::Outcome::Error
                     };
 
+                    self.persist_reasoning_best_effort(&reasoning).await;
                     tracker.finish(outcome, last_usage.as_ref());
 
                     return Err(error.into());
                 }
                 Ok(ProviderEvent::ReasoningDelta(delta)) => {
                     tracker.observe_delta(&delta);
-                    events.send(AgentEvent::ReasoningDelta { text: delta });
+                    events.send(AgentEvent::ReasoningDelta {
+                        text: delta.clone(),
+                    });
+                    reasoning.push_str(&delta);
                 }
                 Ok(ProviderEvent::Warning(message)) => {
                     events.send(AgentEvent::Warning { message });
                 }
                 Ok(ProviderEvent::TextDelta(delta)) => {
+                    // Content is starting, so the reasoning that preceded it is
+                    // complete. Journal it before the text event so a view that
+                    // opens mid-answer finds it in the journal.
+                    if !reasoning.trim().is_empty() {
+                        let completed = std::mem::take(&mut reasoning);
+
+                        if let Err(error) = self.persist_reasoning(&completed).await {
+                            tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
+                            return Err(AgentError::Journal(error.0));
+                        }
+                    } else {
+                        reasoning.clear();
+                    }
+
                     tracker.observe_delta(&delta);
                     events.send(AgentEvent::TextDelta {
                         text: delta.clone(),
@@ -2197,6 +2312,7 @@ impl Agent {
                 Ok(ProviderEvent::ToolCallComplete(call)) => calls.push(call),
                 Ok(ProviderEvent::Continuation(next)) => {
                     if continuation.is_some() {
+                        self.persist_reasoning_best_effort(&reasoning).await;
                         tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
                         return Err(AgentError::Provider(ProviderError::MalformedStream(
@@ -2220,6 +2336,7 @@ impl Agent {
                     };
 
                     if let Err(error) = self.journal.record_usage(&record).await {
+                        self.persist_reasoning_best_effort(&reasoning).await;
                         tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
                         return Err(AgentError::Journal(error.0));
@@ -2241,6 +2358,7 @@ impl Agent {
             };
 
             if let Err(error) = self.journal.record_usage(&record).await {
+                self.persist_reasoning_best_effort(&reasoning).await;
                 tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
                 return Err(AgentError::Journal(error.0));
@@ -2253,12 +2371,19 @@ impl Agent {
             let message = "the provider stream ended without a finish reason; the response is \
                            incomplete";
 
+            self.persist_reasoning_best_effort(&reasoning).await;
             tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
             return Err(AgentError::Provider(ProviderError::IncompleteStream(
                 message.to_owned(),
             )));
         };
+
+        if let Err(error) = self.persist_reasoning(&reasoning).await {
+            tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+
+            return Err(AgentError::Journal(error.0));
+        }
 
         tracker.finish(crate::metrics::Outcome::Ok, last_usage.as_ref());
 
@@ -2658,6 +2783,22 @@ impl Agent {
                 return self.keep_projection_after_failure(previous.as_ref(), error, events);
             }
         };
+        let limits = crate::compaction::CompactionLimits {
+            context_limit: limit,
+            max_output_tokens: self.config.model.max_output_tokens,
+        };
+        let (summary, capped) = crate::compaction::cap_summary(output.summary, limits);
+
+        if capped {
+            events.send(AgentEvent::Warning {
+                message: "the context summary was truncated to fit the context window".to_owned(),
+            });
+        }
+
+        let output = CompactionOutput {
+            summary,
+            chunks: output.chunks,
+        };
 
         let projection = Projection {
             summary: output.summary.clone(),
@@ -2683,6 +2824,88 @@ impl Agent {
         });
 
         Ok(())
+    }
+
+    /// Prepare one bounded retry after the provider rejected a request for
+    /// exceeding the context window.
+    ///
+    /// The first choice is to force compaction, even when the local estimate is
+    /// below the ordinary trigger: the provider saw a larger request than the
+    /// estimate did. When no safe cut changes the projection (or compaction
+    /// fails), the fallback halves the request's output budget, which can fit
+    /// a request rejected only because `input + max_tokens` exceeded the
+    /// window. `Ok(())` means a retry is ready; `Err` is the clear final error
+    /// or a cancellation/journal failure that must stop the turn.
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_context_overflow(
+        &self,
+        conversation: &Conversation,
+        tools: &[ToolSpec],
+        system: &str,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+        request_output_tokens: &mut Option<u32>,
+        provider_error: &AgentError,
+    ) -> Result<(), AgentError> {
+        let before = self.projection();
+        let mut compaction_failure = None;
+
+        match self
+            .compact(conversation, tools, system, events, cancel)
+            .await
+        {
+            Ok(()) => {}
+            Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+            Err(AgentError::Stopped) => return Err(AgentError::Stopped),
+            Err(failure) => compaction_failure = Some(failure),
+        }
+
+        if self.projection() != before {
+            events.send(AgentEvent::Warning {
+                message: format!(
+                    "the provider rejected the request for context length ({provider_error}); \
+                     compacted older context and retrying"
+                ),
+            });
+
+            return Ok(());
+        }
+
+        let reduced =
+            request_output_tokens.and_then(|current| (current > 1).then(|| (current / 2).max(1)));
+
+        if let Some(tokens) = reduced {
+            *request_output_tokens = Some(tokens);
+
+            let message = match &compaction_failure {
+                Some(failure) => format!(
+                    "the provider rejected the request for context length ({provider_error}); \
+                     compaction could not preserve room ({failure}); retrying with a reduced \
+                     output budget of {tokens} tokens"
+                ),
+                None => format!(
+                    "the provider rejected the request for context length ({provider_error}); no \
+                     safe compactable prefix reduced it; retrying with a reduced output budget of \
+                     {tokens} tokens"
+                ),
+            };
+
+            events.send(AgentEvent::Warning { message });
+
+            return Ok(());
+        }
+
+        let detail = match compaction_failure {
+            Some(failure) => format!("{provider_error}; compaction also failed: {failure}"),
+            None => format!(
+                "{provider_error}; no safe compactable prefix or smaller output budget remained"
+            ),
+        };
+
+        Err(AgentError::ContextOverflow(format!(
+            "the model context window was exceeded and automatic recovery could not fit the \
+             request ({detail})"
+        )))
     }
 
     /// A failed compaction is fatal only when there is no older summary to use.
@@ -3049,6 +3272,11 @@ fn invalid_batch(
     None
 }
 
+/// Most times one turn re-prepares a request after the provider rejected it for
+/// exceeding the context window. Each retry must follow a compaction or a
+/// reduced output budget; once spent, the turn fails with a clear error.
+const MAX_CONTEXT_OVERFLOW_RECOVERIES: u32 = 2;
+
 /// The tag of a whole reply made of fabricated tool markup, if any.
 ///
 /// Some models answer with the literal `<tool_result>…</tool_result>` block
@@ -3120,6 +3348,8 @@ async fn invoke_tool(
     call: &ToolCall,
     context: &ToolContext,
 ) -> Invocation {
+    let limit = context.max_output_bytes;
+
     match tool.execute(call, context).await {
         Ok(output) => {
             let process_id = output
@@ -3128,25 +3358,33 @@ async fn invoke_tool(
                 .and_then(|metadata| metadata.get("process_id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            // The boundary every tool result crosses: a tool that ignores its
+            // context cap, or an error message that grew from filesystem text,
+            // cannot push an unbounded result into the journal or transcript.
+            let (content, clipped) = crate::tool::truncate_output(output.content, limit);
+
             Invocation {
                 process_id,
                 metadata: output.metadata,
-                result: ToolResult::new(call, ToolStatus::Ok, output.content, output.truncated)
+                result: ToolResult::new(call, ToolStatus::Ok, content, output.truncated || clipped)
                     .with_images(output.images),
             }
         }
-        Err(ToolError::InputRequired(message)) => Invocation::plain(ToolResult::new(
-            call,
-            ToolStatus::InputRequired,
-            message,
-            false,
-        )),
-        Err(error) => Invocation::plain(ToolResult::new(
-            call,
-            ToolStatus::Error,
-            error.to_string(),
-            false,
-        )),
+        Err(ToolError::InputRequired(message)) => {
+            let (message, clipped) = crate::tool::truncate_output(message, limit);
+
+            Invocation::plain(ToolResult::new(
+                call,
+                ToolStatus::InputRequired,
+                message,
+                clipped,
+            ))
+        }
+        Err(error) => {
+            let (message, clipped) = crate::tool::truncate_output(error.to_string(), limit);
+
+            Invocation::plain(ToolResult::new(call, ToolStatus::Error, message, clipped))
+        }
     }
 }
 
@@ -3226,24 +3464,6 @@ fn first_sentence(description: &str) -> String {
         Some(cut) => description[..=cut].to_owned(),
         None => description.to_owned(),
     }
-}
-
-/// Append a projection summary to the system prompt.
-///
-/// The summary rides the system prompt rather than the message list, so the
-/// message list a turn publishes is exactly the one its request sends. The
-/// projection is passed in rather than read from the agent so a side request can
-/// use the summary its published messages were built with, even if the
-/// conversation has been compacted since.
-fn with_summary(system: String, projection: Option<&Projection>) -> String {
-    let Some(projection) = projection else {
-        return system;
-    };
-
-    format!(
-        "{system}\n\n[earlier conversation summary]\n{}",
-        projection.summary
-    )
 }
 
 fn usage_event(record: &UsageRecord) -> AgentEvent {

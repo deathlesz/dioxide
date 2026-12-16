@@ -4,6 +4,9 @@ pub enum ProviderFailure {
     QuotaExhausted,
     CreditsExhausted,
     PolicyBlocked,
+    /// The provider rejected the request because it exceeds the model context
+    /// window. The agent loop recovers from this signal before surfacing it.
+    ContextOverflow,
 }
 
 /// Failures of a provider request.
@@ -15,7 +18,7 @@ pub enum ProviderFailure {
 pub enum ProviderError {
     #[error(
         "missing provider credentials: set OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, \
-         use /login, or run dx login chatgpt"
+         or sign in with `dx login <provider>` (for example `dx login chatgpt`) or `/login`"
     )]
     MissingCredentials,
 
@@ -44,7 +47,11 @@ pub enum ProviderError {
     },
 
     #[error("provider returned HTTP {status}: {message}")]
-    Upstream { status: u16, message: String },
+    Upstream {
+        status: u16,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
 
     #[error("transport error: {0}")]
     Transport(String),
@@ -97,6 +104,65 @@ impl ProviderError {
             other => other,
         }
     }
+
+    /// Whether the provider rejected the request for exceeding the context
+    /// window, whatever route or envelope carried the rejection.
+    ///
+    /// A structured provider category wins; otherwise an HTTP 400/413/422
+    /// rejection, an in-band error, or a terminal stream failure must name a
+    /// context-length limit. A bare 413 is request-too-large by definition.
+    pub fn is_context_overflow(&self) -> bool {
+        if self.category() == Some(ProviderFailure::ContextOverflow) {
+            return true;
+        }
+
+        match self.unclassified() {
+            Self::Upstream {
+                status, message, ..
+            } => {
+                matches!(*status, 400 | 413 | 422)
+                    && (*status == 413 || context_overflow_text(message))
+            }
+            Self::Other(message) => context_overflow_text(message),
+            Self::StreamFailure { kind, message } => {
+                *kind == "context_length_exceeded" || context_overflow_text(message)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether a provider's wording describes a context-window rejection.
+///
+/// Only a bounded sample is normalized, so a huge provider message cannot make
+/// detection itself expensive.
+pub fn context_overflow_text(message: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "context_length_exceeded",
+        "context_length",
+        "context length",
+        "context window",
+        "context limit",
+        "maximum context",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "input is too large",
+        "input too large",
+        "request is too large",
+        "request too large",
+        "reduce the length of the messages",
+        "too many tokens",
+        "tokens exceed",
+        "exceeds the context",
+    ];
+    let sample = message
+        .chars()
+        .take(2_048)
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    PATTERNS.iter().any(|pattern| sample.contains(pattern))
 }
 
 /// Failures of one agent turn.
@@ -122,11 +188,26 @@ pub enum AgentError {
     #[error("context compaction failed: {0}")]
     Compaction(String),
 
+    /// The provider rejected the request for context length and bounded
+    /// compaction or output-budget recovery could not make it fit.
+    #[error("context overflow: {0}")]
+    ContextOverflow(String),
+
     #[error("input required: {0}")]
     InputRequired(String),
 }
 
 impl AgentError {
+    /// Whether this error is a provider context-window rejection, before or
+    /// after bounded recovery failed.
+    pub fn is_context_overflow(&self) -> bool {
+        match self {
+            Self::Provider(error) => error.is_context_overflow(),
+            Self::ContextOverflow(_) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn upstream_status(&self) -> Option<u16> {
         if let Self::Provider(error) = self
             && let ProviderError::Upstream { status, .. } = error.unclassified()
@@ -161,7 +242,113 @@ impl AgentError {
             Self::EventSinkClosed => "event_sink_closed",
             Self::Journal(_) => "journal",
             Self::Compaction(_) => "compaction",
+            Self::ContextOverflow(_) => "context_overflow",
             Self::InputRequired(_) => "input_required",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProviderError, ProviderFailure};
+
+    #[test]
+    fn missing_credentials_guides_both_the_cli_and_the_tui() {
+        let message = ProviderError::MissingCredentials.to_string();
+
+        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+        assert!(message.contains("OPENCODE_GO_API_KEY"), "{message}");
+        assert!(message.contains("`dx login <provider>`"), "{message}");
+        assert!(message.contains("`/login`"), "{message}");
+    }
+
+    #[test]
+    fn context_overflow_is_recognized_across_statuses_messages_and_categories() {
+        let cases: Vec<(ProviderError, bool, &str)> = vec![
+            (
+                ProviderError::Upstream {
+                    status: 400,
+                    message: "This model's maximum context length is 128000 tokens".to_owned(),
+                    retry_after_ms: None,
+                },
+                true,
+                "the OpenAI maximum context wording",
+            ),
+            (
+                ProviderError::Upstream {
+                    status: 400,
+                    message: "prompt is too long: 220000 tokens".to_owned(),
+                    retry_after_ms: None,
+                },
+                true,
+                "the Anthropic prompt-too-long wording",
+            ),
+            (
+                ProviderError::Upstream {
+                    status: 413,
+                    message: "payload too large".to_owned(),
+                    retry_after_ms: None,
+                },
+                true,
+                "a request-too-large status",
+            ),
+            (
+                ProviderError::Upstream {
+                    status: 400,
+                    message: "bad request: invalid tool schema".to_owned(),
+                    retry_after_ms: None,
+                },
+                false,
+                "an unrelated 400",
+            ),
+            (
+                ProviderError::Other(
+                    "provider reported an error: context_length_exceeded".to_owned(),
+                ),
+                true,
+                "an in-band error without a status",
+            ),
+            (
+                ProviderError::StreamFailure {
+                    kind: "context_length_exceeded",
+                    message: "ChatGPT context limit reached",
+                },
+                true,
+                "a ChatGPT stream failure kind",
+            ),
+            (
+                ProviderError::Upstream {
+                    status: 400,
+                    message: "whatever".to_owned(),
+                    retry_after_ms: None,
+                }
+                .classified(Some(ProviderFailure::ContextOverflow)),
+                true,
+                "a structured provider category",
+            ),
+            (
+                ProviderError::RateLimited {
+                    message: "context length".to_owned(),
+                    retry_after_ms: Some(1000),
+                },
+                false,
+                "a rate limit that merely mentions context length",
+            ),
+        ];
+
+        for (error, expected, label) in cases {
+            assert_eq!(error.is_context_overflow(), expected, "{label}: {error:?}");
+        }
+
+        assert_eq!(
+            ProviderError::Upstream {
+                status: 400,
+                message: "context_length_exceeded".to_owned(),
+                retry_after_ms: None,
+            }
+            .classified(Some(ProviderFailure::ContextOverflow))
+            .category(),
+            Some(ProviderFailure::ContextOverflow)
+        );
     }
 }

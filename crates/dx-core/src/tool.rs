@@ -459,6 +459,87 @@ pub fn truncate_output(mut text: String, max_bytes: usize) -> (String, bool) {
     (text, true)
 }
 
+/// Decode arbitrary bytes as UTF-8 with replacement characters, bounded to
+/// `max_bytes` and never splitting a character.
+///
+/// `String::from_utf8_lossy` can triple the size of binary output because each
+/// invalid byte becomes a three-byte replacement character. Capturing process
+/// output through this function keeps invalid bytes from growing a result past
+/// the configured output budget.
+pub fn lossy_text(bytes: &[u8], max_bytes: usize) -> String {
+    let mut output = String::new();
+    let mut rest = bytes;
+
+    while !rest.is_empty() && output.len() < max_bytes {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                push_bounded(&mut output, text, max_bytes);
+
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let error_len = error.error_len();
+
+                if valid > 0 {
+                    let text = std::str::from_utf8(&rest[..valid])
+                        .expect("the decoder reported this prefix as valid");
+
+                    push_bounded(&mut output, text, max_bytes);
+                    rest = &rest[valid..];
+
+                    if output.len() >= max_bytes {
+                        break;
+                    }
+                }
+
+                match error_len {
+                    Some(invalid) => {
+                        if max_bytes.saturating_sub(output.len()) < '\u{FFFD}'.len_utf8() {
+                            break;
+                        }
+
+                        output.push('\u{FFFD}');
+                        rest = &rest[invalid..];
+                    }
+                    None => {
+                        if max_bytes.saturating_sub(output.len()) >= '\u{FFFD}'.len_utf8() {
+                            output.push('\u{FFFD}');
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    output
+}
+
+/// Append as much of `text` as fits, on a character boundary.
+fn push_bounded(output: &mut String, text: &str, max_bytes: usize) {
+    let room = max_bytes.saturating_sub(output.len());
+
+    if room == 0 {
+        return;
+    }
+
+    if text.len() <= room {
+        output.push_str(text);
+
+        return;
+    }
+
+    let mut end = room;
+
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    output.push_str(&text[..end]);
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("invalid arguments for tool: {0}")]

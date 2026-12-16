@@ -27,6 +27,9 @@ pub enum Role {
 pub enum MessageSource {
     /// Delivered to a member by another agent or the user.
     Delivered,
+    /// Instructions dx wrote for a coordinator when `/swarm` opened one. They
+    /// are part of the conversation but not an ordinary prompt the user typed.
+    Swarm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,13 @@ impl Message {
             delivery_id,
             ..Self::user_text(text)
         }
+    }
+
+    /// Record how this message entered the conversation.
+    pub fn with_source(mut self, source: MessageSource) -> Self {
+        self.source = Some(source);
+
+        self
     }
 
     /// How this message entered the conversation, when it was delivered rather
@@ -202,6 +212,11 @@ impl Conversation {
         self.messages.clear();
     }
 
+    /// Keep only the first `len` messages.
+    pub fn truncate(&mut self, len: usize) {
+        self.messages.truncate(len);
+    }
+
     pub fn push_user_text(&mut self, text: impl Into<String>) {
         self.push(Message::user_text(text));
     }
@@ -307,6 +322,15 @@ mod tests {
         let decoded: Message = serde_json::from_value(encoded).expect("the record decodes");
 
         assert_eq!(decoded.delivery_id(), Some("delivery-1"));
+
+        let swarm = Message::user_text("Start swarm").with_source(super::MessageSource::Swarm);
+        let encoded = serde_json::to_value(&swarm).expect("message encodes");
+
+        assert_eq!(encoded["source"], "swarm");
+
+        let decoded: Message = serde_json::from_value(encoded).expect("the record decodes");
+
+        assert_eq!(decoded.source(), Some(super::MessageSource::Swarm));
     }
 
     #[test]

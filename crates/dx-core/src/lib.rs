@@ -23,6 +23,7 @@ pub mod message;
 pub mod metrics;
 pub mod notice;
 pub mod policy;
+pub mod prompt;
 pub mod provider;
 pub mod secret;
 pub use secret::{CREDENTIAL_VARIABLES, Secret};
@@ -61,7 +62,8 @@ pub use event::{
 };
 pub use ids::{CallId, GenerationId};
 pub use journal::{
-    AgentJournal, CompactionRecord, JournalError, ModelAttempt, NullJournal, UsageRecord,
+    AgentJournal, CompactionRecord, JournalError, ModelAttempt, NullJournal, ReasoningRecord,
+    UsageRecord,
 };
 pub use message::{Conversation, Message, Role};
 pub use metrics::{
@@ -94,7 +96,7 @@ pub use swarm::{SpendOutcome, Swarm, SwarmPhase, Watchdog};
 pub use task::{Task, TaskError, TaskGraph, TaskId, TaskRecord, TaskRow, TaskState};
 pub use tool::{
     Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,
-    ToolRegistry, ToolResult, ToolSpec, ToolStatus, truncate_output,
+    ToolRegistry, ToolResult, ToolSpec, ToolStatus, lossy_text, truncate_output,
 };
 pub use usage::Usage;
 pub use worktree::{NoWorktrees, WorktreeError, Worktrees};
