@@ -49,7 +49,6 @@ let
     [
       ../Cargo.toml
       ../Cargo.lock
-      # Embedded by the metrics schema-example test.
       ../crates/dx-codemode-worker/src/bridge.js
       (fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
     ]
