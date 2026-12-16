@@ -193,6 +193,36 @@ async fn read_file_reports_truncation_for_large_ranges() {
 }
 
 #[tokio::test]
+async fn read_file_respects_a_smaller_output_limit() {
+    let mut fixture = Fixture::new();
+
+    fixture.context.max_output_bytes = 1_024;
+
+    let body = (1..=500)
+        .map(|line| format!("line {line} é\n"))
+        .collect::<String>();
+
+    fixture.write("many.txt", &body);
+
+    let lines = fixture.ok("read_file", json!({ "path": "many.txt" })).await;
+    let text = content(&lines);
+
+    assert!(text.len() <= 1_024, "{} bytes", text.len());
+    assert!(text.is_char_boundary(text.len()));
+    assert_eq!(lines["truncated"], json!(true));
+    assert!(text.contains("line 1"), "{text}");
+
+    let bytes = fixture
+        .ok("read_file", json!({ "path": "many.txt", "byte_offset": 0 }))
+        .await;
+    let text = content(&bytes);
+
+    assert!(text.len() <= 1_024, "{} bytes", text.len());
+    assert!(text.is_char_boundary(text.len()));
+    assert_eq!(bytes["truncated"], json!(true));
+}
+
+#[tokio::test]
 async fn read_file_reports_missing_paths_and_directories() {
     let fixture = Fixture::new();
 
@@ -1610,6 +1640,89 @@ async fn bash_withholds_known_credentials() {
             "the provider key reached the shell"
         );
     }
+}
+
+#[tokio::test]
+async fn foreground_bash_output_is_bounded_by_the_context_limit() {
+    let mut fixture = Fixture::new();
+
+    fixture.context.max_output_bytes = 1_024;
+
+    let output = fixture
+        .ok(
+            "bash",
+            json!({ "command": "for i in $(seq 1 5000); do printf 'é'; done" }),
+        )
+        .await;
+    let text = content(&output);
+
+    assert!(text.len() <= 1_024, "{} bytes", text.len());
+    assert!(text.is_char_boundary(text.len()));
+    assert_eq!(output["truncated"], json!(true));
+    assert!(text.contains("output truncated"), "{text}");
+}
+
+#[tokio::test]
+async fn foreground_bash_invalid_utf8_output_is_bounded() {
+    let fixture = Fixture::with_capacity(1_024);
+
+    let output = fixture
+        .ok(
+            "bash",
+            json!({ "command": "for i in $(seq 1 5000); do printf '\\377'; done" }),
+        )
+        .await;
+    let text = content(&output);
+
+    // Each invalid byte expands to a three-byte replacement character; the
+    // result must still stay inside the configured output limit.
+    assert!(text.len() <= 1_024, "{} bytes", text.len());
+    assert_eq!(output["truncated"], json!(true));
+    assert!(text.contains("output truncated"), "{text}");
+}
+
+#[tokio::test]
+async fn plan_shell_output_is_bounded_across_stdout_and_stderr() {
+    let mut fixture = Fixture::new();
+
+    fixture.context.mode = dx_core::policy::Mode::Plan;
+    fixture.context.sandbox = Some(Arc::new(FakeSandbox));
+    fixture.context.read_scope = Some(dx_core::readscope::ReadScope::new([fixture
+        .dir
+        .path()
+        .to_path_buf()]));
+    fixture.context.max_output_bytes = 4_096;
+
+    let tool = fixture.registry.get("bash").expect("bash tool");
+    let call = ToolCall::new(
+        "call-huge-plan",
+        "bash",
+        json!({
+            "command": "head -c 200000 /dev/zero | tr '\\0' 'x'; \
+                          head -c 200000 /dev/zero | tr '\\0' 'y' >&2"
+        }),
+    );
+    let output = tool
+        .execute(&call, &fixture.context)
+        .await
+        .expect("sandboxed run");
+
+    assert!(
+        output.content.len() <= 4_096,
+        "{} bytes",
+        output.content.len()
+    );
+    assert!(output.truncated);
+    assert!(
+        output.content.contains("[exit code 0"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("output truncated"),
+        "{}",
+        output.content
+    );
 }
 
 #[tokio::test]

@@ -143,6 +143,10 @@ impl ContextCompactor for ModelCompactor {
                     tracker.as_deref(),
                 )
                 .await?;
+            // One chunk's summary becomes the next chunk's prefix, so an
+            // oversized answer must not carry into the next request or the final
+            // projection.
+            let (text, _) = dx_core::compaction::cap_summary(text, limits);
 
             running = text;
         }
@@ -563,6 +567,7 @@ mod tests {
                              max_tokens exceed the {} token window",
                             self.window
                         ),
+                        retry_after_ms: None,
                     },
                 )]));
             }
@@ -921,6 +926,7 @@ mod tests {
             vec![Err(ProviderError::Upstream {
                 status: 500,
                 message: "summary provider failed".to_owned(),
+                retry_after_ms: None,
             })],
         ]));
         let compactor = ModelCompactor::new(provider.clone());
@@ -1034,5 +1040,39 @@ mod tests {
             vec![0, 1],
             "an attempt must be journaled before its request is dispatched"
         );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_chunk_summary_is_capped_to_the_window() {
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::TextDelta("é".repeat(200_000))),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]));
+        let compactor = ModelCompactor::new(provider);
+        let limits = CompactionLimits {
+            context_limit: 1_024,
+            max_output_tokens: None,
+        };
+        let output = compactor
+            .summarize(
+                &prefix(),
+                "vendor/model",
+                "root",
+                "session-1",
+                limits,
+                &NoAccounting,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("summary");
+        let limit = dx_core::compaction::summary_byte_limit(limits);
+
+        assert!(
+            output.summary.len() <= limit,
+            "summary {} bytes exceeds {limit}",
+            output.summary.len()
+        );
+        assert!(output.summary.is_char_boundary(output.summary.len()));
+        assert!(output.summary.contains("summary truncated"));
     }
 }

@@ -135,30 +135,32 @@ impl Tool for BashTool {
             ),
             outcome.elapsed,
         );
-        let mut content = format!("{line}\n{}", outcome.output);
-
-        if outcome.truncated {
-            content.push_str(&format!(
-                "\n[output truncated: kept the first {} of {} bytes]\n",
-                self.processes.capacity(),
-                outcome.total_bytes
-            ));
-        }
+        let head = format!("{line}\n");
+        let mut extra = String::new();
 
         if outcome.output_incomplete {
-            content
+            extra
                 .push_str("\n[output may be incomplete: a descendant kept the output pipe open]\n");
         }
 
         if let Some(error) = &outcome.cleanup_error {
-            content.push_str(&format!(
+            extra.push_str(&format!(
                 "\n[cleanup error: {error}; the process outcome is indeterminate]\n"
             ));
         }
 
+        let (content, truncated) = fit_shell_output(
+            ctx.max_output_bytes,
+            &head,
+            &outcome.output,
+            outcome.total_bytes,
+            &extra,
+            outcome.truncated,
+        );
+
         Ok(ToolOutput {
             content,
-            truncated: outcome.truncated,
+            truncated,
             metadata: Some(json!({
                 "exit_code": outcome.exit_code,
                 "signal": outcome.signal,
@@ -384,6 +386,98 @@ fn find_program(name: &str) -> Option<PathBuf> {
 const SANDBOX_NOTE: &str = "[sandbox: the host is readable and read-only; writes fail except private /tmp, which is \
      discarded; no network]";
 
+/// Keep a shell result within `limit` bytes, preserving its head (status and
+/// sandbox notice) and its tail notes while trimming the output body on a
+/// character boundary.
+///
+/// The output body is already bounded by the capture buffer; the head and notes
+/// can still push the assembled result past the configured limit. When the
+/// limit cannot hold every note, the compact truncation note wins over body
+/// text and, for very small limits, over the status head too.
+fn fit_shell_output(
+    limit: usize,
+    head: &str,
+    body: &str,
+    total_bytes: u64,
+    extra_notes: &str,
+    truncated: bool,
+) -> (String, bool) {
+    let limit = limit.max(1);
+    let assemble = |kept: usize, note: &str| -> String {
+        let mut content = String::with_capacity(head.len() + kept + note.len() + extra_notes.len());
+        content.push_str(head);
+        content.push_str(&body[..kept]);
+        content.push_str(note);
+        content.push_str(extra_notes);
+        content
+    };
+
+    if !truncated && assemble(body.len(), "").len() <= limit {
+        return (assemble(body.len(), ""), false);
+    }
+
+    let full_note = |kept: usize| {
+        format!("\n[output truncated: kept the first {kept} of {total_bytes} bytes]\n")
+    };
+    let compact_note =
+        |kept: usize| format!("[output truncated: kept {kept} of {total_bytes} bytes]\n");
+    let note_for = |kept: usize| -> String {
+        let full = full_note(kept);
+
+        if head.len() + extra_notes.len() + full.len() < limit {
+            full
+        } else {
+            compact_note(kept)
+        }
+    };
+
+    let mut kept = body.len();
+
+    for _ in 0..8 {
+        let note = note_for(kept);
+        let overhead = head.len() + extra_notes.len() + note.len();
+
+        if overhead >= limit {
+            break;
+        }
+
+        let mut end = (limit - overhead).min(body.len());
+
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        if end == kept {
+            break;
+        }
+
+        kept = end;
+    }
+
+    let note = note_for(kept);
+
+    if head.len() + extra_notes.len() + note.len() <= limit {
+        let mut end = (limit - head.len() - extra_notes.len() - note.len()).min(body.len());
+
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        let content = assemble(end, &note_for(end));
+
+        if content.len() <= limit {
+            return (content, true);
+        }
+    }
+
+    // Even the status line and notes cannot fit: keep the notes within the
+    // limit rather than returning an oversized result.
+    let minimal = format!("{}{}", compact_note(0), extra_notes);
+    let (minimal, _) = dx_core::tool::truncate_output(minimal, limit);
+
+    (minimal, true)
+}
+
 async fn execute_sandboxed(
     child: &mut Child,
     timeout: Duration,
@@ -403,14 +497,16 @@ async fn execute_sandboxed(
 
     let stdout_output = Arc::new(Mutex::new(Collected::default()));
     let stderr_output = Arc::new(Mutex::new(Collected::default()));
+    let budget = Arc::new(Mutex::new(limit.max(1)));
+    let stdout_budget = Arc::clone(&budget);
     let stdout_progress = progress.clone();
     let stdout_shared = Arc::clone(&stdout_output);
     let mut stdout_task = tokio::spawn(async move {
-        read_bounded(&mut stdout, limit, stdout_progress, stdout_shared).await;
+        read_bounded(&mut stdout, stdout_budget, stdout_progress, stdout_shared).await;
     });
     let stderr_shared = Arc::clone(&stderr_output);
     let mut stderr_task = tokio::spawn(async move {
-        read_bounded(&mut stderr, limit, progress, stderr_shared).await;
+        read_bounded(&mut stderr, budget, progress, stderr_shared).await;
     });
 
     let waited = tokio::time::timeout(timeout, child.wait()).await;
@@ -438,7 +534,16 @@ async fn execute_sandboxed(
     }
 
     let total = out_total + err_total;
+    let limit = limit.max(1);
+    let out_text = dx_core::tool::lossy_text(&out, limit);
+    let err_text = dx_core::tool::lossy_text(&err, limit.saturating_sub(out_text.len()));
     let truncated = out.len() < out_total || err.len() < err_total;
+    let read_only_host =
+        err_text.contains("Read-only file system") || err_text.contains("read-only file system");
+    let mut body = out_text;
+
+    body.push_str(&err_text);
+
     let elapsed = started.elapsed();
     let (kind, value) = status_parts(&status);
     let (exit_code, signal) = match kind {
@@ -446,32 +551,31 @@ async fn execute_sandboxed(
         _ => (value, None),
     };
     let line = status_line(&output_status(timed_out, false, exit_code, signal), elapsed);
-    let mut content = format!("{line}\n{SANDBOX_NOTE}\n{}", String::from_utf8_lossy(&out));
-    let err_text = String::from_utf8_lossy(&err);
-
-    if !err.is_empty() {
-        content.push_str(&err_text);
-    }
+    let head = format!("{line}\n{SANDBOX_NOTE}\n");
+    let mut extra = String::new();
 
     // The two failures a read-only host makes likely: a toolchain that is not
     // visible at the inherited PATH, and a command that tried to write.
     if exit_code == Some(127) {
-        content.push_str("\n[plan mode: the command is not on PATH]\n");
+        extra.push_str("\n[plan mode: the command is not on PATH]\n");
     }
 
-    if err_text.contains("Read-only file system") || err_text.contains("read-only file system") {
-        content.push_str("\n[plan mode: mounts are read-only]\n");
-    }
-
-    if truncated {
-        content.push_str(&format!(
-            "\n[output truncated: kept at most {limit} bytes of {total}]\n"
-        ));
+    if read_only_host {
+        extra.push_str("\n[plan mode: mounts are read-only]\n");
     }
 
     if output_incomplete {
-        content.push_str("\n[output may be incomplete: a descendant kept the output pipe open]\n");
+        extra.push_str("\n[output may be incomplete: a descendant kept the output pipe open]\n");
     }
+
+    let (content, truncated) = fit_shell_output(
+        limit,
+        &head,
+        &body,
+        u64::try_from(total).unwrap_or(u64::MAX),
+        &extra,
+        truncated,
+    );
 
     Ok(ToolOutput {
         content,
@@ -582,7 +686,7 @@ fn take_collected(collected: &Mutex<Collected>) -> (Vec<u8>, usize, Option<Strin
 
 async fn read_bounded<R>(
     reader: &mut R,
-    limit: usize,
+    budget: Arc<Mutex<usize>>,
     progress: Option<ProgressReporter>,
     collected: Arc<Mutex<Collected>>,
 ) where
@@ -611,12 +715,15 @@ async fn read_bounded<R>(
 
         collected.total += read;
 
-        if collected.kept.len() < limit {
-            let take = (limit - collected.kept.len()).min(read);
+        let mut remaining = budget.lock().unwrap_or_else(|poison| poison.into_inner());
+        let take = (*remaining).min(read);
 
+        if take > 0 {
             collected.kept.extend_from_slice(&buffer[..take]);
+            *remaining -= take;
         }
 
+        drop(remaining);
         drop(collected);
 
         if let Some(progress) = &mut progress {

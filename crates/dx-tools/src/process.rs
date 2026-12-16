@@ -65,7 +65,9 @@ impl OutputBuffer {
     }
 
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.data).into_owned()
+        // Binary output cannot expand past the buffer capacity: each invalid
+        // byte would otherwise become a three-byte replacement character.
+        dx_core::tool::lossy_text(&self.data, self.capacity)
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -203,6 +205,12 @@ struct SupervisorSlot {
 }
 
 /// Owns every child process started by the shell tool and its supervisor.
+///
+/// Output is memory-only: each process keeps a bounded [`OutputBuffer`] and
+/// publishes display-only progress over a broadcast channel. There is no
+/// per-process output file, and journals stay append-only, receiving only the
+/// bounded exit notice. Do not add a file that streams, rewrites, or truncates
+/// background progress.
 #[derive(Debug)]
 pub struct ProcessManager {
     max_output_bytes: usize,
@@ -1147,6 +1155,31 @@ mod tests {
 
         assert!(!buffer.truncated());
         assert_eq!(buffer.dropped_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_utf8_output_is_bounded_to_the_buffer_capacity() {
+        let mut buffer = OutputBuffer::new(64);
+
+        buffer.push(&[0xff; 256]);
+
+        let text = buffer.text();
+
+        assert!(text.len() <= 64, "{} bytes", text.len());
+        assert!(text.starts_with('\u{FFFD}'), "{text:?}");
+        assert!(buffer.truncated());
+        assert_eq!(buffer.total_bytes(), 256);
+
+        // A multibyte character cut by the capture limit stays valid UTF-8.
+        let mut split = OutputBuffer::new(4);
+
+        split.push("abéé".as_bytes());
+
+        let text = split.text();
+
+        assert!(text.len() <= 4, "{} bytes", text.len());
+        assert_eq!(text, "abé");
+        assert!(text.is_char_boundary(text.len()));
     }
 
     #[cfg(target_os = "linux")]

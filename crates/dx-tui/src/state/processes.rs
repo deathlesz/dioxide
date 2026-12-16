@@ -192,7 +192,18 @@ impl AppState {
             .or_default();
 
         if reset {
-            buffer.text = chunk;
+            let mut take = chunk.len().min(TOOL_PROGRESS_CAP);
+
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+
+            buffer.text.clear();
+            buffer.text.push_str(&chunk[..take]);
+
+            if take < chunk.len() {
+                buffer.truncated = true;
+            }
         } else {
             let room = TOOL_PROGRESS_CAP.saturating_sub(buffer.text.len());
             let mut take = chunk.len().min(room);

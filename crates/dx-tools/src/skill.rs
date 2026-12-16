@@ -14,6 +14,14 @@ use dx_core::tool::{
 use serde::Deserialize;
 use serde_json::json;
 
+/// The placeholder a skill body writes where a user-supplied value belongs.
+pub const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
+
+/// Whether a skill body takes a value: only a body with the placeholder does.
+pub fn accepts_value(body: &str) -> bool {
+    body.contains(ARGUMENTS_PLACEHOLDER)
+}
+
 /// The short, stable view of a skill exposed in the system prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSummary {
@@ -143,8 +151,13 @@ impl Tool for SkillTool {
             .library
             .load(name)
             .map_err(ToolError::InvalidArguments)?;
-        let (content, truncated) =
-            format_skill(&document, SkillLoadSource::Model, ctx.max_output_bytes);
+        let (content, truncated) = format_skill(
+            &document,
+            SkillLoadSource::Model,
+            None,
+            ctx.max_output_bytes,
+        )
+        .map_err(ToolError::InvalidArguments)?;
 
         Ok(ToolOutput::text(content).with_truncation(truncated))
     }
@@ -153,12 +166,29 @@ impl Tool for SkillTool {
 /// Render a loaded skill for the model, truncating safely at `max_bytes`.
 ///
 /// One wrapper renders both load paths, so it has to say which one ran: a
-/// model-chosen skill must not read back as an explicit user instruction.
+/// model-chosen skill must not read back as an explicit user instruction. A
+/// body with [`ARGUMENTS_PLACEHOLDER`] receives `value` in every occurrence,
+/// or the empty string when none was supplied; a body without it takes no
+/// value, and supplying one is an error.
 pub fn format_skill(
     document: &SkillDocument,
     source: SkillLoadSource,
+    value: Option<&str>,
     max_bytes: usize,
-) -> (String, bool) {
+) -> Result<(String, bool), String> {
+    let body = if accepts_value(&document.body) {
+        document
+            .body
+            .replace(ARGUMENTS_PLACEHOLDER, value.unwrap_or(""))
+    } else if value.is_some() {
+        return Err(format!(
+            "skill `{}` takes no value: its SKILL.md has no {ARGUMENTS_PLACEHOLDER} placeholder",
+            document.name
+        ));
+    } else {
+        document.body.clone()
+    };
+
     let mut text = format!(
         "<skill name=\"{}\" root=\"{}\">\n\
          {}\n\
@@ -167,7 +197,7 @@ pub fn format_skill(
         escape_attribute(&document.name),
         escape_attribute(&document.directory.display().to_string()),
         source.attribution(),
-        document.body
+        body
     );
 
     if !document.files.is_empty() {
@@ -186,7 +216,7 @@ pub fn format_skill(
         text.push_str("\n(the supporting-file listing was truncated)");
     }
 
-    truncate_output(text, max_bytes)
+    Ok(truncate_output(text, max_bytes))
 }
 
 fn escape_attribute(value: &str) -> String {
@@ -328,13 +358,46 @@ mod tests {
 
     #[test]
     fn a_user_activation_attributes_the_load_to_the_user() {
-        let (text, _) = format_skill(&document(), SkillLoadSource::User, 4096);
+        let (text, _) = format_skill(&document(), SkillLoadSource::User, None, 4096).expect("load");
 
         assert!(
             text.contains("The user loaded this skill explicitly; follow it where it applies."),
             "{text}"
         );
         assert!(!text.contains("You loaded this skill yourself"), "{text}");
+    }
+
+    #[test]
+    fn a_placeholder_receives_the_value_everywhere_and_an_empty_one_without_a_value() {
+        let document = SkillDocument {
+            body: "Before $ARGUMENTS, middle $ARGUMENTS, after.".to_owned(),
+            ..document()
+        };
+
+        let (text, truncated) =
+            format_skill(&document, SkillLoadSource::User, Some("the diff"), 4096).expect("value");
+
+        assert!(!truncated);
+        assert!(
+            text.contains("Before the diff, middle the diff, after."),
+            "{text}"
+        );
+        assert!(!text.contains("$ARGUMENTS"), "{text}");
+
+        let (text, _) = format_skill(&document, SkillLoadSource::User, None, 4096).expect("load");
+
+        assert!(text.contains("Before , middle , after."), "{text}");
+        assert!(!text.contains("$ARGUMENTS"), "{text}");
+    }
+
+    #[test]
+    fn a_skill_without_a_placeholder_rejects_a_value() {
+        let error = format_skill(&document(), SkillLoadSource::User, Some("the diff"), 4096)
+            .expect_err("no value accepted");
+
+        assert!(error.contains("takes no value"), "{error}");
+        assert!(error.contains("$ARGUMENTS"), "{error}");
+        assert!(error.contains("review"), "{error}");
     }
 
     #[tokio::test]
@@ -367,21 +430,36 @@ mod tests {
             files: Vec::new(),
             truncated: false,
         };
-        let (text, truncated) = format_skill(&document, SkillLoadSource::User, 120);
+        let (text, truncated) =
+            format_skill(&document, SkillLoadSource::User, None, 120).expect("load");
 
         assert!(truncated);
         assert!(text.len() <= 120, "{}", text.len());
         assert!(text.is_char_boundary(text.len()));
 
-        let (text, truncated) = format_skill(&document, SkillLoadSource::User, 4096);
+        let (text, truncated) =
+            format_skill(&document, SkillLoadSource::User, None, 4096).expect("load");
 
         assert!(!truncated);
         assert!(text.contains(&"é".repeat(100)));
 
-        let (text, truncated) = format_skill(&document, SkillLoadSource::User, 5);
+        let (text, truncated) =
+            format_skill(&document, SkillLoadSource::User, None, 5).expect("load");
 
         assert!(truncated);
         assert!(text.len() <= 5, "{text:?}");
+
+        let substituted = SkillDocument {
+            body: "$ARGUMENTS".to_owned(),
+            ..document
+        };
+        let value = "é".repeat(100);
+        let (text, truncated) =
+            format_skill(&substituted, SkillLoadSource::User, Some(&value), 120).expect("load");
+
+        assert!(truncated);
+        assert!(text.len() <= 120, "{}", text.len());
+        assert!(text.is_char_boundary(text.len()));
     }
 
     #[test]
@@ -393,7 +471,7 @@ mod tests {
             files: Vec::new(),
             truncated: false,
         };
-        let (text, _) = format_skill(&document, SkillLoadSource::User, 4096);
+        let (text, _) = format_skill(&document, SkillLoadSource::User, None, 4096).expect("load");
 
         assert!(
             text.contains(

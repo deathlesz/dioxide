@@ -12,7 +12,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use dx_core::tool::{
+    Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec, truncate_output,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -102,11 +104,21 @@ impl Tool for ReadFileTool {
         let path = paths::resolve(&ctx.launch_dir, &args.path);
         let attachments = Arc::clone(&self.attachments);
         let max_image_encoded_bytes = ctx.max_image_encoded_bytes;
+        let max_output_bytes = ctx.max_output_bytes;
 
         // Every read is blocking filesystem work, so it runs off the runtime and
         // a cancelled call can report as indeterminate instead of pinning a
         // worker thread.
-        blocking(move || read(&path, &args, max_image_encoded_bytes, &*attachments)).await
+        blocking(move || {
+            read(
+                &path,
+                &args,
+                max_image_encoded_bytes,
+                max_output_bytes,
+                &*attachments,
+            )
+        })
+        .await
     }
 }
 
@@ -114,6 +126,7 @@ fn read(
     path: &Path,
     args: &ReadArgs,
     max_image_encoded_bytes: usize,
+    max_output_bytes: usize,
     attachments: &dyn AttachmentStore,
 ) -> Result<ToolOutput, ToolError> {
     if path.is_dir() {
@@ -138,10 +151,22 @@ fn read(
             ));
         }
 
-        return read_bytes(path, offset);
+        return read_bytes(path, offset, max_output_bytes);
     }
 
-    read_lines(path, args)
+    read_lines(path, args, max_output_bytes)
+}
+
+/// Room reserved for continuation and line-ending notes inside the configured
+/// output limit. With the default limit the read budget remains [`MAX_BYTES`].
+const NOTE_RESERVE: usize = 512;
+
+/// Content bytes a read may return inside the configured output limit.
+fn content_budget(max_output_bytes: usize) -> usize {
+    let limit = max_output_bytes.max(1);
+    let reserve = NOTE_RESERVE.min(limit / 2);
+
+    (limit - reserve).min(MAX_BYTES)
 }
 
 /// Return the file as an image when it is one, otherwise `None`.
@@ -214,8 +239,13 @@ fn read_image(
     }))
 }
 
-fn read_lines(path: &Path, args: &ReadArgs) -> Result<ToolOutput, ToolError> {
+fn read_lines(
+    path: &Path,
+    args: &ReadArgs,
+    max_output_bytes: usize,
+) -> Result<ToolOutput, ToolError> {
     let file = open(path)?;
+    let budget = content_budget(max_output_bytes);
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut offset = 0_usize;
@@ -311,7 +341,7 @@ fn read_lines(path: &Path, args: &ReadArgs) -> Result<ToolOutput, ToolError> {
 
         let cost = text.len() + 1;
 
-        if written >= MAX_LINES || used + cost > MAX_BYTES {
+        if written >= MAX_LINES || used + cost > budget {
             truncated = true;
             next_byte_offset = Some(line_start);
 
@@ -370,7 +400,7 @@ fn read_lines(path: &Path, args: &ReadArgs) -> Result<ToolOutput, ToolError> {
             let reason = if overlong {
                 format!("the first selected line is longer than {MAX_LINE_BYTES} bytes")
             } else {
-                format!("the first selected line does not fit in {MAX_BYTES} bytes")
+                format!("the first selected line does not fit in {budget} bytes")
             };
 
             rendered.push_str(&format!(
@@ -395,6 +425,13 @@ fn read_lines(path: &Path, args: &ReadArgs) -> Result<ToolOutput, ToolError> {
              for display, so a multi-line edit_file old_text must contain the \\r bytes]\n",
             style = line_ending_style(crlf_lines, lf_lines)
         ));
+    }
+
+    if rendered.len() > max_output_bytes.max(1) {
+        let (fitted, _) = truncate_output(rendered, max_output_bytes.max(1));
+
+        rendered = fitted;
+        truncated = true;
     }
 
     let next_line = (truncated && written > 0).then_some(start + written);
@@ -445,7 +482,11 @@ fn read_line(
     Ok((read, line.last() == Some(&b'\n')))
 }
 
-fn read_bytes(path: &Path, offset: usize) -> Result<ToolOutput, ToolError> {
+fn read_bytes(
+    path: &Path,
+    offset: usize,
+    max_output_bytes: usize,
+) -> Result<ToolOutput, ToolError> {
     let mut file = open(path)?;
     let file_bytes = file
         .metadata()
@@ -479,7 +520,7 @@ fn read_bytes(path: &Path, offset: usize) -> Result<ToolOutput, ToolError> {
     file.seek(SeekFrom::Start(offset as u64))
         .map_err(|error| ToolError::Failed(format!("cannot seek {}: {error}", path.display())))?;
 
-    let limit = MAX_BYTES.min(file_bytes - offset);
+    let limit = content_budget(max_output_bytes).min(file_bytes - offset);
     let mut bytes = vec![0_u8; limit];
     let read = file
         .read(&mut bytes)
@@ -514,7 +555,7 @@ fn read_bytes(path: &Path, offset: usize) -> Result<ToolOutput, ToolError> {
 
     let consumed = text.len();
     let next = offset + consumed;
-    let truncated = next < file_bytes;
+    let mut truncated = next < file_bytes;
     let mut content = text.to_owned();
 
     if truncated {
@@ -522,6 +563,13 @@ fn read_bytes(path: &Path, offset: usize) -> Result<ToolOutput, ToolError> {
             "\n[truncated: showed bytes {offset}..{next} of {file_bytes}; continue with \
              byte_offset={next}]\n"
         ));
+    }
+
+    if content.len() > max_output_bytes.max(1) {
+        let (fitted, _) = truncate_output(content, max_output_bytes.max(1));
+
+        content = fitted;
+        truncated = true;
     }
 
     Ok(ToolOutput {
