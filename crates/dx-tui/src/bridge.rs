@@ -79,6 +79,10 @@ pub enum TuiCommand {
         seed: Option<String>,
     },
     ResumeSession(String),
+    /// Copy the active conversation into a new independent session and switch
+    /// to it. Refused while a turn is running, a swarm is active, or pending
+    /// input exists.
+    Fork,
     /// Summarize this session in one turn, then continue in a new session
     /// seeded with that reply. Refused while a turn is running.
     Handoff,
@@ -92,11 +96,12 @@ pub enum TuiCommand {
     BtwCancel(BtwRequestId),
     /// Refresh the saved-session snapshot the TUI lists and completes from.
     ListSessions,
-    /// Load a discovered skill's instructions into the conversation, then
-    /// submit this prompt in the same turn when one is attached.
+    /// Load a discovered skill's instructions into the conversation, with
+    /// `value` substituted for every `$ARGUMENTS` and one model turn started
+    /// when a value is attached.
     ActivateSkill {
         name: String,
-        prompt: Option<String>,
+        value: Option<String>,
     },
     /// Refresh the TUI-only background-process snapshot.
     ProcessList,
@@ -143,6 +148,13 @@ pub enum TuiCommand {
     MessageMember {
         target: String,
         text: String,
+    },
+    /// Truncate the conversation back to the ordinary user prompt with this
+    /// 0-based ordinal, dropping that prompt and everything after it. Refused
+    /// while a turn is running, discovery is pending, the follow-up queue is
+    /// non-empty, or the ordinal is out of range.
+    Rewind {
+        user_index: usize,
     },
     Quit,
 }
@@ -527,6 +539,8 @@ pub struct SkillView {
     pub source: String,
     /// Resolved commit when dx installed the skill.
     pub commit: Option<String>,
+    /// Whether the skill body has a `$ARGUMENTS` placeholder for a value.
+    pub accepts_value: bool,
 }
 
 /// TUI-only skill state, published once when the driver starts.
@@ -828,6 +842,12 @@ pub enum UiControl {
     /// The restored transcript of the session just announced.
     HistoryRestored {
         entries: Vec<HistoryEntry>,
+    },
+    /// The transcript after a rewind: everything before the selected user
+    /// prompt, plus that prompt's text so the frontend can refill the composer.
+    Rewound {
+        entries: Vec<HistoryEntry>,
+        prompt: String,
     },
     /// One member's conversation, rebuilt from its own journal, with every
     /// usage record the same journal read carried.

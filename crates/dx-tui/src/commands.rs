@@ -15,6 +15,22 @@ pub struct ValueSpec {
     pub description: &'static str,
 }
 
+/// How a slash command accepts the text after its name.
+///
+/// Completion and dispatch both read this rule, and both split the command with
+/// [`split_slash_input`], so a buffer has one whitespace policy everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgumentRule {
+    /// No argument at all.
+    None,
+    /// Zero or one whitespace-delimited token.
+    OptionalToken,
+    /// Exactly one whitespace-delimited token.
+    RequiredToken,
+    /// The rest of the line; the handler validates its value.
+    Rest,
+}
+
 /// A discoverable slash command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -31,6 +47,18 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    pub(crate) fn argument_rule(self) -> ArgumentRule {
+        match self.name {
+            "/help" | "/show-reasoning" | "/plan" | "/code" | "/latest" | "/sidebar" | "/new"
+            | "/fork" | "/sessions" | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff"
+            | "/quit" => ArgumentRule::None,
+            "/model" | "/reasoning" | "/resume" | "/login" => ArgumentRule::OptionalToken,
+            "/logout" => ArgumentRule::RequiredToken,
+            "/skill" | "/swarm" | "/attach" | "/btw" | "/process" => ArgumentRule::Rest,
+            _ => ArgumentRule::Rest,
+        }
+    }
+
     pub(crate) fn requires_prefix(self) -> bool {
         matches!(self.name, "/logout" | "/attach" | "/btw")
     }
@@ -38,7 +66,7 @@ impl CommandSpec {
     pub(crate) fn group(self) -> &'static str {
         match self.name {
             "/model" | "/reasoning" | "/show-reasoning" | "/plan" | "/code" | "/new"
-            | "/sessions" | "/resume" => "Session / model",
+            | "/sessions" | "/resume" | "/fork" => "Session / model",
             "/skill" | "/attach" | "/btw" | "/handoff" | "/latest" => "Prompt",
             "/agents" | "/tasks" | "/process" | "/mcp" | "/usage" | "/swarm" => "Activity",
             _ => "App",
@@ -119,8 +147,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/skill",
-        usage: "/skill [name] [prompt]",
-        hint: "[name]",
+        usage: "/skill <skill> [value]",
+        hint: "<skill> [value]",
         description: "load a skill's instructions",
         values: &[],
     },
@@ -171,6 +199,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/new",
         hint: "",
         description: "start a new session",
+        values: &[],
+    },
+    CommandSpec {
+        name: "/fork",
+        usage: "/fork",
+        hint: "",
+        description: "fork this session into a new one",
         values: &[],
     },
     CommandSpec {
@@ -244,6 +279,43 @@ pub const COMMANDS: &[CommandSpec] = &[
         values: &[],
     },
 ];
+
+/// Split typed slash-command text into its command name and argument.
+///
+/// The argument is `None` when the buffer has no whitespace after the name,
+/// which is how completion knows the command itself may still be a prefix.
+/// Once there is whitespace, the argument is trimmed so dispatch and
+/// completion agree on tabs and repeated spaces.
+pub(crate) fn split_slash_input(input: &str) -> (&str, Option<&str>) {
+    input
+        .split_once(char::is_whitespace)
+        .map_or((input, None), |(name, rest)| (name, Some(rest.trim())))
+}
+
+/// The command row a typed name names, including the hidden `/coding` alias.
+pub(crate) fn canonical_spec(name: &str) -> Option<&'static CommandSpec> {
+    let name = if name == "/coding" { "/code" } else { name };
+
+    COMMANDS.iter().find(|spec| spec.name == name)
+}
+
+/// Reject an argument that does not match a command's rule with a visible
+/// usage error.
+pub(crate) fn validate_command_argument(spec: &CommandSpec, argument: &str) -> Result<(), String> {
+    let tokens = argument.split_whitespace().count();
+    let accepted = match spec.argument_rule() {
+        ArgumentRule::None => tokens == 0,
+        ArgumentRule::OptionalToken => tokens <= 1,
+        ArgumentRule::RequiredToken => tokens == 1,
+        ArgumentRule::Rest => true,
+    };
+
+    if accepted {
+        Ok(())
+    } else {
+        Err(format!("usage: {}", spec.usage))
+    }
+}
 
 /// Every level, used by tests that do not model a specific provider.
 #[cfg(test)]
@@ -566,15 +638,12 @@ fn slash_suggestions(
     reasoning: &[dx_core::provider::ReasoningEffort],
     now: u64,
 ) -> Vec<Completion> {
-    let Some((name, argument)) = input.split_once(' ') else {
-        if input.chars().any(char::is_whitespace) {
-            return Vec::new();
-        }
-
+    let (name, argument) = split_slash_input(input);
+    let Some(argument) = argument else {
         return COMMANDS
             .iter()
             .enumerate()
-            .filter(|(_, spec)| spec.name.starts_with(input))
+            .filter(|(_, spec)| spec.name.starts_with(name))
             .map(|(index, _)| Completion::command(index))
             .collect();
     };
@@ -844,8 +913,9 @@ mod tests {
         assert_eq!(names("/re"), vec!["/reasoning", "/resume"]);
         assert_eq!(names("/mc"), vec!["/mcp"]);
         assert_eq!(names("hello"), Vec::<&str>::new());
-        assert_eq!(names("/reasoning  high"), Vec::<&str>::new());
         assert_eq!(names("/missing"), Vec::<&str>::new());
+        assert_eq!(names("/reasoning  high"), vec!["/reasoning"]);
+        assert_eq!(names("/reasoning\thigh"), vec!["/reasoning"]);
     }
 
     #[test]
@@ -923,10 +993,58 @@ mod tests {
     }
 
     #[test]
-    fn a_command_without_values_offers_nothing_after_a_space() {
+    fn completion_and_dispatch_share_one_whitespace_split() {
         assert!(suggestions("/plan ").is_empty());
-        assert!(suggestions("/reasoning\thigh").is_empty());
-        assert!(suggestions("/reasoning  high").is_empty());
+        assert!(suggestions("/model a b").is_empty());
+        assert!(suggestions("/resume id extra").is_empty());
+        assert_eq!(labels("/reasoning  high"), vec!["/reasoning high"]);
+        assert_eq!(labels("/reasoning\thigh"), vec!["/reasoning high"]);
+        assert_eq!(
+            labels("/login  o"),
+            vec!["/login openrouter", "/login opencode-go"]
+        );
+
+        let (name, rest) = super::split_slash_input("/reasoning  high");
+        assert_eq!((name, rest), ("/reasoning", Some("high")));
+        let (name, rest) = super::split_slash_input("/plan");
+        assert_eq!((name, rest), ("/plan", None));
+    }
+
+    #[test]
+    fn command_arguments_are_validated_against_one_table() {
+        let cases = [
+            ("/plan", "", None),
+            ("/plan", "foo", Some("usage: /plan")),
+            ("/code", "alias policy", Some("usage: /code")),
+            ("/coding", "", None),
+            ("/coding", "alias policy", Some("usage: /code")),
+            ("/model", "", None),
+            ("/model", "a b", Some("usage: /model [route:model-id]")),
+            ("/resume", "id extra", Some("usage: /resume <session-id>")),
+            (
+                "/reasoning",
+                "high extra",
+                Some("usage: /reasoning [level]"),
+            ),
+            ("/logout", "", Some("usage: /logout <provider>")),
+            ("/login", "openrouter", None),
+            ("/process", "list extra", None),
+            ("/skill", "review value with spaces", None),
+        ];
+
+        for (command, argument, expected) in cases {
+            let spec = super::canonical_spec(command).expect("known command");
+            let actual = super::validate_command_argument(spec, argument);
+
+            assert_eq!(
+                actual,
+                expected.map(str::to_owned).map_or(Ok(()), Err),
+                "{command} {argument}"
+            );
+        }
+
+        assert!(super::canonical_spec("/coding").is_some_and(|spec| spec.name == "/code"));
+        assert!(super::canonical_spec("/pla").is_none());
     }
 
     #[test]
@@ -1068,6 +1186,7 @@ mod tests {
             description: description.to_owned(),
             source: "user".to_owned(),
             commit: None,
+            accepts_value: false,
         }
     }
 
@@ -1117,7 +1236,7 @@ mod tests {
         let completion = suggestions("/ski").into_iter().next().expect("command row");
 
         assert_eq!(completion.label(), "/skill");
-        assert_eq!(completion.hint(), "[name]");
+        assert_eq!(completion.hint(), "<skill> [value]");
         assert_eq!(completion.description(), "load a skill's instructions");
         assert_eq!(completion.completed_input(), "/skill ");
     }
@@ -1352,5 +1471,28 @@ mod tests {
                 .group(),
             "Activity"
         );
+    }
+
+    #[test]
+    fn fork_is_advertised_by_completion_and_palette() {
+        let spec = COMMANDS
+            .iter()
+            .find(|spec| spec.name == "/fork")
+            .expect("fork command");
+
+        assert_eq!(spec.usage, "/fork");
+        assert_eq!(spec.hint, "");
+        assert!(spec.description.contains("fork"), "{}", spec.description);
+        assert_eq!(spec.group(), "Session / model");
+
+        let row = suggestions("/fork")
+            .into_iter()
+            .find(|completion| completion.spec().is_some_and(|spec| spec.name == "/fork"))
+            .expect("fork completion");
+
+        assert_eq!(row.label(), "/fork");
+        assert_eq!(row.hint(), "");
+        assert!(row.description().contains("fork"), "{}", row.description());
+        assert!(super::palette_rows("fork").any(|spec| spec.name == "/fork"));
     }
 }

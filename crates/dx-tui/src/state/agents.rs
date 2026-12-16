@@ -30,6 +30,9 @@ pub struct Agents {
     /// Added to the published count, this keeps the step column moving between
     /// publishes; a publish retires them, since it counts them itself.
     pub(crate) steps: std::collections::BTreeMap<String, u32>,
+    /// Reasoning a member streamed while its view was closed. Opening the view
+    /// mid-stream seeds it so the first chunk is not lost.
+    pub(crate) live_reasoning: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Agents {
@@ -41,6 +44,7 @@ impl Default for Agents {
             measured: std::collections::BTreeMap::new(),
             published_at: Instant::now(),
             steps: std::collections::BTreeMap::new(),
+            live_reasoning: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -262,6 +266,7 @@ impl AppState {
         }
 
         self.agents.current.remove(&agent);
+        self.agents.live_reasoning.remove(&agent);
         self.set_status(format!("{agent} {}", status.as_str()));
     }
 
@@ -324,6 +329,7 @@ impl AppState {
         self.agents.current.remove(&agent);
         self.agents.steps.remove(&agent);
         self.agents.measured.remove(&agent);
+        self.agents.live_reasoning.remove(&agent);
 
         self.set_status(format!("{agent} removed"));
     }

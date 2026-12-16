@@ -7,6 +7,30 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// Display cells one character consumes inside a wrap column of `width`.
+///
+/// The composer wraps drafts with this rule and maps the caret with it, so a
+/// wrapped row's bounds and its rendering cannot drift apart.
+pub(crate) fn wrap_cells(character: char, width: usize) -> usize {
+    crate::ui::character_width(character).min(width.max(1))
+}
+
+/// Advance a hard-wrapped column by one character, returning whether the
+/// character begins a new visual row.
+pub(crate) fn wrap_advance(column: &mut usize, character: char, width: usize) -> bool {
+    let width = width.max(1);
+    let cells = wrap_cells(character, width);
+    let wrapped = *column + cells > width;
+
+    if wrapped {
+        *column = 0;
+    }
+
+    *column += cells;
+
+    wrapped
+}
+
 /// One editing command, independent of where the text is being edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
@@ -601,14 +625,66 @@ impl Editor {
         (start, end.unwrap_or(index))
     }
 
+    /// Character range of the visual wrapped row containing `cursor` at
+    /// `width`.
+    ///
+    /// Newlines always start a new row. A logical line wider than `width`
+    /// wraps at terminal cells with the composer's rule; the caret at the end
+    /// of a line that fills its last row stays on that row, so Home moves to
+    /// the start of the last wrapped row rather than a phantom column.
+    fn wrapped_line_bounds(&self, cursor: usize, width: usize) -> (usize, usize) {
+        let width = width.max(1);
+        let (line_start, line_end) = self.line_bounds(cursor);
+        let total = line_end - line_start;
+        let relative_cursor = cursor.saturating_sub(line_start).min(total);
+        let mut column = 0;
+        let mut row_start = 0;
+
+        for (index, character) in self.text.chars().skip(line_start).take(total).enumerate() {
+            if index == relative_cursor {
+                break;
+            }
+
+            if wrap_advance(&mut column, character, width) {
+                row_start = index;
+            }
+        }
+
+        if column == width && relative_cursor < total {
+            row_start = relative_cursor;
+            column = 0;
+        }
+
+        let row_end = self
+            .text
+            .chars()
+            .skip(line_start + relative_cursor)
+            .take(total - relative_cursor)
+            .enumerate()
+            .find_map(|(offset, character)| {
+                wrap_advance(&mut column, character, width).then_some(relative_cursor + offset)
+            })
+            .unwrap_or(total);
+
+        (line_start + row_start, line_start + row_end)
+    }
+
     pub fn line_start(&mut self) {
-        let (start, _) = self.line_bounds(self.cursor);
+        self.line_start_at(usize::MAX);
+    }
+
+    pub fn line_start_at(&mut self, width: usize) {
+        let (start, _) = self.wrapped_line_bounds(self.cursor, width);
 
         self.set_cursor(start);
     }
 
     pub fn line_end(&mut self) {
-        let (_, end) = self.line_bounds(self.cursor);
+        self.line_end_at(usize::MAX);
+    }
+
+    pub fn line_end_at(&mut self, width: usize) {
+        let (_, end) = self.wrapped_line_bounds(self.cursor, width);
 
         self.set_cursor(end);
     }
@@ -787,6 +863,12 @@ impl Editor {
     /// Each arm reports its own change, so no copy of the buffer is needed to
     /// compare against: a keystroke in a large prompt stays cheap.
     pub fn apply(&mut self, edit: Edit) -> bool {
+        self.apply_with_width(edit, usize::MAX)
+    }
+
+    /// Apply one editing command with the composer's wrap width for line
+    /// start and end.
+    pub fn apply_with_width(&mut self, edit: Edit, width: usize) -> bool {
         match edit {
             Edit::Insert(character) => {
                 self.insert(character);
@@ -821,12 +903,12 @@ impl Editor {
                 false
             }
             Edit::LineStart => {
-                self.line_start();
+                self.line_start_at(width);
 
                 false
             }
             Edit::LineEnd => {
-                self.line_end();
+                self.line_end_at(width);
 
                 false
             }
@@ -919,6 +1001,58 @@ mod tests {
         editor.set_cursor(0);
         editor.kill_word_back();
         assert_eq!(editor.as_str(), "one two three");
+    }
+
+    #[test]
+    fn wrapped_line_motion_follows_the_visual_row_and_respects_newlines() {
+        let long = "x".repeat(50);
+        let cases = [(0, 0, 20), (20, 20, 40), (30, 20, 40), (50, 40, 50)];
+
+        for (cursor, start, end) in cases {
+            let mut editor = editor(&long);
+            editor.set_cursor(cursor);
+            editor.line_start_at(20);
+            assert_eq!(editor.cursor(), start, "start at {cursor}");
+            editor.set_cursor(cursor);
+            editor.line_end_at(20);
+            assert_eq!(editor.cursor(), end, "end at {cursor}");
+        }
+
+        // A row filled exactly ends at the same offset as the next row starts;
+        // Home still reaches the start of that row rather than a phantom cell.
+        let mut exact = editor("abcd");
+        exact.line_start_at(4);
+        assert_eq!(exact.cursor(), 0);
+        exact.set_cursor(2);
+        exact.line_end_at(4);
+        assert_eq!(exact.cursor(), 4);
+
+        // CJK glyphs wrap by terminal cells, not characters.
+        let mut wide = editor("測試a");
+        wide.set_cursor(1);
+        wide.line_end_at(3);
+        assert_eq!(wide.cursor(), 1, "the caret after 測 is still on row one");
+        wide.set_cursor(1);
+        wide.line_start_at(3);
+        assert_eq!(wide.cursor(), 0);
+        wide.set_cursor(2);
+        wide.line_start_at(3);
+        assert_eq!(wide.cursor(), 1);
+
+        // Real newlines keep separate rows and bounds.
+        let mut multiline = editor("aaaa\nbbbbbbbbbb\ncccc");
+        multiline.set_cursor(10);
+        multiline.line_start_at(4);
+        assert_eq!(multiline.cursor(), 9);
+        multiline.set_cursor(10);
+        multiline.line_end_at(4);
+        assert_eq!(multiline.cursor(), 13);
+        multiline.set_cursor(14);
+        multiline.line_end_at(4);
+        assert_eq!(multiline.cursor(), 15);
+        multiline.set_cursor(17);
+        multiline.line_start_at(4);
+        assert_eq!(multiline.cursor(), 16);
     }
 
     #[test]

@@ -14,37 +14,32 @@ use super::modals::{open_palette, set_reasoning_effort};
 
 /// Run one slash command typed into the composer.
 ///
-/// The preamble rejects an argument a command does not take, then the match
-/// routes every documented command to the handler that owns it. Only a name
-/// that is not a command reaches the final arm.
+/// The preamble resolves the command and validates its argument against the
+/// shared argument rule, then the match routes every documented command to
+/// the handler that owns it. Only a name that is not a command reaches the
+/// unknown-command arm.
 pub(super) fn run_command(
     state: &mut AppState,
     commands: &mpsc::UnboundedSender<TuiCommand>,
     text: &str,
 ) {
-    let (command, argument) = text
-        .split_once(char::is_whitespace)
-        .map(|(command, argument)| (command, argument.trim()))
-        .unwrap_or((text, ""));
+    let text = text.trim();
+    let (command, rest) = crate::commands::split_slash_input(text);
+    let argument = rest.unwrap_or("");
 
-    let canonical = if command == "/coding" {
-        "/code"
-    } else {
-        command
+    let Some(spec) = crate::commands::canonical_spec(command) else {
+        state.set_status(format!("unknown command {command}; try /help"));
+        return;
     };
-    if let Some(spec) = crate::commands::COMMANDS
-        .iter()
-        .find(|spec| spec.name == canonical)
-        && spec.hint.is_empty()
-        && !argument.is_empty()
-    {
-        state.set_status(format!("usage: {}", spec.usage));
+
+    if let Err(message) = crate::commands::validate_command_argument(spec, argument) {
+        state.set_status(message);
         return;
     }
 
-    match command {
+    match spec.name {
         "/plan" => set_mode(state, commands, Mode::Plan),
-        "/code" | "/coding" => set_mode(state, commands, Mode::Coding),
+        "/code" => set_mode(state, commands, Mode::Coding),
         "/agents" => open_down_view(state, commands, DownView::Agents),
         "/tasks" => report_tasks(state),
         "/mcp" => report_mcp(state),
@@ -52,11 +47,12 @@ pub(super) fn run_command(
         "/handoff" => write_handoff(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
-        "/sidebar" if argument.is_empty() => state.sidebar_visible = !state.sidebar_visible,
-        "/latest" if argument.is_empty() => state.jump_to_latest(),
+        "/sidebar" => state.sidebar_visible = !state.sidebar_visible,
+        "/latest" => state.jump_to_latest(),
         "/model" => select_model(state, commands, argument),
         "/attach" => attach_file(state, commands, argument),
         "/new" => new_session(commands),
+        "/fork" => fork_session(state, commands),
         "/sessions" => list_sessions(state, commands),
         "/resume" => resume_session(state, commands, argument),
         "/skill" => load_skill(state, commands, argument),
@@ -263,6 +259,38 @@ fn new_session(commands: &mpsc::UnboundedSender<TuiCommand>) {
     });
 }
 
+fn fork_session(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    if state.busy {
+        state.push_info("finish the current turn before forking");
+        return;
+    }
+
+    if let Some(swarm) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
+        state.push_info(format!(
+            "cannot fork while swarm `{}` is active; finish it with /swarm finish",
+            swarm.name
+        ));
+        return;
+    }
+
+    if state.refuse_attachment_route() {
+        return;
+    }
+
+    if !state.queue.items.is_empty() {
+        state.push_info("cannot fork while follow-up messages are queued; dequeue them first");
+        return;
+    }
+
+    if !state.pending_steering().is_empty() {
+        state.push_info("wait for pending steering messages before forking");
+        return;
+    }
+
+    let _ = commands.send(TuiCommand::Fork);
+    state.set_status("forking session…");
+}
+
 fn list_sessions(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
     // Print the snapshot immediately, then refresh it for the next call.
     if state.sessions_loaded() {
@@ -318,33 +346,43 @@ fn load_skill(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>
             .push(crate::state::Entry::Info(state.skill_report()));
         state.set_status(format!("{} skill(s)", state.discovery.skills.len()));
     } else {
-        let (name, prompt) = argument
-            .split_once(char::is_whitespace)
-            .map(|(name, prompt)| (name, prompt.trim()))
-            .unwrap_or((argument, ""));
-
-        if state
+        let (name, rest) = crate::commands::split_slash_input(argument);
+        let value = rest
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let Some(accepts_value) = state
             .discovery
             .skills
             .iter()
-            .any(|skill| skill.name == name)
-        {
-            let prompt = (!prompt.is_empty()).then(|| prompt.to_owned());
-            let _ = commands.send(TuiCommand::ActivateSkill {
-                name: name.to_owned(),
-                prompt: prompt.clone(),
-            });
-
-            if prompt.is_some() {
-                state.request_turn("requesting the model…");
-            }
-
-            state.set_status(format!("loading skill {name}…"));
-        } else {
+            .find(|skill| skill.name == name)
+            .map(|skill| skill.accepts_value)
+        else {
             state.push_info(format!(
                 "unknown skill {name}; use /skill to list the installed skills"
             ));
+
+            return;
+        };
+
+        if value.is_some() && !accepts_value {
+            state.set_status(format!(
+                "usage: /skill <skill> [value] — skill `{name}` takes no value (no $ARGUMENTS placeholder)"
+            ));
+
+            return;
         }
+
+        let _ = commands.send(TuiCommand::ActivateSkill {
+            name: name.to_owned(),
+            value: value.clone(),
+        });
+
+        if value.is_some() {
+            state.request_turn("requesting the model…");
+        }
+
+        state.set_status(format!("loading skill {name}…"));
     }
 }
 
@@ -522,14 +560,17 @@ fn process_command(
     commands: &mpsc::UnboundedSender<TuiCommand>,
     argument: &str,
 ) {
-    let (action, id) = argument
-        .split_once(char::is_whitespace)
-        .map(|(action, id)| (action, id.trim()))
-        .unwrap_or((argument, ""));
+    let (action, rest) = crate::commands::split_slash_input(argument);
+    let id = rest.unwrap_or("");
 
     match action {
         "" => open_down_view(state, commands, DownView::Processes),
         "list" => {
+            if !id.is_empty() {
+                state.set_status("usage: /process list".to_owned());
+                return;
+            }
+
             if state.processes_loaded() {
                 state
                     .transcript
@@ -545,17 +586,16 @@ fn process_command(
 
             let _ = commands.send(TuiCommand::ProcessList);
         }
-        "view" => {
-            if id.is_empty() {
-                state.set_status("usage: /process view <id>".to_owned());
-            } else {
+        "view" | "stop" => {
+            if id.split_whitespace().count() != 1 {
+                state.set_status(format!("usage: /process {action} <id>"));
+
+                return;
+            }
+
+            if action == "view" {
                 let _ = commands.send(TuiCommand::ProcessView(id.to_owned()));
                 state.set_status(format!("reading {id}…"));
-            }
-        }
-        "stop" => {
-            if id.is_empty() {
-                state.set_status("usage: /process stop <id>".to_owned());
             } else {
                 state.expect_process_stop(id);
                 let _ = commands.send(TuiCommand::ProcessStop(id.to_owned()));
@@ -580,7 +620,9 @@ mod tests {
 
     use super::{apply_skill_snapshot, run_command};
     use crate::bridge::{SkillsSnapshot, TaskView, TuiCommand};
-    use crate::run::test_support::{live_swarm, load_sessions, load_skills, session, skill, state};
+    use crate::run::test_support::{
+        live_swarm, load_sessions, load_skills, session, skill, state, value_skill,
+    };
     use crate::state::{AppState, Entry};
     use dx_core::task::TaskState;
 
@@ -724,6 +766,114 @@ mod tests {
 
         assert!(received.try_recv().is_err(), "a handoff was requested");
         assert!(state.status.contains("no model"), "{}", state.status);
+    }
+
+    #[test]
+    fn fork_asks_the_driver_when_idle_and_takes_no_argument() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        run_command(&mut state, &commands, "/fork extra");
+        assert_eq!(state.status, "usage: /fork");
+        assert!(received.try_recv().is_err(), "arguments were accepted");
+
+        run_command(&mut state, &commands, "/fork");
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Fork)));
+        assert!(state.status.contains("fork"), "{}", state.status);
+    }
+
+    #[test]
+    fn fork_is_refused_while_a_turn_is_running() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        state.busy = true;
+        run_command(&mut state, &commands, "/fork");
+
+        assert!(received.try_recv().is_err(), "a fork was requested");
+        assert!(
+            state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("finish the current turn before forking"))
+            ),
+            "the user was not told why: {:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn fork_is_refused_while_a_swarm_is_active() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        live_swarm(&mut state);
+        run_command(&mut state, &commands, "/fork");
+
+        assert!(received.try_recv().is_err(), "a fork was requested");
+        assert!(
+            state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("swarm `audit` is active"))
+            ),
+            "the user was not told why: {:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn fork_is_refused_for_draft_images_queue_and_steering() {
+        // A draft image would be dropped by the session reset, so the command
+        // refuses and keeps the draft instead.
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.apply_event(UiControl::AttachmentAdded {
+            path: "/state/dx/sessions/session-1/attachments/image-a.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            width: 2,
+            height: 2,
+            bytes: 64,
+        });
+
+        run_command(&mut state, &commands, "/fork");
+        assert!(received.try_recv().is_err(), "a fork was requested");
+        assert!(
+            state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("normal coordinator prompt"))
+            ),
+            "the user was not told why: {:?}",
+            state.transcript.entries
+        );
+        assert!(!state.input_editor().attachments().is_empty());
+
+        // A queued follow-up belongs to the session being forked, so it must
+        // be dequeued first rather than silently discarded.
+        let mut state = crate::run::test_support::state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.queue.items = vec!["later".to_owned()];
+
+        run_command(&mut state, &commands, "/fork");
+        assert!(received.try_recv().is_err(), "a fork was requested");
+        assert!(
+            state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("follow-up messages are queued"))
+            ),
+            "the user was not told why: {:?}",
+            state.transcript.entries
+        );
+
+        // Steering not yet delivered is still pending input for the source.
+        let mut state = crate::run::test_support::state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state.remember_steering("pending steer".to_owned());
+
+        run_command(&mut state, &commands, "/fork");
+        assert!(received.try_recv().is_err(), "a fork was requested");
+        assert!(
+            state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("pending steering"))
+            ),
+            "the user was not told why: {:?}",
+            state.transcript.entries
+        );
     }
 
     #[test]
@@ -880,16 +1030,17 @@ mod tests {
             run_command(&mut state, &commands, &format!("/login {typed}"));
 
             assert!(state.login.modal.is_none(), "{typed:?}");
-            assert_eq!(
-                state.status, "usage: /login <openrouter|opencode-go|chatgpt>",
-                "{typed:?}"
+            assert!(
+                state.status.starts_with("usage: /login"),
+                "{typed:?}: {}",
+                state.status
             );
             assert!(received.try_recv().is_err(), "{typed:?}");
 
             run_command(&mut state, &commands, &format!("/logout {typed}"));
 
             assert!(
-                state.status.starts_with("usage: /logout chatgpt"),
+                state.status.starts_with("usage: /logout"),
                 "{} ({typed:?})",
                 state.status
             );
@@ -907,6 +1058,61 @@ mod tests {
 
             assert!(state.status.contains("unknown command"), "{}", state.status);
             assert!(received.try_recv().is_err(), "{removed}");
+        }
+    }
+
+    #[test]
+    fn commands_reject_stray_tokens_with_a_visible_usage_and_send_nothing() {
+        let cases = [
+            ("/model a b", "usage: /model [route:model-id]"),
+            ("/resume id extra", "usage: /resume <session-id>"),
+            ("/process list extra", "usage: /process list"),
+            ("/process view id extra", "usage: /process view <id>"),
+            ("/process stop id extra", "usage: /process stop <id>"),
+            ("/reasoning high extra", "usage: /reasoning [level]"),
+            ("/plan foo", "usage: /plan"),
+            ("/coding alias policy", "usage: /code"),
+            ("/help extra", "usage: /help"),
+            ("/attach", "usage: /attach <path>"),
+        ];
+
+        for (typed, expected) in cases {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            run_command(&mut state, &commands, typed);
+
+            assert_eq!(state.status, expected, "{typed}");
+            assert!(received.try_recv().is_err(), "{typed}: sent a command");
+        }
+    }
+
+    #[test]
+    fn whitespace_between_a_command_and_its_single_argument_is_one_separator() {
+        let cases = [
+            ("/reasoning\thigh", "reasoning"),
+            ("/reasoning  high", "reasoning"),
+            ("/model\tvendor/other", "model"),
+        ];
+
+        for (typed, expected) in cases {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            run_command(&mut state, &commands, typed);
+
+            let sent = received.try_recv().expect("a command");
+            let matched = match expected {
+                "reasoning" => {
+                    matches!(&sent, TuiCommand::SetReasoningEffort(ReasoningEffort::High))
+                }
+                _ => matches!(
+                    &sent,
+                    TuiCommand::SelectModel(model) if model.id == "vendor/other"
+                ),
+            };
+
+            assert!(matched, "{typed}: {sent:?}");
         }
     }
 
@@ -1023,16 +1229,41 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, prompt: None }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { name, value: None }) if name == "review"
         ));
     }
 
     #[test]
-    fn skill_activation_can_carry_a_prompt_in_the_same_command() {
+    fn skill_without_a_placeholder_rejects_a_value_before_sending() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
+        run_command(&mut state, &commands, "/skill review check the diff");
+
+        assert!(
+            state.status.starts_with("usage: /skill"),
+            "{}",
+            state.status
+        );
+        assert!(state.status.contains("takes no value"), "{}", state.status);
+        assert!(!state.busy, "a rejected value started a turn");
+        assert!(state.transcript.entries.is_empty());
+        assert!(
+            received.try_recv().is_err(),
+            "a skill without a placeholder received a value"
+        );
+    }
+
+    #[test]
+    fn skill_with_a_placeholder_sends_its_value_without_a_plain_prompt() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        load_skills(
+            &mut state,
+            vec![value_skill("review", "Review a change.", None)],
+        );
         run_command(&mut state, &commands, "/skill review check the diff");
 
         assert_eq!(state.status, "loading skill review…");
@@ -1040,46 +1271,38 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, prompt: Some(prompt) })
-                if name == "review" && prompt == "check the diff"
+            Ok(TuiCommand::ActivateSkill { name, value: Some(value) })
+                if name == "review" && value == "check the diff"
         ));
 
-        // The skill card arrives first; the prompt follows it, matching the
-        // order a resumed journal rebuilds.
+        // Only the skill card is rendered: the value lives inside the skill
+        // body rather than being echoed as a separate plain prompt.
         state.apply_event(UiControl::SkillLoaded {
             name: "review".to_owned(),
-            content: "SKILL-BODY".to_owned(),
+            content: "SKILL-BODY: check the diff".to_owned(),
             truncated: false,
         });
 
         assert!(matches!(state.transcript.entries[0], Entry::Tool { .. }));
-        assert_eq!(
-            state.transcript.entries.len(),
-            1,
-            "the prompt is echoed only once the driver journals it"
+        assert_eq!(state.transcript.entries.len(), 1);
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry, Entry::User(..)))
         );
-
-        state.apply_event(AgentEvent::UserMessage {
-            text: "check the diff".to_owned(),
-            source: dx_core::event::UserMessageSource::Submitted,
-            images: Vec::new(),
-            delivery_id: None,
-        });
-
-        assert_eq!(
-            state.transcript.entries[1],
-            Entry::User("check the diff".to_owned(), dx_core::policy::Mode::Coding)
-        );
-        assert_eq!(state.transcript.entries.len(), 2);
-        assert_eq!(state.status, "requesting the model…");
     }
 
     #[test]
-    fn a_failed_skill_activation_drops_the_attached_prompt() {
+    fn a_failed_value_skill_activation_abandons_the_awaiting_turn() {
         let mut state = state();
         let (commands, _received) = mpsc::unbounded_channel();
 
-        load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
+        load_skills(
+            &mut state,
+            vec![value_skill("review", "Review a change.", None)],
+        );
         run_command(&mut state, &commands, "/skill review check the diff");
         state.apply_event(AgentEvent::Error {
             message: "skill failed to load".to_owned(),
@@ -1315,7 +1538,7 @@ mod tests {
         assert_eq!(state.status, "loading skill review…");
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, prompt: None }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { name, value: None }) if name == "review"
         ));
     }
 

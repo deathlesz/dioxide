@@ -170,6 +170,9 @@ pub fn drain_events(
         }
 
         if unread_member_detail(state, &event) {
+            if let UiEvent::Agent(AgentEvent::AgentEvent { agent, event }) = &event {
+                state.cache_member_event(agent, event);
+            }
             continue;
         }
 
@@ -209,6 +212,9 @@ pub(super) fn absorb_one(
     event: UiEvent,
 ) -> Drained {
     if unread_member_detail(state, &event) {
+        if let UiEvent::Agent(AgentEvent::AgentEvent { agent, event }) = &event {
+            state.cache_member_event(agent, event);
+        }
         return Drained::default();
     }
 
@@ -474,6 +480,16 @@ mod tests {
         })
     }
 
+    /// A member's streamed reasoning, as the driver forwards a child's token.
+    fn member_reasoning(agent: &str, text: &str) -> UiEvent {
+        UiEvent::from(AgentEvent::AgentEvent {
+            agent: agent.to_owned(),
+            event: Box::new(AgentEvent::ReasoningDelta {
+                text: text.to_owned(),
+            }),
+        })
+    }
+
     #[test]
     fn member_tokens_for_a_member_that_is_not_on_screen_apply_nothing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -494,6 +510,51 @@ mod tests {
     }
 
     #[test]
+    fn unread_member_reasoning_is_kept_for_opening_the_view_mid_stream() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
+        let mut state = state();
+
+        state.apply_event(AgentEvent::AgentSpawned {
+            agent: "a2".to_owned(),
+            role: "worker".to_owned(),
+            isolation: "shared".to_owned(),
+            worktree: None,
+        });
+
+        for chunk in ["first ", "second", " third"] {
+            tx.send(member_reasoning("a2", chunk)).unwrap();
+        }
+
+        let drained = drain_events(&mut rx, &mut state, &mut attention);
+
+        assert!(rx.is_empty(), "the burst was not drained");
+        assert!(!drained.applied, "unread reasoning scheduled a frame");
+        assert!(state.member.is_none());
+
+        let view = state.agents.views[0].clone();
+
+        state.open_member(&view);
+        state.apply_event(crate::bridge::UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+        });
+
+        assert_eq!(
+            state
+                .member
+                .as_ref()
+                .expect("a member view")
+                .streams
+                .reasoning,
+            "first second third",
+            "opening the view lost reasoning streamed while it was closed"
+        );
+    }
+
+    #[test]
     fn the_viewed_members_tokens_arrive_joined_and_structural_events_still_apply() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
@@ -508,6 +569,12 @@ mod tests {
         let view = state.agents.views[0].clone();
 
         state.open_member(&view);
+        state.apply_event(crate::bridge::UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+        });
 
         // One frame's worth of messages: a structural event among the tokens.
         tx.send(UiEvent::from(AgentEvent::AgentEvent {

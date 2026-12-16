@@ -236,6 +236,8 @@ pub struct TranscriptView<'a> {
     /// The session that owns the journal and the cached image previews.
     pub session_id: &'a str,
     pub spinner_phase: usize,
+    /// Entry the rewind highlight is on, when rewind selection is open.
+    pub highlighted: Option<usize>,
 }
 
 /// The turn a view draws as in flight, below its committed entries.
@@ -253,6 +255,7 @@ impl AppState {
             started: self.turn.started,
             seed: self.turn.seed,
         });
+        let highlighted = self.rewind_highlight();
 
         TranscriptView {
             transcript: &mut self.transcript,
@@ -263,6 +266,7 @@ impl AppState {
             theme: self.theme,
             session_id: &self.header.session_id,
             spinner_phase: self.turn.spinner_phase,
+            highlighted,
         }
     }
 }

@@ -114,6 +114,24 @@ pub(crate) fn render_transcript(
     }
 
     let start = end.saturating_sub(height);
+
+    // While rewind selection is open, the highlighted prompt has to be on
+    // screen: walking older prompts moves the viewport with it.
+    if let Some(entry) = view.highlighted
+        && let Some((first, last)) = layout.entry_line_range(entry)
+        && (first < start || last >= end)
+    {
+        let scroll = if last < start {
+            total.saturating_sub(last.saturating_add(1))
+        } else {
+            total.saturating_sub(first.saturating_add(height))
+        };
+
+        view.transcript.scroll = scroll.min(max_scroll);
+        end = total - view.transcript.scroll;
+    }
+
+    let start = end.saturating_sub(height);
     let (lines, bands): (Vec<_>, Vec<_>) = layout.visible_lines(start, end).into_iter().unzip();
 
     view.transcript.start = start;
@@ -174,6 +192,9 @@ pub(crate) fn render_transcript(
         .transcript
         .selection
         .map(|selection| selection.ordered());
+    let highlighted = view
+        .highlighted
+        .and_then(|entry| layout.entry_line_range(entry));
 
     // Paint inset message and tool bands after the text so both styled and
     // padding cells share the color, then reverse the selection on top.
@@ -192,30 +213,59 @@ pub(crate) fn render_transcript(
             }
         }
 
-        let Some((from, to)) = selected else {
-            continue;
-        };
+        if let Some((from, to)) = selected
+            && line_index >= from.line
+            && line_index <= to.line
+        {
+            let width = area.width as usize;
+            let begin = if line_index == from.line {
+                from.column
+            } else {
+                0
+            };
+            let finish = if line_index == to.line {
+                to.column
+            } else {
+                width
+            };
 
-        if line_index < from.line || line_index > to.line {
-            continue;
+            for column in begin.min(width)..finish.min(width) {
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) {
+                    cell.modifier |= Modifier::REVERSED;
+                }
+            }
         }
 
-        let width = area.width as usize;
-        let begin = if line_index == from.line {
-            from.column
-        } else {
-            0
-        };
-        let finish = if line_index == to.line {
-            to.column
-        } else {
-            width
-        };
+        if let Some((first, last)) = highlighted
+            && (first..=last).contains(&line_index)
+        {
+            paint_rewind_highlight(frame, area, y, view.theme.accent);
+        }
+    }
+}
 
-        for column in begin.min(width)..finish.min(width) {
-            if let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) {
-                cell.modifier |= Modifier::REVERSED;
-            }
+/// Gutter glyph marking the rewind target on its first rendered row.
+const REWIND_MARKER: &str = "▸";
+
+/// Mark one row of the highlighted rewind target: a gutter glyph in the accent
+/// color over a reversed band, so the row reads as selected against both the
+/// plain transcript and a card's raised band.
+fn paint_rewind_highlight(frame: &mut Frame, area: Rect, y: u16, accent: Color) {
+    for x in area.x..area.right() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+            cell.modifier |= Modifier::REVERSED;
+        }
+    }
+
+    for (offset, glyph) in REWIND_MARKER.chars().enumerate() {
+        let x = area.x.saturating_add(offset as u16);
+        if x >= area.right() {
+            break;
+        }
+        if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+            cell.set_char(glyph);
+            cell.set_fg(accent);
+            cell.modifier |= Modifier::BOLD;
         }
     }
 }
@@ -1157,6 +1207,15 @@ impl TranscriptLayout {
         self.segments = segments;
         self.entry_segments = entry_segments;
         self.live_segments = live_segments;
+    }
+
+    /// First and last rendered line of one committed entry, for keeping a
+    /// highlighted entry on screen.
+    pub(crate) fn entry_line_range(&self, entry: usize) -> Option<(usize, usize)> {
+        let segment = self.segments.get(*self.entry_segments.get(entry)?)?;
+        let first = segment.content_start();
+
+        Some((first, first + segment.rows.saturating_sub(1)))
     }
 
     /// Displayed rows of one live block, without its trailing blank lines.
@@ -3366,6 +3425,36 @@ mod tests {
         assert_eq!(
             layout.entry_builds, root_builds,
             "closing the member rebuilt the session transcript"
+        );
+    }
+
+    #[test]
+    fn a_members_reasoning_renders_from_its_first_character() {
+        let mut state = state(Vec::new());
+
+        viewing_member(&mut state);
+        state.toggle_reasoning();
+
+        for chunk in ["FIRST-CHUNK", " middle-chunk", " LAST-CHUNK"] {
+            state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+                agent: "a1".to_owned(),
+                event: Box::new(dx_core::event::AgentEvent::ReasoningDelta {
+                    text: chunk.to_owned(),
+                }),
+            });
+        }
+        state.apply_event(dx_core::event::AgentEvent::AgentEvent {
+            agent: "a1".to_owned(),
+            event: Box::new(dx_core::event::AgentEvent::TextCompleted {
+                text: "answer".to_owned(),
+            }),
+        });
+
+        let drawn = sync_member(&mut state, 80).join("\n");
+
+        assert!(
+            drawn.contains("FIRST-CHUNK middle-chunk LAST-CHUNK"),
+            "the member reasoning was clipped: {drawn}"
         );
     }
 

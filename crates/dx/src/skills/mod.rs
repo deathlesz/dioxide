@@ -23,6 +23,8 @@ pub struct DiscoveredSkill {
     pub directory: PathBuf,
     pub source: SkillSource,
     pub managed: Option<ManagedSkill>,
+    /// Whether the skill body has a `$ARGUMENTS` placeholder for a value.
+    pub accepts_value: bool,
 }
 
 /// Install metadata recorded in `.dx-skill.toml`.

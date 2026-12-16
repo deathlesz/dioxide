@@ -8,7 +8,7 @@ use dx_core::provider::ReasoningEffort;
 
 use crate::bridge::{TuiBridge, TuiCommand};
 use crate::clipboard::{CopyCoordinator, TextClipboard};
-use crate::input::EventReader;
+use crate::input::{EventReader, InputClosed};
 use crate::notify::{Attention, Notifier, SystemNotifier};
 use crate::question::{PendingQuestion, QuestionProgress};
 use crate::state::{AppState, Header};
@@ -83,6 +83,12 @@ pub enum TuiError {
     /// The driver's frontend bus closed while the interface was still running.
     #[error("the driver's event bus closed unexpectedly")]
     EventStreamClosed,
+    /// The terminal input stream closed while the interface was still running.
+    #[error("the terminal input stream closed unexpectedly")]
+    InputClosed,
+    /// A termination signal ended the interface; carries the process exit code.
+    #[error("terminated by signal")]
+    Terminated(i32),
 }
 
 /// How the agent driver task ended, reported to the interface.
@@ -160,7 +166,7 @@ pub async fn run_with_services(
         },
         driver,
         layout,
-        EventReader::spawn(),
+        EventReader::spawn()?,
         &mut terminal,
     )
     .await
@@ -186,6 +192,64 @@ impl Screen for TerminalGuard {
         self.terminal()
             .draw(|frame| render(frame, state, layout))
             .map(|_| ())
+    }
+}
+
+/// External termination signals that ask the interface to shut down cleanly.
+///
+/// SIGTERM, SIGHUP, and an external SIGINT are caught through tokio so the
+/// run loop can send Quit, restore the terminal through [`TerminalGuard`], and
+/// let the driver pause members, retire MCP servers, stop managed processes,
+/// and sync the journal before the process exits. The exit code follows the
+/// shell convention 128 + signal number.
+struct TerminationSignals {
+    #[cfg(unix)]
+    inner: Option<UnixTerminationSignals>,
+}
+
+#[cfg(unix)]
+struct UnixTerminationSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl UnixTerminationSignals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.terminate.recv() => 143,
+            _ = self.hangup.recv() => 129,
+            _ = self.interrupt.recv() => 130,
+        }
+    }
+}
+
+impl TerminationSignals {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            inner: UnixTerminationSignals::new().ok(),
+        }
+    }
+
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        if let Some(inner) = &mut self.inner {
+            return inner.recv().await;
+        }
+
+        std::future::pending::<i32>().await
     }
 }
 
@@ -222,7 +286,6 @@ async fn run_interface<S: Screen>(
     let mut copies = CopyCoordinator::new(services.clipboard);
     let mut questions: VecDeque<PendingQuestion> = VecDeque::new();
     let mut active_question: Option<PendingQuestion> = None;
-    let mut input_open = true;
     // A closed receiver returns `None` immediately, so an armed branch for it
     // would spin the select at 100% CPU and freeze the interface. A closed
     // branch is disarmed here; losing the driver's bus is fatal, losing the
@@ -230,6 +293,8 @@ async fn run_interface<S: Screen>(
     let mut events_open = true;
     let mut btw_open = true;
     let mut failure: Option<TuiError> = None;
+    let mut terminated: Option<i32> = None;
+    let mut signals = TerminationSignals::new();
     let mut dirty = true;
     // A keystroke or a finished turn is drawn at once; content arriving from
     // the provider is coalesced to one frame per `FRAME_INTERVAL`.
@@ -242,7 +307,7 @@ async fn run_interface<S: Screen>(
         // The terminal is restored on the way out, so a fatal end finishes the
         // frame in flight and reports the reason to the caller, which prints it
         // once the screen is sane again.
-        if failure.is_some() {
+        if failure.is_some() || terminated.is_some() {
             break;
         }
 
@@ -250,6 +315,7 @@ async fn run_interface<S: Screen>(
             let drained = drain_events(&mut bridge.event_rx, &mut state, &mut attention);
 
             flush_usage_limits_close(&mut state, &bridge.command_tx);
+            flush_pending_attachment_removals(&mut state, &bridge.command_tx);
             urgent |= drained.urgent;
             dirty |= drained.applied;
         }
@@ -284,8 +350,14 @@ async fn run_interface<S: Screen>(
         }
 
         for _ in 0..MAX_INPUT_EVENTS_PER_FRAME {
-            let Some(event) = input.try_recv() else {
-                break;
+            let event = match input.try_recv() {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(InputClosed) => {
+                    failure = Some(TuiError::InputClosed);
+
+                    break;
+                }
             };
 
             match handle_input_event(
@@ -310,6 +382,10 @@ async fn run_interface<S: Screen>(
                     break;
                 }
             }
+        }
+
+        if failure.is_some() {
+            break;
         }
 
         if let Some(completion) = copies.poll() {
@@ -393,7 +469,10 @@ async fn run_interface<S: Screen>(
             end = &mut driver => {
                 failure = Some(driver_error(end));
             }
-            event = input.recv(), if input_open => {
+            signal = signals.recv() => {
+                terminated = Some(signal);
+            }
+            event = input.recv() => {
                 match event {
                     Some(event) => {
                         match handle_input_event(
@@ -411,7 +490,7 @@ async fn run_interface<S: Screen>(
                             }
                         }
                     }
-                    None => input_open = false,
+                    None => failure = Some(TuiError::InputClosed),
                 }
             }
             event = bridge.event_rx.recv(), if events_open => {
@@ -420,6 +499,7 @@ async fn run_interface<S: Screen>(
                         let drained = absorb_one(&mut state, &mut attention, event);
 
                         flush_usage_limits_close(&mut state, &bridge.command_tx);
+                        flush_pending_attachment_removals(&mut state, &bridge.command_tx);
                         urgent |= drained.urgent;
                         dirty |= drained.applied;
                     }
@@ -541,10 +621,10 @@ async fn run_interface<S: Screen>(
         }
     }
 
-    // A fatal end still tells the driver to stop: it can outlive the event
-    // stream (a panicking forwarder leaves it running), and the caller waits
-    // for it before the process exits.
-    if failure.is_some() {
+    // A fatal end or a termination signal still tells the driver to stop: it
+    // can outlive the event stream (a panicking forwarder leaves it running),
+    // and the caller waits for it before the process exits.
+    if failure.is_some() || terminated.is_some() {
         let _ = bridge.command_tx.send(TuiCommand::Quit);
     }
 
@@ -554,7 +634,10 @@ async fn run_interface<S: Screen>(
 
     match failure {
         Some(error) => Err(error),
-        None => Ok(()),
+        None => match terminated {
+            Some(code) => Err(TuiError::Terminated(code)),
+            None => Ok(()),
+        },
     }
 }
 
@@ -563,6 +646,15 @@ async fn run_interface<S: Screen>(
 fn flush_usage_limits_close(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
     if let Some(panel_generation) = state.take_usage_limits_close() {
         let _ = commands.send(TuiCommand::UsageLimitsClosed { panel_generation });
+    }
+}
+
+fn flush_pending_attachment_removals(
+    state: &mut AppState,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    for id in state.take_pending_attachment_removals() {
+        let _ = commands.send(TuiCommand::RemoveAttachment { id });
     }
 }
 
@@ -760,41 +852,75 @@ pub async fn ask(
     // The question is answered locally: no `PendingQuestion` channel is
     // involved, because nothing is waiting on a router for this decision.
     let mut pending: Option<PendingQuestion> = None;
-    let mut input = EventReader::spawn();
+    let mut input = match EventReader::spawn() {
+        Ok(input) => input,
+        Err(_) => {
+            drop(terminal);
+
+            return AskOutcome::Unavailable;
+        }
+    };
     let _ = &endpoints;
 
-    let outcome = loop {
-        if terminal
-            .terminal()
-            .draw(|frame| {
-                crate::ui::render_startup_question(frame, &progress, &state.theme, cancel_hint)
-            })
-            .is_err()
-        {
-            break AskOutcome::Unavailable;
+    let outcome = startup_answer_loop(
+        &mut input,
+        &mut state,
+        &mut progress,
+        &mut pending,
+        |state, progress| {
+            terminal
+                .terminal()
+                .draw(|frame| {
+                    crate::ui::render_startup_question(frame, progress, &state.theme, cancel_hint)
+                })
+                .is_ok()
+        },
+    )
+    .await;
+
+    drop(terminal);
+
+    outcome
+}
+
+/// Drive one startup question until it is answered or the input disappears.
+///
+/// Split from [`ask`] so a closed input channel is testable without a terminal:
+/// it returns [`AskOutcome::Unavailable`] instead of polling an empty closed
+/// channel forever.
+async fn startup_answer_loop(
+    input: &mut EventReader,
+    state: &mut AppState,
+    progress: &mut QuestionProgress,
+    pending: &mut Option<PendingQuestion>,
+    mut draw: impl FnMut(&AppState, &QuestionProgress) -> bool,
+) -> AskOutcome {
+    loop {
+        if !draw(state, progress) {
+            return AskOutcome::Unavailable;
         }
 
-        let Some(event) = input.try_recv() else {
-            tokio::time::sleep(Duration::from_millis(16)).await;
+        let event = match input.try_recv() {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                tokio::time::sleep(Duration::from_millis(16)).await;
 
-            continue;
+                continue;
+            }
+            Err(InputClosed) => return AskOutcome::Unavailable,
         };
 
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
-            && crate::question::handle_progress_key(&mut state, &mut progress, key, &mut pending)
+            && crate::question::handle_progress_key(state, progress, key, pending)
         {
-            break progress
+            return progress
                 .answers
                 .first()
                 .and_then(|answer| answer.selected.first().copied())
                 .map_or(AskOutcome::Cancelled, AskOutcome::Chosen);
         }
-    };
-
-    drop(terminal);
-
-    outcome
+    }
 }
 
 #[cfg(test)]
@@ -878,6 +1004,14 @@ mod test_support {
             description: description.to_owned(),
             source: "user".to_owned(),
             commit: commit.map(str::to_owned),
+            accepts_value: false,
+        }
+    }
+
+    pub(crate) fn value_skill(name: &str, description: &str, commit: Option<&str>) -> SkillView {
+        SkillView {
+            accepts_value: true,
+            ..skill(name, description, commit)
         }
     }
 
@@ -1156,6 +1290,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_input_stream_ends_the_interface_with_an_error() {
+        let (bridge, _endpoints) = crate::bridge::bridge();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_driver_tx, driver_rx) = oneshot::channel();
+        let mut screen = RecordingScreen::default();
+
+        drop(input_tx);
+
+        let outcome = run_interface_until_it_ends(bridge, input_rx, driver_rx, &mut screen).await;
+
+        assert!(
+            matches!(outcome, Err(TuiError::InputClosed)),
+            "a closed terminal input must stop the interface, not disable it: {outcome:?}"
+        );
+        assert!(
+            screen.draws <= 1,
+            "the interface drew {} frames after input closed",
+            screen.draws
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_startup_input_returns_unavailable_instead_of_spinning() {
+        let mut state = super::test_support::state();
+        let mut progress = super::QuestionProgress::begin(super::test_support::question_request());
+        let mut pending = None;
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut input = crate::input::EventReader::from_channel(input_rx);
+        let mut draws = 0;
+
+        drop(input_tx);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::startup_answer_loop(
+                &mut input,
+                &mut state,
+                &mut progress,
+                &mut pending,
+                |_, _| {
+                    draws += 1;
+
+                    true
+                },
+            ),
+        )
+        .await
+        .expect("closed startup input never finished");
+
+        assert_eq!(outcome, super::AskOutcome::Unavailable);
+        assert_eq!(draws, 1, "the loop should stop as soon as input is closed");
+    }
+
+    #[tokio::test]
     async fn a_closed_event_stream_ends_the_interface_with_an_error() {
         let (bridge, endpoints) = crate::bridge::bridge();
 
@@ -1291,6 +1479,153 @@ mod tests {
             closed,
             TuiCommand::UsageLimitsClosed { panel_generation },
             "a session switch must release the panel's limits read"
+        );
+
+        let _ = driver_tx.send(DriverEnd::Finished);
+        let _ = task.await;
+    }
+
+    fn history_entry(
+        role: dx_core::event::HistoryRole,
+        text: &str,
+    ) -> dx_core::event::HistoryEntry {
+        dx_core::event::HistoryEntry {
+            nested_audit: Vec::new(),
+            role,
+            text: text.to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+            call_id: None,
+            running: false,
+            delivery_id: None,
+        }
+    }
+
+    /// Draws by reporting how many user prompts the dashboard holds, so a test
+    /// can wait until an event has been applied before typing keys.
+    struct PromptCountScreen {
+        prompts: mpsc::UnboundedSender<usize>,
+    }
+
+    impl Screen for PromptCountScreen {
+        fn draw(
+            &mut self,
+            state: &mut AppState,
+            _layout: &mut TranscriptLayout,
+        ) -> std::io::Result<()> {
+            let _ = self.prompts.send(state.rewind_candidates());
+
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn keyboard_rewind_sends_the_selected_prompt_ordinal() {
+        use dx_core::event::HistoryRole;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let (bridge, mut endpoints) = crate::bridge::bridge();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (driver_tx, driver_rx) = oneshot::channel();
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+        let config = interface_config();
+        let services = Services {
+            clipboard: std::sync::Arc::new(NeverCopiesClipboard),
+            notifier: std::sync::Arc::new(RecordingNotifier::default()),
+        };
+        let task = tokio::spawn(async move {
+            let mut screen = PromptCountScreen { prompts: prompt_tx };
+
+            run_interface(
+                config,
+                bridge,
+                services,
+                driver_rx,
+                TranscriptLayout::default(),
+                crate::input::EventReader::from_channel(input_rx),
+                &mut screen,
+            )
+            .await
+        });
+
+        endpoints
+            .event_tx
+            .send(UiEvent::Control(UiControl::HistoryRestored {
+                entries: vec![
+                    history_entry(HistoryRole::User, "first"),
+                    history_entry(HistoryRole::Assistant, "reply one"),
+                    history_entry(HistoryRole::User, "second"),
+                    history_entry(HistoryRole::Assistant, "reply two"),
+                ],
+            }))
+            .unwrap();
+
+        loop {
+            let count = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+                .await
+                .expect("the dashboard drew the restored history")
+                .expect("the screen channel stays open");
+            if count == 2 {
+                break;
+            }
+        }
+
+        for code in [KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+            input_tx
+                .send(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                .unwrap();
+        }
+
+        assert_eq!(
+            next_ui_command(&mut endpoints.command_rx).await,
+            TuiCommand::Rewind { user_index: 0 }
+        );
+
+        let _ = driver_tx.send(DriverEnd::Finished);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn rewound_forwards_pending_draft_image_removals() {
+        use crate::bridge::{TuiCommand, UiControl, UiEvent};
+
+        let (bridge, mut endpoints) = crate::bridge::bridge();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (driver_tx, driver_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut screen = RecordingScreen::default();
+
+            run_interface_to(bridge, input_rx, driver_rx, &mut screen).await
+        });
+
+        endpoints
+            .event_tx
+            .send(UiEvent::Control(UiControl::AttachmentAdded {
+                path: "/tmp/draft.png".to_owned(),
+                media_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                bytes: 2,
+            }))
+            .unwrap();
+        endpoints
+            .event_tx
+            .send(UiEvent::Control(UiControl::Rewound {
+                entries: Vec::new(),
+                prompt: "redo".to_owned(),
+            }))
+            .unwrap();
+
+        assert_eq!(
+            next_ui_command(&mut endpoints.command_rx).await,
+            TuiCommand::RemoveAttachment {
+                id: "/tmp/draft.png".to_owned(),
+            }
         );
 
         let _ = driver_tx.send(DriverEnd::Finished);

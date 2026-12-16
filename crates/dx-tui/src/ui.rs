@@ -115,10 +115,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // column after it.
     let available_width = composer_text_width(composer_bounds, 0).max(1);
     let destination_width = composer_destination_width(state, available_width);
+    let text_width = available_width.saturating_sub(destination_width).max(1) as usize;
+    state.composer_text_width = text_width;
     let composer = composer_layout(
         state.input_editor().as_str(),
         state.input_editor().cursor(),
-        available_width.saturating_sub(destination_width).max(1) as usize,
+        text_width,
     );
     let input_height = if menu_open { 0 } else { composer.height() + 4 };
     let footer_height = 1;
@@ -2276,7 +2278,7 @@ fn render_completions(frame: &mut Frame, area: Rect, composer_bounds: Rect, stat
             if state.completion_is_mention() {
                 "Tab complete · Enter accept · Esc dismiss"
             } else {
-                "Tab complete · Enter run · Esc dismiss"
+                "Tab complete · Enter runs typed command · Esc dismiss"
             },
             area.width as usize,
         ),
@@ -2298,7 +2300,7 @@ struct ComposerLayout {
 
 impl ComposerLayout {
     fn height(&self) -> u16 {
-        (self.row + 1).clamp(1, 6) as u16
+        self.lines.len().max(self.row + 1).clamp(1, 6) as u16
     }
 }
 
@@ -2316,10 +2318,7 @@ fn composer_layout(input: &str, cursor: usize, width: usize) -> ComposerLayout {
 /// Rows the prompt box needs, capped at six.
 #[cfg(test)]
 fn composer_rows(input: &str, cursor: usize, width: usize) -> u16 {
-    let width = width.max(1);
-    let (row, _) = cursor_offset_at(input, cursor, width);
-
-    (row + 1).clamp(1, 6) as u16
+    composer_layout(input, cursor, width.max(1)).height()
 }
 
 /// Hard-wrap one logical composer line at `width` characters.
@@ -2341,15 +2340,12 @@ pub fn composer_lines(input: &str, width: usize) -> Vec<String> {
         let mut column = 0;
 
         for character in logical.chars() {
-            let cells = character_width(character).min(width);
-            if column + cells > width {
+            if crate::edit::wrap_advance(&mut column, character, width) {
                 lines.push(std::mem::take(&mut current));
                 current.reserve(width);
-                column = 0;
             }
 
             current.push(character);
-            column += cells;
         }
 
         lines.push(current);
@@ -3072,6 +3068,9 @@ fn elide_usage(text: &str, width: usize) -> String {
     format!("…{}", &text[start..])
 }
 
+/// Key hint that replaces the location while rewind selection owns the keyboard.
+const REWIND_FOOTER_HINT: &str = "↑↓ choose · Enter rewind · Esc cancel";
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     if area.is_empty() {
         return;
@@ -3085,7 +3084,12 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     let width = area.width as usize;
-    let status_width = if state.busy {
+    // Rewind selection owns the keymap while it is open, so the footer says
+    // which keys are live instead of the busy interrupt or the location.
+    let rewind_hint = state.rewind_active();
+    let status_width = if rewind_hint {
+        Span::raw(REWIND_FOOTER_HINT).width()
+    } else if state.busy {
         "esc interrupt".len()
     } else {
         Span::raw(&location).width()
@@ -3106,7 +3110,16 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         ..area
     };
 
-    let status = if state.busy {
+    let status = if rewind_hint {
+        Line::from(vec![
+            Span::styled("↑↓", Style::default().fg(theme.fg)),
+            Span::styled(" choose · ", dim),
+            Span::styled("Enter", Style::default().fg(theme.fg)),
+            Span::styled(" rewind · ", dim),
+            Span::styled("Esc", Style::default().fg(theme.fg)),
+            Span::styled(" cancel", dim),
+        ])
+    } else if state.busy {
         Line::from(vec![
             Span::styled("esc", Style::default().fg(theme.fg)),
             Span::styled(" interrupt", dim),
@@ -3135,13 +3148,8 @@ fn cursor_offset_at(input: &str, cursor: usize, inner_width: usize) -> (usize, u
         if character == '\n' {
             row += 1;
             column = 0;
-        } else {
-            let cells = character_width(character).min(width);
-            if column + cells > width {
-                row += 1;
-                column = 0;
-            }
-            column += cells;
+        } else if crate::edit::wrap_advance(&mut column, character, width) {
+            row += 1;
         }
     }
 
@@ -3214,9 +3222,11 @@ mod tests {
         assert_eq!(composer_rows("a\nb", 3, 20), 2);
         assert_eq!(composer_rows(&"x".repeat(45), 45, 20), 3);
         assert_eq!(composer_rows(&"x".repeat(500), 500, 20), 6);
-        // Editing in the middle sizes the composer from the cursor row.
-        assert_eq!(composer_rows("a\nb\nc", 1, 20), 1);
-        assert_eq!(composer_rows("a\nb\nc", 0, 20), 1);
+        // The composer sizes from the whole draft, not the cursor row, so
+        // moving to an earlier row never collapses the rest out of view.
+        assert_eq!(composer_rows("a\nb\nc", 1, 20), 3);
+        assert_eq!(composer_rows("a\nb\nc", 0, 20), 3);
+        assert_eq!(composer_rows(&"x".repeat(500), 0, 20), 6);
     }
 
     #[test]

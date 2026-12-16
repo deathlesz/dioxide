@@ -148,12 +148,14 @@ pub fn discover(roots: &[SkillRoot]) -> (Vec<DiscoveredSkill>, Vec<String>) {
             };
 
             seen.insert(name.clone(), (directory.clone(), root.source));
+            let accepts_value = dx_tools::skill::accepts_value(&metadata.body);
             skills.push(DiscoveredSkill {
                 name,
                 description: metadata.description,
                 directory,
                 source: root.source,
                 managed,
+                accepts_value,
             });
         }
     }
@@ -603,6 +605,36 @@ mod tests {
             ]
         );
         assert!(!document.truncated);
+    }
+
+    #[test]
+    fn discovery_marks_only_skills_with_an_arguments_placeholder() {
+        let fixture = Fixture::new();
+        let root = fixture.dir.path().join("user");
+
+        write_skill(&root, "plain", "Takes no value.", &[]);
+        let takes = root.join("takes");
+        std::fs::create_dir_all(&takes).expect("skill dir");
+        std::fs::write(
+            takes.join("SKILL.md"),
+            "---\nname: takes\ndescription: Uses a value.\n---\n\nApply $ARGUMENTS.\n",
+        )
+        .expect("skill file");
+
+        let catalog = SkillCatalog::discover(&[SkillRoot {
+            path: root,
+            source: SkillSource::User,
+        }]);
+
+        assert!(!catalog.get("plain").expect("plain").accepts_value);
+        assert!(catalog.get("takes").expect("takes").accepts_value);
+        assert!(
+            catalog
+                .load("takes")
+                .expect("load")
+                .body
+                .contains("$ARGUMENTS")
+        );
     }
 
     #[test]

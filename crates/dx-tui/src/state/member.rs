@@ -78,6 +78,19 @@ pub struct MemberView {
 /// in the order they arrived.
 #[derive(Debug)]
 enum PendingEvent {
+    Reasoning {
+        text: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    TextCompleted {
+        text: String,
+    },
+    TurnFinished,
+    Error {
+        message: String,
+    },
     Started {
         call_id: String,
         tool: String,
@@ -101,6 +114,13 @@ impl PendingEvent {
     /// The buffered form of one event, or `None` for anything else.
     fn of(event: &AgentEvent) -> Option<Self> {
         match event {
+            AgentEvent::ReasoningDelta { text } => Some(Self::Reasoning { text: text.clone() }),
+            AgentEvent::TextDelta { text } => Some(Self::TextDelta { text: text.clone() }),
+            AgentEvent::TextCompleted { text } => Some(Self::TextCompleted { text: text.clone() }),
+            AgentEvent::TurnFinished { .. } => Some(Self::TurnFinished),
+            AgentEvent::Error { message } => Some(Self::Error {
+                message: message.clone(),
+            }),
             AgentEvent::ToolCallStarted {
                 parent_call_id: Some(_),
                 ..
@@ -163,7 +183,13 @@ impl PendingEvent {
         match self {
             Self::Started { call_id, .. } | Self::Progress { call_id, .. } => Some(call_id),
             Self::Result(call) => Some(&call.call_id),
-            Self::Nested(_) | Self::Input { .. } => None,
+            Self::Reasoning { .. }
+            | Self::TextDelta { .. }
+            | Self::TextCompleted { .. }
+            | Self::TurnFinished
+            | Self::Error { .. }
+            | Self::Nested(_)
+            | Self::Input { .. } => None,
         }
     }
 }
@@ -245,6 +271,9 @@ impl MemberView {
             theme,
             session_id,
             spinner_phase,
+            // Rewind selection walks the session's own prompts, never a
+            // member's.
+            highlighted: None,
         }
     }
 
@@ -615,6 +644,16 @@ impl AppState {
     /// [`crate::bridge::UiControl::MemberHistory`].
     pub fn open_member(&mut self, agent: &crate::bridge::AgentView) {
         let name = agent.name.clone().unwrap_or_else(|| agent.id.clone());
+        let mut pending = Vec::new();
+
+        // Reasoning streamed before the view was opened is not in the journal
+        // until its content boundary, so replay it ahead of the history
+        // snapshot to keep the first chunk visible.
+        if let Some(reasoning) = self.agents.live_reasoning.remove(&agent.id)
+            && !reasoning.is_empty()
+        {
+            pending.push(PendingEvent::Reasoning { text: reasoning });
+        }
 
         self.member = Some(MemberView {
             agent: agent.id.clone(),
@@ -634,7 +673,7 @@ impl AppState {
             seen_post_ids: std::collections::HashSet::new(),
             seen_deliveries: std::collections::HashSet::new(),
             layout: TranscriptLayout::default(),
-            pending: Vec::new(),
+            pending,
         });
         self.jump_to_latest();
         self.set_status(format!("viewing @{}", agent.id));
@@ -683,12 +722,35 @@ impl AppState {
             .filter_map(|entry| entry.call_id.clone())
             .collect::<std::collections::HashSet<String>>();
 
+        let snapshot_reasoning = answered
+            .iter()
+            .rev()
+            .find(|entry| entry.role == dx_core::event::HistoryRole::Reasoning)
+            .map(|entry| entry.text.clone());
+
         member.transcript.entries = super::member_entries_from_history(answered, mode);
         // The snapshot's posts and deliveries are already on screen; a late
         // event for one of them must not draw it a second time. A delivery that
         // happened after the read is not in either set and still lands.
         member.seen_post_ids = marks.posts;
         member.seen_deliveries = marks.deliveries;
+
+        // A reasoning run whose exact text the snapshot already holds was
+        // journaled before the read completed. Drop the buffered copy so the
+        // pending boundary that follows does not draw it twice.
+        let mut leading_reasoning = String::new();
+        let mut leading = 0;
+
+        while let Some(PendingEvent::Reasoning { text }) = member.pending.get(leading) {
+            leading_reasoning.push_str(text);
+            leading += 1;
+        }
+
+        if !leading_reasoning.is_empty()
+            && snapshot_reasoning.as_deref() == Some(leading_reasoning.as_str())
+        {
+            member.pending.drain(..leading);
+        }
 
         // The usage totals belong to the same journal read as those entries. A
         // live record for a request the snapshot holds is applied after it
@@ -730,6 +792,32 @@ impl AppState {
             }
 
             match pending {
+                PendingEvent::Reasoning { text } => {
+                    member.streams.push_reasoning(&text);
+                }
+                PendingEvent::TextDelta { text } => member.push_text(&text),
+                PendingEvent::TextCompleted { text } => {
+                    if member.transcript.entries.last().is_some_and(
+                        |entry| matches!(entry, Entry::Assistant(existing) if existing == &text),
+                    ) {
+                        member.streams.take_reasoning();
+                        member.streams.clear_text();
+                    } else {
+                        member.complete_text(&text);
+                    }
+                }
+                PendingEvent::TurnFinished => member.finish_turn(),
+                PendingEvent::Error { message } => {
+                    member.commit_reasoning();
+
+                    if let Some(text) = member.streams.take_text()
+                        && !text.trim().is_empty()
+                    {
+                        member.push(Entry::Assistant(text));
+                    }
+
+                    member.push(Entry::Error(message));
+                }
                 PendingEvent::Started {
                     call_id,
                     tool,
@@ -771,8 +859,50 @@ impl AppState {
 
     /// Return to the session's transcript, where it was left.
     pub fn close_member(&mut self) {
-        if self.member.take().is_some() {
+        if let Some(member) = self.member.take() {
+            // Keep an unfinished reasoning run so reopening the view while the
+            // member is still thinking starts from the first chunk.
+            let mut reasoning = member.streams.reasoning;
+
+            if member.loading {
+                for pending in &member.pending {
+                    if let PendingEvent::Reasoning { text } = pending {
+                        reasoning.push_str(text);
+                    }
+                }
+            }
+
+            if !reasoning.is_empty() {
+                self.agents.live_reasoning.insert(member.agent, reasoning);
+            }
+
             self.set_status("back to the session".to_owned());
+        }
+    }
+
+    /// Track a member's in-flight reasoning while its view is closed.
+    ///
+    /// The journal records reasoning at content boundaries, so deltas before
+    /// the first boundary exist only here until the view opens.
+    pub(crate) fn cache_member_event(&mut self, agent: &str, event: &AgentEvent) {
+        match event {
+            AgentEvent::ReasoningDelta { text } => {
+                self.agents
+                    .live_reasoning
+                    .entry(agent.to_owned())
+                    .or_default()
+                    .push_str(text);
+            }
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::TextCompleted { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolResult { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::Error { .. }
+            | AgentEvent::UserMessage { .. } => {
+                self.agents.live_reasoning.remove(agent);
+            }
+            _ => {}
         }
     }
 
@@ -895,7 +1025,17 @@ impl AppState {
                     generation_id: generation_id.clone().map(dx_core::GenerationId::new),
                 },
             }),
-            AgentEvent::Error { message } => member.push(Entry::Error(message.clone())),
+            AgentEvent::Error { message } => {
+                member.commit_reasoning();
+
+                if let Some(text) = member.streams.take_text()
+                    && !text.trim().is_empty()
+                {
+                    member.push(Entry::Assistant(text));
+                }
+
+                member.push(Entry::Error(message.clone()));
+            }
             AgentEvent::TurnFinished { .. } => member.finish_turn(),
             _ => {}
         }
@@ -1615,6 +1755,143 @@ mod tests {
             [Entry::Reasoning { text, .. }, Entry::Assistant(answer)]
                 if text == "the parser is the suspect" && answer == "it is clean"
         ));
+    }
+
+    #[test]
+    fn member_history_restores_reasoning_ahead_of_every_message() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: vec![
+                history(HistoryRole::Reasoning, "first thought"),
+                history(HistoryRole::Assistant, "first answer"),
+                history(HistoryRole::Reasoning, "second thought"),
+                history(HistoryRole::Assistant, "second answer"),
+            ],
+            usage: Vec::new(),
+        });
+
+        let entries = &state
+            .member
+            .as_ref()
+            .expect("a member view")
+            .transcript
+            .entries;
+
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [
+                    Entry::Reasoning { text: first_reasoning, duration: None },
+                    Entry::Assistant(first_answer),
+                    Entry::Reasoning { text: second_reasoning, duration: None },
+                    Entry::Assistant(second_answer),
+                ] if first_reasoning == "first thought"
+                    && first_answer == "first answer"
+                    && second_reasoning == "second thought"
+                    && second_answer == "second answer"
+            ),
+            "the member view lost reasoning for earlier messages: {entries:?}"
+        );
+    }
+
+    /// A member view opened while reasoning is in flight must keep the deltas
+    /// that arrive during loading, including when a content boundary commits
+    /// them before the journal snapshot lands.
+    #[test]
+    fn member_loading_keeps_every_reasoning_chunk_and_its_answer() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+
+        for chunk in ["first ", "second ", "third"] {
+            state.apply_event(nested(
+                "a2",
+                AgentEvent::ReasoningDelta {
+                    text: chunk.to_owned(),
+                },
+            ));
+        }
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::TextCompleted {
+                text: "answer".to_owned(),
+            },
+        ));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+        });
+
+        let member = state.member.as_ref().expect("a member view");
+        assert!(
+            matches!(
+                member.transcript.entries.as_slice(),
+                [Entry::Reasoning { text, .. }, Entry::Assistant(answer)]
+                    if text == "first second third" && answer == "answer"
+            ),
+            "the snapshot overwrote the reasoning that was in flight: {:?}",
+            member.transcript.entries
+        );
+    }
+
+    /// Reasoning streamed before the member view opened is kept in the TUI
+    /// while its journal record has not reached a content boundary yet.
+    #[test]
+    fn reopening_a_member_mid_reasoning_keeps_the_prefix() {
+        let mut state = state();
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+        });
+        state.close_member();
+
+        // The member keeps reasoning while its view is closed.
+        for chunk in ["first ", "second"] {
+            state.apply_event(nested(
+                "a2",
+                AgentEvent::ReasoningDelta {
+                    text: chunk.to_owned(),
+                },
+            ));
+        }
+
+        state.open_member(&member("a2", None, ChildStatus::Working));
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::ReasoningDelta {
+                text: " third".to_owned(),
+            },
+        ));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+        });
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::TextCompleted {
+                text: "answer".to_owned(),
+            },
+        ));
+
+        let member = state.member.as_ref().expect("a member view");
+        assert!(
+            matches!(
+                member.transcript.entries.as_slice(),
+                [Entry::Reasoning { text, .. }, Entry::Assistant(answer)]
+                    if text == "first second third" && answer == "answer"
+            ),
+            "opening the member mid-reasoning cut off its prefix: {:?}",
+            member.transcript.entries
+        );
     }
 
     #[test]

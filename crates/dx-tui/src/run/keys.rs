@@ -5,7 +5,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 
 use crate::bridge::TuiCommand;
-use crate::commands::COMMANDS;
 use crate::question::PendingQuestion;
 use crate::state::AppState;
 
@@ -19,6 +18,8 @@ use super::modals::{
 ///
 /// A modal surface that is up takes the key first; the bindings below it are
 /// what the composer and the dashboard offer when nothing else is in front.
+/// Rewind selection owns the keyboard while it is open, after any overlay that
+/// is already in front of it.
 pub(super) fn handle_key(
     state: &mut AppState,
     key: KeyEvent,
@@ -27,6 +28,16 @@ pub(super) fn handle_key(
 ) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // Any handled key that is not the second consecutive idle `Esc` breaks the
+    // arm, so the flag is consumed here and only the `Esc` branch below can
+    // raise it again. A key a modal or popup takes never reaches that branch,
+    // which is what keeps them out of rewind mode.
+    let esc_armed = if state.rewind_active() {
+        false
+    } else {
+        std::mem::take(&mut state.rewind.esc_armed)
+    };
 
     if state.overlays.question.is_some() {
         crate::question::handle_key(state, key, question);
@@ -94,6 +105,15 @@ pub(super) fn handle_key(
 
     if state.usage_panel_open() {
         handle_usage_key(state, key, commands);
+
+        return;
+    }
+
+    // Overlays come first: a question or panel that opens while rewind
+    // selection is up still takes its keys. With nothing in front of it, rewind
+    // owns the keyboard and suspends the composer bindings.
+    if state.rewind_active() {
+        handle_rewind_key(state, key, commands);
 
         return;
     }
@@ -180,28 +200,20 @@ pub(super) fn handle_key(
                 return;
             }
             KeyCode::Enter => {
-                let exact = COMMANDS.iter().any(|spec| spec.name == state.input());
+                if let Some(completion) = state.selected_completion()
+                    && completion.is_mention()
+                    && completion.completed_input() != state.input()
+                {
+                    // A partial path is accepted into the composer; an exact
+                    // one falls through and submits the prompt.
+                    state.complete_selected();
 
-                if !exact && let Some(completion) = state.selected_completion() {
-                    if completion.is_mention() {
-                        // A partial path is accepted into the composer; an
-                        // exact one falls through and submits the prompt.
-                        if completion.completed_input() != state.input() {
-                            state.complete_selected();
-
-                            return;
-                        }
-                    } else {
-                        let text = completion.completed_input();
-
-                        // A command is not a submission: keep pending images in
-                        // the draft while the typed text is consumed.
-                        state.set_input(String::new());
-                        run_command(state, commands, text.trim_end());
-
-                        return;
-                    }
+                    return;
                 }
+
+                // Command and argument rows are never accepted or executed by
+                // Enter: only the literal text the user typed is dispatched,
+                // so a partial command or guessed value cannot run.
             }
             _ => {}
         }
@@ -289,6 +301,14 @@ pub(super) fn handle_key(
                 state.set_status("cancelling…".to_owned());
             } else if !state.input_editor().is_empty() {
                 clear_draft(state, commands);
+            } else if esc_armed {
+                // The previous handled key was an idle Esc too, so the second
+                // one opens rewind selection.
+                state.enter_rewind();
+            } else {
+                // Nothing here consumed the Esc: the composer is idle at this
+                // point, so the next one may open rewind selection.
+                state.rewind.esc_armed = true;
             }
         }
         KeyCode::Enter => {
@@ -303,6 +323,62 @@ pub(super) fn handle_key(
                 apply_edit(state, commands, edit);
             }
         }
+    }
+}
+
+/// Act on one key while rewind selection owns the keyboard.
+///
+/// Only the selection keys, `Enter`, `Esc`, and Ctrl-C mean anything: the
+/// composer draft and the transcript bindings are suspended until the
+/// selection is answered or cancelled.
+fn handle_rewind_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &mpsc::UnboundedSender<TuiCommand>,
+) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if control && key.code == KeyCode::Char('c') {
+        // Ctrl-C keeps its usual meaning and gives the keyboard back, so the
+        // user is never left inside a mode they cannot type out of.
+        state.exit_rewind();
+
+        if state.busy {
+            let _ = commands.send(TuiCommand::CancelAll);
+            state.set_status("cancelling…".to_owned());
+        } else {
+            state.should_quit = true;
+        }
+
+        return;
+    }
+
+    // Modifier chords keep the meaning they have outside rewind selection;
+    // they never walk the prompt list.
+    if control || alt {
+        return;
+    }
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => state.rewind_older(),
+        KeyCode::Down | KeyCode::Char('j') => state.rewind_newer(),
+        KeyCode::Enter => {
+            let Some(user_index) = state.rewind_user_index() else {
+                state.exit_rewind();
+
+                return;
+            };
+
+            let _ = commands.send(TuiCommand::Rewind { user_index });
+            state.exit_rewind();
+            state.set_status("rewinding…".to_owned());
+        }
+        KeyCode::Esc => {
+            state.exit_rewind();
+            state.set_status("rewind cancelled".to_owned());
+        }
+        _ => {}
     }
 }
 
@@ -527,17 +603,44 @@ mod tests {
     use super::handle_key;
     use crate::board::Pane;
     use crate::bridge::{TuiCommand, UiControl};
+    use crate::question::QuestionProgress;
     use crate::run::commands::run_command;
     use crate::run::test_support::{
-        draw, live_swarm, load_skills, press, press_with, row, skill, state, type_text,
+        draw, live_swarm, load_skills, press, press_with, question_request, row, skill, state,
+        type_text,
     };
-    use crate::state::{AppState, Entry};
+    use crate::state::{AppState, Entry, PlanChoice, Point, Selection};
 
     /// Whether a route refusal reached the visible transcript.
     fn refusal_is_visible(state: &AppState) -> bool {
         state.transcript.entries.iter().any(|entry| {
             matches!(entry, Entry::Info(text) if text.contains("normal coordinator prompt"))
         })
+    }
+
+    /// Seed alternating user prompts and assistant replies.
+    fn seed_prompts(state: &mut AppState, prompts: &[&str]) {
+        for prompt in prompts {
+            state
+                .transcript
+                .entries
+                .push(Entry::User((*prompt).to_owned(), Mode::Coding));
+            state
+                .transcript
+                .entries
+                .push(Entry::Assistant(format!("reply to {prompt}")));
+        }
+    }
+
+    fn double_escape(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+        press(state, commands, KeyCode::Esc);
+        press(state, commands, KeyCode::Esc);
+    }
+
+    fn open_member(state: &mut AppState) {
+        sleeping_agent(state);
+        let agent = state.agents.views[0].clone();
+        state.open_member(&agent);
     }
 
     #[test]
@@ -1327,30 +1430,104 @@ mod tests {
     }
 
     #[test]
-    fn enter_accepts_a_partial_command_and_submits_an_exact_one() {
+    fn enter_never_accepts_a_partial_command_or_guessed_value() {
+        let cases = [
+            ("/pla", "unknown command /pla"),
+            ("/", "unknown command /"),
+            ("/s", "unknown command /s"),
+            ("/c", "unknown command /c"),
+            ("/login o", "usage: /login"),
+            ("/model a b", "usage: /model"),
+            ("/resume id extra", "usage: /resume"),
+            ("/reasoning high extra", "usage: /reasoning"),
+            ("/process list extra", "usage: /process list"),
+            ("/process view id extra", "usage: /process view"),
+            ("/plan foo", "usage: /plan"),
+            ("/coding alias policy", "usage: /code"),
+            ("/skill review extra", "usage: /skill"),
+        ];
+
+        for (typed, expected) in cases {
+            let mut state = state();
+            let (commands, mut received) = mpsc::unbounded_channel();
+
+            load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
+            type_text(&mut state, &commands, typed);
+            press(&mut state, &commands, KeyCode::Enter);
+
+            assert!(received.try_recv().is_err(), "{typed}: a command was sent");
+            assert!(
+                state.status.starts_with(expected),
+                "{typed}: {}",
+                state.status
+            );
+            assert!(!state.busy, "{typed}: a turn started");
+            assert!(
+                state
+                    .transcript
+                    .entries
+                    .iter()
+                    .all(|entry| !matches!(entry, Entry::User(..))),
+                "{typed}: a prompt was echoed"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_on_a_partial_command_or_value_never_executes_the_selected_row() {
+        let mut reasoning_state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        load_skills(
+            &mut reasoning_state,
+            vec![skill("review", "Review a change.", None)],
+        );
+
+        type_text(&mut reasoning_state, &commands, "/reasoning ");
+        assert!(reasoning_state.completion_visible());
+        press(&mut reasoning_state, &commands, KeyCode::Enter);
+
+        assert!(
+            reasoning_state.reasoning.picker.is_some(),
+            "the picker did not open"
+        );
+        assert!(received.try_recv().is_err(), "a guessed level was sent");
+        assert_eq!(reasoning_state.status, "reasoning level");
+
+        let mut skill_state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+
+        load_skills(
+            &mut skill_state,
+            vec![skill("review", "Review a change.", None)],
+        );
+        type_text(&mut skill_state, &commands, "/skill ");
+        assert!(skill_state.completion_visible());
+        press(&mut skill_state, &commands, KeyCode::Enter);
+
+        assert_eq!(skill_state.status, "1 skill(s)");
+        assert!(received.try_recv().is_err(), "a guessed skill was sent");
+        assert!(!skill_state.busy);
+    }
+
+    #[test]
+    fn tab_completes_a_partial_command_and_exact_enter_runs_it() {
         let mut state = state();
         let (commands, mut received) = mpsc::unbounded_channel();
 
-        for character in "/pla".chars() {
-            press(&mut state, &commands, KeyCode::Char(character));
-        }
+        type_text(&mut state, &commands, "/pla");
+        press(&mut state, &commands, KeyCode::Tab);
+        assert_eq!(state.input(), "/plan");
 
         press(&mut state, &commands, KeyCode::Enter);
-
-        assert!(state.input().is_empty());
         assert!(matches!(
             received.try_recv(),
             Ok(TuiCommand::SetMode(Mode::Plan))
         ));
 
-        for character in "/help".chars() {
-            press(&mut state, &commands, KeyCode::Char(character));
-        }
-
+        type_text(&mut state, &commands, "/help");
         assert!(state.completion_visible());
-
         press(&mut state, &commands, KeyCode::Enter);
-
         assert!(state.help);
     }
 
@@ -1563,6 +1740,60 @@ mod tests {
         press(&mut state, &commands, KeyCode::Tab);
 
         assert_eq!(state.input(), "/skill review");
+    }
+
+    #[test]
+    fn ctrl_a_and_ctrl_e_move_within_the_visual_wrapped_row() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        let draft = "x".repeat(60);
+
+        state.set_input(draft.clone());
+        draw(&mut state, 40, 20);
+        let width = state.composer_text_width;
+        assert!(width > 5 && width < draft.len(), "width={width}");
+
+        let last_row_start = ((draft.len() - 1) / width) * width;
+        state.input.set_cursor(draft.len());
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.input_editor().cursor(), last_row_start);
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.input_editor().cursor(), draft.len());
+
+        // A real newline still bounds the row.
+        state.set_input("first line\nsecond line");
+        draw(&mut state, 40, 20);
+        let second = "first line\n".chars().count();
+        state.input.set_cursor(second + 3);
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.input_editor().cursor(), second);
+
+        press_with(
+            &mut state,
+            &commands,
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        );
+        assert_eq!(
+            state.input_editor().cursor(),
+            "first line\nsecond line".chars().count()
+        );
     }
 
     #[test]
@@ -3091,5 +3322,397 @@ mod tests {
             assert!(screen.contains(range), "{screen}");
         }
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn double_escape_opens_rewind_on_the_newest_prompt() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(!state.rewind_active(), "one escape opened rewind");
+        assert!(state.rewind.esc_armed);
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.rewind_active());
+        assert_eq!(state.rewind.selected, 1);
+        assert_eq!(state.rewind_highlight(), Some(2));
+        assert_eq!(state.status, "rewind to message 2/2");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn double_escape_without_prompts_reports_nothing_to_rewind() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        state
+            .transcript
+            .entries
+            .push(Entry::Assistant("answer".to_owned()));
+
+        double_escape(&mut state, &commands);
+
+        assert!(!state.rewind_active());
+        assert!(!state.rewind.esc_armed);
+        assert_eq!(state.status, "nothing to rewind");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn another_key_breaks_the_escape_arm() {
+        let mut state = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.rewind.esc_armed);
+
+        press(&mut state, &commands, KeyCode::Char('x'));
+
+        assert_eq!(state.input(), "x");
+        assert!(!state.rewind.esc_armed, "a typed key kept the arm");
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert_eq!(state.input(), "", "the escape did not clear the draft");
+        assert!(!state.rewind_active());
+        assert!(!state.rewind.esc_armed, "clearing the draft armed rewind");
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.rewind.esc_armed);
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.rewind_active());
+    }
+
+    #[test]
+    fn escape_consumed_by_draft_member_or_selection_never_arms() {
+        let mut draft = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        seed_prompts(&mut draft, &["first"]);
+        draft.set_input("half".to_owned());
+        press(&mut draft, &commands, KeyCode::Esc);
+        assert_eq!(draft.input(), "");
+        assert!(!draft.rewind_active());
+        assert!(!draft.rewind.esc_armed);
+
+        let mut member = state();
+        seed_prompts(&mut member, &["first"]);
+        open_member(&mut member);
+        press(&mut member, &commands, KeyCode::Esc);
+        assert!(member.member.is_none(), "the member stayed open");
+        assert!(!member.rewind_active());
+        assert!(!member.rewind.esc_armed);
+
+        let mut selected = state();
+        seed_prompts(&mut selected, &["first"]);
+        selected.transcript.selection = Some(Selection {
+            anchor: Point::new(0, 0),
+            focus: Point::new(0, 2),
+            dragging: false,
+            click_ms: 0,
+            clicks: 1,
+        });
+        press(&mut selected, &commands, KeyCode::Esc);
+        assert!(selected.transcript.selection.is_none());
+        assert!(!selected.rewind_active());
+        assert!(!selected.rewind.esc_armed);
+    }
+
+    #[test]
+    fn escape_consumed_by_busy_turn_or_side_answer_never_arms() {
+        let mut busy = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut busy, &["first"]);
+        busy.busy = true;
+
+        press(&mut busy, &commands, KeyCode::Esc);
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Cancel)));
+        assert_eq!(busy.status, "cancelling…");
+        assert!(!busy.rewind_active());
+        assert!(!busy.rewind.esc_armed);
+
+        let mut btw = state();
+        seed_prompts(&mut btw, &["first"]);
+        let id = btw.open_btw("why?");
+
+        press(&mut btw, &commands, KeyCode::Esc);
+
+        assert!(btw.btw.panel.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::BtwCancel(cancelled)) if cancelled == id
+        ));
+        assert!(!btw.rewind_active());
+        assert!(!btw.rewind.esc_armed);
+    }
+
+    #[test]
+    fn escape_consumed_by_completion_palette_or_drawer_never_arms() {
+        let mut completion = state();
+        let (commands, _received) = mpsc::unbounded_channel();
+        seed_prompts(&mut completion, &["first"]);
+        type_text(&mut completion, &commands, "/re");
+        assert!(completion.completion_visible());
+
+        press(&mut completion, &commands, KeyCode::Esc);
+
+        assert!(!completion.completion_visible());
+        assert_eq!(completion.input(), "/re");
+        assert!(!completion.rewind_active());
+        assert!(!completion.rewind.esc_armed);
+
+        let mut palette = state();
+        seed_prompts(&mut palette, &["first"]);
+        palette.help = true;
+
+        press(&mut palette, &commands, KeyCode::Esc);
+
+        assert!(!palette.help);
+        assert!(!palette.rewind_active());
+        assert!(!palette.rewind.esc_armed);
+
+        let mut drawer = state();
+        seed_prompts(&mut drawer, &["first"]);
+        crate::board::open_board(&mut drawer);
+        assert!(drawer.board.shown());
+
+        press(&mut drawer, &commands, KeyCode::Esc);
+
+        assert!(!drawer.board.open);
+        assert!(!drawer.rewind_active());
+        assert!(!drawer.rewind.esc_armed);
+    }
+
+    #[test]
+    fn rewind_walks_older_and_newer_prompts_and_ignores_modifier_chords() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second", "third"]);
+
+        double_escape(&mut state, &commands);
+        assert_eq!(state.rewind.selected, 2);
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.rewind.selected, 1);
+
+        press(&mut state, &commands, KeyCode::Char('k'));
+        assert_eq!(state.rewind.selected, 0);
+
+        press(&mut state, &commands, KeyCode::Char('k'));
+        assert_eq!(state.rewind.selected, 0, "older clamped");
+
+        press(&mut state, &commands, KeyCode::Down);
+        assert_eq!(state.rewind.selected, 1);
+
+        press(&mut state, &commands, KeyCode::Char('j'));
+        assert_eq!(state.rewind.selected, 2);
+
+        press(&mut state, &commands, KeyCode::Char('j'));
+        assert_eq!(state.rewind.selected, 2, "newer clamped");
+
+        for (code, modifiers) in [
+            (KeyCode::Up, KeyModifiers::CONTROL),
+            (KeyCode::Up, KeyModifiers::ALT),
+            (KeyCode::Char('k'), KeyModifiers::CONTROL),
+            (KeyCode::Char('k'), KeyModifiers::ALT),
+        ] {
+            press_with(&mut state, &commands, code, modifiers);
+            assert_eq!(state.rewind.selected, 2, "{code:?} {modifiers:?}");
+        }
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.rewind.selected, 1);
+
+        for (code, modifiers) in [
+            (KeyCode::Down, KeyModifiers::CONTROL),
+            (KeyCode::Down, KeyModifiers::ALT),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (KeyCode::Char('j'), KeyModifiers::ALT),
+        ] {
+            press_with(&mut state, &commands, code, modifiers);
+            assert_eq!(state.rewind.selected, 1, "{code:?} {modifiers:?}");
+        }
+
+        assert!(state.rewind_active());
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn rewind_enter_sends_the_selected_ordinal_and_exits() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second", "third"]);
+
+        double_escape(&mut state, &commands);
+        press(&mut state, &commands, KeyCode::Up);
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert_eq!(
+            received.try_recv().unwrap(),
+            TuiCommand::Rewind { user_index: 1 }
+        );
+        assert!(received.try_recv().is_err());
+        assert!(!state.rewind_active());
+        assert!(!state.rewind.esc_armed);
+        assert_eq!(state.status, "rewinding…");
+    }
+
+    #[test]
+    fn rewind_escape_cancels_and_disarms() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+
+        double_escape(&mut state, &commands);
+        assert!(state.rewind_active());
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(!state.rewind_active());
+        assert!(!state.rewind.esc_armed);
+        assert_eq!(state.status, "rewind cancelled");
+        assert!(received.try_recv().is_err());
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.rewind.esc_armed);
+        assert!(!state.rewind_active());
+    }
+
+    #[test]
+    fn rewind_ctrl_c_quits_when_idle_and_cancels_a_running_turn() {
+        let mut idle = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut idle, &["first", "second"]);
+        double_escape(&mut idle, &commands);
+
+        press_with(
+            &mut idle,
+            &commands,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        );
+
+        assert!(!idle.rewind_active());
+        assert!(idle.should_quit);
+        assert!(received.try_recv().is_err());
+
+        let mut busy = state();
+        seed_prompts(&mut busy, &["first", "second"]);
+        double_escape(&mut busy, &commands);
+        busy.busy = true;
+
+        press_with(
+            &mut busy,
+            &commands,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        );
+
+        assert!(!busy.rewind_active());
+        assert!(!busy.should_quit);
+        assert_eq!(busy.status, "cancelling…");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::CancelAll)));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn rewind_ignores_other_keys() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+        double_escape(&mut state, &commands);
+
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::PageUp,
+            KeyCode::Char('?'),
+        ] {
+            press(&mut state, &commands, code);
+            assert!(state.rewind_active(), "{code:?} closed rewind");
+            assert_eq!(state.rewind.selected, 1, "{code:?} moved the selection");
+        }
+
+        assert_eq!(state.input(), "");
+        assert_eq!(state.status, "rewind to message 2/2");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn question_and_plan_overlays_take_precedence_over_rewind_keys() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+        double_escape(&mut state, &commands);
+        assert_eq!(state.rewind.selected, 1);
+
+        state.overlays.question = Some(QuestionProgress::begin(question_request()));
+
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(state.rewind.selected, 1, "the question lost Down");
+        assert_eq!(
+            state.overlays.question.as_ref().unwrap().highlight,
+            1,
+            "the question did not move"
+        );
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.overlays.question.is_none());
+        assert_eq!(state.status, "question cancelled");
+        assert!(
+            state.rewind_active(),
+            "cancelling the question closed rewind"
+        );
+        assert!(received.try_recv().is_err());
+
+        state.overlays.plan_choice = Some(PlanChoice {
+            plan: "ship it".to_owned(),
+            highlight: 0,
+        });
+
+        press(&mut state, &commands, KeyCode::Down);
+
+        assert_eq!(state.rewind.selected, 1);
+        assert_eq!(state.overlays.plan_choice.as_ref().unwrap().highlight, 1);
+
+        press(&mut state, &commands, KeyCode::Esc);
+
+        assert!(state.overlays.plan_choice.is_none());
+        assert_eq!(state.status, "staying in plan mode");
+        assert!(state.rewind_active());
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.rewind.selected, 0);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn opening_a_member_keeps_rewind_selection_intact() {
+        let mut state = state();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        seed_prompts(&mut state, &["first", "second"]);
+        double_escape(&mut state, &commands);
+
+        open_member(&mut state);
+        assert!(state.member.is_some());
+        assert!(state.rewind_active());
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(state.rewind.selected, 0);
+
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            received.try_recv().unwrap(),
+            TuiCommand::Rewind { user_index: 0 }
+        );
+        assert!(!state.rewind_active());
     }
 }

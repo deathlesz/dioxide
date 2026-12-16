@@ -27,6 +27,7 @@ mod overlays;
 mod processes;
 mod queue;
 mod reasoning;
+mod rewind;
 mod sessions;
 mod streams;
 mod swarm;
@@ -49,6 +50,7 @@ pub(crate) use overlays::{UsagePanelData, picker_position, tab_step};
 use processes::Processes;
 use queue::Queue;
 pub use reasoning::{Reasoning, ReasoningSource};
+use rewind::Rewind;
 use sessions::SessionList;
 pub use streams::Streams;
 pub use swarm::{PostView, SwarmView};
@@ -283,7 +285,7 @@ pub enum Entry {
         /// Images the tool returned, rendered under the card body.
         images: Vec<dx_core::content::ImageInput>,
     },
-    /// Provider reasoning, retained in memory for display only.
+    /// Provider reasoning, retained for display only and never sent to the model.
     Reasoning {
         text: String,
         duration: Option<Duration>,
@@ -500,6 +502,9 @@ pub struct AppState {
     /// Assistant text and reasoning that is still arriving.
     pub streams: Streams,
     pub input: Editor,
+    /// Last text width the composer wrapped the draft at, so Home and End move
+    /// by the visual row the caret is drawn on.
+    pub(crate) composer_text_width: usize,
     /// The keyboard and command overlay is open.
     pub help: bool,
     pub(crate) palette_filter: Editor,
@@ -548,6 +553,11 @@ pub struct AppState {
     pub banner_pending: bool,
     /// Tool calls that have started and not finished.
     pub tools: ToolRuns,
+    /// Rewind selection, and whether the previous handled key armed it.
+    pub(crate) rewind: Rewind,
+    /// Draft image identities a rewind dropped, waiting for the run loop to
+    /// forward their `RemoveAttachment`.
+    pending_attachment_removals: Vec<String>,
 }
 
 impl AppState {
@@ -558,6 +568,7 @@ impl AppState {
             transcript: Transcript::default(),
             streams: Streams::default(),
             input: Editor::new(),
+            composer_text_width: usize::MAX,
             help: false,
             palette_filter: Editor::new(),
             palette_index: 0,
@@ -586,6 +597,8 @@ impl AppState {
             history: PromptHistory::default(),
             banner_pending: true,
             tools: ToolRuns::default(),
+            rewind: Rewind::default(),
+            pending_attachment_removals: Vec::new(),
         }
     }
 
@@ -873,8 +886,18 @@ impl AppState {
             }
             AgentEvent::AgentEvent { agent, event } => {
                 // A member's own stream is display detail for the drawer, and
-                // the viewed member's conversation when one is on screen.
-                self.member_event(&agent, &event);
+                // the viewed member's conversation when one is on screen. For
+                // a closed view, keep in-flight reasoning so opening it
+                // mid-stream starts from the first chunk.
+                if self
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| member.agent == agent)
+                {
+                    self.member_event(&agent, &event);
+                } else {
+                    self.cache_member_event(&agent, &event);
+                }
                 self.agent_event(agent, *event);
             }
             AgentEvent::MemberState {
@@ -1067,6 +1090,9 @@ impl AppState {
             UiControl::HistoryRestored { entries } => {
                 self.restore_history(entries);
             }
+            UiControl::Rewound { entries, prompt } => {
+                self.apply_rewound(entries, prompt);
+            }
             UiControl::MemberHistory {
                 session_id,
                 agent,
@@ -1140,9 +1166,12 @@ impl AppState {
         self.agents.current.clear();
         self.agents.steps.clear();
         self.agents.measured.clear();
+        self.agents.live_reasoning.clear();
         self.agents.published_at = std::time::Instant::now();
         self.clear_steering();
         self.transcript.selection = None;
+        self.exit_rewind();
+        self.pending_attachment_removals.clear();
         self.transcript.jump_to_latest();
         self.transcript.expanded = false;
         self.busy = false;
@@ -1199,7 +1228,7 @@ impl AppState {
     /// thing the composer can ask for. Returns the stable identities of any
     /// images the edit removed.
     pub fn edit_input(&mut self, edit: crate::edit::Edit) -> Vec<String> {
-        if self.input.apply(edit) {
+        if self.input.apply_with_width(edit, self.composer_text_width) {
             // Any typing ends a recall: the recalled text is now the user's own.
             self.end_history();
             self.note_composer_activity();
@@ -1227,10 +1256,26 @@ impl AppState {
     }
 
     /// Replace the transcript with a restored session's history.
+    fn restore_history(&mut self, entries: Vec<dx_core::event::HistoryEntry>) {
+        let restored = self.replace_transcript(entries);
+
+        if restored > 0 {
+            self.set_status(format!("restored {restored} transcript entries"));
+        }
+
+        if self.catalog.warning.is_some() && !self.busy {
+            self.set_status("model catalog unavailable; using fallback limits".to_owned());
+        }
+    }
+
+    /// Swap the on-screen conversation for a journal's entries and return how
+    /// many were restored.
     ///
     /// Every live block belongs to the conversation that was on screen, so the
-    /// streaming buffers, live cards, and pending input are dropped first.
-    fn restore_history(&mut self, entries: Vec<dx_core::event::HistoryEntry>) {
+    /// streaming buffers, live cards, and pending input are dropped first. Both
+    /// a resumed history and a rewind replacement take this path, so neither
+    /// can leave a stale live block behind.
+    fn replace_transcript(&mut self, entries: Vec<dx_core::event::HistoryEntry>) -> usize {
         if !self.streams.text.is_empty() {
             self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
         }
@@ -1244,6 +1289,7 @@ impl AppState {
         self.processes.exits.clear();
         self.clear_steering();
         self.transcript.selection = None;
+        self.exit_rewind();
         // Restored history is a different conversation state, so a
         // panel answering from the old one must not survive it.
         self.close_btw();
@@ -1271,13 +1317,7 @@ impl AppState {
             }
         }
 
-        if restored > 0 {
-            self.set_status(format!("restored {restored} transcript entries"));
-        }
-
-        if self.catalog.warning.is_some() && !self.busy {
-            self.set_status("model catalog unavailable; using fallback limits".to_owned());
-        }
+        restored
     }
 
     /// Take the submitted prompt, if any.
@@ -1454,6 +1494,16 @@ fn entries_from_history(
                     }
 
                     Entry::Assistant(entry.text)
+                }
+                dx_core::event::HistoryRole::Reasoning => {
+                    if entry.text.trim().is_empty() {
+                        return Vec::new();
+                    }
+
+                    Entry::Reasoning {
+                        text: entry.text,
+                        duration: None,
+                    }
                 }
                 dx_core::event::HistoryRole::Tool => {
                     let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
@@ -2872,6 +2922,98 @@ mod tests {
     }
 
     #[test]
+    fn a_forked_session_restores_the_copied_transcript_and_resets_side_state() {
+        let mut state = state();
+
+        state.apply_event(UiControl::QueueUpdated {
+            items: vec!["later".to_owned()],
+            paused: false,
+        });
+        state.apply_event(UiControl::AttachmentAdded {
+            path: "/state/dx/sessions/session-1/attachments/image-a.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            width: 2,
+            height: 2,
+            bytes: 64,
+        });
+        state.open_btw("side question");
+        state.push_info("old session notice");
+        state.busy = true;
+
+        // The driver announces the forked session, restores its copied
+        // transcript, and publishes the empty queue/attachments it starts with.
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "fork-1".to_owned(),
+        });
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![
+                HistoryEntry {
+                    nested_audit: Vec::new(),
+                    arguments: None,
+                    role: HistoryRole::User,
+                    images: Vec::new(),
+                    text: "copied prompt".to_owned(),
+                    tool: None,
+                    status: None,
+                    truncated: false,
+                    call_id: None,
+                    running: false,
+                    delivery_id: None,
+                },
+                HistoryEntry {
+                    nested_audit: Vec::new(),
+                    arguments: None,
+                    role: HistoryRole::Assistant,
+                    images: Vec::new(),
+                    text: "copied reply".to_owned(),
+                    tool: None,
+                    status: None,
+                    truncated: false,
+                    call_id: None,
+                    running: false,
+                    delivery_id: None,
+                },
+            ],
+        });
+        state.apply_event(UiControl::QueueUpdated {
+            items: Vec::new(),
+            paused: false,
+        });
+
+        assert_eq!(state.header.session_id, "fork-1");
+        assert!(state.queue.items.is_empty());
+        assert!(state.input_editor().attachments().is_empty());
+        assert!(state.btw.panel.is_none());
+        assert!(!state.busy);
+        assert!(
+            !state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Startup { .. })),
+            "a forked session with messages must not show the startup banner"
+        );
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::User(text, _) if text == "copied prompt")),
+            "{:?}",
+            state.transcript.entries
+        );
+        assert!(
+            state
+                .transcript
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Assistant(text) if text == "copied reply")),
+            "{:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
     fn reasoning_is_buffered_until_the_next_content_boundary() {
         let mut state = state();
         let before = state.reasoning_generation();
@@ -2896,6 +3038,61 @@ mod tests {
             "committed reasoning is drained"
         );
         assert_eq!(state.streams.text, "answer");
+    }
+
+    #[test]
+    fn root_live_reasoning_keeps_every_chunk_from_the_first_character() {
+        let mut state = state();
+
+        for chunk in ["first ", "second ", "third"] {
+            state.apply_event(AgentEvent::ReasoningDelta {
+                text: chunk.to_owned(),
+            });
+        }
+        state.apply_event(AgentEvent::TextCompleted {
+            text: "answer".to_owned(),
+        });
+
+        assert!(
+            matches!(
+                &state.transcript.entries[..],
+                [Entry::Reasoning { text, duration: Some(_) }, Entry::Assistant(answer)]
+                    if text == "first second third" && answer == "answer"
+            ),
+            "root reasoning lost its prefix: {:?}",
+            state.transcript.entries
+        );
+    }
+
+    #[test]
+    fn root_resume_restores_reasoning_for_every_message() {
+        let mut state = state();
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: vec![
+                history_entry(HistoryRole::Reasoning, "first thought"),
+                history_entry(HistoryRole::Assistant, "first answer"),
+                history_entry(HistoryRole::Reasoning, "second thought"),
+                history_entry(HistoryRole::Assistant, "second answer"),
+            ],
+        });
+
+        assert!(
+            matches!(
+                &state.transcript.entries[..],
+                [
+                    Entry::Reasoning { text: first_reasoning, duration: None },
+                    Entry::Assistant(first_answer),
+                    Entry::Reasoning { text: second_reasoning, duration: None },
+                    Entry::Assistant(second_answer),
+                ] if first_reasoning == "first thought"
+                    && first_answer == "first answer"
+                    && second_reasoning == "second thought"
+                    && second_answer == "second answer"
+            ),
+            "resume dropped reasoning for earlier messages: {:?}",
+            state.transcript.entries
+        );
     }
 
     #[test]
@@ -3692,6 +3889,75 @@ mod tests {
         assert_eq!(status, "ok");
         assert!(content.contains("started process-1"), "{content}");
         assert!(content.contains("early\nlater\n"), "{content}");
+    }
+
+    #[test]
+    fn a_reset_process_progress_chunk_is_capped_on_a_char_boundary() {
+        let mut state = state();
+        let chunk = "é".repeat(super::TOOL_PROGRESS_CAP);
+
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk,
+            truncated: false,
+            reset: true,
+        });
+
+        let buffer = state
+            .processes
+            .buffers
+            .get("process-1")
+            .expect("the reset output is buffered");
+
+        assert!(
+            buffer.text.len() <= super::TOOL_PROGRESS_CAP,
+            "{} bytes",
+            buffer.text.len()
+        );
+        assert!(buffer.text.is_char_boundary(buffer.text.len()));
+        assert!(buffer.truncated);
+    }
+
+    #[test]
+    fn appended_process_progress_is_capped_without_rewriting() {
+        let mut state = state();
+        let chunk = "x".repeat(64 * 1024);
+
+        for _ in 0..8 {
+            state.apply_event(UiControl::ProcessProgress {
+                process_id: "process-1".to_owned(),
+                chunk: chunk.clone(),
+                truncated: false,
+                reset: false,
+            });
+        }
+
+        let buffer = state
+            .processes
+            .buffers
+            .get("process-1")
+            .expect("the progress is buffered");
+
+        assert_eq!(buffer.text.len(), super::TOOL_PROGRESS_CAP);
+        assert!(buffer.truncated);
+
+        let capped = buffer.text.clone();
+
+        state.apply_event(UiControl::ProcessProgress {
+            process_id: "process-1".to_owned(),
+            chunk: "more".to_owned(),
+            truncated: true,
+            reset: false,
+        });
+
+        let buffer = state
+            .processes
+            .buffers
+            .get("process-1")
+            .expect("the progress stays buffered");
+
+        assert_eq!(buffer.text, capped, "a capped append rewrote the buffer");
+        assert!(buffer.truncated);
     }
 
     #[test]

@@ -189,6 +189,57 @@ fn the_composer_keeps_draft_text_visible_on_extremely_narrow_terminals() {
     }
 }
 
+/// Height of the composer block, from its top rail to its bottom edge.
+fn composer_block_height(screen: &str) -> usize {
+    let rows = screen.lines().collect::<Vec<_>>();
+    let top = rows
+        .iter()
+        .position(|row| row.contains('┃'))
+        .expect("composer top rail");
+    let bottom = rows
+        .iter()
+        .rposition(|row| row.contains('▀'))
+        .expect("composer bottom edge");
+
+    bottom - top + 1
+}
+
+#[test]
+fn the_composer_sizes_to_every_draft_line_and_keeps_all_rows_visible() {
+    let mut app = state();
+    app.set_input("one\ntwo\nthree");
+
+    let screen = draw(&mut app, 60, 24);
+    assert_eq!(composer_block_height(&screen), 3 + 4, "{screen}");
+    for line in ["one", "two", "three"] {
+        assert!(screen.contains(line), "missing {line}:\n{screen}");
+    }
+
+    app.input.set_cursor(0);
+    let screen = draw(&mut app, 60, 24);
+    assert_eq!(composer_block_height(&screen), 3 + 4, "{screen}");
+    for line in ["one", "two", "three"] {
+        assert!(screen.contains(line), "missing {line}:\n{screen}");
+    }
+}
+
+#[test]
+fn a_long_wrapped_draft_caps_at_six_rows_and_scrolls_to_the_caret() {
+    let mut app = state();
+    app.set_input(format!("START {} END", "x".repeat(400)));
+
+    let screen = draw(&mut app, 40, 24);
+    assert_eq!(composer_block_height(&screen), 6 + 4, "{screen}");
+    assert!(screen.contains("END"), "{screen}");
+    assert!(!screen.contains("START"), "{screen}");
+
+    app.input.set_cursor(0);
+    let screen = draw(&mut app, 40, 24);
+    assert_eq!(composer_block_height(&screen), 6 + 4, "{screen}");
+    assert!(screen.contains("START"), "{screen}");
+    assert!(!screen.contains("END"), "{screen}");
+}
+
 #[test]
 fn hidden_reasoning_keeps_its_header_and_busy_status_stays_in_the_footer() {
     let mut app = state();
@@ -1318,7 +1369,16 @@ fn completion_popup_lists_matching_commands_above_the_composer() {
     assert!(screen.contains("/reasoning"), "{screen}");
     assert!(screen.contains("/resume"), "{screen}");
     assert!(screen.contains("Tab complete"), "{screen}");
-    assert!(screen.contains("Enter run"), "{screen}");
+    assert!(screen.contains("Enter runs typed command"), "{screen}");
+}
+
+#[test]
+fn a_rejected_command_keeps_a_visible_usage_row() {
+    let mut app = state();
+
+    app.set_status("usage: /plan".to_owned());
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("usage: /plan"), "{screen}");
 }
 
 #[test]
@@ -1753,6 +1813,20 @@ fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
     (0..buffer.area.width)
         .map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "))
         .collect()
+}
+
+fn row_containing(buffer: &ratatui::buffer::Buffer, text: &str) -> u16 {
+    (0..buffer.area.height)
+        .find(|&y| row_text(buffer, y).contains(text))
+        .unwrap_or_else(|| panic!("missing {text:?}:\n{}", screen_text(buffer)))
+}
+
+fn row_is_reversed(buffer: &ratatui::buffer::Buffer, y: u16) -> bool {
+    (0..buffer.area.width).any(|x| {
+        buffer
+            .cell((x, y))
+            .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+    })
 }
 
 fn screen_text(buffer: &ratatui::buffer::Buffer) -> String {
@@ -4716,4 +4790,135 @@ fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
             }
         }
     }
+}
+
+#[test]
+fn rewind_selection_highlights_the_selected_prompt_and_shows_its_footer_hint() {
+    use dx_core::policy::Mode;
+
+    let mut app = state();
+    app.transcript.entries = vec![
+        Entry::User("first prompt".to_owned(), Mode::Coding),
+        Entry::Assistant("first reply".to_owned()),
+        Entry::User("second prompt".to_owned(), Mode::Coding),
+        Entry::Assistant("second reply".to_owned()),
+    ];
+    app.enter_rewind();
+
+    let buffer = draw_buffer(&mut app, 100, 24);
+    let screen = screen_text(&buffer);
+    let footer = screen.trim_end().lines().last().unwrap();
+    assert!(
+        footer.contains("↑↓ choose · Enter rewind · Esc cancel"),
+        "{footer}"
+    );
+    assert!(screen.contains('▸'), "{screen}");
+
+    let marker = row_containing(&buffer, "▸");
+    let second = row_containing(&buffer, "second prompt");
+    assert!(row_is_reversed(&buffer, second), "{screen}");
+    assert!(marker <= second && second - marker <= 2, "{screen}");
+    assert!(
+        !row_is_reversed(&buffer, row_containing(&buffer, "first prompt")),
+        "{screen}"
+    );
+
+    app.rewind_older();
+    let buffer = draw_buffer(&mut app, 100, 24);
+    let screen = screen_text(&buffer);
+    assert!(
+        row_is_reversed(&buffer, row_containing(&buffer, "first prompt")),
+        "{screen}"
+    );
+    assert!(
+        !row_is_reversed(&buffer, row_containing(&buffer, "second prompt")),
+        "{screen}"
+    );
+}
+
+#[test]
+fn rewind_selection_scrolls_an_older_prompt_into_view() {
+    use dx_core::policy::Mode;
+
+    let mut app = state();
+    let mut entries = vec![Entry::User("OLDEST-PROMPT".to_owned(), Mode::Coding)];
+    for index in 0..30 {
+        entries.push(Entry::Assistant(format!("filler answer {index}")));
+    }
+    entries.push(Entry::User("LATEST-PROMPT".to_owned(), Mode::Coding));
+    entries.push(Entry::Assistant("latest reply".to_owned()));
+    app.transcript.entries = entries;
+    app.enter_rewind();
+
+    let mut layout = TranscriptLayout::default();
+    let newest = screen_text(&draw_buffer_with_layout(&mut app, &mut layout, 80, 24));
+    assert!(newest.contains("LATEST-PROMPT"), "{newest}");
+    assert!(!newest.contains("OLDEST-PROMPT"), "{newest}");
+
+    app.rewind_older();
+    let oldest = screen_text(&draw_buffer_with_layout(&mut app, &mut layout, 80, 24));
+    assert!(oldest.contains("OLDEST-PROMPT"), "{oldest}");
+    assert!(oldest.contains('▸'), "{oldest}");
+    assert!(app.transcript.scroll > 0);
+
+    app.rewind_newer();
+    let newest = screen_text(&draw_buffer_with_layout(&mut app, &mut layout, 80, 24));
+    assert!(newest.contains("LATEST-PROMPT"), "{newest}");
+    assert!(!newest.contains("OLDEST-PROMPT"), "{newest}");
+}
+
+#[test]
+fn rewind_highlight_does_not_leak_into_a_member_view() {
+    use dx_core::policy::Mode;
+
+    let mut app = state();
+    app.transcript.entries = vec![
+        Entry::User("session prompt".to_owned(), Mode::Coding),
+        Entry::Assistant("session answer".to_owned()),
+    ];
+    app.enter_rewind();
+    assert!(app.rewind_active());
+
+    working_member(&mut app);
+    let view = app.agents.views[0].clone();
+    app.open_member(&view);
+
+    let screen = draw(&mut app, 80, 24);
+    assert!(
+        !screen.contains('▸'),
+        "the member view drew the session rewind marker: {screen}"
+    );
+    assert!(app.rewind_active());
+    assert_eq!(app.rewind_highlight(), Some(0));
+}
+
+#[test]
+fn a_question_overlay_draws_over_an_active_rewind_selection() {
+    use dx_core::policy::Mode;
+    use dx_core::question::{Question, QuestionOption, QuestionRequest};
+    use dx_tui::question::QuestionProgress;
+
+    let mut app = state();
+    app.transcript.entries = vec![
+        Entry::User("first prompt".to_owned(), Mode::Coding),
+        Entry::Assistant("first reply".to_owned()),
+    ];
+    app.enter_rewind();
+    app.overlays.question = Some(QuestionProgress::begin(QuestionRequest {
+        questions: vec![Question {
+            header: "Scope".to_owned(),
+            question: "Which file?".to_owned(),
+            options: vec![QuestionOption {
+                label: "a.rs".to_owned(),
+                description: "the first one".to_owned(),
+                preview: None,
+            }],
+            multi_select: false,
+        }],
+    }));
+
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("Which file?"), "{screen}");
+    assert!(app.rewind_active());
+    assert_eq!(app.rewind_highlight(), Some(0));
 }
