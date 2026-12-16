@@ -42,13 +42,15 @@ let
   ) crateNames;
 
   # Only build inputs belong in the store: the root manifests, the workspace's
-  # Rust sources and manifests, and its test data. Nothing outside `crates/` is
-  # embedded at compile time, and an explicit allow-list keeps scratch files and
-  # untracked credentials out even when the tree is not read through Git.
+  # Rust sources and manifests, its test data, and the files tests embed or
+  # read. An explicit allow-list keeps scratch files and untracked credentials
+  # out even when the tree is not read through Git.
   sourceFiles = fileset.unions (
     [
       ../Cargo.toml
       ../Cargo.lock
+      # Read and embedded by the metrics contract tests.
+      ../evals/fixtures/usage-v1.json
       ../crates/dx-codemode-worker/src/bridge.js
       (fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
     ]
