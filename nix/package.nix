@@ -49,8 +49,7 @@ let
     [
       ../Cargo.toml
       ../Cargo.lock
-      # Read and embedded by the metrics contract tests.
-      ../evals/fixtures/usage-v1.json
+      # Embedded by the metrics schema-example test.
       ../crates/dx-codemode-worker/src/bridge.js
       (fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ../crates)
     ]

@@ -1548,7 +1548,7 @@ mod fixture_tests {
         assert!(!snapshot.coverage.complete);
 
         let fixture_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals/fixtures/usage-v1.json");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usage-v1.json");
 
         if std::env::var_os("DX_UPDATE_USAGE_FIXTURE").is_some() {
             snapshot.coverage.generated_at = 1797249600;
