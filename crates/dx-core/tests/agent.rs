@@ -253,6 +253,51 @@ impl Tool for ToggledTool {
     }
 }
 
+/// Returns more output than the context allows, so the agent boundary must
+/// bound it.
+struct HugeOutputTool;
+
+#[async_trait]
+impl Tool for HugeOutputTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "huge".to_owned(),
+            description: "returns a huge result".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("é".repeat(1_000_000)))
+    }
+}
+
+/// Fails with a huge error message, which must also be bounded.
+struct HugeErrorTool;
+
+#[async_trait]
+impl Tool for HugeErrorTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "huge-error".to_owned(),
+            description: "fails with a huge message".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::Failed("x".repeat(2_000_000)))
+    }
+}
+
 /// Turns the switch `ToggledTool` reads, so one step can change the next
 /// request's tool list.
 struct FlipTool {
@@ -840,6 +885,48 @@ async fn reasoning_is_forwarded_before_text_and_never_enters_the_conversation() 
             .messages()
             .iter()
             .any(|message| message.text().contains("public answer"))
+    );
+}
+
+#[tokio::test]
+async fn reasoning_is_journaled_display_only_and_never_enters_the_conversation() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![vec![
+            Ok(ProviderEvent::ReasoningDelta("first ".to_owned())),
+            Ok(ProviderEvent::ReasoningDelta("second".to_owned())),
+            Ok(ProviderEvent::TextDelta("public answer".to_owned())),
+            Ok(ProviderEvent::Finished(FinishReason::Stop)),
+        ]]),
+        Vec::new(),
+    );
+    let journal = Arc::new(FailingJournal::default());
+
+    harness
+        .agent
+        .set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+    harness.run().await.expect("turn");
+
+    assert_eq!(
+        journal.reasoning.lock().unwrap().as_slice(),
+        ["first second"],
+        "every reasoning chunk must be journaled verbatim"
+    );
+    assert!(!journal.messages.lock().unwrap().is_empty());
+    assert!(
+        harness
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| !message.text().contains("first") && !message.text().contains("second")),
+        "reasoning entered the conversation: {:?}",
+        harness.conversation.messages()
+    );
+    assert!(
+        harness
+            .conversation
+            .messages()
+            .iter()
+            .any(|message| message.text() == "public answer")
     );
 }
 
@@ -2748,8 +2835,10 @@ struct FailingJournal {
     fail_attempt: bool,
     fail_message: bool,
     messages: Mutex<Vec<dx_core::Message>>,
+    reasoning: Mutex<Vec<String>>,
     attempts: Mutex<Vec<dx_core::ModelAttempt>>,
     usage: Mutex<Vec<dx_core::UsageRecord>>,
+    compactions: Mutex<Vec<dx_core::CompactionRecord>>,
     fail_dispatch: bool,
     fail_result: bool,
     dispatches: Arc<AtomicUsize>,
@@ -2767,6 +2856,14 @@ impl dx_core::AgentJournal for FailingJournal {
         }
 
         self.messages.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+
+    async fn record_reasoning(
+        &self,
+        reasoning: &dx_core::ReasoningRecord,
+    ) -> Result<(), dx_core::JournalError> {
+        self.reasoning.lock().unwrap().push(reasoning.text.clone());
         Ok(())
     }
 
@@ -2815,8 +2912,9 @@ impl dx_core::AgentJournal for FailingJournal {
 
     async fn record_compaction(
         &self,
-        _projection: &dx_core::CompactionRecord,
+        projection: &dx_core::CompactionRecord,
     ) -> Result<(), dx_core::JournalError> {
+        self.compactions.lock().unwrap().push(projection.clone());
         Ok(())
     }
 
@@ -3362,6 +3460,7 @@ impl Provider for WindowEnforcingProvider {
                          max_tokens exceed the {} token window",
                         self.window
                     ),
+                    retry_after_ms: None,
                 },
             )]));
         }
@@ -3476,6 +3575,477 @@ async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
         sent_estimate + sent_budget <= WINDOW,
         "the sent request must fit the window: {sent_estimate} + {sent_budget}"
     );
+}
+
+/// A provider rejection for exceeding the model context window, in the shape
+/// OpenAI-compatible routes use.
+fn context_overflow_error() -> ProviderError {
+    ProviderError::Upstream {
+        status: 400,
+        message: "This model's maximum context length is 32000 tokens. However, you \
+                  requested 40000 tokens (38000 in the messages, 2000 in the completion). \
+                  Please reduce the length of the messages."
+            .to_owned(),
+        retry_after_ms: None,
+    }
+}
+
+fn compaction_agent(
+    provider: ScriptedProvider,
+    tools: Vec<Box<dyn Tool>>,
+    max_output_tokens: Option<u32>,
+    compactor: Arc<FixedCompactor>,
+) -> Agent {
+    let mut registry = ToolRegistry::new();
+
+    for tool in tools {
+        registry.register_arc(Arc::from(tool));
+    }
+
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+    config.model.max_output_tokens = max_output_tokens;
+
+    let mut agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(compactor);
+
+    agent
+}
+
+#[tokio::test]
+async fn a_provider_context_overflow_forces_compaction_and_retries_to_success() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        vec![Err(context_overflow_error())],
+        ScriptedProvider::text_step("recovered"),
+    ]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(20),
+        Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "a compact summary".to_owned(),
+                chunks: 1,
+            }),
+            called: Arc::clone(&called),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let mut conversation = compactable_conversation(9);
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the bounded retry must fit the window");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(agent.projection().is_some());
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 2, "one rejected request and one retry");
+    assert!(
+        requests[1].messages.len() < requests[0].messages.len(),
+        "the retry must carry the compacted history"
+    );
+    assert!(
+        requests[1]
+            .system
+            .contains("[earlier conversation summary]")
+    );
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    assert!(
+        observed.iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning { message } if message.contains("context length")
+        )),
+        "{observed:?}"
+    );
+    assert!(
+        observed
+            .iter()
+            .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })),
+        "{observed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_context_overflow_after_a_tool_step_retries_without_replaying_the_tool() {
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![call("call-1", "count")]),
+        vec![Err(context_overflow_error())],
+        ScriptedProvider::text_step("done"),
+    ]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        vec![Box::new(CountingTool::new(
+            "count",
+            ToolEffect::ReadOnly,
+            Arc::clone(&tool_calls),
+        ))],
+        Some(20),
+        Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "tool turn summary".to_owned(),
+                chunks: 1,
+            }),
+            called: Arc::new(AtomicUsize::new(0)),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let mut conversation = compactable_conversation(9);
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn recovers after one tool step");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(
+        tool_calls.load(Ordering::SeqCst),
+        1,
+        "a rejected next request must not replay the completed tool call"
+    );
+
+    let results: Vec<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .collect();
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].call_id.as_str(), "call-1");
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 3, "tool call, rejected request, retry");
+    assert_eq!(
+        requests[2]
+            .messages
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .filter(|result| result.call_id.as_str() == "call-1")
+            .count(),
+        1,
+        "the retry must carry the tool result exactly once"
+    );
+}
+
+#[tokio::test]
+async fn repeated_context_overflow_is_bounded_and_fails_clearly() {
+    let provider = ScriptedProvider::new(vec![
+        vec![Err(context_overflow_error())],
+        vec![Err(context_overflow_error())],
+        vec![Err(context_overflow_error())],
+        vec![Err(context_overflow_error())],
+    ]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(20),
+        Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "summary".to_owned(),
+                chunks: 1,
+            }),
+            called: Arc::new(AtomicUsize::new(0)),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let mut conversation = compactable_conversation(9);
+    let before = conversation.clone();
+    let (emitter, _events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let error = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect_err("recovery must give up after its bound");
+
+    assert!(
+        matches!(error, AgentError::ContextOverflow(_)),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("context window"), "{error}");
+    assert_eq!(
+        requests.lock().expect("request log").len(),
+        3,
+        "one initial request plus two bounded recoveries"
+    );
+    assert_eq!(conversation, before, "history must not be rewritten");
+}
+
+#[tokio::test]
+async fn overflow_with_a_failing_compaction_retries_with_a_reduced_output_budget() {
+    let provider = ScriptedProvider::new(vec![
+        vec![Err(context_overflow_error())],
+        ScriptedProvider::text_step("recovered"),
+    ]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(64),
+        Arc::new(FixedCompactor {
+            outcome: Err(dx_core::CompactionError::Failed(
+                "summary provider failed".to_owned(),
+            )),
+            called: Arc::new(AtomicUsize::new(0)),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let mut conversation = compactable_conversation(9);
+    let original = conversation.clone();
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the reduced output budget fits the window");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert!(
+        agent.projection().is_none(),
+        "a failed summary must not commit a projection"
+    );
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 2, "rejected request then reduced retry");
+    assert_eq!(requests[0].max_output_tokens, Some(64));
+    assert_eq!(requests[1].max_output_tokens, Some(32));
+    assert!(
+        conversation.messages().starts_with(original.messages()),
+        "the original conversation must be retained"
+    );
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    assert!(
+        observed.iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning { message }
+                if message.contains("compaction could not preserve room")
+                    && message.contains("32 tokens")
+        )),
+        "{observed:?}"
+    );
+}
+
+#[tokio::test]
+async fn overflow_with_a_failing_compaction_and_no_output_room_fails_clearly() {
+    let provider = ScriptedProvider::new(vec![vec![Err(context_overflow_error())]]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(1),
+        Arc::new(FixedCompactor {
+            outcome: Err(dx_core::CompactionError::Failed(
+                "summary provider failed".to_owned(),
+            )),
+            called: Arc::new(AtomicUsize::new(0)),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let mut conversation = compactable_conversation(9);
+    let before = conversation.clone();
+    let (emitter, _events) = EventEmitter::channel();
+    let error = agent
+        .run(&mut conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect_err("no recovery remains");
+
+    assert!(
+        matches!(error, AgentError::ContextOverflow(_)),
+        "unexpected error: {error}"
+    );
+    let message = error.to_string();
+
+    assert!(message.contains("compaction also failed"), "{message}");
+    assert!(message.contains("summary provider failed"), "{message}");
+    assert_eq!(requests.lock().expect("request log").len(), 1);
+    assert!(agent.projection().is_none());
+    assert_eq!(conversation, before);
+}
+
+#[tokio::test]
+async fn an_oversized_summary_is_capped_before_projection_and_journal() {
+    const OUTPUT_BUDGET: u32 = 4_000;
+    let journal = Arc::new(FailingJournal::default());
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(OUTPUT_BUDGET),
+        Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "é".repeat(500_000),
+                chunks: 1,
+            }),
+            called: Arc::clone(&called),
+            prefix_len: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+
+    agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+    let limits = dx_core::compaction::CompactionLimits {
+        context_limit: TEST_CONTEXT_LIMIT,
+        max_output_tokens: Some(OUTPUT_BUDGET),
+    };
+    let limit = dx_core::compaction::summary_byte_limit(limits);
+    let mut conversation = compactable_conversation(10);
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+    let outcome = agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("an oversized summary must not prevent the turn");
+
+    assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+
+    let projection = agent.projection().expect("projection");
+
+    assert!(
+        projection.summary.len() <= limit,
+        "summary {} bytes exceeds {limit}",
+        projection.summary.len()
+    );
+    assert!(projection.summary.contains("summary truncated"));
+
+    let compactions = journal.compactions.lock().unwrap();
+
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(compactions[0].summary, projection.summary);
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    assert!(
+        observed.iter().any(|event| matches!(
+            event,
+            AgentEvent::Warning { message } if message.contains("summary was truncated")
+        )),
+        "{observed:?}"
+    );
+    assert!(
+        observed.iter().any(|event| matches!(
+            event,
+            AgentEvent::CompactionFinished { summary_chars, .. }
+                if *summary_chars <= projection.summary.chars().count()
+        )),
+        "{observed:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_results_and_errors_are_bounded_by_the_agent_output_limit() {
+    const LIMIT: usize = 4_096;
+    let mut registry = ToolRegistry::new();
+
+    registry.register(HugeOutputTool);
+    registry.register(HugeErrorTool);
+
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::tool_step(vec![
+            ToolCall::new("call-ok", "huge", json!({})),
+            ToolCall::new("call-err", "huge-error", json!({})),
+        ]),
+        ScriptedProvider::text_step("done"),
+    ]);
+    let mut context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
+
+    context.max_output_bytes = LIMIT;
+
+    let agent = Agent::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Policy::new(Mode::Coding),
+        AgentConfig::new("test/model", "you are a test agent"),
+        context,
+    );
+    let mut conversation = Conversation::new();
+    let (emitter, mut events) = EventEmitter::channel();
+    let cancel = CancellationToken::new();
+
+    agent
+        .run(&mut conversation, &emitter, &cancel)
+        .await
+        .expect("the turn succeeds with bounded results");
+
+    let results: Vec<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(dx_core::Message::results)
+        .collect();
+
+    assert_eq!(results.len(), 2);
+
+    for result in &results {
+        assert!(
+            result.content.len() <= LIMIT,
+            "{} result is {} bytes",
+            result.call_id,
+            result.content.len()
+        );
+        assert!(
+            result.truncated,
+            "{} was not marked truncated",
+            result.call_id
+        );
+        assert!(
+            result.content.is_char_boundary(result.content.len()),
+            "{} split a character",
+            result.call_id
+        );
+        assert!(result.content.contains("truncated"));
+    }
+    assert!(results[0].content.starts_with('é'));
+    assert!(results[0].status == ToolStatus::Ok);
+    assert!(results[1].content.starts_with('x'));
+    assert!(results[1].status == ToolStatus::Error);
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+    let event_results: Vec<_> = observed
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(event_results.len(), 2);
+
+    for content in event_results {
+        assert!(
+            content.len() <= LIMIT,
+            "event content is {} bytes",
+            content.len()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

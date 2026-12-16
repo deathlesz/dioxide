@@ -244,7 +244,11 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .args(["--resume", id.to_str().unwrap(), "run", "continue"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("no openrouter credential"));
+        .stderr(
+            predicates::str::contains("no openrouter credential")
+                .and(predicates::str::contains("dx login openrouter"))
+                .and(predicates::str::contains("/login openrouter")),
+        );
     project
         .command()
         .env("DX_MODEL", "openai:vendor/test-model")
@@ -1508,6 +1512,37 @@ async fn the_models_command_honors_the_catalog_deadline() {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(stderr.contains("timed out"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_failure_with_no_models_is_reported_once() {
+    let reply = Reply::status(500, "{\"error\":{\"message\":\"catalog unavailable\"}}");
+    let server = FakeServer::start_with_models_reply(Vec::new(), reply).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["models"])
+        .output()
+        .expect("run dx models");
+
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        stderr
+            .matches("could not load the openrouter model catalog")
+            .count(),
+        1,
+        "the failing catalog was reported more than once: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("catalog unavailable").count(),
+        1,
+        "the provider detail was repeated: {stderr}"
+    );
+    assert!(!stderr.contains("warning:"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5565,6 +5600,71 @@ fn wait_for_child_request(server: &FakeServer) {
     }
 }
 
+/// Wait until a file contains `needle`, bounded so a broken turn fails fast.
+fn wait_for_file_contains(path: &std::path::Path, needle: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        if std::fs::read_to_string(path)
+            .map(|text| text.contains(needle))
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never contained {needle:?}: {:?}",
+            path.display(),
+            std::fs::read_to_string(path)
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until the server has received at least one request.
+fn wait_for_requests(server: &FakeServer) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        if !server.requests().is_empty() {
+            return;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never contacted the provider"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait for a spawned process with a hard deadline, so a cleanup bug fails the
+/// test instead of hanging the suite.
+fn wait_with_output_bounded(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> std::process::Output {
+    let deadline = std::time::Instant::now() + timeout;
+
+    loop {
+        if child.try_wait().expect("poll child").is_some() {
+            return child.wait_with_output().expect("collect child output");
+        }
+
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+
+            panic!("the dx process did not exit within {timeout:?}");
+        }
+
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Wait until the journal records the named member.
 fn wait_for_member(journal: &std::path::Path, name: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -6070,6 +6170,180 @@ async fn a_plain_headless_run_carries_no_swarm_completion_event() {
             || *kind == "run_finished"
             || kind.starts_with("member_")),
         "{types:?}"
+    );
+}
+
+/// SIGTERM while waiting for a model answer exits 143 without hanging on the
+/// gated reply, and leaves a resumable journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_while_idle_exits_cleanly_and_the_session_resumes() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("ANSWER-THAT-NEVER-ARRIVES"))
+            .with_gate(std::sync::Arc::clone(&gate)),
+    ])
+    .await;
+    let mut project = Project::new(&server);
+    let running = project
+        .raw_command()
+        .args(["run", "wait for the model", "--format", "json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the run");
+
+    wait_for_journal(&project);
+    wait_for_requests(&server);
+
+    let status = std::process::Command::new(bash_on_path())
+        .args(["-c", &format!("kill -TERM {}", running.id())])
+        .status()
+        .expect("send SIGTERM");
+
+    assert!(status.success(), "SIGTERM was not delivered");
+
+    let output = wait_with_output_bounded(running, Duration::from_secs(20));
+
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "SIGTERM must exit through the graceful path; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The session remains resumable after the clean signal shutdown: a fresh
+    // process loads it and the earlier prompt is history, not replayed work.
+    let id = session_id(&project);
+    let resumed_server = FakeServer::start(vec![Reply::body(text_stream("continued"))]).await;
+    project.base_url = resumed_server.base_url();
+
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "carry on", "--format", "json"])
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "resume after SIGTERM failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = resumed_server.requests();
+
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let messages = &requests[0].body["messages"];
+
+    assert_eq!(messages[1]["content"], json!("wait for the model"));
+    assert_eq!(messages[2]["content"], json!("carry on"));
+}
+
+/// SIGTERM mid-tool cancels the in-flight call, records it indeterminate and
+/// never replays it on resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_during_a_tool_records_indeterminate_and_never_replays_it() {
+    let marker_dir = TempDir::new().expect("marker dir");
+    let marker = marker_dir.path().join("sigterm-marker");
+    let command = format!(
+        "echo started >> '{}'; sleep 60; echo done >> '{}'",
+        marker.display(),
+        marker.display()
+    );
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-sleep",
+            "bash",
+            &json!({ "command": command }),
+        )),
+        Reply::body(text_stream("resumed after signal")),
+    ])
+    .await;
+    let mut project = Project::new(&server);
+    let running = project
+        .raw_command()
+        .args(["run", "run a long tool", "--format", "json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the run");
+
+    let journal = wait_for_journal(&project);
+
+    // The dispatch intent is synced before the tool can run, so the marker
+    // proves the tool started only after its intent was durable.
+    wait_for_file_contains(&marker, "started");
+    assert!(
+        !journal_records(&journal, "dispatch").is_empty(),
+        "the dispatch intent was not journaled before the tool ran"
+    );
+
+    let status = std::process::Command::new(bash_on_path())
+        .args(["-c", &format!("kill -TERM {}", running.id())])
+        .status()
+        .expect("send SIGTERM");
+
+    assert!(status.success(), "SIGTERM was not delivered");
+
+    let output = wait_with_output_bounded(running, Duration::from_secs(20));
+
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let results = journal_records(&journal, "tool_result");
+
+    assert!(
+        results.iter().any(|record| {
+            record["result"]["call_id"] == "call-sleep"
+                && record["result"]["status"] == "indeterminate"
+        }),
+        "the cancelled call must be recorded indeterminate: {results:?}"
+    );
+    let marker_text = std::fs::read_to_string(&marker).expect("marker");
+    assert!(marker_text.contains("started"), "{marker_text}");
+    assert!(
+        !marker_text.contains("done"),
+        "the cancelled tool kept running after SIGTERM: {marker_text}"
+    );
+
+    // Resume with a fresh server: the interrupted call is not dispatched again.
+    let id = session_id(&project);
+    let resumed_server =
+        FakeServer::start(vec![Reply::body(text_stream("resumed after signal"))]).await;
+    project.base_url = resumed_server.base_url();
+
+    let output = project
+        .command()
+        .args(["run", "--resume", &id, "carry on", "--format", "json"])
+        .output()
+        .expect("resume");
+
+    assert!(
+        output.status.success(),
+        "resume after SIGTERM failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = resumed_server.requests();
+
+    assert_eq!(
+        requests.len(),
+        1,
+        "resume replayed the interrupted tool: {requests:?}"
+    );
+    assert_eq!(
+        journal_records(&journal, "dispatch").len(),
+        1,
+        "resume dispatched a second call"
+    );
+    assert!(
+        !std::fs::read_to_string(&marker)
+            .expect("marker")
+            .contains("done"),
+        "the interrupted tool was replayed"
     );
 }
 

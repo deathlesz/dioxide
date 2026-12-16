@@ -1,6 +1,8 @@
 mod support;
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -259,6 +261,84 @@ async fn wait_for_journal_count(fixture: &TuiFixture, needle: &str, count: usize
         "journal never contained {count} copies of {needle:?}: {}",
         session_journal(fixture)
     );
+}
+
+/// Every file under `root`, by relative path, with its bytes.
+fn state_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+
+            if metadata.is_dir() {
+                collect(root, &path, files);
+            } else if metadata.is_file() {
+                let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+
+                if let Ok(bytes) = std::fs::read(&path) {
+                    files.insert(relative, bytes);
+                }
+            }
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    collect(root, root, &mut files);
+    files
+}
+
+/// Wait until the state directory stops changing, then return its contents.
+async fn settled_state_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut previous = state_snapshot(root);
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let current = state_snapshot(root);
+
+        if current == previous {
+            return current;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "session state never settled: {:?}",
+            current.keys().collect::<Vec<_>>()
+        );
+        previous = current;
+    }
+}
+
+/// The latest tick number the background shell wrote, or zero before its first.
+fn latest_tick(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.lines().rev().find_map(|line| line.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+async fn wait_for_ticks(path: &Path, at_least: u32) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    loop {
+        if latest_tick(path) >= at_least {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the background shell stopped ticking at {}: waiting for {at_least}",
+            latest_tick(path)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn tiny_png() -> Vec<u8> {
@@ -1565,7 +1645,8 @@ async fn idle_tui_stops_redrawing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_terminal_is_restored_after_a_provider_error() {
-    let server = FakeServer::start(vec![Reply::status(500, "{\"error\":\"boom\"}")]).await;
+    // A non-retryable status reports the provider error without a retry wait.
+    let server = FakeServer::start(vec![Reply::status(400, "{\"error\":\"boom\"}")]).await;
     let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
 
@@ -1660,6 +1741,110 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
         session.text()
     );
     let (success, _) = session.quit();
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrapped_and_multiline_drafts_keep_their_rows_and_move_by_visual_row() {
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("wrapped answer")),
+        Reply::body(text_stream("multiline answer")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+    let timeout = Duration::from_secs(20);
+
+    assert!(session.wait_for_ready(timeout));
+    assert!(
+        session.wait_for_input_ready(timeout),
+        "the interface never consumed a keystroke: {}",
+        session.text()
+    );
+
+    let long = format!("PREFIX-{}-SUFFIX", "a".repeat(240));
+    session.send(format!("\x1b[200~{long}\x1b[201~").as_bytes());
+    assert!(
+        session.wait_for_visible("SUFFIX", timeout),
+        "the wrapped tail was hidden: {:?}",
+        session.screen
+    );
+
+    // Home moves to the start of the last visual row, not the logical line,
+    // and the draft keeps all six rows visible.
+    session.send(b"\x01");
+    session.send(b"X");
+    assert!(
+        session.wait_for_visible("Xaaaaaaaa", timeout),
+        "Home did not move inside the wrapped row: {:?}",
+        session.screen
+    );
+    assert!(
+        session.visible.contains("PREFIX-"),
+        "the composer collapsed and hid the draft: {:?}",
+        session.screen
+    );
+    assert!(session.visible.contains("SUFFIX"), "{:?}", session.screen);
+
+    session.send(b"\x05");
+    session.send(b"Y");
+    assert!(
+        session.wait_for_visible("SUFFIXY", timeout),
+        "End did not reach the wrapped row's end: {:?}",
+        session.screen
+    );
+    session.send(b"\r");
+    assert!(
+        session.wait_for("wrapped answer", timeout),
+        "{:?}",
+        session.screen
+    );
+
+    let journal = session_journal(&fixture);
+
+    assert!(journal.contains("PREFIX-"), "{journal}");
+    assert!(
+        !journal.contains("XPREFIX-"),
+        "Home jumped to the logical start: {journal}"
+    );
+    assert!(journal.contains("SUFFIXY"), "{journal}");
+
+    // A multiline draft sizes from all its lines, so moving up to the middle
+    // row does not hide the last one.
+    session.send(b"\x1b[200~first line\nsecond row\nthird line\x1b[201~");
+    assert!(
+        session.wait_for_visible("third line", timeout),
+        "{:?}",
+        session.screen
+    );
+    session.send(b"\x1b[A");
+    session.send(b"X");
+    assert!(
+        session.wait_for_visible("second rowX", timeout),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.visible.contains("first line") && session.visible.contains("third line"),
+        "the composer collapsed around the cursor row: {:?}",
+        session.screen
+    );
+    session.send(b"\r");
+    assert!(
+        session.wait_for("multiline answer", timeout),
+        "{:?}",
+        session.screen
+    );
+
+    let journal = session_journal(&fixture);
+
+    assert!(
+        journal.contains("first line\\nsecond rowX\\nthird line"),
+        "{journal}"
+    );
+
+    let (success, _screen) = session.quit();
+
     assert!(success);
 }
 
@@ -2702,7 +2887,8 @@ async fn a_multi_select_question_collects_checks_and_a_typed_answer() {
 async fn a_failed_turn_holds_the_queue_until_alt_up() {
     let gate = Arc::new(Notify::new());
     let server = FakeServer::start(vec![
-        Reply::status(500, "{\"error\":\"boom\"}").with_gate(Arc::clone(&gate)),
+        // A non-retryable rejection must not consume the queued follow-up's reply.
+        Reply::status(400, "{\"error\":\"boom\"}").with_gate(Arc::clone(&gate)),
         Reply::body(text_stream("queued after resume")),
     ])
     .await;
@@ -3661,6 +3847,57 @@ async fn slash_completion_filters_and_tab_completes_a_command() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_runs_only_exact_commands_and_refuses_stray_tokens() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+    let timeout = Duration::from_secs(20);
+
+    assert!(session.wait_for_ready(timeout));
+    session.send(b"/pla\r");
+
+    assert!(
+        session.wait_for("unknown command /pla", timeout),
+        "a partial command was accepted: {:?}",
+        session.screen
+    );
+    assert!(!session_journal(&fixture).contains("\"mode\":\"plan\""));
+
+    session.send(b"/plan extra\r");
+    assert!(
+        session.wait_for("usage: /plan", timeout),
+        "a stray argument was accepted: {:?}",
+        session.screen
+    );
+    assert!(!session_journal(&fixture).contains("\"mode\":\"plan\""));
+
+    session.send(b"/reasoning \r");
+    assert!(
+        session.wait_for_visible("reasoning level", timeout),
+        "Enter accepted the completion row instead of opening the picker: {:?}",
+        session.screen
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("reasoning level", timeout),
+        "{:?}",
+        session.screen
+    );
+
+    // Tab still completes a partial command; Enter runs the completed exact one.
+    session.send(b"/pla\t\r");
+    wait_for_journal(&fixture, "\"mode\":\"plan\"").await;
+    assert!(
+        server.requests().is_empty(),
+        "a command-only session reached the provider"
+    );
+
+    let (success, _screen) = session.quit();
+
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chatgpt_sign_in_masks_paste_and_cancel_does_not_start_a_turn() {
     let server = FakeServer::start(vec![]).await;
     let fixture = TuiFixture::new(&server);
@@ -4225,6 +4462,172 @@ async fn a_background_bash_card_streams_output_before_the_process_exits() {
         !journal.contains("process_progress"),
         "display-only progress was journaled: {journal}"
     );
+}
+
+/// While a background process keeps writing, its progress stays in memory: it
+/// does not rewrite state files, grow the journal, or reach the exit notice
+/// beyond its bounded tail. A natural exit appends exactly one notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_background_output_never_rewrites_state_and_adds_one_bounded_notice() {
+    let gate_dir = TempDir::new().expect("gate dir");
+    let gate = gate_dir.path().join("release");
+    let ticks = gate_dir.path().join("ticks");
+    let padding = "x".repeat(120);
+    let command = format!(
+        "i=0; while [ ! -e '{gate}' ]; do i=$((i+1)); printf '%s%04d %s\\n' 'bg-''tick-' \"$i\" \
+         '{padding}'; printf '%s\\n' \"$i\" >> '{ticks}'; sleep 0.02; done; printf '%s\\n' \
+         'bg-''final'",
+        gate = gate.display(),
+        padding = padding,
+        ticks = ticks.display(),
+    );
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-bg",
+            "bash",
+            &serde_json::json!({ "command": command, "background": true }),
+        )),
+        Reply::body(text_stream("PROCESS-STARTED")),
+        Reply::body(text_stream("PROCESS-DONE-SEEN")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+    session.send(b"start the periodic writer\r");
+
+    assert!(
+        session.wait_for("PROCESS-STARTED", Duration::from_secs(20)),
+        "the first turn never finished: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for("bg-tick-", Duration::from_secs(20)),
+        "the background output never streamed: {:?}",
+        session.screen
+    );
+
+    wait_for_ticks(&ticks, 5).await;
+
+    let state_root = fixture.home.path().join("state");
+    let baseline_state = settled_state_snapshot(&state_root).await;
+    let baseline_journal = session_journal(&fixture);
+
+    assert!(
+        !baseline_journal.is_empty(),
+        "the session was never written"
+    );
+    assert!(
+        !baseline_journal.contains("bg-tick-"),
+        "background progress reached the journal: {baseline_journal}"
+    );
+    assert!(
+        !baseline_journal.contains("process_progress"),
+        "display-only progress was journaled: {baseline_journal}"
+    );
+
+    // Watch the process write several more ticks across more than one progress
+    // flush interval while the state directory must stay byte-for-byte equal.
+    let started = latest_tick(&ticks);
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while latest_tick(&ticks) < started + 20 {
+        assert_eq!(
+            state_snapshot(&state_root),
+            baseline_state,
+            "background progress changed state files"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the background shell stopped ticking at {}: waiting for {}",
+            latest_tick(&ticks),
+            started + 20
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        session_journal(&fixture),
+        baseline_journal,
+        "a running background process appended to the journal"
+    );
+
+    std::fs::write(&gate, "go").expect("release the gate");
+
+    assert!(
+        session.wait_for("PROCESS-DONE-SEEN", Duration::from_secs(20)),
+        "the exit notice never woke the agent: {:?}",
+        session.screen
+    );
+    wait_for_journal(&fixture, "<process_notice").await;
+
+    let journal_after = session_journal(&fixture);
+
+    assert!(
+        journal_after.starts_with(&baseline_journal),
+        "the journal was rewritten instead of appended"
+    );
+
+    let appended = &journal_after[baseline_journal.len()..];
+    let mut notice_text = None;
+
+    for line in appended.lines() {
+        if line.contains("<process_notice") {
+            assert!(notice_text.is_none(), "more than one notice was appended");
+
+            let record: serde_json::Value =
+                serde_json::from_str(line).expect("a valid journal record");
+            let text = record["message"]["content"]
+                .as_array()
+                .and_then(|content| content.iter().find_map(|item| item["text"].as_str()))
+                .expect("the notice text");
+            notice_text = Some(text.to_owned());
+        } else {
+            assert!(
+                !line.contains("bg-tick-"),
+                "progress reached a non-notice record: {line}"
+            );
+            assert!(
+                !line.contains("process_progress"),
+                "display-only progress was journaled: {line}"
+            );
+        }
+    }
+
+    let text = notice_text.expect("one process notice was appended");
+    let row = match dx_core::notice::parse_notice(&text) {
+        Some(dx_core::notice::NoticeRow::Process(row)) => row,
+        other => panic!("expected a process notice, got {other:?}: {text}"),
+    };
+
+    assert_eq!(row.process_id, "process-1");
+    assert_eq!(row.state, "exited");
+    assert_eq!(row.exit_code, Some(0));
+    assert!(
+        row.total_bytes > dx_core::notice::PROCESS_NOTICE_TAIL as u64,
+        "the notice was not over the tail limit: {} bytes",
+        row.total_bytes
+    );
+    assert!(
+        row.output_tail.len() <= dx_core::notice::PROCESS_NOTICE_TAIL,
+        "the notice tail exceeded its bound: {} bytes",
+        row.output_tail.len()
+    );
+    assert!(
+        row.output_tail.contains("bg-final"),
+        "the notice tail lost the final output: {}",
+        row.output_tail
+    );
+    assert!(
+        !row.output_tail.contains("bg-tick-0001"),
+        "the notice carried more than its bounded tail: {}",
+        row.output_tail
+    );
+
+    let (success, _screen) = session.quit();
+
+    assert!(success);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5617,8 +6020,103 @@ async fn a_file_created_during_a_turn_is_mentionable_afterwards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn skill_with_a_prompt_loads_it_and_runs_the_prompt_in_one_turn() {
+async fn skill_with_a_value_substitutes_it_in_the_body_and_runs_one_turn() {
     let server = FakeServer::start(vec![Reply::body(text_stream("combined answer"))]).await;
+    let fixture = TuiFixture::new(&server);
+
+    fixture.write_user_skill(
+        "review",
+        "Review a change.",
+        "SKILL-BODY-SENTINEL: review $ARGUMENTS carefully and note $ARGUMENTS.",
+    );
+
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+    wait_for_skills(&mut session).await;
+    session.send(b"/skill review SUMMARIZE-THE-CHANGE\r");
+
+    assert!(
+        session.wait_for("Skill review", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for("combined answer", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    let screen = session.text();
+    assert!(
+        !screen.contains("SUMMARIZE-THE-CHANGE"),
+        "the value was echoed as a plain prompt: {screen:?}"
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 1, "the skill value ran in one turn");
+
+    let messages = requests[0].body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    let skill = messages
+        .iter()
+        .position(|content| content.contains("<skill name=\"review\""))
+        .expect("skill message");
+
+    assert!(
+        messages[skill]
+            .contains("SKILL-BODY-SENTINEL: review SUMMARIZE-THE-CHANGE carefully and note SUMMARIZE-THE-CHANGE."),
+        "{messages:?}"
+    );
+    assert!(!messages[skill].contains("$ARGUMENTS"), "{messages:?}");
+    assert!(
+        !messages.contains(&"SUMMARIZE-THE-CHANGE"),
+        "the value became a separate plain prompt: {messages:?}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|content| content.contains("SUMMARIZE-THE-CHANGE"))
+            .count(),
+        1,
+        "only the skill message carries the value: {messages:?}"
+    );
+
+    let journal = session_journal(&fixture);
+    let user_messages = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "message" && record["message"]["role"] == "user")
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        user_messages.len(),
+        1,
+        "the value was journaled as a plain prompt too: {journal}"
+    );
+    let text = user_messages[0]["message"]["content"][0]["text"]
+        .as_str()
+        .expect("journaled skill text");
+
+    assert!(
+        text.contains("SKILL-BODY-SENTINEL: review SUMMARIZE-THE-CHANGE carefully and note SUMMARIZE-THE-CHANGE."),
+        "{text}"
+    );
+    assert!(!text.contains("$ARGUMENTS"), "{text}");
+
+    let (success, _screen) = session.quit();
+
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_without_a_placeholder_rejects_a_value_without_a_turn() {
+    let server = FakeServer::start(Vec::new()).await;
     let fixture = TuiFixture::new(&server);
 
     fixture.write_user_skill(
@@ -5634,59 +6132,26 @@ async fn skill_with_a_prompt_loads_it_and_runs_the_prompt_in_one_turn() {
     session.send(b"/skill review SUMMARIZE-THE-CHANGE\r");
 
     assert!(
-        session.wait_for("Skill review", Duration::from_secs(20)),
+        session.wait_for("takes no value", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
     assert!(
-        session.wait_for("SUMMARIZE-THE-CHANGE", Duration::from_secs(20)),
-        "the attached prompt was not echoed: {:?}",
-        session.screen
-    );
-    assert!(
-        session.wait_for("combined answer", Duration::from_secs(20)),
+        !session.text().contains("Skill review"),
         "{:?}",
         session.screen
     );
-
-    let screen = session.text();
-    let card = screen.find("Skill review").expect("skill card");
-    let prompt = screen.find("SUMMARIZE-THE-CHANGE").expect("prompt echo");
-
-    assert!(card < prompt, "{screen:?}");
-
-    let requests = server.requests();
-
-    assert_eq!(requests.len(), 1, "the attached prompt ran in one turn");
-
-    let messages = requests[0].body["messages"]
-        .as_array()
-        .expect("messages")
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .collect::<Vec<_>>();
-    let skill = messages
-        .iter()
-        .position(|content| content.contains("<skill name=\"review\""))
-        .expect("skill message");
-    let prompt = messages
-        .iter()
-        .position(|content| *content == "SUMMARIZE-THE-CHANGE")
-        .expect("prompt message");
-
-    assert!(skill < prompt, "{messages:?}");
     assert!(
-        messages[skill].contains("SKILL-BODY-SENTINEL"),
-        "{messages:?}"
+        server.requests().is_empty(),
+        "the rejected value reached the provider"
     );
 
     let journal = session_journal(&fixture);
-    let skill = journal.find("SKILL-BODY-SENTINEL").expect("skill journal");
-    let prompt = journal
-        .find("SUMMARIZE-THE-CHANGE")
-        .expect("prompt journal");
 
-    assert!(skill < prompt, "{journal}");
+    assert!(
+        !journal.contains("SUMMARIZE-THE-CHANGE"),
+        "the rejected value was journaled as a prompt: {journal}"
+    );
 
     let (success, _screen) = session.quit();
 
@@ -6024,6 +6489,102 @@ async fn cancel_stops_children_a_parent_is_waiting_on() {
     let (success, screen) = session.quit();
 
     assert!(success, "the interface did not exit cleanly: {screen:?}");
+}
+
+/// SIGTERM mid-turn cancels the work, restores the terminal, pauses members,
+/// syncs the journal, and releases the session lock for a later resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_restores_the_terminal_pauses_members_and_releases_the_session() {
+    let child_gate = Arc::new(Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-spawn",
+            "spawn_agents",
+            &serde_json::json!({ "agents": [{ "prompt": "slow work" }] }),
+        ))
+        .for_parent(),
+        Reply::body(text_stream("child finished"))
+            .for_child_agent()
+            .with_gate(Arc::clone(&child_gate)),
+        Reply::body(tool_stream(
+            "call-wait",
+            "agent_wait",
+            &serde_json::json!({}),
+        ))
+        .for_parent(),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+
+    assert!(
+        session.wait_for_ready(Duration::from_secs(20)),
+        "the TUI never drew its prompt"
+    );
+    session.send(b"delegate and wait\r");
+    assert!(
+        session.wait_for("Agent a1", Duration::from_secs(20)),
+        "the child never started: {:?}",
+        session.screen
+    );
+    wait_for_journal(&fixture, "\"kind\":\"member_added\"").await;
+    let journal_id = single_session_id(&fixture);
+    let pid = session.child.process_id().expect("child pid");
+    let status = std::process::Command::new(bash_on_path())
+        .args(["-c", &format!("kill -TERM {pid}")])
+        .status()
+        .expect("send SIGTERM");
+
+    assert!(status.success(), "SIGTERM was not delivered");
+
+    let status = session
+        .wait_for_exit(Duration::from_secs(20))
+        .unwrap_or_else(|| {
+            let _ = session.child.kill();
+
+            panic!("dx did not exit after SIGTERM: {:?}", session.screen)
+        });
+
+    session.drain();
+    assert_eq!(
+        status.exit_code(),
+        143,
+        "SIGTERM should exit through the graceful 128+15 path"
+    );
+    assert!(
+        session.screen.contains("\u{1b}[?1049l"),
+        "the alternate screen was not restored on SIGTERM"
+    );
+    assert!(
+        session.screen.contains("\u{1b}[?1006l"),
+        "mouse capture was not disabled on SIGTERM"
+    );
+    assert!(
+        session.screen.contains("\u{1b}[?2004l"),
+        "bracketed paste was not disabled on SIGTERM"
+    );
+
+    wait_for_journal(&fixture, "\"status\":\"paused\"").await;
+
+    // The process released its exclusive session lock on exit, so a fresh
+    // interface can resume the session the signal left behind.
+    let mut command = fixture.command();
+
+    command.arg("--resume");
+    command.arg(&journal_id);
+    let mut resumed = Session::start_command(command);
+
+    assert!(
+        resumed.wait_for_ready(Duration::from_secs(20)),
+        "the session lock was left held after SIGTERM: {:?}",
+        resumed.screen
+    );
+    let (success, screen) = resumed.quit();
+
+    assert!(
+        success,
+        "the resumed interface did not exit cleanly: {screen:?}"
+    );
 }
 
 /// Esc interrupts the coordinator's own turn and leaves the children it started

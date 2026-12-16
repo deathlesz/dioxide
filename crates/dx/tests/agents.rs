@@ -2326,6 +2326,7 @@ async fn a_spawn_tools_edit_cannot_readd_a_disabled_tool() {
 /// snapshot taken before them admits the role silently and yields nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_that_names_a_task_tool_receives_it() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let server = FakeServer::start(vec![
         Reply::sse(chunked(
             tool_stream(
@@ -2334,9 +2335,12 @@ async fn a_role_that_names_a_task_tool_receives_it() {
                 &json!({ "agents": [{ "prompt": "look at the board", "role": "planner" }] }),
             ),
             5,
-        )),
+        ))
+        .for_parent(),
         Reply::sse(chunked(text_stream("the child saw the board"), 4)).for_child_agent(),
-        Reply::sse(chunked(text_stream("done"), 4)),
+        Reply::sse(chunked(text_stream("done"), 4))
+            .for_parent()
+            .with_gate(gate.clone()),
     ])
     .await;
 
@@ -2346,11 +2350,36 @@ async fn a_role_that_names_a_task_tool_receives_it() {
          [\"task_list\"]\n",
     );
 
-    let output = project
-        .command()
-        .args(["run", "delegate to the planner", "--format", "json"])
-        .output()
-        .expect("run dx");
+    // Hold the parent's final reply until the child has actually sent its
+    // request. Without this, a loaded scheduler can let the parent finish and
+    // pause the child before the child's first request ever leaves.
+    let run = std::thread::spawn(move || {
+        project
+            .command()
+            .args(["run", "delegate to the planner", "--format", "json"])
+            .output()
+            .expect("run dx")
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut child_request = None;
+
+    while child_request.is_none() && tokio::time::Instant::now() < deadline {
+        child_request = server.requests().into_iter().find(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("<subagent"))
+        });
+
+        if child_request.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    let request_count = server.requests().len();
+
+    gate.notify_one();
+
+    let output = run.join().expect("dx run thread");
 
     assert!(
         output.status.success(),
@@ -2358,32 +2387,8 @@ async fn a_role_that_names_a_task_tool_receives_it() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // A child runs beside the parent, so its request can land after `dx run`
-    // exits. Wait for it instead of racing the scheduler under load.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-
-    let mut child_request = None;
-
-    while child_request.is_none() {
-        child_request = server.requests().into_iter().find(|request| {
-            request.body["messages"][0]["content"]
-                .as_str()
-                .is_some_and(|prompt| prompt.contains("<subagent"))
-        });
-
-        if child_request.is_some() {
-            break;
-        }
-
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the child never made a request: {} requests",
-            server.requests().len()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-
-    let child_request = child_request.expect("a child request");
+    let child_request = child_request
+        .unwrap_or_else(|| panic!("the child never made a request: {request_count} requests"));
 
     let tools = child_request.body["tools"]
         .as_array()
@@ -3052,7 +3057,8 @@ async fn a_model_change_refuses_an_unauthenticated_route_an_unsupported_effort_a
     let cases = [
         (
             "call-route",
-            "needs a credential for opencode-go; run /login opencode-go first",
+            "needs a credential for opencode-go; run `dx login opencode-go` or `/login opencode-go` \
+             first",
         ),
         ("call-effort", "does not offer reasoning effort `minimal`"),
         (
