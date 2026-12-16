@@ -907,6 +907,7 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
     let mut overall = TotalsAcc::default();
     let mut by_model: BTreeMap<(String, Option<String>), TotalsAcc> = BTreeMap::new();
     let mut by_agent: BTreeMap<Option<String>, TotalsAcc> = BTreeMap::new();
+    let mut by_role = BTreeMap::<&str, TotalsAcc>::new();
     let mut by_purpose: BTreeMap<Purpose, TotalsAcc> = BTreeMap::new();
     let mut daily: BTreeMap<u64, TotalsAcc> = BTreeMap::new();
     let mut weekly: BTreeMap<u64, TotalsAcc> = BTreeMap::new();
@@ -936,8 +937,18 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
 
     let all_time = matches!(scope, UsageScope::AllTime);
 
-    for fact in facts.values() {
+    for ((session, _), fact) in &facts {
         overall.add_request(fact);
+        if let Some(agent) = fact.agent.as_deref()
+            && agent != "root"
+            && let Some(Some(role)) = scan
+                .roles
+                .get(session)
+                .and_then(|members| members.get(agent))
+        {
+            by_role.entry(role).or_default().add_request(fact);
+        }
+
         by_model
             .entry((fact.model.clone(), fact.route.clone()))
             .or_default()
@@ -1292,6 +1303,10 @@ pub(crate) fn reduce(scan: &HistoryScan, scope: UsageScope) -> UsageSnapshotV1 {
         totals,
         by_model,
         by_agent,
+        by_role: by_role
+            .into_iter()
+            .map(|(role, totals)| (role.to_owned(), totals.finish()))
+            .collect(),
         by_purpose,
         tools,
         performance,

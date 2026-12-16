@@ -3999,6 +3999,11 @@ fn fixture_snapshot(
             model: "vendor/model-a".to_owned(),
             totals: fixture_totals(requests, input, reported),
         }],
+        by_role: [
+            ("general".into(), small_totals(3)),
+            ("reviewer".into(), small_totals(2)),
+        ]
+        .into(),
         by_agent: vec![
             AgentBreakdown {
                 agent: Some("root".into()),
@@ -4094,6 +4099,7 @@ fn empty_snapshot(scope: dx_core::metrics::UsageScope) -> dx_core::metrics::Usag
         totals: dx_core::metrics::UsageTotalsV1::default(),
         by_model: Vec::new(),
         by_agent: Vec::new(),
+        by_role: Default::default(),
         by_purpose: Vec::new(),
         tools: Vec::new(),
         performance: dx_core::metrics::Performance::default(),
@@ -4190,6 +4196,9 @@ fn usage_tabs_render_each_scope() {
     for row in &mut session_snapshot.by_agent {
         row.totals.charges.reported_usd = Default::default();
     }
+    for totals in session_snapshot.by_role.values_mut() {
+        totals.charges.reported_usd = Default::default();
+    }
     let mut short = session_snapshot.by_model[0].clone();
     short.model = "界".into();
     session_snapshot.by_model.push(short);
@@ -4283,6 +4292,20 @@ fn usage_tabs_render_each_scope() {
         assert!(agents.contains(expected), "missing {expected}: {agents}");
     }
     assert_eq!(agents.matches("Subagents").count(), 1);
+    let mut group = agents
+        .lines()
+        .skip_while(|line| !line.contains("Subagents"));
+    let parent = group.next().unwrap();
+    let indent = parent.find("Subagents").unwrap() + 2;
+    for (role, requests) in [("General", "3"), ("Reviewer", "2")] {
+        let row = group.next().unwrap();
+        assert_eq!(row.find(role), Some(indent), "{agents}");
+        assert_eq!(
+            row.split_once(role).unwrap().1.split_whitespace().next(),
+            Some(requests)
+        );
+    }
+    assert!(parent.contains("████████░░░░░░░░"), "{parent}");
     assert!(
         agents
             .lines()
@@ -4326,8 +4349,8 @@ fn usage_tabs_render_each_scope() {
         "25.0%",
         "Cache read fraction",
         "35.0%",
-        "Request p50",
-        "Tool p50",
+        "p50",
+        "p95",
         "First delta",
         "Context estimates",
         "Instructions",
@@ -4341,6 +4364,33 @@ fn usage_tabs_render_each_scope() {
         );
     }
     assert!(screen.contains("keep this draft"), "{screen}");
+    for hidden in [
+        "Attempts",
+        "Retries",
+        "Failures",
+        "Billable generations",
+        "samples",
+        "terminal requests",
+    ] {
+        assert!(!performance.contains(hidden), "{performance}");
+    }
+    let end = |label: &str, value: &str| {
+        let row = performance
+            .lines()
+            .find(|line| line.contains(label) && line.contains(value))
+            .unwrap();
+        row.find(value).unwrap() + value.len()
+    };
+    assert_eq!(
+        end("Output speed", "38.5 tok/s"),
+        end("Failure rate", "25.0%")
+    );
+    assert_eq!(
+        end("Failure rate", "25.0%"),
+        end("Cache read fraction", "35.0%")
+    );
+    assert_eq!(end("Request", "120ms"), end("Tool", "9ms"));
+    assert_eq!(end("First delta", "80ms"), end("Tool", "42ms"));
     assert_eq!(
         draw(&mut app, 180, 80).lines().last().unwrap(),
         before_footer,

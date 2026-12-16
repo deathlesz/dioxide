@@ -289,7 +289,7 @@ fn push_snapshot(
             snapshot
                 .by_model
                 .iter()
-                .map(|row| (usage_model_label(row, models), &row.totals)),
+                .map(|row| TableRow::new(usage_model_label(row, models), &row.totals)),
         ),
         UsageSection::Agents => {
             push_agents(lines, theme, width, snapshot);
@@ -302,7 +302,7 @@ fn push_snapshot(
                 snapshot
                     .by_purpose
                     .iter()
-                    .map(|row| (purpose_label(row.purpose).into(), &row.totals)),
+                    .map(|row| TableRow::new(purpose_label(row.purpose), &row.totals)),
             );
         }
         UsageSection::Tools => push_tools(lines, theme, width, snapshot),
@@ -453,11 +453,44 @@ fn push_agents(
         group.output_tokens.merge(&t.output_tokens);
         group.charges.reported_usd.merge(&t.charges.reported_usd);
     }
-    let rows = ["Root", "Subagents", "unknown agent"]
-        .into_iter()
-        .zip(&groups)
-        .filter_map(|(name, t)| Some((name.to_owned(), t.as_ref()?)));
-    push_table(lines, theme, width, "Agent", rows);
+    let [root, children, unknown] = &groups;
+    let mut rows = Vec::new();
+    if let Some(t) = root {
+        rows.push(TableRow::new("Root", t));
+    }
+    if let Some(t) = children {
+        rows.push(TableRow::new("Subagents", t));
+        for (role, totals) in &snapshot.by_role {
+            let mut chars = role.chars();
+            if let Some(first) = chars.next() {
+                rows.push(TableRow {
+                    name: format!("  {}{}", first.to_uppercase(), chars.as_str()),
+                    totals,
+                    nested: true,
+                });
+            }
+        }
+    }
+    if let Some(t) = unknown {
+        rows.push(TableRow::new("unknown agent", t));
+    }
+    push_table(lines, theme, width, "Agent", rows.into_iter());
+}
+
+struct TableRow<'a> {
+    name: String,
+    totals: &'a UsageTotalsV1,
+    nested: bool,
+}
+
+impl<'a> TableRow<'a> {
+    fn new(name: impl Into<String>, totals: &'a UsageTotalsV1) -> Self {
+        Self {
+            name: name.into(),
+            totals,
+            nested: false,
+        }
+    }
 }
 
 fn push_table<'a>(
@@ -465,7 +498,7 @@ fn push_table<'a>(
     theme: Theme,
     width: usize,
     title: &str,
-    rows: impl Iterator<Item = (String, &'a UsageTotalsV1)>,
+    rows: impl Iterator<Item = TableRow<'a>>,
 ) {
     let rows: Vec<_> = rows.collect();
     if rows.is_empty() {
@@ -482,7 +515,11 @@ fn push_table<'a>(
             .map(u128::from)
             .sum::<u128>()
     };
-    let total = rows.iter().map(|(_, t)| tokens(t)).sum();
+    let total = rows
+        .iter()
+        .filter(|row| !row.nested)
+        .map(|row| tokens(row.totals))
+        .sum();
     let labels = [
         if width < 45 { "Req" } else { "Requests" },
         "Input",
@@ -491,7 +528,8 @@ fn push_table<'a>(
     ];
     let values: Vec<_> = rows
         .iter()
-        .map(|(_, t)| {
+        .map(|row| {
+            let t = row.totals;
             [
                 compact_count(t.logical_requests),
                 total_count(&t.input_tokens),
@@ -547,7 +585,8 @@ fn push_table<'a>(
         "Usage".into(),
         Style::default().fg(theme.dim),
     ));
-    for ((name, t), fields) in rows.into_iter().zip(values) {
+    for (row, fields) in rows.into_iter().zip(values) {
+        let t = row.totals;
         let bar = if !show_meter {
             String::new()
         } else if t.input_tokens.value().is_none() && t.output_tokens.value().is_none() {
@@ -556,7 +595,7 @@ fn push_table<'a>(
             meter(tokens(t), total)
         };
         lines.push(render(
-            &name,
+            &row.name,
             &fields.each_ref().map(String::as_str),
             bar,
             Style::default().fg(theme.fg),
@@ -739,84 +778,77 @@ fn push_performance(
     snapshot: &UsageSnapshotV1,
 ) {
     let performance = &snapshot.performance;
-    let speed = performance
-        .output_tokens_per_second
-        .map(|speed| format!("{speed:.1} tok/s"))
-        .unwrap_or_else(|| "—".to_owned());
-    let failure = performance
-        .failure_rate
-        .map(|rate| format!("{:.1}%", rate * 100.0))
-        .unwrap_or_else(|| "—".to_owned());
-    let cache = performance
-        .cache_read_fraction
-        .map(|fraction| format!("{:.1}%", fraction * 100.0))
-        .unwrap_or_else(|| "—".to_owned());
-    let counts = format!(
-        "Attempts {} · Retries {} · Failures {} · Billable generations {}",
-        total_count(&snapshot.totals.physical_attempts),
-        total_count(&snapshot.totals.retries),
-        total_count(&snapshot.totals.failures),
-        total_count(&snapshot.totals.billable_generations),
-    );
-    let rows = [
-        counts,
-        format!(
-            "Output speed {speed} ({} samples)",
-            compact_count(performance.output_speed_samples)
+    let rates = [
+        (
+            "Output speed",
+            performance
+                .output_tokens_per_second
+                .map(|v| format!("{v:.1} tok/s")),
         ),
-        format!(
-            "Failure rate {failure} ({} terminal requests)",
-            compact_count(performance.terminal_requests)
+        (
+            "Failure rate",
+            performance
+                .failure_rate
+                .map(|v| format!("{:.1}%", v * 100.0)),
         ),
-        format!(
-            "Cache read fraction {cache} ({} samples)",
-            compact_count(performance.cache_samples)
-        ),
-        format!(
-            "Request p50 {} · p95 {} ({} samples)",
-            format_ms(performance.request_duration.p50_ms),
-            format_ms(performance.request_duration.p95_ms),
-            compact_count(performance.request_duration.samples),
-        ),
-        format!(
-            "Tool p50 {} · p95 {} ({} samples)",
-            format_ms(performance.tool_duration.p50_ms),
-            format_ms(performance.tool_duration.p95_ms),
-            compact_count(performance.tool_duration.samples),
-        ),
-        format!(
-            "First delta p50 {} · p95 {} ({} samples)",
-            format_ms(performance.time_to_first_delta.p50_ms),
-            format_ms(performance.time_to_first_delta.p95_ms),
-            compact_count(performance.time_to_first_delta.samples),
+        (
+            "Cache read fraction",
+            performance
+                .cache_read_fraction
+                .map(|v| format!("{:.1}%", v * 100.0)),
         ),
     ];
-
-    let t = &snapshot.totals;
-    let available = [
-        [
-            &t.physical_attempts,
-            &t.retries,
-            &t.failures,
-            &t.billable_generations,
-        ]
+    let durations: Vec<_> = [
+        ("Request", &performance.request_duration),
+        ("Tool", &performance.tool_duration),
+        ("First delta", &performance.time_to_first_delta),
+    ]
+    .into_iter()
+    .filter(|(_, stats)| stats.samples > 0)
+    .map(|(name, stats)| (name, format_ms(stats.p50_ms), format_ms(stats.p95_ms)))
+    .collect();
+    let value_width = rates
         .iter()
-        .any(|v| v.value().is_some()),
-        performance.output_tokens_per_second.is_some(),
-        performance.failure_rate.is_some(),
-        performance.cache_read_fraction.is_some(),
-        performance.request_duration.samples > 0,
-        performance.tool_duration.samples > 0,
-        performance.time_to_first_delta.samples > 0,
-    ];
-    for (row, show) in rows.into_iter().zip(available) {
-        if !show {
-            continue;
+        .filter_map(|(_, v)| v.as_ref().map(String::len))
+        .max()
+        .unwrap_or(0);
+    let time_width = durations
+        .iter()
+        .map(|(_, a, b)| a.len().max(b.len()))
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    let gap = if width >= 40 { 4 } else { 1 };
+    let style = Style::default().fg(theme.fg);
+    for (name, value) in rates {
+        if let Some(value) = value {
+            let label = 19.min(width.saturating_sub(value_width + gap));
+            let name = elide(name, label);
+            lines.push(Line::styled(
+                format!("{name:<label$}{:>size$}", value, size = value_width + gap),
+                style,
+            ));
         }
-        lines.push(Line::styled(
-            elide(&row, width),
-            Style::default().fg(theme.fg),
-        ));
+    }
+
+    if durations.is_empty() {
+        return;
+    }
+    if value_width > 0 {
+        lines.push(Line::default());
+    }
+    let cell = time_width + gap;
+    let label = 19.min(width.saturating_sub(2 * cell));
+    let row = |name: &str, a: &str, b: &str| {
+        let name = elide(name, label);
+        format!("{name:<label$}{a:>cell$}{b:>cell$}")
+    };
+    lines.push(Line::styled(
+        row("", "p50", "p95"),
+        Style::default().fg(theme.dim),
+    ));
+    for (name, p50, p95) in durations {
+        lines.push(Line::styled(row(name, &p50, &p95), style));
     }
 }
 

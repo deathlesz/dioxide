@@ -12,7 +12,7 @@
 //! never an original event time, so dates come only from journal `at` values
 //! and measurement `timestamp` fields.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,8 @@ pub(crate) struct ScanGap {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HistoryScan {
+    /// Agent IDs are local to the root session. Conflicting roles stay unknown.
+    pub(crate) roles: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// Root session directories actually found in the selected scope.
     pub(crate) root_sessions: BTreeSet<String>,
     pub(crate) journal_usages: Vec<JournalUsage>,
@@ -324,6 +326,14 @@ fn scan_journal(
     read_source(scan, path, |scan, line| {
         match decode_journal_line(line.bytes, child_envelope) {
             Ok((_, DecodedJournal::Ignore)) => {}
+            Ok((_, DecodedJournal::Member(member))) => {
+                let role = Some(member.role);
+                let members = scan.roles.entry(root.to_owned()).or_default();
+                let known = members.entry(member.id).or_insert_with(|| role.clone());
+                if *known != role {
+                    *known = None;
+                }
+            }
             Ok((timestamp, DecodedJournal::Usage(mut record))) => {
                 if record.agent.is_none() && child_envelope {
                     record.agent = normalize_nonempty(stream_agent.to_owned());
@@ -465,7 +475,14 @@ fn read_source(
     true
 }
 
+#[derive(Deserialize)]
+struct Member {
+    id: String,
+    role: String,
+}
+
 enum DecodedJournal {
+    Member(Member),
     Ignore,
     Usage(ScannedUsageRecord),
     Tool(ToolFact),
@@ -497,6 +514,23 @@ fn decode_journal_line(
     let timestamp = normalize_timestamp(envelope.at);
 
     let decoded = match envelope.kind.as_str() {
+        "member_added" if !child_envelope => {
+            #[derive(Deserialize)]
+            struct Added {
+                request: Member,
+            }
+
+            // Optional display metadata must not change accounting coverage.
+            match serde_json::from_slice::<Added>(raw) {
+                Ok(Added { request })
+                    if !request.role.trim().is_empty()
+                        && !request.role.contains(char::is_control) =>
+                {
+                    DecodedJournal::Member(request)
+                }
+                _ => DecodedJournal::Ignore,
+            }
+        }
         "usage" => DecodedJournal::Usage(decode_usage(raw)?),
         "dispatch" => DecodedJournal::Tool(decode_dispatch(raw, child_envelope)?),
         "tool_result" => DecodedJournal::Tool(decode_result(raw, child_envelope)?),

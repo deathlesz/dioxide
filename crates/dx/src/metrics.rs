@@ -549,6 +549,60 @@ mod tests {
     }
 
     #[test]
+    fn metrics_export_roles_are_session_local_and_not_exported() {
+        let (_dir, paths) = state();
+        for (id, roles, input) in [
+            ("session-a", vec!["general"], 10),
+            ("session-b", vec!["reviewer"], 20),
+            ("session-c", vec![], 30),
+            ("session-d", vec!["general", "reviewer"], 40),
+            ("session-e", vec!["general"], 50),
+        ] {
+            let mut records = vec![header(id, 1797206400)];
+            for role in roles {
+                records
+                    .push(json!({"v":1, "kind":"member_added", "request":{"id":"a1","role":role}}));
+            }
+            records.push(usage(
+                "r1",
+                "vendor/model",
+                "a1",
+                input,
+                2,
+                None,
+                None,
+                id,
+                Some(1797206400),
+            ));
+            write(
+                &paths.root,
+                &format!("sessions/{id}/journal.jsonl"),
+                &lines(records),
+            );
+        }
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).unwrap();
+        assert_eq!(snapshot.by_agent[0].totals.input_tokens.value(), Some(150));
+        assert_eq!(snapshot.by_role["general"].input_tokens.value(), Some(60));
+        assert_eq!(snapshot.by_role["reviewer"].input_tokens.value(), Some(20));
+        assert!(
+            serde_json::to_value(&snapshot)
+                .unwrap()
+                .get("by_role")
+                .is_none()
+        );
+        let session = load_snapshot(
+            &paths,
+            UsageScope::Session {
+                session_id: "session-b".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(session.by_role.len(), 1);
+        assert_eq!(session.by_role["reviewer"].logical_requests, 1);
+    }
+
+    #[test]
     fn metrics_export_cache_cold_and_warm_reads_match_and_invalidate() {
         let (_dir, paths) = state();
         let journal = single_session_journal(&paths, "session-a", 10);

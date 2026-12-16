@@ -1383,6 +1383,9 @@ pub struct UsageSnapshotV1 {
     pub by_model: Vec<ModelBreakdown>,
     #[serde(default)]
     pub by_agent: Vec<AgentBreakdown>,
+    /// Display-only subsets of subagent totals with known session-local roles.
+    #[serde(skip)]
+    pub by_role: BTreeMap<String, UsageTotalsV1>,
     #[serde(default)]
     pub by_purpose: Vec<PurposeBreakdown>,
     #[serde(default)]
@@ -1697,6 +1700,7 @@ mod tests {
             totals: super::UsageTotalsV1::default(),
             by_model: Vec::new(),
             by_agent: Vec::new(),
+            by_role: Default::default(),
             by_purpose: Vec::new(),
             tools: Vec::new(),
             performance: super::Performance::default(),

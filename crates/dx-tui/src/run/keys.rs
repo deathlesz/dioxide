@@ -3243,6 +3243,7 @@ mod tests {
                 })
                 .collect(),
             by_agent: Vec::new(),
+            by_role: Default::default(),
             by_purpose: Vec::new(),
             tools: Vec::new(),
             performance: Performance::default(),
