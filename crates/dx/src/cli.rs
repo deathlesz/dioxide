@@ -76,6 +76,9 @@ pub enum Command {
 
     /// Inspect or revoke per-project trust decisions.
     Trust(TrustArgs),
+
+    /// Diagnose the sandbox, credentials, terminal, configuration, and MCP servers.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -151,6 +154,27 @@ pub struct UsageArgs {
 impl UsageArgs {
     pub fn output_format(&self) -> OutputFormat {
         if self.json_alias {
+            OutputFormat::Json
+        } else {
+            self.format
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Output format written to stdout: readable rows or the versioned JSON report.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Shorthand for `--format json`; emits the versioned diagnosis report.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+impl DoctorArgs {
+    pub fn output_format(&self) -> OutputFormat {
+        if self.json {
             OutputFormat::Json
         } else {
             self.format
@@ -367,6 +391,29 @@ mod tests {
         let error = Cli::try_parse_from(["dx", "nonsense"]).expect_err("rejected");
 
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn doctor_accepts_json_and_format_options() {
+        for arguments in [
+            vec!["dx", "doctor", "--json"],
+            vec!["dx", "doctor", "--format", "json"],
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("parses");
+
+            let Some(Command::Doctor(args)) = cli.command else {
+                panic!("expected the doctor subcommand");
+            };
+
+            assert_eq!(args.output_format(), OutputFormat::Json);
+        }
+
+        let cli = Cli::try_parse_from(["dx", "doctor"]).expect("parses");
+        let Some(Command::Doctor(args)) = cli.command else {
+            panic!("expected the doctor subcommand");
+        };
+
+        assert_eq!(args.output_format(), OutputFormat::Text);
     }
 
     #[test]

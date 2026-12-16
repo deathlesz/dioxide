@@ -132,6 +132,20 @@ pub fn picker_for(env: &ImageEnv) -> Picker {
     picker
 }
 
+/// The graphics protocol chosen from the environment, as a stable label.
+///
+/// Uses the same environment-only decision as [`picker_for`] and never queries
+/// the terminal, so callers such as diagnostics can report it on a pipe or in
+/// a JSON report. Labels match the `DX_IMAGE_PROTOCOL` override spellings.
+pub fn protocol_label(env: &ImageEnv) -> &'static str {
+    match protocol_for(env) {
+        ProtocolType::Kitty => "kitty",
+        ProtocolType::Sixel => "sixel",
+        ProtocolType::Iterm2 => "iterm2",
+        ProtocolType::Halfblocks => "halfblocks",
+    }
+}
+
 fn tmux_wraps_graphics(env: &ImageEnv) -> bool {
     env.term.starts_with("tmux") || env.term_program == "tmux"
 }
@@ -513,7 +527,7 @@ mod tests {
 
     use super::{
         CACHE_BYTES, ImageEnv, ImagePreviews, MAX_PREVIEW_COLUMNS, MAX_PREVIEW_ROWS, PreviewKey,
-        PreviewOutcome, fit_preview, human_bytes, media_label,
+        PreviewOutcome, fit_preview, human_bytes, media_label, protocol_label,
     };
     use ratatui_image::picker::ProtocolType;
 
@@ -715,6 +729,32 @@ mod tests {
 
         env.protocol = Some("kitty".to_owned());
         assert_eq!(protocol_for(&env), ProtocolType::Kitty);
+    }
+
+    #[test]
+    fn protocol_labels_match_the_environment_decision() {
+        let cases = [
+            ("xterm-kitty", "", "", false, None, "kitty"),
+            ("xterm-sixel", "", "", false, None, "sixel"),
+            ("xterm-256color", "iTerm.app", "", false, None, "iterm2"),
+            ("xterm-256color", "", "", false, None, "halfblocks"),
+            ("tmux-256color", "", "", true, None, "halfblocks"),
+            ("xterm-kitty", "", "", true, Some("sixel"), "sixel"),
+            ("xterm-kitty", "", "", false, Some("unknown"), "halfblocks"),
+        ];
+
+        for (term, term_program, lc_terminal, tmux, protocol, expected) in cases {
+            let env = ImageEnv {
+                protocol: protocol.map(str::to_owned),
+                term: term.to_owned(),
+                term_program: term_program.to_owned(),
+                lc_terminal: lc_terminal.to_owned(),
+                tmux,
+                kitty_window: false,
+            };
+
+            assert_eq!(protocol_label(&env), expected, "{env:?}");
+        }
     }
 
     #[test]
