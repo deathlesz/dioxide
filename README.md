@@ -71,6 +71,8 @@ dx run --model openrouter:<id> "fix the failing test"
 dx run --format json "…" > events.jsonl   # versioned JSONL events
 dx run - < prompt.md                  # prompt from stdin
 dx sessions | dx usage | dx skills list | dx trust list
+dx doctor                             # diagnose sandbox, credentials, terminal, config/trust, MCP
+dx doctor --json                      # emit the versioned JSON diagnosis report
 ```
 
 Models are always pinned as `route:model-id` (`openrouter`, `opencode-go`, `chatgpt`). Set a default with `provider.model` in config or `DX_MODEL`; headless runs require one.
@@ -84,6 +86,8 @@ In the TUI:
 | `?` or `/help` | Searchable command palette |
 | `/model`, `/reasoning` | Pick model and reasoning effort |
 | `/sessions`, `/resume`, `/new` | Switch conversations |
+| `/fork` | Fork the current conversation into a new session (needs at least one message) |
+| `Esc` `Esc` | Rewind to an earlier user prompt: choose with `↑`/`↓` or `k`/`j`, `Enter` truncates from that prompt and refills the composer, `Esc` cancels |
 | `/attach`, `@path` | Attach an image / mention a file |
 | `/btw <question>` | Side question that never enters the conversation |
 | `/handoff` | Summarize and continue in a fresh session |
@@ -104,6 +108,20 @@ For optional ChatGPT limits, sign in with dx and supply a ChatGPT backend access
 
 
 ## Diagnostics
+
+`dx doctor` independently checks Bubblewrap usability (including a trivial
+sandbox probe), credential sources and a read-only ChatGPT status, terminal
+capabilities and image protocol, configuration layers and project trust, and
+reachability of resolved MCP servers. One failed check never hides the others.
+Plain output is one `PASS`/`WARN`/`FAIL`/`SKIP` row per check; `--json` (or
+`--format json`) writes a `schema_version: 1` report to stdout and keeps
+diagnostics on stderr. Exit status is `0` when every check passes, warns, or is
+skipped, `1` when any check fails, and `2` for invalid CLI usage. Doctor never
+writes `auth.json` or `trust.json`, reports `--trust-project` as one-run, and
+starts only resolved MCP servers (coding mode, configured timeout and proxy)
+before stopping them. Credential sources are reported as `environment`,
+`stored`, or `missing`; key values, tokens, and MCP response bodies are never
+printed.
 
 By default dx logs warnings and failures. The TUI writes privately to
 `$XDG_STATE_HOME/dx/logs/dx.log` (normally `~/.local/state/dx/logs/dx.log`)
@@ -189,7 +207,7 @@ This covers provider requests and catalogs, ChatGPT sign-in and refresh (includi
 
 ## Skills, MCP, and subagents
 
-- **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`. dx also discovers contained skills in `<project>/.agents/skills`, but does not manage installs there.
+- **Skills** are directories with a `SKILL.md`, loaded on demand (`/skill <name>`). Put them in `<project>/.dx/skills` or `~/.config/dx/skills`, or install from Git with `dx skills install`. dx also discovers contained skills in `<project>/.agents/skills`, but does not manage installs there. Pass an optional value with `/skill <name> <value>`: it replaces `$ARGUMENTS` in the skill body. A skill without that placeholder rejects a value instead of sending it as a prompt.
 - **MCP** tools (local stdio or remote Streamable HTTP) appear as `mcp__<server>__<tool>`. Servers still start at launch, but dx sends tool schemas on demand after the model calls `tool_search`. For eager schemas, set `lazy_mcp = false` under `[tools]` in user config or `--config`. `/mcp` still lists discovered tools.
 - **Subagents** (`spawn_agents`) run in parallel with their own context. A member runs a turn, reports when it ends, and sleeps without spending anything until you steer it (`agent_steer`), change its model (`agent_update`), or remove it (`agent_remove`). Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, and `implementer`, which works in its own Git worktree. A child keeps the mode it was started in, so switching modes later never changes what a running or sleeping child may do. dx never merges or commits child work. Override roles under `[agents.roles.<name>]`.
 

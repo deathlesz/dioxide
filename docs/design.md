@@ -22,21 +22,29 @@ System config and untrusted projects cannot:
 ## D04 — Interfaces
 
 - `dx run` sends streamed text or versioned public JSONL events to stdout, diagnostics elsewhere. An unanswered question exits nonzero with `input_required`.
+- `dx doctor` independently checks sandbox usability and probe, credential sources and read-only ChatGPT status, terminal capabilities and image protocol, configuration layers and project trust, and reachability of resolved MCP servers. Plain rows carry `PASS`, `WARN`, `FAIL`, or `SKIP`; `--json` (or `--format json`) emits a `schema_version: 1` report on stdout with diagnostics on stderr only. Exit `0` for pass/warn/skip, `1` when any check fails, `2` for usage. Doctor never modifies auth or trust state, reports `--trust-project` as one-run trust, and starts resolved MCP servers in coding mode with the configured timeout and proxy before stopping every hub. Credentials report only `environment`, `stored`, or `missing`; secrets and MCP response bodies are never printed.
 - Steering waits for the current step's tool calls. While busy, `Esc` interrupts only the coordinator; `Ctrl-C` also pauses members. If journal writes are blocked, either key pauses members.
 - A presented plan neither changes mode nor authorizes execution. The current mode takes precedence over earlier conversation history.
 - `/btw` uses a snapshot of the conversation. Its answer stays out of the main conversation.
+- `/fork` creates an independent session from the active conversation, journal and nested audit, copying referenced images and preserving settings; it refuses while busy or when side state (queue, steering, live swarm, working members) is active. Rewind (`Esc` twice, choose a user prompt, `Enter`) appends a durable rewind record, truncates the active conversation and later projections/audit/reasoning from that prompt, preserves usage and history, and replays identically on resume.
+- `SIGTERM`, `SIGHUP`, and an external `SIGINT` shut both frontends down through the same path as a user quit: active work is cancelled, members are paused, managed processes and MCP connections are retired, the terminal is restored, and the session journal is synced before exit. The exit code follows `128 + signal` (`SIGINT` 130, `SIGTERM` 143, `SIGHUP` 129). A terminal input stream that closes unexpectedly ends the interface with an error and restores the terminal instead of disabling input; startup prompts return unavailable instead of polling forever.
 
 ## D05 — Providers
 
 A model pin includes the route because identical model IDs can bill different accounts. Headless runs require a configured or saved pin. `provider.base_url` changes OpenRouter only.
 
-A rejected request may be retried only for HTTP 429 or an OpenRouter 402 with `openrouter_in_flight_budget`, with a `Retry-After` delay in seconds of at most 120. Limit: five attempts. Never retry mid-stream failures.
+A rejected request may be retried up to five attempts in total for HTTP 429, a transient upstream status (500, 502, 503, 504 or 529), or an OpenRouter 402 with `openrouter_in_flight_budget`. `Retry-After` delta-seconds delay the retry and must not exceed 120 seconds; a wait longer than that is reported instead of retried. When a 429 or transient 5xx names no usable wait, the retry waits out bounded exponential backoff with jitter (500 ms base, 30 s cap, never below half the exponential delay). Structured non-transient refusals (`insufficient_quota`, content-policy blocks, exhausted credits) are never retried, and `automatic_retries = false` disables every automatic retry.
+
+A retryable failure after response headers arrive (an in-band 429 or transient 5xx, a transient remote stream failure, a transport or idle-stream failure, or a stream that ends before completion) may re-send the request within the same attempt budget. A retry after assistant output was delivered must reproduce the already-delivered `TextDelta` and `ReasoningDelta` prefix: the prefix is suppressed and only new output is forwarded. A retried stream that diverges from the delivered prefix, or an exhausted attempt budget, fails clearly without silently duplicating output. A stream that already delivered a tool call, finish reason, usage, or continuation state is never retried.
+
+Retries can duplicate provider-side generation and billing when the provider started generating before the failure; only a pre-generation refusal is known to be unbilled. Every retry emits a warning naming the attempt and its wait.
 
 Warming is opt-in and billable. Only the idle interactive root sends these requests. They run no tools, add no history and stop on input. A cache miss stops warming for the session.
 
 ## D06 — Tools and processes
 
 - Each Bash call starts fresh. `cd` and `export` do not persist. Output truncation is reported.
+- Background output is memory-only: each process keeps a bounded in-memory buffer plus a display-only progress stream. Progress never creates or rewrites a file under session or state storage and is never journaled; the append-only journal gains no records while a process runs. A natural exit appends exactly one notice carrying at most a 2 KiB output tail, and full output stays readable with `process_output`, `process_wait`, or `/process`. Turn boundaries and session switches do not stop managed processes; app exit and headless shutdown do.
 - `edit_file` matches all replacements against the original. Ambiguous or overlapping edits fail without a partial write.
 - An unavailable conditional tool is denied and the denial journaled before execution. Disabling a tool also removes it from child access.
 - `codemode` uses the caller's permissions. It cannot recurse, ask questions, present plans, or call `agent_wait` or `process_wait`. Up to 32 call attempts are allowed, with up to eight concurrent reads. MCP reads may overlap only when both the server's plan policy and the tool's read-only hint allow it. Other calls run exclusively in submission order.
@@ -62,20 +70,25 @@ The policy gate blocks mutating tools. Bubblewrap runs shells and local MCP serv
 - By default `tool_search` searches eligible tools locally. Matches become available to that agent on the next request. Discovery and read-only hints do not grant permission.
 - Switching modes replaces server connections. Plan mode can never use a local server started directly in coding mode. If dx cannot confirm local shutdown, the mode stays unchanged and retired tools stay unavailable.
 - A live swarm or a working child using the affected servers blocks switching. A managed coding process blocks entry into plan mode. Switching does not contain programs previously launched in coding mode.
+- A remote MCP tool call is bounded by the tool context's timeout (`default_timeout`); a server that accepts a call and stops answering returns a timeout error rather than holding the turn open. Cancelling the turn still reports the in-flight call as `Indeterminate` and never replays it. Shared HTTP clients also set connect and per-read timeouts.
 
 ## D11 — Sessions, context, usage
 
-Private, append-only journals under `$XDG_STATE_HOME/dx/sessions` can contain sensitive data. The first record creates the journal. A torn final record is recoverable; earlier corruption is reported. Concurrent writers are excluded.
+Private, append-only journals under `$XDG_STATE_HOME/dx/sessions` can contain sensitive data, including display-only provider reasoning. The first record creates the journal. A torn final record is recoverable; earlier corruption is reported. Concurrent writers are excluded. Reasoning records are for transcript replay and live views only: they never enter the conversation or a provider request. Child agent journals follow the same rules: a torn tail is repaired (cut or newline-terminated) before the next append, a complete record that fails this build's schema or version is reported rather than silently discarded, and reads are bounded to 128 MiB.
 
-**Never replay an uncertain action.** Record intent before dispatch and outcome before returning the result. If the outcome is missing, report it as unknown. Resume restores interrupted members as paused and does not restart their turns.
+**Never replay an uncertain action.** Record intent before dispatch and outcome before returning the result. If the outcome is missing, report it as unknown. Resume restores interrupted members as paused and does not restart their turns. A child agent's top-level dispatch intent and outcome use the same fsync barrier as nested calls and the root journal. Clean shutdowns (`Quit`, signals, session switches, and headless completion) sync the journal after pausing members and stopping managed work, so pause, report, roster, task, and swarm records survive a crash.
+
+The root journal has a hard 128 MiB load limit and is not rotated automatically; a larger session is refused with an actionable error and must be archived or deleted. A torn first header remains corrupt because no session identity can be recovered from it. Creation fsyncs the session directory entries alongside the header barrier.
 
 `recall` searches earlier sessions' user prompts and assistant text, excluding tool calls, skill wrappers and the current session.
 
-Context estimates start with the latest reported usage and account for later messages and changed prompts or schemas. `agent.context_limit` overrides catalog metadata. Compaction reserves room for output; a configured percentage can trigger it earlier, never later. An exact route and model override the global percentage. Without a safe cut, dx skips compaction. Otherwise the summary costs a model request, even if the turn later fails.
+Context estimates start with the latest reported usage and account for later messages and changed prompts or schemas. `agent.context_limit` overrides catalog metadata. Compaction reserves room for output; a configured percentage can trigger it earlier, never later. An exact route and model override the global percentage. Without a safe cut, dx skips compaction. Otherwise the summary costs a model request, even if the turn later fails. Summaries are capped to the room the window leaves for them on a character boundary, and an oversized summary is truncated and marked before it is journaled or projected.
+
+A provider context-length rejection (HTTP 400/413 or an in-band error naming a context-length limit, on any route) starts bounded recovery: dx forces compaction when a safe cut changes the projection, otherwise retries with a halved output budget, at most twice per turn. Recovery never replays completed tool calls. If it cannot make the request fit, the turn ends with a context-overflow error; the original conversation and any committed projection remain consistent in the journal and on resume.
 
 ## D12 — Skills
 
-First match wins: project `.dx/skills`, project `.agents/skills`, user skills, system skills, then `skills.paths` in order. Collisions warn. Descriptions load first; full instructions load on demand.
+First match wins: project `.dx/skills`, project `.agents/skills`, user skills, system skills, then `skills.paths` in order. Collisions warn. Descriptions load first; full instructions load on demand. `/skill <name> [value]` substitutes every `$ARGUMENTS` placeholder in the skill body; a value for a skill without a placeholder is rejected visibly and never sent as a plain prompt.
 
 `.agents/skills` is discovery-only. Entries must stay inside the project; dx neither installs there nor adds a sandbox mount for it. Installs and updates are explicit and never replace Nix-managed links.
 
