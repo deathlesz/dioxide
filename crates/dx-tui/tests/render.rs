@@ -544,8 +544,11 @@ fn the_composer_uses_friendly_model_and_provider_names() {
 
     let screen = draw(&mut app, 120, 30);
 
-    assert!(screen.contains("DeepSeek V4.1 Flash 1214"), "{screen}");
-    assert!(screen.contains("OpenCode Go"), "{screen}");
+    assert!(
+        screen.contains("Coding · DeepSeek V4.1 Flash 1214 · OpenCode Go"),
+        "{screen}"
+    );
+    assert!(!screen.contains("deepseek-v4.1-flash"), "{screen}");
     assert!(!screen.contains(" · opencode-go"), "{screen}");
 }
 
