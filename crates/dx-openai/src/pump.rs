@@ -8,7 +8,9 @@ use dx_core::provider::{ProviderEvent, ProviderRequest};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
-use crate::error::{check_response_with, retry_delay, stalled, transport_error};
+use crate::error::{check_response_with, stalled, transport_error};
+use crate::replay::ReplayGuard;
+use crate::retry::{RetryPolicy, RetryStage, retry_delay_for, retry_warning, wait_for_retry};
 use crate::sse::SseDecoder;
 use crate::stream::Assembler;
 use crate::wire::WireHooks;
@@ -42,11 +44,31 @@ pub struct StreamRequest<'a> {
     pub body: fn(&ProviderRequest) -> Result<serde_json::Value, ProviderError>,
     pub hooks: WireHooks,
     pub idle: Duration,
+    pub retry: RetryPolicy,
     /// Billing route id recorded on request measurements when known.
     pub route: Option<&'static str>,
 }
 
+struct AttemptFailure {
+    error: ProviderError,
+    stage: RetryStage,
+}
+
+impl AttemptFailure {
+    fn mid(error: ProviderError) -> Self {
+        Self {
+            error,
+            stage: RetryStage::MidStream,
+        }
+    }
+}
+
 /// Send one chat completion and forward every assembled event to `sender`.
+///
+/// A retryable failure re-sends within the shared attempt budget. Pre-stream
+/// retries repeat only the request. A retry after deltas were forwarded is
+/// allowed only while no terminal output was delivered, and the retried stream
+/// suppresses the delivered prefix through [`ReplayGuard`].
 pub async fn pump_stream(
     stream: StreamRequest<'_>,
     sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
@@ -54,14 +76,61 @@ pub async fn pump_stream(
     if let Some(route) = stream.route {
         stream.request.set_route(route);
     }
-    let idle = stream.idle;
     let body = (stream.body)(stream.request)?;
 
     stream
         .request
         .set_context_with(|| dx_core::metrics::context::openai(&body));
 
-    let response = send(&stream, &body, sender).await?;
+    let mut output = ReplayGuard::new();
+    let mut attempt = 0;
+
+    loop {
+        attempt += 1;
+        stream.request.begin_transport_attempt();
+        output.begin_attempt();
+
+        let failure = match attempt_stream(&stream, &body, sender, &mut output).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => failure,
+        };
+
+        let error = failure.error;
+        if matches!(error, ProviderError::Cancelled) {
+            return Err(error);
+        }
+        if !stream.request.automatic_retries || !output.can_retry() {
+            return Err(error);
+        }
+
+        let Some(delay) =
+            retry_delay_for(&error, attempt, stream.hooks, failure.stage, stream.retry)
+        else {
+            return Err(error);
+        };
+
+        let warning =
+            ProviderEvent::Warning(retry_warning(&error, attempt + 1, delay, stream.retry));
+        stream.request.observe_event(&warning);
+        send_event(sender, warning).await?;
+        wait_for_retry(sender, delay).await?;
+    }
+}
+
+/// One send and its response stream, with every failure tagged by the stage
+/// that decides which retries are legal.
+async fn attempt_stream(
+    stream: &StreamRequest<'_>,
+    body: &serde_json::Value,
+    sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
+    output: &mut ReplayGuard,
+) -> Result<(), AttemptFailure> {
+    let response = send_once(stream, body)
+        .await
+        .map_err(|error| AttemptFailure {
+            error,
+            stage: RetryStage::Rejected,
+        })?;
 
     let mut decoder = SseDecoder::new();
     let mut assembler = Assembler::with_hooks(stream.hooks);
@@ -72,21 +141,19 @@ pub async fn pump_stream(
     let mut terminal = false;
 
     'stream: loop {
-        let next = tokio::time::timeout(idle, bytes.next())
+        let next = tokio::time::timeout(stream.idle, bytes.next())
             .await
-            .map_err(|_| stalled(idle))?;
+            .map_err(|_| AttemptFailure::mid(stalled(stream.idle)))?;
         let Some(chunk) = next else {
             break 'stream;
         };
-        let chunk = chunk.map_err(transport_error)?;
+        let chunk = chunk.map_err(|error| AttemptFailure::mid(transport_error(error)))?;
 
-        for sse in decoder
-            .push(&chunk)
-            .map_err(|error| ProviderError::MalformedStream(error.to_string()))?
-        {
-            for event in assembler.on_sse(&sse)? {
-                stream.request.observe_event(&event);
-                send_event(sender, event).await?;
+        for sse in decoder.push(&chunk).map_err(|error| {
+            AttemptFailure::mid(ProviderError::MalformedStream(error.to_string()))
+        })? {
+            for event in assembler.on_sse(&sse).map_err(AttemptFailure::mid)? {
+                deliver(stream, sender, output, event).await?;
             }
 
             if assembler.is_done() {
@@ -100,23 +167,59 @@ pub async fn pump_stream(
     // Only a stream that ended without the marker needs its trailing partial
     // frame flushed; a terminal marker means the bytes after it are ignored.
     if !terminal {
-        for sse in decoder
-            .finish()
-            .map_err(|error| ProviderError::MalformedStream(error.to_string()))?
-        {
-            for event in assembler.on_sse(&sse)? {
-                stream.request.observe_event(&event);
-                send_event(sender, event).await?;
+        for sse in decoder.finish().map_err(|error| {
+            AttemptFailure::mid(ProviderError::MalformedStream(error.to_string()))
+        })? {
+            for event in assembler.on_sse(&sse).map_err(AttemptFailure::mid)? {
+                deliver(stream, sender, output, event).await?;
             }
         }
     }
 
-    for event in assembler.finish()? {
-        stream.request.observe_event(&event);
-        send_event(sender, event).await?;
+    for event in assembler.finish().map_err(AttemptFailure::mid)? {
+        deliver(stream, sender, output, event).await?;
     }
 
     Ok(())
+}
+
+async fn deliver(
+    stream: &StreamRequest<'_>,
+    sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
+    output: &mut ReplayGuard,
+    event: ProviderEvent,
+) -> Result<(), AttemptFailure> {
+    let Some(event) = output.forward(event).map_err(AttemptFailure::mid)? else {
+        return Ok(());
+    };
+
+    stream.request.observe_event(&event);
+    send_event(sender, event).await.map_err(AttemptFailure::mid)
+}
+
+/// POST the request body once.
+///
+async fn send_once(
+    stream: &StreamRequest<'_>,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, ProviderError> {
+    // `send()` consumes the builder, so every attempt rebuilds it from the
+    // one body, and no attempt can drift from the others.
+    let mut builder = stream
+        .http
+        .post(stream.url)
+        .bearer_auth(stream.secret.expose());
+
+    for (name, value) in stream.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+
+    let response = tokio::time::timeout(stream.idle, builder.json(body).send())
+        .await
+        .map_err(|_| stalled(stream.idle))?
+        .map_err(transport_error)?;
+
+    check_response_with(response, stream.hooks).await
 }
 
 async fn send_event(
@@ -127,101 +230,6 @@ async fn send_event(
         .send(Ok(event))
         .await
         .map_err(|_| ProviderError::Cancelled)
-}
-
-/// POST the request body, re-sending it while the provider keeps rejecting it
-/// with a `Retry-After` the caller can afford to wait out.
-///
-/// Only the send is repeated. A rejection means the provider refused the request
-/// before generating anything, so nothing was billed and no output exists to
-/// duplicate. A failure partway through the stream is never retried: the pump
-/// has already forwarded deltas to the consumer.
-async fn send(
-    stream: &StreamRequest<'_>,
-    body: &serde_json::Value,
-    sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
-) -> Result<reqwest::Response, ProviderError> {
-    let StreamRequest {
-        http,
-        url,
-        headers,
-        secret,
-        request,
-        hooks,
-        idle,
-        ..
-    } = *stream;
-    let mut attempt = 0;
-
-    loop {
-        attempt += 1;
-        request.begin_transport_attempt();
-
-        // `send()` consumes the builder, so every attempt rebuilds it from the
-        // one body, and no attempt can drift from the others.
-        let mut builder = http.post(url).bearer_auth(secret.expose());
-
-        for (name, value) in headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-
-        let response = tokio::time::timeout(idle, builder.json(body).send())
-            .await
-            .map_err(|_| stalled(idle))?
-            .map_err(transport_error)?;
-
-        let error = match check_response_with(response, hooks).await {
-            Ok(response) => return Ok(response),
-            Err(error) => error,
-        };
-        if !request.automatic_retries {
-            return Err(error);
-        }
-        let Some(delay) = retry_delay(&error, attempt, hooks) else {
-            return Err(error);
-        };
-
-        let warning = ProviderEvent::Warning(retry_warning(&error, attempt + 1, delay));
-        request.observe_event(&warning);
-        send_event(sender, warning).await?;
-        wait(sender, delay).await?;
-    }
-}
-
-/// Wait out one retry delay, or give up as soon as the consumer is gone.
-async fn wait(
-    sender: &mpsc::Sender<Result<ProviderEvent, ProviderError>>,
-    delay: Duration,
-) -> Result<(), ProviderError> {
-    tokio::select! {
-        () = sender.closed() => Err(ProviderError::Cancelled),
-        () = tokio::time::sleep(delay) => Ok(()),
-    }
-}
-
-/// One line naming the rejection, the attempt, and the wait.
-fn retry_warning(error: &ProviderError, attempt: u32, delay: Duration) -> String {
-    let reason = match error.unclassified() {
-        ProviderError::RateLimited { .. } => "rate limited by the provider",
-        ProviderError::PaymentRequired { .. } => {
-            "the provider's in-flight payment budget is exhausted"
-        }
-        _ => "the provider rejected the request",
-    };
-
-    format!(
-        "{reason}; retry {attempt}/{max} in {}",
-        describe(delay),
-        max = crate::error::MAX_ATTEMPTS
-    )
-}
-
-fn describe(delay: Duration) -> String {
-    if delay.subsec_millis() == 0 {
-        format!("{}s", delay.as_secs())
-    } else {
-        format!("{}ms", delay.as_millis())
-    }
 }
 
 #[cfg(test)]
@@ -263,6 +271,7 @@ mod tests {
                 body: request_body,
                 hooks: WireHooks::default(),
                 idle: STREAM_IDLE_TIMEOUT,
+                retry: RetryPolicy::default(),
                 route: Some("openrouter"),
             },
             &sender,
@@ -457,6 +466,7 @@ mod tests {
                 body: request_body,
                 hooks: WireHooks::default(),
                 idle: STREAM_IDLE_TIMEOUT,
+                retry: RetryPolicy::default(),
                 route: Some("openrouter"),
             },
             &sender,
@@ -493,6 +503,9 @@ mod tests {
     async fn a_request_without_automatic_retries_never_resends_a_rate_limit() {
         let server = FakeServer::start(vec![
             Reply::status(429, "{}").with_header("Retry-After", "0"),
+            Reply::sse(vec![
+                format!("{}{}", text_frame("sentinel"), finish_frame()).into_bytes(),
+            ]),
         ])
         .await;
         let http =
@@ -523,6 +536,7 @@ mod tests {
                 body: request_body,
                 hooks: WireHooks::default(),
                 idle: STREAM_IDLE_TIMEOUT,
+                retry: RetryPolicy::default(),
                 route: Some("openrouter"),
             },
             &sender,
@@ -546,7 +560,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_without_automatic_retries_never_resends_a_route_retry_class() {
-        let server = FakeServer::start(vec![Reply::status(402, "{}")]).await;
+        let server = FakeServer::start(vec![
+            Reply::status(402, "{}"),
+            Reply::sse(vec![
+                format!("{}{}", text_frame("sentinel"), finish_frame()).into_bytes(),
+            ]),
+        ])
+        .await;
         let http =
             dx_http::client::build_client(dx_http::client::ClientPolicy::PROXIED).expect("client");
         let request = ProviderRequest {
@@ -579,6 +599,7 @@ mod tests {
                 body: request_body,
                 hooks,
                 idle: STREAM_IDLE_TIMEOUT,
+                retry: RetryPolicy::default(),
                 route: Some("openrouter"),
             },
             &sender,

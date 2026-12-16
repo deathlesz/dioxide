@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::error::check_response_with;
 use crate::pump::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, StreamRequest, pump_stream};
+use crate::retry::RetryPolicy;
 use crate::wire::WireHooks;
 
 const STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -73,6 +74,7 @@ pub struct ChatClient {
     api_key: Option<Secret>,
 
     stream_idle_timeout: Duration,
+    retry_policy: RetryPolicy,
 }
 
 impl fmt::Debug for ChatClient {
@@ -81,6 +83,7 @@ impl fmt::Debug for ChatClient {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -107,6 +110,7 @@ impl ChatClient {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            retry_policy: RetryPolicy::default(),
         })
     }
 
@@ -127,6 +131,12 @@ impl ChatClient {
     /// Replace the idle deadline, so a test can observe it without waiting.
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Replace the retry limits, so tests can shrink the backoff schedule.
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 
@@ -171,6 +181,7 @@ impl ChatClient {
         let url = self.endpoint(route.path);
         let api_key = self.api_key.clone();
         let idle = self.stream_idle_timeout;
+        let retry = self.retry_policy;
         let route_id = route.route;
         let headers = (route.headers)(&request);
         let body = route.body;
@@ -191,6 +202,7 @@ impl ChatClient {
                             body,
                             hooks,
                             idle,
+                            retry,
                             route: Some(route_id),
                         },
                         &sender,

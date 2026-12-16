@@ -15,8 +15,11 @@ use dx_http::client::{
     ClientPolicy, HttpStream, build_client_with_proxy, read_capped_body, transport_error,
 };
 use dx_http::sse::SseDecoder;
-use dx_openai::error::{bounded_error_body, status_error};
-use dx_openai::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, stalled};
+use dx_openai::error::{bounded_error_body, parse_retry_after, status_error};
+use dx_openai::{
+    MAX_MODEL_CATALOG_BYTES, ReplayGuard, RetryPolicy, RetryStage, STREAM_IDLE_TIMEOUT,
+    retry_delay_for, retry_warning, stalled, wait_for_retry,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
 
@@ -24,6 +27,27 @@ pub const PROVIDER_ID: &str = "chatgpt";
 const ORIGIN: &str = "https://api.openai.com";
 pub const CATALOG_ENDPOINT: &str = "https://api.openai.com/v1/models";
 type Sender = tokio::sync::mpsc::Sender<Result<ProviderEvent, ProviderError>>;
+
+struct AttemptFailure {
+    error: ProviderError,
+    stage: RetryStage,
+}
+
+impl AttemptFailure {
+    fn rejected(error: ProviderError) -> Self {
+        Self {
+            error,
+            stage: RetryStage::Rejected,
+        }
+    }
+
+    fn mid(error: ProviderError) -> Self {
+        Self {
+            error,
+            stage: RetryStage::MidStream,
+        }
+    }
+}
 
 #[async_trait]
 pub trait SubscriptionCredentials: Send + Sync {
@@ -35,6 +59,8 @@ pub struct ChatGptClient {
     http: reqwest::Client,
     origin: String,
     credentials: Arc<dyn SubscriptionCredentials>,
+    stream_idle_timeout: Duration,
+    retry_policy: RetryPolicy,
 }
 
 impl ChatGptClient {
@@ -61,70 +87,155 @@ impl ChatGptClient {
             http: build_client_with_proxy(ClientPolicy::FIXED_ORIGIN, proxy)?,
             origin: origin.into(),
             credentials,
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            retry_policy: RetryPolicy::default(),
         })
+    }
+
+    /// Replace the idle deadline, so a test can observe it without waiting.
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Replace the retry limits, so tests can shrink the backoff schedule.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
     }
 
     async fn pump(&self, request: ProviderRequest, sender: &Sender) -> Result<(), ProviderError> {
         request.set_route(PROVIDER_ID);
         let body = request::body(&request)?;
         let url = format!("{}/v1/responses", self.origin);
-        let idle = STREAM_IDLE_TIMEOUT;
         let token = self.credentials.access_token().await?;
         if sender.is_closed() {
             return Err(ProviderError::Cancelled);
         }
         request.set_context_with(|| dx_core::metrics::context::chatgpt(&body));
 
-        request.begin_transport_attempt();
+        let mut output = ReplayGuard::new();
+        let mut attempt = 0;
+
+        loop {
+            attempt += 1;
+            request.begin_transport_attempt();
+            output.begin_attempt();
+
+            let failure = match self
+                .attempt(&request, &url, &token, &body, sender, &mut output)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(failure) => failure,
+            };
+
+            let error = failure.error;
+            if matches!(error, ProviderError::Cancelled) {
+                return Err(error);
+            }
+            if !request.automatic_retries || !output.can_retry() {
+                return Err(error);
+            }
+
+            let Some(delay) = retry_delay_for(
+                &error,
+                attempt,
+                dx_openai::WireHooks::default(),
+                failure.stage,
+                self.retry_policy,
+            ) else {
+                return Err(error);
+            };
+
+            let warning = ProviderEvent::Warning(retry_warning(
+                &error,
+                attempt + 1,
+                delay,
+                self.retry_policy,
+            ));
+            request.observe_event(&warning);
+            sender
+                .send(Ok(warning))
+                .await
+                .map_err(|_| ProviderError::Cancelled)?;
+            wait_for_retry(sender, delay).await?;
+        }
+    }
+
+    async fn attempt(
+        &self,
+        request: &ProviderRequest,
+        url: &str,
+        token: &Secret,
+        body: &serde_json::Value,
+        sender: &Sender,
+        output: &mut ReplayGuard,
+    ) -> Result<(), AttemptFailure> {
         let response = tokio::time::timeout(
-            idle,
+            self.stream_idle_timeout,
             self.http
                 .post(url)
                 .bearer_auth(token.expose())
-                .json(&body)
+                .json(body)
                 .send(),
         )
         .await
-        .map_err(|_| stalled(idle))?
-        .map_err(transport_error)?;
+        .map_err(|_| AttemptFailure::rejected(stalled(self.stream_idle_timeout)))?
+        .map_err(|error| AttemptFailure::rejected(transport_error(error)))?;
+
         if !response.status().is_success() {
-            return Err(rejection(response).await);
+            return Err(AttemptFailure::rejected(rejection(response).await));
         }
 
         let mut bytes = response.bytes_stream();
         let mut decoder = SseDecoder::new();
         let mut state = response::Assembler::default();
+
         loop {
-            let chunk = tokio::time::timeout(idle, bytes.next())
+            let chunk = tokio::time::timeout(self.stream_idle_timeout, bytes.next())
                 .await
-                .map_err(|_| stalled(idle))?;
-            let frames = if let Some(chunk) = &chunk {
-                decoder.push(
-                    chunk
-                        .as_ref()
-                        .map_err(|_| response::malformed("failed to read stream bytes"))?,
-                )
-            } else {
-                decoder.finish()
-            }
-            .map_err(|error| response::malformed(&error.to_string()))?;
+                .map_err(|_| AttemptFailure::mid(stalled(self.stream_idle_timeout)))?;
+
+            let (frames, at_eof) = match chunk {
+                Some(Ok(chunk)) => (
+                    decoder.push(&chunk).map_err(|error| {
+                        AttemptFailure::mid(response::malformed(&error.to_string()))
+                    })?,
+                    false,
+                ),
+                Some(Err(error)) => {
+                    return Err(AttemptFailure::mid(transport_error(error)));
+                }
+                None => (
+                    decoder.finish().map_err(|error| {
+                        AttemptFailure::mid(response::malformed(&error.to_string()))
+                    })?,
+                    true,
+                ),
+            };
+
             for frame in frames {
-                let (events, done) = state.event(&frame.data)?;
+                let (events, done) = state.event(&frame.data).map_err(AttemptFailure::mid)?;
                 for event in events {
+                    let Some(event) = output.forward(event).map_err(AttemptFailure::mid)? else {
+                        continue;
+                    };
                     request.observe_event(&event);
                     sender
                         .send(Ok(event))
                         .await
-                        .map_err(|_| ProviderError::Cancelled)?;
+                        .map_err(|_| AttemptFailure::mid(ProviderError::Cancelled))?;
                 }
                 if done {
                     return Ok(());
                 }
             }
-            if chunk.is_none() {
-                return Err(response::malformed(
-                    "stream ended before a terminal response",
-                ));
+
+            if at_eof {
+                return Err(AttemptFailure::mid(ProviderError::IncompleteStream(
+                    "the response ended before a terminal response".to_owned(),
+                )));
             }
         }
     }
@@ -132,6 +243,7 @@ impl ChatGptClient {
 
 async fn rejection(response: reqwest::Response) -> ProviderError {
     let status = response.status().as_u16();
+    let retry_after_ms = parse_retry_after(response.headers());
     let body = bounded_error_body(response).await;
     let error: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let message = subscription_error(error["error"]["code"].as_str())
@@ -143,7 +255,7 @@ async fn rejection(response: reqwest::Response) -> ProviderError {
             429 => "ChatGPT plan limit reached; check ChatGPT Settings → Usage",
             _ => "ChatGPT subscription request failed",
         });
-    status_error(status, message.into(), None)
+    status_error(status, message.into(), retry_after_ms)
         .classified(dx_openai::error::structured_failure(&error["error"]))
 }
 
@@ -303,10 +415,14 @@ impl Provider for ChatGptClient {
 #[cfg(test)]
 mod tests {
     use dx_core::tool::{ToolCall, ToolResult, ToolSpec, ToolStatus};
+    use std::time::Duration;
+
     use dx_core::{
-        Content, FinishReason, Message, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
+        Content, FinishReason, Message, Provider, ProviderError, ProviderEvent, ProviderRequest,
+        ReasoningEffort,
     };
     use dx_http::ProxyPolicy;
+    use dx_openai::RetryPolicy;
     use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
     use futures_util::StreamExt;
     use serde_json::{Value, json};
@@ -329,6 +445,42 @@ mod tests {
             &ProxyPolicy::direct(),
         )
         .unwrap()
+    }
+
+    /// A client whose fallback backoff is zero, so retry tests finish instantly.
+    fn retrying_client(server: &FakeServer) -> ChatGptClient {
+        client(server).with_retry_policy(RetryPolicy {
+            base_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..RetryPolicy::default()
+        })
+    }
+
+    fn success_reply(text: &str) -> Reply {
+        sse(&[
+            json!({"type":"response.output_text.delta","delta":text}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+        ])
+    }
+
+    fn streamed_text(events: &[Result<ProviderEvent, ProviderError>]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ProviderEvent::TextDelta(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn warnings(events: &[Result<ProviderEvent, ProviderError>]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ProviderEvent::Warning(message)) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn request() -> ProviderRequest {
@@ -552,14 +704,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncation_and_redirect_never_emit_tools_or_replay() {
-        let server = FakeServer::start(vec![sse(&[json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"dx","name":"read_file","arguments":"{}"}})]), Reply::status(307, "").with_header("Location", "/unexpected"), Reply::json("{}")]).await;
+    async fn truncation_retries_and_redirect_never_emits_tools_or_replays() {
+        let server = FakeServer::start(vec![
+            sse(&[json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"dx","name":"read_file","arguments":"{}"}})]),
+            Reply::status(307, "").with_header("Location", "/unexpected"),
+            success_reply("done"),
+        ])
+        .await;
         let client = client(&server);
-        for _ in 0..2 {
-            let events: Vec<_> = client.stream(request()).collect().await;
-            assert!(matches!(events.as_slice(), [Err(_)]), "{events:?}");
-        }
-        assert_eq!(server.requests().len(), 2);
+
+        let first: Vec<_> = client.stream(request()).collect().await;
+        assert!(matches!(first.last(), Some(Err(_))), "{first:?}");
+        assert!(
+            !first.iter().any(|event| matches!(
+                event,
+                Ok(ProviderEvent::ToolCallComplete(_) | ProviderEvent::Finished(_))
+            )),
+            "{first:?}"
+        );
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "the truncated stream retries, then the redirect is rejected"
+        );
+
+        let second: Vec<_> = client.stream(request()).collect().await;
+        assert!(second.iter().all(Result::is_ok), "{second:?}");
+        assert_eq!(streamed_text(&second), "done");
+        assert_eq!(server.requests().len(), 3);
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|record| record.path == "/v1/responses"),
+            "the fixed-origin client must never follow the redirect"
+        );
     }
 
     #[tokio::test]
@@ -584,11 +763,21 @@ mod tests {
             ["gpt-5-mini", "unknown-model"]
         );
         let events: Vec<_> = client.stream(request()).collect().await;
+        let [Err(error)] = events.as_slice() else {
+            panic!("expected a quota refusal: {events:?}")
+        };
+        assert!(!error.to_string().contains("secret body"));
+        assert_eq!(
+            error.category(),
+            Some(dx_core::error::ProviderFailure::QuotaExhausted)
+        );
         assert!(
-            matches!(events.as_slice(), [Err(error)] if !error.to_string().contains("secret body"))
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ProviderEvent::Warning(_))))
         );
         let records = server.requests();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 2, "the quota refusal is not retried");
         assert_eq!(records[0].method, "GET");
         assert_eq!(records[0].path, "/v1/models");
         assert_eq!(records[0].authorization.as_deref(), Some("Bearer test-key"));
@@ -616,7 +805,10 @@ mod tests {
             "stream error",
             "response.failed",
         ] {
-            let events: Vec<_> = client.stream(request()).collect().await;
+            let mut request = request();
+            // Assert each terminal failure in isolation, not the retry policy.
+            request.automatic_retries = false;
+            let events: Vec<_> = client.stream(request).collect().await;
             let [Err(error)] = events.as_slice() else {
                 panic!("expected terminal failure")
             };
@@ -630,26 +822,360 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_events_and_transient_responses_do_not_retry_or_leak_the_body() {
+    async fn quota_stream_failures_do_not_retry_or_leak_the_body() {
         let server = FakeServer::start(vec![
             sse(&[json!({"type":"response.failed", "response":{"error":{
                 "code":"subscription_sharing_usage_limit_exceeded", "message":"private quota body"
             }}})]),
-            Reply::status(503, "private transient body").with_header("Retry-After", "0"),
-            Reply::json("{}"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events: Vec<_> = client.stream(request()).collect().await;
+        let [Err(error)] = events.as_slice() else {
+            panic!("expected terminal failure: {events:?}")
+        };
+
+        assert!(error.to_string().contains("ChatGPT plan limit reached"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(
+            error.category(),
+            Some(dx_core::error::ProviderFailure::QuotaExhausted)
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert_eq!(server.requests().len(), 1, "a quota failure is not retried");
+    }
+
+    #[tokio::test]
+    async fn chatgpt_429_rate_limit_retries_and_honors_retry_after() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("done"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+        let messages = warnings(&events);
+
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(
+            messages[0].contains("rate limited by the provider")
+                && messages[0].contains("retry 2/5")
+                && messages[0].contains("in 0s"),
+            "{messages:?}"
+        );
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert_eq!(streamed_text(&events), "done");
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_429_without_a_header_backs_off_and_retries() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            ),
+            success_reply("done"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+        assert_eq!(streamed_text(&events), "done", "{events:?}");
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_429_over_cap_retry_after_is_reported_not_omitted() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "121"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+        let [Err(error)] = events.as_slice() else {
+            panic!("expected an error: {events:?}")
+        };
+
+        assert!(
+            matches!(
+                error.unclassified(),
+                ProviderError::RateLimited {
+                    retry_after_ms: Some(121_000),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert_eq!(streamed_text(&events), "");
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "an over-cap wait is reported, not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_5xx_statuses_retry_with_header_and_fallback() {
+        for status in [500, 502, 503, 504, 529] {
+            for header in [Some("0"), None] {
+                let mut reply = Reply::status(status, "private transient body");
+                if let Some(header) = header {
+                    reply = reply.with_header("Retry-After", header);
+                }
+                let server = FakeServer::start(vec![reply, success_reply("done")]).await;
+                let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+                assert_eq!(
+                    warnings(&events).len(),
+                    1,
+                    "status {status} header {header:?}: {events:?}"
+                );
+                assert_eq!(
+                    streamed_text(&events),
+                    "done",
+                    "status {status} header {header:?}: {events:?}"
+                );
+                assert_eq!(
+                    server.requests().len(),
+                    2,
+                    "status {status} header {header:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_non_retryable_statuses_and_quota_429_are_not_retried() {
+        for status in [400, 401, 403, 404, 501] {
+            let server = FakeServer::start(vec![
+                Reply::status(status, "private transient body"),
+                success_reply("sentinel"),
+            ])
+            .await;
+            let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+            assert!(
+                matches!(events.last(), Some(Err(_))),
+                "{status}: {events:?}"
+            );
+            assert!(warnings(&events).is_empty(), "{status}: {events:?}");
+            assert_eq!(streamed_text(&events), "", "{status}");
+            assert_eq!(server.requests().len(), 1, "status {status}");
+        }
+
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("an error");
+
+        assert_eq!(
+            error.category(),
+            Some(dx_core::error::ProviderFailure::QuotaExhausted)
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert_eq!(streamed_text(&events), "");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_five_rate_limits_exhaust_the_budget() {
+        let mut replies = vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0");
+            5
+        ];
+        replies.push(success_reply("sentinel"));
+        let server = FakeServer::start(replies).await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+        let messages = warnings(&events);
+
+        assert_eq!(messages.len(), 4, "{events:?}");
+        for (index, message) in messages.iter().enumerate() {
+            assert!(
+                message.contains(&format!("retry {}/5", index + 2)),
+                "{message}"
+            );
+        }
+        assert!(
+            matches!(events.last(), Some(Err(ProviderError::RateLimited { .. }))),
+            "{events:?}"
+        );
+        assert_eq!(streamed_text(&events), "");
+        assert_eq!(server.requests().len(), 5, "no sixth attempt");
+    }
+
+    #[tokio::test]
+    async fn chatgpt_automatic_retries_false_never_resends() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let mut request = request();
+        request.automatic_retries = false;
+        let events: Vec<_> = retrying_client(&server).stream(request).collect().await;
+
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(ProviderError::RateLimited {
+                    retry_after_ms: Some(0),
+                    ..
+                }))
+            ),
+            "{events:?}"
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert_eq!(streamed_text(&events), "");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_mid_stream_errors_before_output_retry() {
+        let failures = [
+            sse(&[json!({"type":"error","code":"rate_limit_exceeded"})]),
+            sse(&[
+                json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"private"}}}),
+            ]),
+        ];
+
+        for failure in failures {
+            let server = FakeServer::start(vec![failure, success_reply("done")]).await;
+            let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+            assert_eq!(warnings(&events).len(), 1, "{events:?}");
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+            assert_eq!(streamed_text(&events), "done");
+            assert_eq!(server.requests().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_mid_stream_partial_text_retries_without_duplicate_deltas() {
+        let server = FakeServer::start(vec![
+            sse(&[json!({"type":"response.output_text.delta","delta":"Hel"})]),
+            success_reply("Hello"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+        assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(ProviderEvent::Finished(FinishReason::Stop)))),
+            "{events:?}"
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_retry_prefix_divergence_fails_without_duplicate_output() {
+        let server = FakeServer::start(vec![
+            sse(&[json!({"type":"response.output_text.delta","delta":"Hello"})]),
+            success_reply("Held"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let events: Vec<_> = retrying_client(&server).stream(request()).collect().await;
+
+        assert_eq!(warnings(&events).len(), 1, "{events:?}");
+        assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+        assert!(
+            matches!(events.last(), Some(Err(ProviderError::MalformedStream(message))) if message.contains("did not match")),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ProviderEvent::Finished(_)))),
+            "{events:?}"
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_dropping_the_stream_during_a_retry_wait_stops_the_pump() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "120"),
+            success_reply("late"),
         ])
         .await;
         let client = client(&server);
-        for expected in [
-            "ChatGPT plan limit reached",
-            "ChatGPT subscription request failed",
-        ] {
-            let events: Vec<_> = client.stream(request()).collect().await;
-            assert!(
-                matches!(events.as_slice(), [Err(error)] if error.to_string().contains(expected)
-            && !error.to_string().contains("private"))
-            );
-        }
+        let mut stream = client.stream(request());
+
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the retry notice arrives without waiting")
+            .expect("an event");
+
+        assert!(
+            matches!(&first, Ok(ProviderEvent::Warning(message)) if message.contains("retry 2/5") && message.contains("in 120s")),
+            "{first:?}"
+        );
+
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "an abandoned turn must not re-send the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_mid_stream_stall_after_partial_text_retries_without_duplicates() {
+        let server = FakeServer::start(vec![
+            Reply::sse(vec![
+                sse_frame(&json!({"type":"response.output_text.delta","delta":"Hel"}).to_string()).into_bytes(),
+                sse_frame(&json!({"type":"response.output_text.delta","delta":"lo"}).to_string()).into_bytes(),
+                sse_frame(&json!({"type":"response.completed","response":{"status":"completed","output":[]}}).to_string()).into_bytes(),
+            ])
+            .with_delay(Duration::from_secs(1)),
+            success_reply("Hello"),
+        ])
+        .await;
+        let client = retrying_client(&server).with_stream_idle_timeout(Duration::from_millis(150));
+        let events: Vec<_> = client.stream(request()).collect().await;
+        let messages = warnings(&events);
+
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(messages[0].contains("stream failed"), "{messages:?}");
+        assert_eq!(streamed_text(&events), "Hello", "{events:?}");
         assert_eq!(server.requests().len(), 2);
     }
 

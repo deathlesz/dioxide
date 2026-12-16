@@ -8,6 +8,7 @@ use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
 use dx_http::ProxyPolicy;
 use dx_http::client::ClientPolicy;
 use dx_openai::adapter::{CatalogRoute, ChatClient, ChatRoute};
+use dx_openai::retry::RetryPolicy;
 
 use crate::models;
 use crate::wire;
@@ -127,6 +128,13 @@ impl OpenRouterClient {
     pub fn with_stream_idle_timeout(self, timeout: Duration) -> Self {
         Self {
             client: self.client.with_stream_idle_timeout(timeout),
+        }
+    }
+
+    /// Replace the retry limits, so tests can shrink the backoff schedule.
+    pub fn with_retry_policy(self, policy: RetryPolicy) -> Self {
+        Self {
+            client: self.client.with_retry_policy(policy),
         }
     }
 

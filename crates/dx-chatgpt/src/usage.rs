@@ -1,7 +1,7 @@
 //! Read-only Codex subscription meters. Never forward a Responses API token here.
 use dx_core::{ProviderError, Secret};
 use dx_http::client::{read_capped_body, transport_error};
-use dx_openai::error::status_error;
+use dx_openai::error::{parse_retry_after, status_error};
 use serde::Deserialize;
 
 use crate::{ChatGptClient, response::malformed};
@@ -100,15 +100,12 @@ impl ChatGptClient {
         }
         let response = request.send().await.map_err(transport_error)?;
         if !response.status().is_success() {
-            let retry = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                .map(|s| s.saturating_mul(1000));
+            let retry_after_ms = parse_retry_after(response.headers());
+
             return Err(status_error(
                 response.status().as_u16(),
                 "ChatGPT usage request failed".into(),
-                retry,
+                retry_after_ms,
             ));
         }
         parse(&read_capped_body(response, 256 * 1024).await?)

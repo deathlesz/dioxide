@@ -8,6 +8,8 @@ use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
 use dx_http::ProxyPolicy;
 use dx_http::client::{ClientPolicy, build_client_with_proxy, read_capped_body, transport_error};
 use dx_openai::adapter::{CatalogRoute, ChatClient, ChatRoute};
+use dx_openai::error::parse_retry_after;
+use dx_openai::retry::RetryPolicy;
 use serde::Deserialize;
 
 use crate::models;
@@ -161,6 +163,14 @@ impl OpenCodeGoClient {
         }
     }
 
+    /// Replace the retry limits, so tests can shrink the backoff schedule.
+    pub fn with_retry_policy(self, policy: RetryPolicy) -> Self {
+        Self {
+            client: self.client.with_retry_policy(policy),
+            proxy: self.proxy,
+        }
+    }
+
     /// Read the current Go subscription usage limits.
     ///
     /// `GET /v1/usage` is documented at the fixed Go base URL and accepts the
@@ -187,12 +197,7 @@ impl OpenCodeGoClient {
         let status = response.status();
 
         if !status.is_success() {
-            let retry_after_ms = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(|seconds| seconds.saturating_mul(1000));
+            let retry_after_ms = parse_retry_after(response.headers());
 
             return Err(match status.as_u16() {
                 401 => ProviderError::Auth(
@@ -202,6 +207,7 @@ impl OpenCodeGoClient {
                 403 => ProviderError::Upstream {
                     status: 403,
                     message: "OpenCode Go usage limits require an active Go subscription".into(),
+                    retry_after_ms,
                 },
                 429 => ProviderError::RateLimited {
                     message: "OpenCode Go rate limited the usage request".into(),
@@ -210,6 +216,7 @@ impl OpenCodeGoClient {
                 status => ProviderError::Upstream {
                     status,
                     message: "OpenCode Go usage request failed".into(),
+                    retry_after_ms,
                 },
             });
         }

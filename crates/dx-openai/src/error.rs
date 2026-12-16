@@ -14,14 +14,6 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Deadline for reading an error response body.
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Requests one chat completion may send, including the first one.
-pub const MAX_ATTEMPTS: u32 = 5;
-/// Longest single wait a retry will sit out.
-///
-/// A provider asking for more than this is telling the caller to come back
-/// later, so reporting the error is more useful than holding the turn open.
-pub const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
-
 /// Classify an HTTP status the same way for a response and for an in-band
 /// stream error frame, so both reach the user with the same meaning.
 pub fn status_error(status: u16, message: String, retry_after_ms: Option<u64>) -> ProviderError {
@@ -43,6 +35,7 @@ pub fn status_error(status: u16, message: String, retry_after_ms: Option<u64>) -
         other => ProviderError::Upstream {
             status: other,
             message,
+            retry_after_ms,
         },
     }
 }
@@ -61,7 +54,7 @@ pub async fn check_response_with(
         return Ok(response);
     }
 
-    let retry_after_ms = retry_after_ms(response.headers());
+    let retry_after_ms = parse_retry_after(response.headers());
 
     let body = bounded_error_body(response).await;
 
@@ -79,8 +72,9 @@ pub async fn check_response(
 /// The `Retry-After` delay in milliseconds, when the header holds one.
 ///
 /// Only the delta-seconds form is read. An HTTP-date carries no advantage over
-/// reporting the error and would need a clock comparison to interpret.
-fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+/// reporting the error and would need a clock comparison to interpret; a caller
+/// that cannot parse a wait falls back to the bounded retry backoff.
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
@@ -109,7 +103,20 @@ fn classify(
         return error;
     }
 
-    status_error(status, summary, retry_after_ms).classified(payload_category(payload, hooks))
+    let mut category = payload_category(payload, hooks).or_else(|| structured_failure(&parsed));
+
+    if category.is_none()
+        && (status == 413 || matches!(status, 400 | 422))
+        && (status == 413
+            || dx_core::error::context_overflow_text(body)
+            || payload["message"]
+                .as_str()
+                .is_some_and(dx_core::error::context_overflow_text))
+    {
+        category = Some(ProviderFailure::ContextOverflow);
+    }
+
+    status_error(status, summary, retry_after_ms).classified(category)
 }
 
 /// The category this payload names: the provider's own first, then the shared
@@ -133,7 +140,18 @@ pub fn in_band_error(
     message: String,
     hooks: WireHooks,
 ) -> ProviderError {
-    let category = payload_category(payload, hooks);
+    let mut category = payload_category(payload, hooks);
+    let overflow = status.is_none_or(|status| matches!(status, 400 | 413 | 422))
+        && (status == Some(413) || dx_core::error::context_overflow_text(&message));
+
+    if category.is_none() && overflow {
+        category = Some(ProviderFailure::ContextOverflow);
+    }
+
+    // An in-band error frame is bounded by the SSE frame limit, not by the
+    // error-body limit an HTTP rejection goes through. Summarize it too, so a
+    // huge provider message cannot grow an event or an error display.
+    let message = summarize(&message);
 
     match status {
         Some(status) => status_error(status, message, None).classified(category),
@@ -157,32 +175,14 @@ pub fn structured_failure(payload: &serde_json::Value) -> Option<ProviderFailure
             "content_policy_violation"
             | "content_filter"
             | "subscription_sharing_user_not_eligible" => Some(ProviderFailure::PolicyBlocked),
+            "context_length_exceeded"
+            | "context_window_exceeded"
+            | "context_overflow"
+            | "max_context_length_exceeded"
+            | "prompt_too_long"
+            | "input_too_long" => Some(ProviderFailure::ContextOverflow),
             _ => None,
         })
-}
-
-/// How long to wait before re-sending a request the provider rejected.
-///
-/// `attempt` is the number of attempts already made, so the first rejection
-/// arrives as `1`. A retry needs two things: an error class that was refused
-/// before generation, and a header naming a wait short enough to sit out. Every
-/// other case returns `None` and the error reaches the user unchanged.
-///
-/// A rate limit is retried on any compatible provider. A provider that refuses
-/// in its own class supplies the hook that says which of those refusals a wait
-/// can clear.
-pub fn retry_delay(error: &ProviderError, attempt: u32, hooks: WireHooks) -> Option<Duration> {
-    if attempt >= MAX_ATTEMPTS {
-        return None;
-    }
-
-    let retry_after_ms = match error.unclassified() {
-        ProviderError::RateLimited { retry_after_ms, .. } => (*retry_after_ms)?,
-        _ => hooks.retry_wait?(error)?,
-    };
-    let delay = Duration::from_millis(retry_after_ms);
-
-    (delay <= MAX_RETRY_WAIT).then_some(delay)
 }
 
 /// Read an error body through a byte cap and a short deadline.
@@ -244,11 +244,9 @@ pub fn summarize(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use dx_core::error::ProviderError;
 
-    use super::{MAX_ATTEMPTS, MAX_RETRY_WAIT, classify, retry_delay, summarize};
+    use super::{classify, parse_retry_after, status_error, summarize};
     use crate::wire::WireHooks;
 
     #[test]
@@ -261,78 +259,71 @@ mod tests {
         assert!(long.chars().count() <= 513);
     }
 
-    fn rate_limited(retry_after_ms: Option<u64>) -> ProviderError {
-        ProviderError::RateLimited {
-            message: "slow down".to_owned(),
-            retry_after_ms,
+    #[test]
+    fn retry_after_parses_only_whole_delta_seconds() {
+        use reqwest::header::HeaderMap;
+
+        let header = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", value.parse().expect("header value"));
+            parse_retry_after(&headers)
+        };
+
+        let cases = [
+            ("0", Some(0)),
+            ("1", Some(1_000)),
+            (" 1 ", Some(1_000)),
+            ("120", Some(120_000)),
+            ("121", Some(121_000)),
+            ("300", Some(300_000)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("-1", None),
+            ("0.5", None),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+            ("abc", None),
+            ("", None),
+        ];
+
+        for (value, expected) in cases {
+            assert_eq!(header(value), expected, "Retry-After: {value:?}");
         }
+
+        assert_eq!(parse_retry_after(&HeaderMap::new()), None);
     }
 
     #[test]
-    fn only_a_rejected_request_with_a_usable_header_is_retried() {
-        type Case = (ProviderError, u32, Option<Duration>, &'static str);
+    fn an_upstream_status_keeps_the_retry_after_it_was_sent_with() {
+        let error = status_error(503, "busy".to_owned(), Some(2_000));
 
-        let cases: Vec<Case> = vec![
-            (
-                rate_limited(Some(1_000)),
-                1,
-                Some(Duration::from_secs(1)),
-                "a 429 with a header waits",
-            ),
-            (
-                rate_limited(None),
-                1,
-                None,
-                "a 429 without a header is reported",
-            ),
-            (
-                rate_limited(Some(1_000)),
-                MAX_ATTEMPTS,
-                None,
-                "the attempt budget has run out",
-            ),
-            (
-                rate_limited(Some(u64::MAX)),
-                1,
-                None,
-                "an over-cap wait is reported instead of hanging",
-            ),
-            (
-                ProviderError::Auth("bad key".to_owned()),
-                1,
-                None,
-                "a rejected credential is not retried",
-            ),
-            (
-                ProviderError::Upstream {
-                    status: 500,
-                    message: "boom".to_owned(),
-                },
-                1,
-                None,
-                "a 5xx has no retry arm",
-            ),
-            (
-                ProviderError::PaymentRequired {
-                    message: "no budget".to_owned(),
-                    retry_after_ms: Some(1_000),
-                    limit_source: Some("a_provider_limit".to_owned()),
-                },
-                1,
-                None,
-                "a payment refusal is only retried when the provider's hook says so",
-            ),
-        ];
+        assert!(matches!(
+            error,
+            ProviderError::Upstream {
+                status: 503,
+                retry_after_ms: Some(2_000),
+                ..
+            }
+        ));
+    }
 
-        for (error, attempt, expected, label) in cases {
-            assert_eq!(
-                retry_delay(&error, attempt, WireHooks::default()),
-                expected,
-                "{label}: {error:?}"
-            );
-        }
+    #[test]
+    fn a_huge_in_band_error_message_is_bounded_and_keeps_its_classification() {
+        let payload = serde_json::json!({
+            "code": "context_length_exceeded",
+            "type": "invalid_request_error"
+        });
+        let message = format!("context length exceeded: {}", "x".repeat(100_000));
+        let error = super::in_band_error(Some(400), &payload, message, WireHooks::default());
 
-        assert_eq!(MAX_RETRY_WAIT, Duration::from_secs(120));
+        assert!(error.is_context_overflow(), "{error:?}");
+        assert!(
+            error.to_string().chars().count() <= 600,
+            "the error display kept {} characters",
+            error.to_string().chars().count()
+        );
+        assert!(
+            error.to_string().contains("context length exceeded"),
+            "{error}"
+        );
     }
 
     #[test]

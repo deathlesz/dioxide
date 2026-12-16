@@ -4,6 +4,7 @@ use dx_core::error::ProviderError;
 use dx_core::message::Conversation;
 use dx_core::provider::{FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
 use dx_core::usage::Decimal;
+use dx_openai::retry::RetryPolicy;
 use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
 use dx_opencode::OpenCodeGoClient;
 use futures_util::StreamExt;
@@ -89,11 +90,53 @@ async fn collect(
     client.stream(request).collect().await
 }
 
+/// A client whose fallback backoff is zero, so retry tests finish instantly.
+fn retrying_client(server: &FakeServer) -> OpenCodeGoClient {
+    OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test")
+        .expect("client")
+        .with_retry_policy(instant_retry())
+}
+
+fn instant_retry() -> RetryPolicy {
+    RetryPolicy {
+        base_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        ..RetryPolicy::default()
+    }
+}
+
+fn streamed_text(events: &[Result<ProviderEvent, ProviderError>]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ProviderEvent::TextDelta(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn warnings(events: &[Result<ProviderEvent, ProviderError>]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ProviderEvent::Warning(message)) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn success_chunks(text: &str) -> Vec<Vec<u8>> {
+    vec![text_chunk(text), finish_chunk("stop"), done_chunk()]
+}
+
 async fn batch_events(chunks: Vec<Vec<u8>>) -> Vec<Result<ProviderEvent, ProviderError>> {
     let server = FakeServer::start(vec![Reply::sse(chunks)]).await;
     let client = OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
+    let mut prompt = request("go");
+    // These tests exercise stream assembly, not the retry loop.
+    prompt.automatic_retries = false;
 
-    collect(&client, request("go")).await
+    collect(&client, prompt).await
 }
 
 #[tokio::test]
@@ -454,14 +497,20 @@ async fn status_failures_map_to_actionable_errors() {
     ];
 
     for (status, expected, label) in cases {
-        let server = FakeServer::start(vec![Reply::status(
-            status,
-            json!({ "error": { "message": "provider said no" } }).to_string(),
-        )])
+        let server = FakeServer::start(vec![
+            Reply::status(
+                status,
+                json!({ "error": { "message": "provider said no" } }).to_string(),
+            ),
+            Reply::sse(success_chunks("sentinel")),
+        ])
         .await;
         let client =
             OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
-        let events = collect(&client, request("hi")).await;
+        let mut prompt = request("hi");
+        // Classification only; dedicated tests cover the retry policy.
+        prompt.automatic_retries = false;
+        let events = collect(&client, prompt).await;
 
         assert!(
             events.iter().any(|event| match event {
@@ -470,6 +519,7 @@ async fn status_failures_map_to_actionable_errors() {
             }),
             "a {status} response should classify as {label}: {events:?}"
         );
+        assert_eq!(server.requests().len(), 1, "a {status} response");
     }
 }
 
@@ -535,46 +585,182 @@ async fn an_oversized_catalogue_is_rejected_before_parsing() {
 }
 
 #[tokio::test]
-async fn a_stream_that_dies_mid_tool_call_is_not_retried() {
-    let server = FakeServer::start(vec![Reply::sse(vec![tool_call_chunk(
-        "call-1",
-        "read_file",
-        "{\"path\":\"a.txt\"}",
-    )])])
+async fn a_stream_that_dies_mid_tool_call_retries_without_emitting_the_call() {
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![tool_call_chunk(
+            "call-1",
+            "read_file",
+            "{\"path\":\"a.txt\"}",
+        )]),
+        Reply::sse(success_chunks("done")),
+    ])
     .await;
 
-    let client = OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("go")).await;
 
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Err(ProviderError::IncompleteStream(_)))),
-        "{events:?}"
-    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event, Ok(ProviderEvent::ToolCallComplete(_)))),
-        "an incomplete batch must not emit calls: {events:?}"
+        "a call that never completed must not be emitted: {events:?}"
     );
-    // Exactly one request: a failed tool call is never replayed.
+    assert_eq!(streamed_text(&events), "done", "{events:?}");
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn opencode_429_retries_with_stable_session_and_body() {
+    let server = FakeServer::start(vec![
+        Reply::status(429, "{\"error\":\"slow down\"}").with_header("retry-after", "0"),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+
+    let client = OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    let recorded = server.requests();
+
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0].body, recorded[1].body,
+        "the retry resends the same body"
+    );
+    assert_eq!(
+        recorded[0].header("x-opencode-session"),
+        recorded[1].header("x-opencode-session"),
+        "the session header stays stable across retries"
+    );
+}
+
+#[tokio::test]
+async fn opencode_429_without_a_header_and_5xx_retry_with_backoff() {
+    for (status, header) in [(429, None), (500, Some("0")), (503, None)] {
+        let mut reply = Reply::status(status, "{\"error\":\"busy\"}");
+        if let Some(header) = header {
+            reply = reply.with_header("retry-after", header);
+        }
+        let server = FakeServer::start(vec![reply, Reply::sse(success_chunks("Hello"))]).await;
+
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+
+        assert_eq!(warnings(&events).len(), 1, "status {status}: {events:?}");
+        assert_eq!(
+            streamed_text(&events),
+            "Hello",
+            "status {status}: {events:?}"
+        );
+        assert_eq!(server.requests().len(), 2, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn opencode_non_retryable_statuses_and_quota_429_are_not_retried() {
+    for status in [400, 401, 403, 404, 402] {
+        let server = FakeServer::start(vec![
+            Reply::status(status, "{\"error\":\"no\"}"),
+            Reply::sse(success_chunks("sentinel")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+
+        assert!(
+            events.iter().any(Result::is_err),
+            "status {status}: {events:?}"
+        );
+        assert!(warnings(&events).is_empty(), "status {status}: {events:?}");
+        assert_eq!(streamed_text(&events), "", "status {status}");
+        assert_eq!(server.requests().len(), 1, "status {status}");
+    }
+
+    let server = FakeServer::start(vec![
+        Reply::status(
+            429,
+            json!({ "error": { "code": "insufficient_quota", "message": "no" } }).to_string(),
+        )
+        .with_header("retry-after", "0"),
+        Reply::sse(success_chunks("sentinel")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+    let error = events
+        .iter()
+        .find_map(|event| event.as_ref().err())
+        .expect("an error");
+
+    assert_eq!(
+        error.category(),
+        Some(dx_core::error::ProviderFailure::QuotaExhausted)
+    );
+    assert!(warnings(&events).is_empty(), "{events:?}");
     assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
-async fn a_stalled_stream_fails_with_a_transport_error() {
+async fn opencode_in_band_error_before_output_retries() {
+    for status in [429, 500] {
+        let frame = json!({
+            "error": { "code": status, "message": "busy" },
+            "choices": []
+        });
+        let server = FakeServer::start(vec![
+            Reply::sse(vec![sse_frame(&frame.to_string()).into_bytes()]),
+            Reply::sse(success_chunks("Hello")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+
+        assert_eq!(warnings(&events).len(), 1, "status {status}: {events:?}");
+        assert_eq!(
+            streamed_text(&events),
+            "Hello",
+            "status {status}: {events:?}"
+        );
+        assert_eq!(server.requests().len(), 2, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn opencode_mid_stream_failure_after_partial_text_retries_without_duplicates() {
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![text_chunk("Hel")]),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stalled_pre_stream_request_fails_without_retrying() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind stall server");
     let addr = listener.local_addr().expect("stall server address");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepts);
 
     tokio::spawn(async move {
         let mut held = Vec::new();
 
         while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
             held.push(stream);
         }
     });
@@ -594,6 +780,11 @@ async fn a_stalled_stream_fails_with_a_transport_error() {
     assert!(
         matches!(events.last(), Some(Err(ProviderError::Transport(message))) if message.contains("sent nothing")),
         "{events:?}"
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "a pre-stream stall is not retried"
     );
 }
 

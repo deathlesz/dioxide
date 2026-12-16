@@ -15,6 +15,8 @@ pub mod catalog;
 pub mod error;
 pub mod messages;
 pub mod pump;
+pub mod replay;
+pub mod retry;
 pub mod stream;
 pub mod wire;
 
@@ -27,10 +29,15 @@ pub use dx_http::{client, sse};
 pub use dx_http::test_support;
 
 pub use error::{
-    bounded_error_body, check_response, check_response_with, in_band_error, stalled, summarize,
-    transport_error,
+    bounded_error_body, check_response, check_response_with, in_band_error, parse_retry_after,
+    stalled, summarize, transport_error,
 };
 pub use messages::{message_values, request_body};
 pub use pump::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, pump_stream};
+pub use replay::ReplayGuard;
+pub use retry::{
+    MAX_ATTEMPTS, MAX_RETRY_WAIT, RetryPolicy, RetryStage, retry_delay_for, retry_warning,
+    wait_for_retry,
+};
 pub use stream::Assembler;
 pub use wire::WireHooks;

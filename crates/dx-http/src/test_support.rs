@@ -132,14 +132,18 @@ impl FakeServer {
                 let recorded = Arc::clone(&recorded);
                 let arrivals = arrivals_task.clone();
                 let served = served_task.clone();
+                let answered = reply.is_some();
 
-                let Some(reply) = reply else {
-                    continue;
-                };
-
+                // Every accepted connection has its request recorded, even
+                // when the scripted reply queue is empty. A test that queues
+                // only the failure replies can therefore still observe a retry
+                // that arrived after the queue ran dry.
                 tokio::spawn(async move {
                     let _ = serve(&mut stream, reply, recorded, arrivals).await;
-                    served.send_modify(|count| *count += 1);
+
+                    if answered {
+                        served.send_modify(|count| *count += 1);
+                    }
                 });
             }
         });
@@ -199,7 +203,7 @@ impl Drop for FakeServer {
 
 async fn serve(
     stream: &mut TcpStream,
-    reply: Reply,
+    reply: Option<Reply>,
     recorded: Arc<Mutex<Vec<RequestRecord>>>,
     arrivals: watch::Sender<usize>,
 ) -> std::io::Result<()> {
@@ -219,6 +223,12 @@ async fn serve(
     });
     arrivals.send_modify(|count| *count += 1);
 
+    let Some(reply) = reply else {
+        // No scripted reply left: record the request, then close without a
+        // response so a caller that retried is still visible to assertions.
+        return Ok(());
+    };
+
     if let Some(gate) = reply.gate.clone() {
         gate.notified().await;
     }
@@ -227,11 +237,15 @@ async fn serve(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        529 => "Site Overloaded",
         _ => "Status",
     };
 
@@ -410,5 +424,29 @@ mod tests {
         // Re-observing both thresholds must not hang on a regressed watch count.
         server.wait_for_requests(2).await;
         server.wait_for_served(2).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_after_the_reply_queue_runs_dry_is_still_recorded() {
+        let server = FakeServer::start(vec![Reply::json("first")]).await;
+        let base = server.base_url();
+
+        assert!(get(&base, "/first").await.ends_with("first"));
+        let unanswered = tokio::spawn({
+            let base = base.clone();
+            async move { get(&base, "/unanswered").await }
+        });
+        server.wait_for_requests(2).await;
+        let response = unanswered.await.expect("second request task");
+
+        assert!(response.is_empty(), "no scripted response was written");
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .map(|request| request.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/first", "/unanswered"]
+        );
     }
 }

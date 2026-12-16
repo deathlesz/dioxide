@@ -3,6 +3,7 @@ use std::time::Duration;
 use dx_core::error::ProviderError;
 use dx_core::message::Conversation;
 use dx_core::provider::{FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
+use dx_openai::retry::RetryPolicy;
 use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
 use dx_openrouter::OpenRouterClient;
 use futures_util::StreamExt;
@@ -73,6 +74,45 @@ async fn collect(
     request: ProviderRequest,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
     client.stream(request).collect().await
+}
+
+/// A client whose fallback backoff is zero, so retry tests finish instantly.
+fn retrying_client(server: &FakeServer) -> OpenRouterClient {
+    OpenRouterClient::with_base_url(server.base_url(), "key")
+        .expect("client")
+        .with_retry_policy(instant_retry())
+}
+
+fn instant_retry() -> RetryPolicy {
+    RetryPolicy {
+        base_backoff: Duration::ZERO,
+        max_backoff: Duration::ZERO,
+        ..RetryPolicy::default()
+    }
+}
+
+fn streamed_text(events: &[Result<ProviderEvent, ProviderError>]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ProviderEvent::TextDelta(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn warnings(events: &[Result<ProviderEvent, ProviderError>]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ProviderEvent::Warning(message)) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn success_chunks(text: &str) -> Vec<Vec<u8>> {
+    vec![text_chunk(text), finish_chunk("stop"), done_chunk()]
 }
 
 #[tokio::test]
@@ -292,14 +332,17 @@ async fn rejects_tool_calls_with_invalid_arguments() {
         ] } }]
     });
 
-    let server = FakeServer::start(vec![Reply::sse(vec![
-        sse_frame(&fragment.to_string()).into_bytes(),
-        finish_chunk("tool_calls"),
-        done_chunk(),
-    ])])
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![
+            sse_frame(&fragment.to_string()).into_bytes(),
+            finish_chunk("tool_calls"),
+            done_chunk(),
+        ]),
+        Reply::sse(success_chunks("sentinel")),
+    ])
     .await;
 
-    let client = OpenRouterClient::with_base_url(server.base_url(), "test-key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("go")).await;
 
     assert!(
@@ -309,20 +352,33 @@ async fn rejects_tool_calls_with_invalid_arguments() {
         )),
         "events: {events:?}"
     );
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a malformed call is not retried"
+    );
 }
 
 #[tokio::test]
-async fn incomplete_stream_is_reported() {
-    let server = FakeServer::start(vec![Reply::sse(vec![text_chunk("partial")])]).await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "test-key").expect("client");
+async fn repeated_incomplete_streams_exhaust_the_budget_without_duplicating_output() {
+    let mut replies = vec![Reply::sse(vec![text_chunk("partial")]); 5];
+    replies.push(Reply::sse(success_chunks("sentinel")));
+    let server = FakeServer::start(replies).await;
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
 
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Err(ProviderError::IncompleteStream(_)))),
-        "events: {events:?}"
+    assert_eq!(warnings(&events).len(), 4, "{events:?}");
+    assert_eq!(
+        streamed_text(&events),
+        "partial",
+        "each retry suppresses the already-delivered prefix: {events:?}"
     );
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::IncompleteStream(_)))),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 5, "no sixth attempt");
 }
 
 #[tokio::test]
@@ -481,8 +537,12 @@ async fn provider_reported_cost_is_kept_as_a_decimal_string() {
 
 #[tokio::test]
 async fn authentication_failure_is_actionable() {
-    let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "nope").expect("client");
+    let server = FakeServer::start(vec![
+        Reply::status(401, "{\"error\":\"bad key\"}"),
+        Reply::sse(success_chunks("sentinel")),
+    ])
+    .await;
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
 
     assert!(
@@ -491,51 +551,49 @@ async fn authentication_failure_is_actionable() {
             .any(|event| matches!(event, Err(ProviderError::Auth(message)) if message.contains("bad key"))),
         "events: {events:?}"
     );
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(server.requests().len(), 1, "a rejected key is not retried");
 }
 
 #[tokio::test]
-async fn rate_limit_reports_retry_after() {
-    let server = FakeServer::start(vec![Reply::status(429, "{\"error\":\"slow down\"}")]).await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+async fn a_rate_limit_without_a_header_backs_off_and_retries() {
+    let server = FakeServer::start(vec![
+        Reply::status(429, "{\"error\":\"slow down\"}"),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
+    let messages = warnings(&events);
 
-    let retry_after = events.iter().find_map(|event| match event {
-        Err(ProviderError::RateLimited { retry_after_ms, .. }) => Some(*retry_after_ms),
-        _ => None,
-    });
-
-    // The fake server sends no Retry-After header, so nothing says when to
-    // come back and the request is not re-sent.
-    assert_eq!(retry_after, Some(None));
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(messages.len(), 1, "one warning per retry: {events:?}");
+    assert!(
+        messages[0].contains("rate limited by the provider") && messages[0].contains("retry 2/5"),
+        "{messages:?}"
+    );
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]
 async fn a_rate_limited_request_is_retried_after_its_retry_after() {
     let server = FakeServer::start(vec![
         Reply::status(429, "{\"error\":\"slow down\"}").with_header("retry-after", "0"),
-        Reply::sse(vec![
-            text_chunk("Hello"),
-            finish_chunk("stop"),
-            done_chunk(),
-        ]),
+        Reply::sse(success_chunks("Hello")),
     ])
     .await;
     let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
     let events = collect(&client, request("hi")).await;
+    let messages = warnings(&events);
 
-    let warnings = events
-        .iter()
-        .filter(|event| matches!(event, Ok(ProviderEvent::Warning(_))))
-        .count();
-
-    assert_eq!(warnings, 1, "one warning per retry: {events:?}");
+    assert_eq!(messages.len(), 1, "one warning per retry: {events:?}");
     assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Ok(ProviderEvent::TextDelta(text)) if text == "Hello")),
-        "the retry must deliver the response: {events:?}"
+        messages[0].contains("rate limited by the provider")
+            && messages[0].contains("retry 2/5")
+            && messages[0].contains("in 0s"),
+        "{messages:?}"
     );
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
 
     let recorded = server.requests();
 
@@ -548,52 +606,210 @@ async fn a_rate_limited_request_is_retried_after_its_retry_after() {
 }
 
 #[tokio::test]
-async fn an_over_cap_retry_after_is_reported_instead_of_waited_out() {
+async fn a_retry_after_past_the_cap_is_reported_instead_of_waited_out() {
+    for header in ["121", "300"] {
+        let server = FakeServer::start(vec![
+            Reply::status(429, "{\"error\":\"slow down\"}").with_header("retry-after", header),
+            Reply::sse(success_chunks("sentinel")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+        let retry_after = events.iter().find_map(|event| match event {
+            Err(ProviderError::RateLimited { retry_after_ms, .. }) => Some(*retry_after_ms),
+            _ => None,
+        });
+
+        assert_eq!(
+            retry_after,
+            Some(Some(header.parse::<u64>().unwrap() * 1_000)),
+            "Retry-After: {header}: {events:?}"
+        );
+        assert!(
+            warnings(&events).is_empty(),
+            "an unaffordable wait must not announce a retry: {events:?}"
+        );
+        assert_eq!(server.requests().len(), 1, "Retry-After: {header}");
+        assert_eq!(streamed_text(&events), "", "the sentinel stays unread");
+    }
+}
+
+#[tokio::test]
+async fn a_retry_after_http_date_falls_back_to_backoff() {
     let server = FakeServer::start(vec![
-        Reply::status(429, "{\"error\":\"slow down\"}").with_header("retry-after", "300"),
+        Reply::status(429, "{\"error\":\"slow down\"}")
+            .with_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        Reply::sse(success_chunks("Hello")),
     ])
     .await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
 
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_mid_stream_error_before_output_retries() {
+    for status in [429, 500, 503] {
+        let frame = json!({
+            "error": { "code": status, "message": "slow down" },
+            "choices": []
+        });
+        let server = FakeServer::start(vec![
+            Reply::sse(vec![sse_frame(&frame.to_string()).into_bytes()]),
+            Reply::sse(success_chunks("Hello")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+        let messages = warnings(&events);
+
+        assert_eq!(messages.len(), 1, "status {status}: {events:?}");
+        assert!(messages[0].contains("retry 2/5"), "{messages:?}");
+        assert_eq!(
+            streamed_text(&events),
+            "Hello",
+            "status {status}: {events:?}"
+        );
+        assert_eq!(server.requests().len(), 2, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn a_mid_stream_failure_after_partial_text_retries_without_duplicate_deltas() {
+    let frame = json!({
+        "error": { "code": 429, "message": "slow down" },
+        "choices": []
+    });
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![
+            text_chunk("He"),
+            sse_frame(&frame.to_string()).into_bytes(),
+        ]),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(
+        streamed_text(&events),
+        "Hello",
+        "no duplicated prefix: {events:?}"
+    );
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, Err(ProviderError::RateLimited { .. }))),
+            .any(|event| matches!(event, Ok(ProviderEvent::Finished(FinishReason::Stop)))),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn an_incomplete_stream_after_partial_text_retries_without_duplicates() {
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![text_chunk("Hel")]),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_retried_prefix_that_diverges_fails_without_forwarding_new_text() {
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![text_chunk("Hello")]),
+        Reply::sse(success_chunks("Held")),
+        Reply::sse(success_chunks("sentinel")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::MalformedStream(message))) if message.contains("did not match")),
         "{events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, Ok(ProviderEvent::Warning(_)))),
-        "an unaffordable wait must not announce a retry: {events:?}"
+            .any(|event| matches!(event, Ok(ProviderEvent::Finished(_)))),
+        "a divergent retry must not complete: {events:?}"
     );
-    assert_eq!(server.requests().len(), 1);
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "a divergent stream is not retried again"
+    );
 }
 
 #[tokio::test]
-async fn a_mid_stream_rate_limit_is_never_retried() {
-    // The deltas already reached the consumer, so re-sending the request would
-    // duplicate them. The frame lands after a text delta for exactly that case.
+async fn mid_stream_tool_output_is_never_replayed() {
     let frame = json!({
         "error": { "code": 429, "message": "slow down" },
         "choices": []
     });
-    let server = FakeServer::start(vec![Reply::sse(vec![
-        text_chunk("He"),
-        sse_frame(&frame.to_string()).into_bytes(),
-    ])])
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![
+            tool_call_chunk("call-1", "read_file", "{\"path\":\"a\"}"),
+            finish_chunk("tool_calls"),
+            sse_frame(&frame.to_string()).into_bytes(),
+        ]),
+        Reply::sse(success_chunks("sentinel")),
+    ])
     .await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
 
-    assert!(
+    assert_eq!(
         events
             .iter()
-            .any(|event| matches!(event, Err(ProviderError::RateLimited { .. }))),
+            .filter(|event| matches!(event, Ok(ProviderEvent::ToolCallComplete(_))))
+            .count(),
+        1,
         "{events:?}"
     );
-    assert_eq!(server.requests().len(), 1, "a stream error is not a retry");
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::RateLimited { .. }))),
+        "{events:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a delivered tool call must not replay"
+    );
+    assert_eq!(streamed_text(&events), "");
+}
+
+#[tokio::test]
+async fn a_partial_tool_call_that_never_completed_is_retried_without_emitting_it() {
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![tool_call_chunk("call-1", "read_file", "{\"path\":")]),
+        Reply::sse(success_chunks("done")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("go")).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::ToolCallComplete(_)))),
+        "{events:?}"
+    );
+    assert_eq!(streamed_text(&events), "done", "{events:?}");
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -630,8 +846,12 @@ async fn an_in_flight_budget_refusal_is_retried_but_exhausted_credits_are_not() 
 
     // An exhausted balance never clears by waiting, so it is reported at once
     // with the fix the user has to make.
-    let server = FakeServer::start(vec![refusal("openrouter_credits")]).await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let server = FakeServer::start(vec![
+        refusal("openrouter_credits"),
+        Reply::sse(success_chunks("sentinel")),
+    ])
+    .await;
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
     let message = events
         .iter()
@@ -648,6 +868,8 @@ async fn an_in_flight_budget_refusal_is_retried_but_exhausted_credits_are_not() 
         .expect("a payment refusal");
 
     assert!(message.contains("add credits"), "{message}");
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(streamed_text(&events), "");
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -661,11 +883,12 @@ async fn an_in_band_refusal_keeps_the_openrouter_metadata_category() {
         },
         "choices": []
     });
-    let server = FakeServer::start(vec![Reply::sse(vec![
-        sse_frame(&frame.to_string()).into_bytes(),
-    ])])
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![sse_frame(&frame.to_string()).into_bytes()]),
+        Reply::sse(success_chunks("sentinel")),
+    ])
     .await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
     let error = events
         .iter()
@@ -689,6 +912,11 @@ async fn an_in_band_refusal_keeps_the_openrouter_metadata_category() {
         ),
         "{error:?}"
     );
+    assert!(
+        warnings(&events).is_empty(),
+        "an in-band refusal is not retried: {events:?}"
+    );
+    assert_eq!(streamed_text(&events), "");
     assert_eq!(
         server.requests().len(),
         1,
@@ -709,11 +937,12 @@ async fn a_moderation_refusal_keeps_its_category_and_not_the_flagged_input() {
         },
         "choices": []
     });
-    let server = FakeServer::start(vec![Reply::sse(vec![
-        sse_frame(&frame.to_string()).into_bytes(),
-    ])])
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![sse_frame(&frame.to_string()).into_bytes()]),
+        Reply::sse(success_chunks("sentinel")),
+    ])
     .await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
     let error = events
         .iter()
@@ -730,16 +959,25 @@ async fn a_moderation_refusal_keeps_its_category_and_not_the_flagged_input() {
         !message.contains("SECRET-INPUT"),
         "the flagged input must never reach the user: {message}"
     );
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a policy refusal is not retried"
+    );
 }
 
 #[tokio::test]
 async fn a_payment_refusal_without_a_limit_source_is_still_actionable() {
-    let server = FakeServer::start(vec![Reply::status(
-        402,
-        json!({ "error": { "message": "payment required" } }).to_string(),
-    )])
+    let server = FakeServer::start(vec![
+        Reply::status(
+            402,
+            json!({ "error": { "message": "payment required" } }).to_string(),
+        ),
+        Reply::sse(success_chunks("sentinel")),
+    ])
     .await;
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let client = retrying_client(&server);
     let events = collect(&client, request("hi")).await;
     let error = events
         .iter()
@@ -754,7 +992,252 @@ async fn a_payment_refusal_without_a_limit_source_is_still_actionable() {
         }
     ));
     assert!(error.to_string().contains("payment required"), "{error}");
-    assert_eq!(server.requests().len(), 1);
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a payment refusal without a hook is not retried"
+    );
+}
+
+#[tokio::test]
+async fn retryable_5xx_responses_retry_with_a_header_and_with_backoff() {
+    for status in [500, 502, 503, 504, 529] {
+        for header in [Some("0"), None] {
+            let mut reply = Reply::status(status, "{\"error\":\"busy\"}");
+            if let Some(header) = header {
+                reply = reply.with_header("retry-after", header);
+            }
+            let server = FakeServer::start(vec![reply, Reply::sse(success_chunks("Hello"))]).await;
+            let client = retrying_client(&server);
+            let events = collect(&client, request("hi")).await;
+
+            assert_eq!(
+                warnings(&events).len(),
+                1,
+                "status {status} header {header:?}: {events:?}"
+            );
+            assert_eq!(
+                streamed_text(&events),
+                "Hello",
+                "status {status} header {header:?}: {events:?}"
+            );
+            assert_eq!(
+                server.requests().len(),
+                2,
+                "status {status} header {header:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn five_rate_limits_exhaust_the_budget_without_a_sixth_request() {
+    let mut replies =
+        vec![Reply::status(429, "{\"error\":\"slow down\"}").with_header("retry-after", "0"); 5];
+    replies.push(Reply::sse(success_chunks("sentinel")));
+    let server = FakeServer::start(replies).await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+    let messages = warnings(&events);
+
+    assert_eq!(messages.len(), 4, "{events:?}");
+    for (index, message) in messages.iter().enumerate() {
+        let expected = format!("retry {}/5", index + 2);
+        assert!(message.contains(&expected), "{message}");
+    }
+    assert!(
+        matches!(events.last(), Some(Err(ProviderError::RateLimited { .. }))),
+        "{events:?}"
+    );
+    assert_eq!(streamed_text(&events), "");
+    assert_eq!(server.requests().len(), 5, "no sixth attempt");
+}
+
+#[tokio::test]
+async fn non_retryable_statuses_are_not_retried_even_with_a_sentinel_queued() {
+    type Case = (u16, fn(&ProviderError) -> bool);
+
+    let cases: Vec<Case> = vec![
+        (400, |error| {
+            matches!(error, ProviderError::Upstream { status: 400, .. })
+        }),
+        (401, |error| matches!(error, ProviderError::Auth(_))),
+        (403, |error| matches!(error, ProviderError::Auth(_))),
+        (404, |error| {
+            matches!(error, ProviderError::UnsupportedModel(_))
+        }),
+        (408, |error| {
+            matches!(error, ProviderError::Upstream { status: 408, .. })
+        }),
+        (501, |error| {
+            matches!(error, ProviderError::Upstream { status: 501, .. })
+        }),
+    ];
+
+    for (status, expected) in cases {
+        let server = FakeServer::start(vec![
+            Reply::status(status, "{\"error\":\"no\"}"),
+            Reply::sse(success_chunks("sentinel")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Err(error) if expected(error))),
+            "status {status}: {events:?}"
+        );
+        assert!(warnings(&events).is_empty(), "status {status}: {events:?}");
+        assert_eq!(streamed_text(&events), "", "status {status}");
+        assert_eq!(server.requests().len(), 1, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn structured_quota_and_policy_429s_are_not_retried() {
+    let cases = [
+        (
+            "insufficient_quota",
+            dx_core::error::ProviderFailure::QuotaExhausted,
+        ),
+        (
+            "subscription_sharing_usage_limit_exceeded",
+            dx_core::error::ProviderFailure::QuotaExhausted,
+        ),
+        (
+            "content_policy_violation",
+            dx_core::error::ProviderFailure::PolicyBlocked,
+        ),
+    ];
+
+    for (code, category) in cases {
+        let body = json!({ "error": { "code": code, "message": "no" } }).to_string();
+        let server = FakeServer::start(vec![
+            Reply::status(429, body).with_header("retry-after", "0"),
+            Reply::sse(success_chunks("sentinel")),
+        ])
+        .await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("an error");
+
+        assert_eq!(error.category(), Some(category), "{code}: {events:?}");
+        assert!(warnings(&events).is_empty(), "{code}: {events:?}");
+        assert_eq!(streamed_text(&events), "", "{code}");
+        assert_eq!(server.requests().len(), 1, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_mid_stream_stall_after_partial_text_retries_without_duplicates() {
+    let server = FakeServer::start(vec![
+        Reply::sse(success_chunks("Hello")).with_delay(Duration::from_secs(1)),
+        Reply::sse(success_chunks("Hello")),
+    ])
+    .await;
+    let client = retrying_client(&server).with_stream_idle_timeout(Duration::from_millis(150));
+    let events = collect(&client, request("hi")).await;
+    let messages = warnings(&events);
+
+    assert_eq!(messages.len(), 1, "{events:?}");
+    assert!(messages[0].contains("stream failed"), "{messages:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::Finished(FinishReason::Stop)))),
+        "{events:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_reset_mid_stream_retries_without_duplicating_delivered_text() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind reset server");
+    let address = listener.local_addr().expect("address");
+    let connections = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+
+    let server = tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            if index == 0 {
+                // Advertise a body far larger than what is sent, then close:
+                // the client sees a mid-stream body read error after the
+                // partial delta was already delivered.
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                          Cache-Control: no-cache\r\nContent-Length: 4096\r\n\r\n",
+                    )
+                    .await
+                    .expect("write headers");
+                socket
+                    .write_all(&text_chunk("Hel"))
+                    .await
+                    .expect("write chunk");
+                socket.flush().await.expect("flush");
+            } else {
+                let mut payload = Vec::new();
+                for chunk in success_chunks("Hello") {
+                    payload.extend_from_slice(&chunk);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Cache-Control: no-cache\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                socket
+                    .write_all(head.as_bytes())
+                    .await
+                    .expect("write headers");
+                socket.write_all(&payload).await.expect("write success");
+                socket.flush().await.expect("flush");
+            }
+        }
+    });
+
+    let client = OpenRouterClient::with_base_url(format!("http://{address}"), "key")
+        .expect("client")
+        .with_retry_policy(instant_retry());
+    let events = collect(&client, request("hi")).await;
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server finished")
+        .expect("server task");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(warnings(&events).len(), 1, "{events:?}");
+    assert_eq!(streamed_text(&events), "Hello", "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::Finished(FinishReason::Stop)))),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
@@ -775,7 +1258,7 @@ async fn dropping_the_stream_during_a_retry_wait_stops_the_pump() {
         .expect("an event");
 
     assert!(
-        matches!(&first, Ok(ProviderEvent::Warning(message)) if message.contains("retry 2/5")),
+        matches!(&first, Ok(ProviderEvent::Warning(message)) if message.contains("retry 2/5") && message.contains("in 120s")),
         "{first:?}"
     );
 
@@ -794,12 +1277,16 @@ async fn upstream_failures_are_bounded() {
     let body = format!("<html>{}</html>", "x".repeat(10_000));
     let server = FakeServer::start(vec![Reply::status(500, body)]).await;
     let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
-    let events = collect(&client, request("hi")).await;
+    let mut prompt = request("hi");
+    prompt.automatic_retries = false;
+    let events = collect(&client, prompt).await;
 
     let message = events
         .iter()
         .find_map(|event| match event {
-            Err(ProviderError::Upstream { status, message }) => Some((*status, message.clone())),
+            Err(ProviderError::Upstream {
+                status, message, ..
+            }) => Some((*status, message.clone())),
             _ => None,
         })
         .expect("upstream error");
@@ -951,12 +1438,16 @@ async fn error_bodies_are_read_only_to_the_cap() {
     let body = format!("{}{}", " ".repeat(64 * 1024), "AFTER-CAP");
     let server = FakeServer::start(vec![Reply::status(500, body)]).await;
     let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
-    let events = collect(&client, request("hi")).await;
+    let mut prompt = request("hi");
+    prompt.automatic_retries = false;
+    let events = collect(&client, prompt).await;
 
     let message = events
         .iter()
         .find_map(|event| match event {
-            Err(ProviderError::Upstream { status, message }) => Some((*status, message.clone())),
+            Err(ProviderError::Upstream {
+                status, message, ..
+            }) => Some((*status, message.clone())),
             _ => None,
         })
         .expect("upstream error");
@@ -1103,8 +1594,11 @@ fn tool_call_chunk(id: &str, name: &str, arguments: &str) -> Vec<u8> {
 async fn batch_events(chunks: Vec<Vec<u8>>) -> Vec<Result<ProviderEvent, ProviderError>> {
     let server = FakeServer::start(vec![Reply::sse(chunks)]).await;
     let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+    let mut prompt = request("go");
+    // These tests exercise stream assembly, not the retry loop.
+    prompt.automatic_retries = false;
 
-    collect(&client, request("go")).await
+    collect(&client, prompt).await
 }
 
 #[tokio::test]
@@ -1283,6 +1777,8 @@ async fn parallel_tool_calls_keep_their_index_order() {
 /// of holding the turn open forever.
 #[tokio::test]
 async fn a_stalled_stream_fails_with_a_transport_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     // Accept the connection and keep it open without writing a single byte: the
@@ -1291,11 +1787,14 @@ async fn a_stalled_stream_fails_with_a_transport_error() {
         .await
         .expect("bind stall server");
     let addr = listener.local_addr().expect("stall server address");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepts);
 
     tokio::spawn(async move {
         let mut held = Vec::new();
 
         while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
             held.push(stream);
         }
     });
@@ -1315,6 +1814,89 @@ async fn a_stalled_stream_fails_with_a_transport_error() {
     assert!(
         matches!(events.last(), Some(Err(ProviderError::Transport(message))) if message.contains("sent nothing")),
         "{events:?}"
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "a pre-stream stall is not retried"
+    );
+}
+
+/// A connection cut mid tool-call frame fails without emitting the partial
+/// call or retrying the request.
+#[tokio::test]
+async fn a_stream_cut_mid_tool_call_frame_never_emits_a_call_or_retries() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.expect("read request");
+
+            assert!(read > 0, "client closed before sending a request");
+            request.extend_from_slice(&chunk[..read]);
+        }
+
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Cache-Control: no-cache\r\n\r\n",
+            )
+            .await
+            .expect("write headers");
+        // A tool-call frame cut before its newline and closing JSON.
+        socket
+            .write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\
+                  \"id\":\"call-cut\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":",
+            )
+            .await
+            .expect("write partial frame");
+        socket.flush().await.expect("flush");
+    });
+
+    let client =
+        OpenRouterClient::with_base_url(format!("http://{address}"), "key").expect("client");
+    let events = tokio::time::timeout(Duration::from_secs(5), collect(&client, request("go")))
+        .await
+        .expect("the cut stream must end");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task")
+        .expect("server task");
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "a mid-stream cut is never retried"
+    );
+    assert!(
+        events.iter().any(|event| event.is_err()),
+        "the cut stream must report an error: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::ToolCallComplete(_)))),
+        "a partial tool call must not be emitted: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::Finished(_)))),
+        "an incomplete stream must not report completion: {events:?}"
     );
 }
 
