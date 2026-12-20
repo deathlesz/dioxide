@@ -60,7 +60,8 @@ impl ResumeRestrictions {
                 .map(dx_core::swarm::Swarm::name)
                 .unwrap_or("the session");
             return Some(format!(
-                "cannot resume session with active swarm `{name}`: this client does not resume active swarms"
+                "cannot resume session with active swarm `{name}`: finish it with `/swarm finish` \
+                 in the terminal interface; this client does not resume active swarms"
             ));
         }
 

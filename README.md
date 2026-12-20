@@ -77,6 +77,8 @@ dx doctor --json                      # emit the versioned JSON diagnosis report
 
 Models are always pinned as `route:model-id` (`openrouter`, `opencode-go`, `chatgpt`). Set a default with `provider.model` in config or `DX_MODEL`; headless runs require one.
 
+`dx run` is one plain turn with ordinary child-agent delegation (including parallel members) and no interactive prompts. Swarms belong to the terminal interface: a `/swarm` prompt is a usage error in `dx run`, and resuming a session with an active swarm is refused before any session mutation, provider request, or worktree change. Finish the swarm with `/swarm finish` in the TUI first; finished swarm history resumes normally.
+
 In the TUI:
 
 | Key / command | Action |
@@ -257,7 +259,7 @@ return {process: id, tail: so_far.content.split("\n").slice(-5), task: task.cont
 
 ## Swarms
 
-`/swarm <task>` makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board. A live swarm locks the mode: `/swarm finish` first, then switch.
+`/swarm <task>` in the terminal interface makes the conversation a coordinator and splits the task across named, long-lived members that coordinate on a shared board. A live swarm locks the mode: `/swarm finish` first, then switch. Headless `dx run` refuses `/swarm` commands and active-swarm resume with guidance to the terminal interface; use `dx run` for plain turns and ordinary child agents only.
 
 ```text
 /swarm audit the retry path and fix what it finds

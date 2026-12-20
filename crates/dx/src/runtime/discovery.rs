@@ -257,6 +257,10 @@ impl RuntimeDiscovery {
         }
     }
 
+    pub(crate) fn refreshing_catalog(&self) -> bool {
+        !self.catalog_gated && (self.catalog.is_some() || self.ready_catalog.is_some())
+    }
+
     /// Whether a background receiver is still waiting for its result.
     pub(crate) fn has_receivers(&self) -> bool {
         self.catalog.is_some() || self.mcp.is_some()

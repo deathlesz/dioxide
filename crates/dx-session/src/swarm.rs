@@ -1,8 +1,7 @@
 //! The shared `/swarm` command grammar.
 //!
-//! The terminal interface and `dx run` parse a `/swarm` argument through the
-//! same [`parse_swarm`], so the frontends cannot disagree about it. What each
-//! frontend does with the result stays at its own call site.
+//! The terminal interface uses [`parse_swarm`]. Headless `dx run` refuses
+//! the command before parsing its arguments or opening a session.
 
 /// What `/swarm` asked the session to do.
 #[derive(Debug, Clone, PartialEq, Eq)]

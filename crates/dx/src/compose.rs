@@ -158,41 +158,6 @@ impl Session {
         }
     }
 
-    /// Register the tools a settled MCP hub offers and rebuild both prompts.
-    ///
-    /// This is the one install path: a headless build awaits the startup and
-    /// calls it before the first turn, the terminal interface calls it when the
-    /// background startup settles. Every per-server warning is reported here,
-    /// so both frontends see the same set. A later call with a different hub
-    /// replaces the previous one's tools instead of stacking them, because the
-    /// registry is rebuilt from the pre-MCP snapshot every time.
-    pub async fn install_mcp(
-        &mut self,
-        hub: dx_mcp::McpHub,
-        warnings: &[String],
-        events: Option<&dx_core::event::EventEmitter>,
-    ) {
-        for warning in warnings {
-            tracing::warn!(target: "dx::mcp", "MCP startup warning");
-
-            if let Some(events) = events {
-                events
-                    .send(dx_core::event::AgentEvent::Warning {
-                        message: warning.clone(),
-                    })
-                    .await;
-            }
-        }
-
-        for message in self.replace_mcp(hub) {
-            if let Some(events) = events {
-                events
-                    .send(dx_core::event::AgentEvent::Warning { message })
-                    .await;
-            }
-        }
-    }
-
     /// Install immediately, but format disabled-tool warnings only as the
     /// consumer advances. Capture names, never live connections, across cutovers.
     pub(crate) fn replace_mcp(
@@ -338,38 +303,6 @@ impl Session {
         }
 
         Ok(())
-    }
-
-    /// Await catalog discovery once, honoring the metadata deadline.
-    ///
-    /// `Ok(Some(message))` means the catalog loaded but the active model could
-    /// not be matched; the profile still uses the configured fallback.
-    pub fn finish_catalog(
-        &mut self,
-        result: Result<Catalog, String>,
-    ) -> Result<Option<String>, String> {
-        let warnings = result
-            .as_ref()
-            .ok()
-            .map(|result| result.warnings.join("; "));
-        let failure = result.as_ref().err().cloned();
-        let profile = self.apply_catalog(result);
-
-        match failure {
-            Some(error) => Err(error),
-            None => {
-                let mut messages = Vec::new();
-                if let Some(warnings) = warnings
-                    && !warnings.is_empty()
-                {
-                    messages.push(warnings);
-                }
-                if let Some(warning) = profile? {
-                    messages.push(warning);
-                }
-                Ok((!messages.is_empty()).then(|| messages.join("; ")))
-            }
-        }
     }
 
     /// The provider the next request is routed to.
@@ -587,21 +520,13 @@ pub struct SessionInputs<'a> {
     pub agents: Option<AgentEnv>,
 }
 
-/// Build a session for headless use, where a missing credential is fatal.
-pub async fn build(
-    inputs: SessionInputs<'_>,
-    skills: Option<Arc<SkillCatalog>>,
-) -> Result<Session, BuildError> {
-    build_with(inputs, false, skills).await
-}
-
 /// Build a session for the terminal interface.
 ///
 /// Without a credential the session still starts, unauthenticated, so the user
 /// can run `/login`; no request is made until then.
 #[cfg(test)]
 pub async fn build_interactive(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
-    build_with(inputs, true, None).await
+    build_with(inputs, None).await
 }
 
 /// Build for the runtime actor, which settles MCP startup off the actor loop.
@@ -609,10 +534,10 @@ pub(crate) async fn build_for_runtime(
     inputs: SessionInputs<'_>,
     skills: Option<Arc<SkillCatalog>>,
 ) -> Result<Session, BuildError> {
-    build_with(inputs, true, skills).await
+    build_with(inputs, skills).await
 }
 
-/// Build a session from the inputs and the MCP startup timing the entry picked.
+/// Build a session whose MCP startup is settled off the actor loop.
 ///
 /// The build is a pipeline of named steps: the routing providers, the initial
 /// limits, the tool registry, the agent's tool context, both system prompts, the
@@ -621,7 +546,6 @@ pub(crate) async fn build_for_runtime(
 /// startup order is visible here and nowhere else.
 async fn build_with(
     inputs: SessionInputs<'_>,
-    defer_mcp: bool,
     skills: Option<Arc<SkillCatalog>>,
 ) -> Result<Session, BuildError> {
     let SessionInputs {
@@ -703,7 +627,7 @@ async fn build_with(
     // registry, so an install can replace them instead of duplicating them.
     let base_tools = Arc::new(tools.registry);
     // The driver supplies its current tool context for each generation.
-    let deferred_mcp = if defer_mcp && !settings.mcp_servers.is_empty() {
+    let deferred_mcp = if !settings.mcp_servers.is_empty() {
         Some(McpStartup {
             configs: settings.mcp_servers.clone(),
             timeout: settings.mcp_startup_timeout,
@@ -726,7 +650,7 @@ async fn build_with(
         route_cell: Arc::clone(&route_cell),
     });
 
-    let mut session = Session {
+    let session = Session {
         agent,
         conversation,
         nested_audit: Vec::new(),
@@ -763,21 +687,6 @@ async fn build_with(
         current_session: tools.current_session,
         attachments: tools.attachments,
     };
-
-    // A headless build has no frame to paint, so it waits for the servers here
-    // and hands the run a deterministic tool list. The interactive build leaves
-    // the startup to the driver instead.
-    if !defer_mcp {
-        let (hub, warnings) = start_mcp(
-            &session.prompt_inputs.settings,
-            session.agent.tool_context(),
-        )
-        .await;
-
-        session
-            .install_mcp(hub, &warnings, agents_env.as_ref().map(|env| &env.events))
-            .await;
-    }
 
     Ok(session)
 }
@@ -1118,33 +1027,6 @@ async fn add_pinned_metadata(
     catalog
 }
 
-/// Start every configured MCP server without registering anything yet.
-///
-/// A server that fails is reported as one warning and the run continues: one
-/// unavailable server must not take the agent with it, and the model simply
-/// does not see that server's tools. Registration and prompt rebuilding happen
-/// in [`Session::install_mcp`], which the deferred and inline paths share.
-pub(crate) async fn start_mcp(
-    settings: &Settings,
-    context: &ToolContext,
-) -> (dx_mcp::McpHub, Vec<String>) {
-    if settings.mcp_servers.is_empty() {
-        return (dx_mcp::McpHub::new(), Vec::new());
-    }
-
-    let mut warnings = Vec::new();
-    let hub = dx_mcp::McpHub::start_with_proxy(
-        settings.mcp_servers.clone(),
-        context,
-        settings.mcp_startup_timeout,
-        &settings.proxy,
-        &mut warnings,
-    )
-    .await;
-
-    (hub, warnings)
-}
-
 /// Remove every tool the configuration withholds, once it is registered.
 ///
 /// The same call runs after the builtins, after the task tools, and after the
@@ -1210,7 +1092,7 @@ pub(crate) mod tests {
         ModelInfo, Provider, ProviderRequest, ProviderStream, ReasoningEffort,
     };
 
-    use super::{Session, build, fetch_catalog};
+    use super::{Session, fetch_catalog};
     use crate::config::{
         DEFAULT_BASE_URL, DEFAULT_CONTEXT_LIMIT_FALLBACK, Settings, SkillRoot, SkillSource,
     };
@@ -1273,7 +1155,7 @@ pub(crate) mod tests {
 
     /// A session built from an exact `route:model-id` pin.
     async fn built_session_pin(settings: &Settings, pin: &str) -> Session {
-        build(
+        super::build_for_runtime(
             super::SessionInputs {
                 settings,
                 instructions: &Instructions::default(),
@@ -1652,9 +1534,7 @@ pub(crate) mod tests {
                 tokio::time::Instant::now() + Duration::from_secs(5),
             )
             .await;
-            let warning = session
-                .finish_catalog(result)
-                .expect("the listing succeeds");
+            let warning = session.apply_catalog(result).expect("the listing succeeds");
             let config = session.agent.config();
 
             assert_eq!(session.selected_route(), Route::OpenRouter);
@@ -2077,7 +1957,8 @@ pub(crate) mod tests {
             tokio::time::Instant::now() + session.catalog_timeout,
         )
         .await;
-        let error = session.finish_catalog(result).expect_err("timeout");
+        let error = result.as_ref().expect_err("timeout").clone();
+        let _ = session.apply_catalog(result);
 
         assert!(error.contains("timed out"), "{error}");
         assert!(!session.catalog_pending());
@@ -2229,15 +2110,10 @@ pub(crate) mod tests {
 
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let (emitter, mut events) = dx_core::event::EventEmitter::channel();
-        session.install_mcp(hub, &warnings, Some(&emitter)).await;
-        drop(emitter);
-
-        let reported: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|event| match event.event {
-                dx_core::event::AgentEvent::Warning { message } => Some(message),
-                _ => None,
-            })
+        let reported: Vec<String> = warnings
+            .iter()
+            .cloned()
+            .chain(session.replace_mcp(hub))
             .collect();
 
         assert!(
@@ -2277,7 +2153,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        session.install_mcp(hub, &warnings, None).await;
+        let _ = session.replace_mcp(hub);
 
         assert_eq!(
             session.agent.tool_names().len(),
@@ -2288,7 +2164,7 @@ pub(crate) mod tests {
         // Installing a hub that offers nothing must withdraw the previous
         // hub's tools. Extending the live registry instead of rebuilding from
         // the base would leave them registered after their server stopped.
-        session.install_mcp(dx_mcp::McpHub::new(), &[], None).await;
+        let _ = session.replace_mcp(dx_mcp::McpHub::new());
 
         assert!(
             session

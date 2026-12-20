@@ -218,23 +218,6 @@ impl SpawnerState {
         }
     }
 
-    /// Pause every member, and record the interruption in the journal it
-    /// belongs to.
-    ///
-    /// A paused member's turn was cancelled, so its outcome is unknown and it is
-    /// never resumed automatically. The record is written before the switch, so
-    /// it lands in the session the member was part of. A member whose turn
-    /// reported while the pause was being recorded is left as its report says.
-    /// Returns how many interruptions were recorded.
-    pub async fn pause_members(&self) -> usize {
-        let paused = self.pause_members_inner(true, false).await;
-        let recorded = paused.entries.len();
-        for event in paused.events() {
-            self.events.send(event).await;
-        }
-        recorded
-    }
-
     /// Journal each confirmed interruption before returning its identity.
     pub(crate) async fn pause_members_collecting(&self) -> PausedMembers {
         self.pause_members_inner(false, false).await

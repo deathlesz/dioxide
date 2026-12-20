@@ -12,13 +12,6 @@ pub const USAGE: i32 = 2;
 /// The run needed an interactive answer that headless execution cannot provide.
 pub const INPUT_REQUIRED: i32 = 3;
 
-/// The run stopped because its budget was spent.
-///
-/// A distinct code, because the work dx did was complete as far as the money
-/// allowed: a script can raise the swarm budget and run again without treating
-/// the run as a failure.
-pub const BUDGET_EXHAUSTED: i32 = 4;
-
 /// The run was interrupted by the user (SIGINT / Ctrl-C).
 pub const INTERRUPTED: i32 = 130;
 

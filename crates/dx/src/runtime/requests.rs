@@ -14,7 +14,7 @@ use dx_core::tool::ToolStatus;
 /// One image the composer wants the session to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachmentInput {
-    Path(String),
+    Path(std::path::PathBuf),
     Bytes {
         bytes: Vec<u8>,
         media_type: Option<String>,

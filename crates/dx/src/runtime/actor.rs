@@ -236,6 +236,9 @@ pub(super) enum ActorCommand {
         text: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    FinishRun {
+        reply: oneshot::Sender<Result<Option<dx_core::event::SwarmSummary>, SessionError>>,
+    },
     CatalogSnapshot {
         reply: oneshot::Sender<Result<super::subscriptions::CatalogSnapshot, SessionError>>,
     },
@@ -319,6 +322,12 @@ pub(super) enum ActorCommand {
     },
     #[cfg(test)]
     FailNextWatchdogStop {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    ArmProgressExitPark {
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
 }
@@ -421,9 +430,7 @@ async fn store_image(
     limit: usize,
 ) -> Result<ImageInput, SessionError> {
     tokio::task::spawn_blocking(move || match input {
-        AttachmentInput::Path(path) => {
-            crate::images::attach_path(&paths, &id, std::path::Path::new(&path), limit)
-        }
+        AttachmentInput::Path(path) => crate::images::attach_path(&paths, &id, &path, limit),
         AttachmentInput::Bytes { bytes, media_type } => {
             crate::images::attach_bytes(&paths, &id, &bytes, media_type.as_deref(), limit)
         }
@@ -762,6 +769,7 @@ struct ActorState {
     automatic_admission_park: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     retired: Option<RetiredJournal>,
     terminal_failure: Option<TerminalFailure>,
+    final_result: Option<TerminalResult>,
     wake: Option<Arc<Notify>>,
     snapshot: ConversationSnapshot,
     btw: SideQuestions,
@@ -1380,6 +1388,7 @@ pub(super) async fn open_with_capacity(
         supports_reasoning: session.agent.supports_reasoning(),
         context_limit: session.agent.config().model.context_limit,
         usage: initial_usage.clone(),
+        epoch: publisher.epoch(),
     };
     let handle = SessionHandle::new(
         command_tx,
@@ -1438,6 +1447,7 @@ pub(super) async fn open_with_capacity(
         automatic_admission_park: None,
         retired: None,
         terminal_failure: None,
+        final_result: None,
         wake,
         snapshot,
         btw: SideQuestions::new(publisher_for_btw, watches_for_btw),
@@ -1632,7 +1642,10 @@ async fn run_actor(mut state: ActorState) {
     }
 
     let shutdown = Arc::clone(&state.shutdown);
-    let result = state.cleanup().await;
+    let result = match state.final_result.take() {
+        Some(result) => result,
+        None => state.cleanup().await,
+    };
     drop(state);
     shutdown.finish(result);
 }
@@ -1705,6 +1718,183 @@ impl ActorState {
         fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
         let pending_pause = self.shutdown.take_pending_pause();
         self.pending_publications.clear();
+        self.stop_side_services().await;
+
+        // Cleanup makes a best effort through every stage and retains the first
+        // meaningful failure for the shared terminal result, including a
+        // previously observed retirement failure promised to terminal callers.
+        let mut failure: Option<TerminalFailure> = self.terminal_failure.take();
+
+        self.stop_background_services(&mut failure).await;
+
+        let paused = self
+            .pause_for_teardown(pending_pause.is_some(), &mut failure)
+            .await;
+        self.teardown_member_runtime(&mut failure).await;
+        self.quiesce_processes(&mut failure).await;
+
+        // Lifetime cancellation lets only immediately available slots through.
+        // Never skip a blocked pause and then publish a misleading summary.
+        let mut count = 0;
+        for event in paused {
+            if !self
+                .publisher
+                .publish_agent(event, &self.session_cancel)
+                .await
+            {
+                count = 0;
+                break;
+            }
+            count += 1;
+        }
+        if count > 0 {
+            let warning = AgentEvent::Warning {
+                message: format!(
+                    "paused {count} child agent{} when the run ended; their worktrees were kept",
+                    if count == 1 { "" } else { "s" }
+                ),
+            };
+            let _ = self
+                .publisher
+                .publish_agent(warning, &self.session_cancel)
+                .await;
+        }
+        self.flush_and_close_session(&mut failure).await;
+
+        let result = match failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        };
+        if let Some(batch) = pending_pause {
+            batch.complete(result.clone());
+        }
+        result
+    }
+
+    /// Finish a healthy run: stop background work, publish the final member
+    /// pause records and warning while the ordered stream is still open, snapshot
+    /// the swarm after pausing, then begin teardown so the stream closes after
+    /// the last committed record.
+    async fn finish_run_gracefully(
+        &mut self,
+    ) -> Result<Option<dx_core::event::SwarmSummary>, SessionError> {
+        if self.session_cancel.is_cancelled() {
+            return Err(SessionError::Closed);
+        }
+
+        fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
+        let pending_pause = self.shutdown.take_pending_pause();
+        self.stop_side_services().await;
+        let mut failure: Option<TerminalFailure> = self.terminal_failure.take();
+        if self.discovery.refreshing_catalog() {
+            tracing::warn!(target: "dx::runtime", "model catalog refresh was still pending at run completion; keeping cached limits");
+        }
+        self.stop_background_services(&mut failure).await;
+
+        // Earlier committed records keep their order ahead of the final events.
+        let mut published = self.flush_publications().await;
+
+        let paused: Vec<_> = self
+            .pause_for_teardown(pending_pause.is_some(), &mut failure)
+            .await
+            .collect();
+
+        let summary = self
+            .session
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.swarm.view())
+            .map(|view| dx_core::event::SwarmSummary {
+                name: view.name,
+                phase: view.phase,
+                budget_usd: view.budget_usd,
+                spent_usd: view.spent_usd,
+            });
+
+        // Member loops may still publish their cancellation records after the
+        // pause cursor is captured. Join them before queuing the final pause
+        // records and warning so no producer can commit after the last record.
+        self.teardown_member_runtime(&mut failure).await;
+
+        // Process output and exit statuses come from the progress task, not
+        // through the actor outbox. Stop and join that producer before the final
+        // pause records so no ProcessStatus can commit after the warning.
+        self.quiesce_processes(&mut failure).await;
+
+        if !paused.is_empty() {
+            let count = paused.len();
+            let epoch = self.publisher.epoch();
+            let queued =
+                self.pending_publications
+                    .push_pause(self.publisher.clone(), epoch, paused);
+            if queued {
+                self.pending_publications
+                    .push_available(PendingPublication::agent(
+                        &self.publisher,
+                        epoch,
+                        AgentEvent::Warning {
+                            message: format!(
+                                "paused {count} child agent{} when the headless run ended; their \
+                                 worktrees were kept",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                        },
+                    ));
+            } else if failure.is_none() {
+                failure = Some(TerminalFailure::Busy(
+                    "the pause announcement could not be queued".into(),
+                ));
+            }
+        }
+
+        published = self.flush_publications().await && published;
+        self.pending_publications.clear();
+        if !published && failure.is_none() {
+            failure = Some(if self.session_cancel.is_cancelled() {
+                TerminalFailure::Closed
+            } else {
+                TerminalFailure::Failed("the final records could not be published".into())
+            });
+        }
+
+        self.shutdown.begin_shutdown();
+        self.flush_and_close_session(&mut failure).await;
+
+        let terminal = match failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        };
+        if let Some(batch) = pending_pause {
+            batch.complete(terminal.clone());
+        }
+        let reply = match terminal.clone() {
+            Ok(()) => Ok(summary),
+            Err(failure) => Err(failure.into_error()),
+        };
+        self.final_result = Some(terminal);
+        reply
+    }
+
+    async fn flush_publications(&mut self) -> bool {
+        while !self.pending_publications.is_empty() {
+            if self.session_cancel.is_cancelled() {
+                return false;
+            }
+            if !self
+                .pending_publications
+                .flush_front(self.session_cancel.clone())
+                .await
+            {
+                return false;
+            }
+            if self.pending_publications.complete_front() {
+                release_pause_work_gate(&self.session);
+            }
+        }
+        true
+    }
+
+    async fn stop_side_services(&mut self) {
         self.btw.stop().await;
         self.limits.shutdown();
         if let Some(cancel) = self.login_cancel.take() {
@@ -1715,17 +1905,14 @@ impl ActorState {
             let _ = result.await;
         }
         self.login_link_active = false;
+    }
 
-        // Cleanup makes a best effort through every stage and retains the first
-        // meaningful failure for the shared terminal result, including a
-        // previously observed retirement failure promised to terminal callers.
-        let mut failure: Option<TerminalFailure> = self.terminal_failure.take();
-
+    async fn stop_background_services(&mut self, failure: &mut Option<TerminalFailure>) {
         self.discovery.shutdown().await;
         self.warming.reset().await;
         let mcp_warnings = self.session.mcp.stop_all().await;
         if failure.is_none() && !mcp_warnings.is_empty() {
-            failure = Some(TerminalFailure::Failed(format!(
+            *failure = Some(TerminalFailure::Failed(format!(
                 "cannot stop MCP servers: {}",
                 mcp_warnings.join("; ")
             )));
@@ -1737,25 +1924,13 @@ impl ActorState {
             && let Err(error) = watchdog.stop().await
             && failure.is_none()
         {
-            failure = Some(TerminalFailure::Failed(format!(
+            *failure = Some(TerminalFailure::Failed(format!(
                 "swarm watchdog task failed: {error}"
             )));
         }
+    }
 
-        if let Some(agents) = &self.session.agents {
-            let paused = if pending_pause.is_some() {
-                agents.pause_members_for_user_collecting().await
-            } else {
-                agents.pause_members_collecting().await
-            };
-            let (_, error) = paused.into_parts();
-            if let Some(error) = error
-                && failure.is_none()
-            {
-                failure = Some(TerminalFailure::from_error(error));
-            }
-        }
-
+    async fn teardown_member_runtime(&mut self, failure: &mut Option<TerminalFailure>) {
         if let Some(agents) = &self.session.agents {
             agents.registry.abandon_all();
             agents.registry.wait_for_member_loops_stopped().await;
@@ -1763,7 +1938,7 @@ impl ActorState {
             if let Err(error) = agents.flush_task_writer().await
                 && failure.is_none()
             {
-                failure = Some(TerminalFailure::Failed(error.to_owned()));
+                *failure = Some(TerminalFailure::Failed(error.to_owned()));
             }
             let mut binding = agents
                 .runtime
@@ -1771,18 +1946,65 @@ impl ActorState {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             binding.journal = None;
-        }
 
-        if let Some(error) = self.collect_retired().await
-            && failure.is_none()
-        {
-            failure = Some(error);
+            // An MCP install rebuilds this shared view from the root registry,
+            // whose tools hold the spawner that owns this state. Break that
+            // cycle here so cleanup releases every publisher and closes the
+            // ordered stream without waiting for the consumer.
+            agents
+                .runtime
+                .root
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .tools = std::sync::Arc::new(dx_core::tool::ToolRegistry::new());
         }
+    }
 
+    async fn pause_for_teardown(
+        &mut self,
+        user_requested: bool,
+        failure: &mut Option<TerminalFailure>,
+    ) -> impl Iterator<Item = AgentEvent> + use<> {
+        let events = if let Some(agents) = &self.session.agents {
+            let paused = if user_requested {
+                agents.pause_members_for_user_collecting().await
+            } else {
+                agents.pause_members_collecting().await
+            };
+            let (events, error) = paused.into_parts();
+            if let Some(error) = error
+                && failure.is_none()
+            {
+                *failure = Some(TerminalFailure::from_error(error));
+            }
+            Some(events)
+        } else {
+            None
+        };
+        events.into_iter().flatten()
+    }
+
+    /// Stop managed processes and join the task that publishes their progress.
+    async fn quiesce_processes(&mut self, failure: &mut Option<TerminalFailure>) {
         self.session.processes.shutdown().await;
         if let Some(task) = self.progress_task.take() {
             task.abort();
-            let _ = task.await;
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+                && failure.is_none()
+            {
+                *failure = Some(TerminalFailure::Failed(format!(
+                    "process progress task failed: {error}"
+                )));
+            }
+        }
+    }
+
+    async fn flush_and_close_session(&mut self, failure: &mut Option<TerminalFailure>) {
+        if let Some(error) = self.collect_retired().await
+            && failure.is_none()
+        {
+            *failure = Some(error);
         }
 
         if let Some(journal) = &self.session.journal {
@@ -1791,19 +2013,11 @@ impl ActorState {
             if let Err(error) = journal.sync().await
                 && failure.is_none()
             {
-                failure = Some(TerminalFailure::from_error(error));
+                *failure = Some(TerminalFailure::from_error(error));
             }
         }
 
         self.watches.close();
-        let result = match failure {
-            Some(failure) => Err(failure),
-            None => Ok(()),
-        };
-        if let Some(batch) = pending_pause {
-            batch.complete(result.clone());
-        }
-        result
     }
 
     async fn collect_retired(&mut self) -> Option<TerminalFailure> {
@@ -3636,6 +3850,10 @@ impl ActorState {
                 }
                 Err(error) => reply(response, Err(error)),
             },
+            ActorCommand::FinishRun { reply: response } => {
+                let result = self.finish_run_gracefully().await;
+                reply(response, result);
+            }
             ActorCommand::MessageMember {
                 target,
                 text,
@@ -3789,6 +4007,16 @@ impl ActorState {
                     ))
                 };
                 reply(response, result);
+            }
+            #[cfg(test)]
+            ActorCommand::ArmProgressExitPark {
+                entered,
+                release,
+                reply: response,
+            } => {
+                self.reported_processes
+                    .arm_progress_exit_park(entered, release);
+                reply(response, Ok(()));
             }
             #[cfg(test)]
             ActorCommand::FailNextWatchdogStop { reply: response } => {
@@ -5371,6 +5599,15 @@ impl ActiveTurns<'_> {
 
     async fn handle(mut self, command: ActorCommand) {
         match command {
+            ActorCommand::FinishRun { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the run after the current turn finishes".into(),
+                    )),
+                );
+            }
+
             ActorCommand::Submit {
                 prompt,
                 reply: response,
@@ -6147,6 +6384,17 @@ impl ActiveTurns<'_> {
                     response,
                     Err(SessionError::Busy(
                         "finish the current turn before arming automatic admission".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::ArmProgressExitPark {
+                reply: response, ..
+            } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before arming process progress".into(),
                     )),
                 );
             }

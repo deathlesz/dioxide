@@ -26,12 +26,20 @@ const PROCESS_PROGRESS_FLUSH: Duration = Duration::from_millis(50);
 /// authoritative, so excess display bytes are dropped rather than buffered.
 pub(super) const PROCESS_PROGRESS_PENDING_CAP: usize = 64 * 1024;
 
+#[cfg(test)]
+type ExitPark = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// Ids whose exit the stream has already reported.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Reported {
     ids: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     pub(super) stop_cleanup_error: Arc<Mutex<Option<String>>>,
+    #[cfg(test)]
+    progress_exit_park: Arc<Mutex<Option<ExitPark>>>,
 }
 
 impl Reported {
@@ -41,6 +49,26 @@ impl Reported {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(id.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_progress_exit_park(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self
+            .progress_exit_park
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    fn take_progress_exit_park(&self) -> Option<ExitPark> {
+        self.progress_exit_park
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
     }
 }
 
@@ -94,6 +122,14 @@ pub(super) async fn forward_progress(
         let Some(exit) = exited else {
             continue;
         };
+
+        #[cfg(test)]
+        if exit.is_ok()
+            && let Some((entered, release)) = reported.take_progress_exit_park()
+        {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
 
         match exit {
             Ok(exit) => {

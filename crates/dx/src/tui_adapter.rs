@@ -835,7 +835,7 @@ fn dispatch(
                 media_type,
             } => {
                 let input = match (path, bytes) {
-                    (Some(path), _) => Some(AttachmentInput::Path(path)),
+                    (Some(path), _) => Some(AttachmentInput::Path(path.into())),
                     (None, Some(bytes)) => Some(AttachmentInput::Bytes { bytes, media_type }),
                     (None, None) => None,
                 };

@@ -37,6 +37,8 @@ pub struct StartupInfo {
     pub supports_reasoning: Option<bool>,
     pub context_limit: Option<u64>,
     pub usage: Vec<dx_core::journal::UsageRecord>,
+    /// The ordered-stream epoch this session opened at.
+    pub epoch: u64,
 }
 
 /// One user prompt and its ordered attachment identities.
@@ -188,6 +190,17 @@ impl SessionHandle {
         self.shutdown.wait_terminal().await
     }
 
+    /// Quiesce producers, pause remaining members, snapshot the swarm after
+    /// pausing, publish the final records and close the ordered stream.
+    ///
+    /// This is a healthy run finish; forced teardown remains [`Self::shutdown`].
+    /// The caller drains the ordered stream to EOF while this settles, then
+    /// awaits `shutdown()` for the shared terminal result.
+    pub async fn finish_run(&self) -> Result<Option<dx_core::event::SwarmSummary>, SessionError> {
+        self.request(|reply| ActorCommand::FinishRun { reply })
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) fn close_command_channel_for_test(&mut self) {
         self.commands.take();
@@ -206,6 +219,21 @@ impl SessionHandle {
         })
         .await?;
         Ok((parked_rx, release_tx))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn arm_progress_exit_park_for_test(
+        &self,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), SessionError> {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.request(|reply| ActorCommand::ArmProgressExitPark {
+            entered: entered_tx,
+            release: release_rx,
+            reply,
+        })
+        .await?;
+        Ok((entered_rx, release_tx))
     }
 
     #[cfg(test)]

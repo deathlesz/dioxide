@@ -10,7 +10,7 @@ use std::time::Duration;
 use dx_core::event::SequencedEvent;
 use dx_core::tool::ToolStatus;
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::OutputFormat;
@@ -34,7 +34,7 @@ const OUTPUT_QUEUE_DEPTH: usize = 64;
 ///
 /// It bounds both the drain of the trailing events and the final flush, so a
 /// stdout whose reader stopped can delay exit by at most this much.
-const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The handle the turn loop uses to hand events to the thread that owns stdout.
 ///
@@ -44,6 +44,15 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct OutputWriter {
     events: mpsc::Sender<SequencedEvent>,
     done: oneshot::Receiver<io::Result<()>>,
+    status: watch::Receiver<WriterStatus>,
+}
+
+/// What the writer thread is doing, observable by the pump supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterStatus {
+    Running,
+    Failed,
+    Finished,
 }
 
 /// What queueing an event produced.
@@ -55,17 +64,6 @@ pub enum SendOutcome {
     Cancelled,
     /// The writer thread stopped, so the event cannot be printed.
     Closed,
-}
-
-/// What queueing the events left over after the turn produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Drain {
-    /// Every remaining event is queued for the writer.
-    Queued,
-    /// The writer thread stopped, so nothing more can be printed.
-    Closed,
-    /// The writer made no progress within `WRITER_SHUTDOWN_TIMEOUT`.
-    Stalled,
 }
 
 /// How the writer thread ended.
@@ -91,6 +89,7 @@ impl OutputWriter {
     pub fn spawn<W: Write + Send + 'static>(format: OutputFormat, out: W) -> io::Result<Self> {
         let (events, queue) = mpsc::channel(OUTPUT_QUEUE_DEPTH);
         let (done, finished) = oneshot::channel();
+        let (status, statuses) = watch::channel(WriterStatus::Running);
 
         // A plain thread, not a blocking task: the runtime must never wait for
         // this one, so an abandoned writer cannot hold up process exit.
@@ -99,6 +98,15 @@ impl OutputWriter {
             .spawn(move || {
                 let result = render_queued(format, out, queue);
 
+                match &result {
+                    Ok(()) => {
+                        status.send_replace(WriterStatus::Finished);
+                    }
+                    Err(_) => {
+                        status.send_replace(WriterStatus::Failed);
+                    }
+                }
+
                 // The receiver is gone whenever shutdown abandoned the thread.
                 let _ = done.send(result);
             })?;
@@ -106,6 +114,7 @@ impl OutputWriter {
         Ok(Self {
             events,
             done: finished,
+            status: statuses,
         })
     }
 
@@ -131,36 +140,9 @@ impl OutputWriter {
         }
     }
 
-    /// Queue the run's last event, and say whether the reader got it.
-    ///
-    /// Unlike [`Self::send`], cancellation does not win here: this is the one
-    /// event a run writes after it has stopped, and a reader that never sees it
-    /// cannot tell an interrupted run from a stalled one. The wait is bounded all
-    /// the same — a reader that stopped reading must not keep the process alive —
-    /// so `false` means the last line was not written.
-    pub async fn send_last(&self, event: SequencedEvent) -> bool {
-        matches!(
-            tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, self.events.send(event)).await,
-            Ok(Ok(()))
-        )
-    }
-
-    /// Queue what the turn left in `events`.
-    ///
-    /// A reader that does not drain costs at most `WRITER_SHUTDOWN_TIMEOUT` in
-    /// total; after that the tail is abandoned rather than blocking the exit.
-    pub async fn drain_tail(&self, events: &mut mpsc::UnboundedReceiver<SequencedEvent>) -> Drain {
-        let deadline = tokio::time::Instant::now() + WRITER_SHUTDOWN_TIMEOUT;
-
-        while let Ok(event) = events.try_recv() {
-            match tokio::time::timeout_at(deadline, self.events.send(event)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return Drain::Closed,
-                Err(_) => return Drain::Stalled,
-            }
-        }
-
-        Drain::Queued
+    /// Observe the writer's status before and while the stream settles.
+    pub(crate) fn status_watch(&self) -> watch::Receiver<WriterStatus> {
+        self.status.clone()
     }
 
     /// Close the queue, let the writer drain it, and wait a bounded time for it.
@@ -816,56 +798,6 @@ mod writer_tests {
         interrupt.await.expect("the interrupting task finishes");
 
         // Shutdown gives up on the stalled writer instead of waiting forever.
-        let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
-            .await
-            .expect("shutdown is bounded");
-
-        assert!(matches!(stop, WriterStop::Abandoned), "{stop:?}");
-
-        drop(gate);
-    }
-
-    #[tokio::test]
-    async fn a_stalled_writer_bounds_the_last_event() {
-        let (gate, blocked) = std::sync::mpsc::channel::<()>();
-        let (started, watching) = tokio::sync::oneshot::channel();
-        let output = OutputWriter::spawn(
-            OutputFormat::Json,
-            Stalled {
-                started: Some(started),
-                gate: blocked,
-            },
-        )
-        .expect("a writer thread");
-        let cancel = CancellationToken::new();
-
-        assert_eq!(output.send(event(1), &cancel).await, SendOutcome::Queued);
-        watching.await.expect("the writer reaches its first flush");
-
-        // The writer holds one event and the queue holds the rest, so nothing
-        // more fits until the writer makes progress.
-        for seq in 2..=OUTPUT_QUEUE_DEPTH as u64 + 1 {
-            assert_eq!(output.send(event(seq), &cancel).await, SendOutcome::Queued);
-        }
-
-        let (queued, mut tail) = mpsc::unbounded_channel();
-
-        queued.send(event(1_000)).expect("a tail event");
-
-        let drain = tokio::time::timeout(Duration::from_secs(10), output.drain_tail(&mut tail))
-            .await
-            .expect("the tail drain is bounded");
-
-        assert!(matches!(drain, Drain::Stalled), "{drain:?}");
-
-        // The completion event is the last thing a swarm run writes, and a
-        // reader that stopped reading must not keep the process alive either.
-        let last = tokio::time::timeout(Duration::from_secs(10), output.send_last(event(1_001)))
-            .await
-            .expect("the last event is bounded like every other write");
-
-        assert!(!last, "a stalled writer does not take the last event");
-
         let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
             .await
             .expect("shutdown is bounded");

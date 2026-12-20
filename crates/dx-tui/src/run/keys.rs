@@ -2844,6 +2844,33 @@ mod tests {
     }
 
     #[test]
+    fn finish_swarm_sends_the_command_and_reports_when_none_is_active() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        run_command(&mut state, &commands, "/swarm finish");
+        assert!(received.try_recv().is_err(), "no swarm was active");
+        assert!(
+            state.status.contains("no active swarm to finish"),
+            "{}",
+            state.status
+        );
+
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        run_command(&mut state, &commands, "/swarm finish");
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::Swarm(crate::bridge::SwarmCommand::Finish))
+        ));
+        assert!(
+            state.status.contains("finishing swarm audit"),
+            "{}",
+            state.status
+        );
+    }
+
+    #[test]
     fn only_the_explicit_normal_submit_can_consume_its_attachment() {
         let directory = tempfile::tempdir().expect("temp images");
         let one = directory.path().join("one.png");

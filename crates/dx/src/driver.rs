@@ -1,9 +1,9 @@
-//! Shared session helpers used by the runtime and headless paths.
+//! Shared session helpers used by the runtime.
 //!
-//! The interactive TUI now drives sessions through [`crate::runtime`]. What
-//! remains here are the turn, queue, lifecycle, rewind, fork, swarm and MCP
-//! helpers used by the runtime or headless execution path. Task 7 retires the
-//! headless driver; Task 8 owns the final move and deletion of legacy helpers.
+//! Both frontends now drive sessions through [`crate::runtime`]. What remains
+//! here are the turn, queue, lifecycle, rewind, fork, swarm and MCP helpers the
+//! actor still shares. Task 8 owns the final move and deletion of legacy
+//! helpers.
 
 pub(crate) mod handoff;
 pub(crate) mod mcp;
@@ -22,13 +22,7 @@ pub(crate) use lifecycle::{
 mod lifecycle;
 pub(crate) use queue::{Attachments, Queue};
 pub(crate) use session::{ResumePolicyError, resume_policy};
-/// Handing the coordinator its unread posts, shared with a headless swarm run.
-pub(crate) use swarm::deliver_board_notices;
-/// `/swarm`'s start, shared with a headless run so both frontends open a swarm
-/// with the same hub call, the same name, and the same instructions.
-pub(crate) use swarm::open_swarm;
-pub(crate) use turn::commit_prompt_message;
-pub(crate) use turn::{TurnContext, journal_failure, prepare_turn};
+pub(crate) use turn::{TurnContext, commit_prompt_message, journal_failure, prepare_turn};
 pub(crate) use warming::{Warming, WarmingOutcome};
 
 /// Register the notifier that wakes an idle agent when a background process

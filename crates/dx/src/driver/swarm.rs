@@ -8,7 +8,6 @@
 //! ask for.
 
 use async_trait::async_trait;
-use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::notice::Notice;
 use dx_core::swarm::parse_usd;
 
@@ -24,9 +23,9 @@ const TASK_ECHO_CHARS: usize = 400;
 
 /// Open a swarm and build the coordinator's opening message.
 ///
-/// This is the piece a headless run needs, so it takes the hub and nothing from
-/// the terminal: the caller owns how the prompt is submitted. Returns the
-/// swarm's name and the message the coordinator must receive.
+/// The runtime actor owns submission; this takes the hub and nothing from the
+/// terminal. Returns the swarm's name and the message the coordinator must
+/// receive.
 pub(crate) async fn open_swarm(
     hub: &crate::swarm_hub::SwarmHub,
     task: &str,
@@ -42,31 +41,6 @@ pub(crate) async fn open_swarm(
         name.clone(),
         coordinator_prompt(&name, task, &budget.render()),
     ))
-}
-
-/// Hand the coordinator every board post it has not read.
-///
-/// One path serves both frontends: the driver's idle wake and a headless swarm
-/// run deliver the same notice the same way, so a post is journaled, announced,
-/// injected into the conversation, and marked read exactly once wherever it is
-/// delivered. Returns how many notices were delivered; a failed injection is
-/// reported and never retried.
-pub(crate) async fn deliver_board_notices(
-    session: &mut Session,
-    events: &EventEmitter,
-) -> Result<usize, ()> {
-    match record_board_notices(session).await {
-        Ok(delivered) => Ok(delivered),
-        Err(error) => {
-            events
-                .send(AgentEvent::Error {
-                    message: format!("could not deliver a board post: {error}"),
-                })
-                .await;
-
-            Err(())
-        }
-    }
 }
 
 pub(super) async fn record_board_notices(session: &mut Session) -> Result<usize, String> {

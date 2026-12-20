@@ -467,11 +467,8 @@ pub enum AgentEvent {
         spent_usd: String,
         exhausted: bool,
     },
-    /// A headless run ended, written once and last.
-    ///
-    /// Only a run that opened a swarm writes it: a plain `dx run` is unchanged,
-    /// so a consumer reads the reason here instead of inferring it from the exit
-    /// code, and the swarm's figures travel with it.
+    /// Swarm completion in the JSONL v1 schema. Current `dx run` rejects
+    /// swarm commands and does not emit this record.
     RunFinished {
         /// `done`, `quiescent`, `budget_exhausted`, `input_required`,
         /// `interrupted`, or `failed`.
@@ -480,8 +477,7 @@ pub enum AgentEvent {
     },
 }
 
-/// Where a headless run's swarm stood when the run ended, as published on
-/// [`AgentEvent::RunFinished`].
+/// A snapshot of the swarm at run completion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmSummary {
     pub name: String,

@@ -251,6 +251,36 @@ fn tool_reply(call_id: &str, name: &str, arguments: &Value) -> Reply {
     Reply::sse(vec![body.into_bytes()])
 }
 
+fn batch_tool_reply(calls: &[(&str, &str, Value)]) -> Reply {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            json!({
+                "index": index,
+                "id": id,
+                "function": { "name": name, "arguments": arguments.to_string() }
+            })
+        })
+        .collect();
+    let call = json!({
+        "id": "gen-1",
+        "choices": [{ "index": 0, "delta": { "tool_calls": tool_calls } }]
+    });
+    let finish = json!({
+        "id": "gen-1",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+    });
+    let body = format!(
+        "{}{}{}",
+        sse_frame(&call.to_string()),
+        sse_frame(&finish.to_string()),
+        sse_frame("[DONE]")
+    );
+
+    Reply::sse(vec![body.into_bytes()])
+}
+
 fn text_reply(text: &str) -> Reply {
     let delta = json!({
         "id": "gen-1",
@@ -5563,9 +5593,19 @@ async fn member_session(
     .await
     .expect("spawn turn settles")
     .expect("spawn turn completes");
-    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
-        .await
-        .expect("member provider request is in flight");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let started = server.wait_for_requests(2);
+        tokio::pin!(started);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut started => break,
+                record = events.recv(), if capacity == 1 => assert!(record.is_some()),
+            }
+        }
+    })
+    .await
+    .expect("member provider request is in flight");
     tokio::time::timeout(Duration::from_secs(5), async {
         watch_agents
             .wait_for(|snapshot| {
@@ -9735,4 +9775,341 @@ async fn question_cancel_then_resume_needs_a_new_answer() {
         !final_body.to_string().contains("old-choice-label"),
         "the old answer never reaches the new turn: {final_body}"
     );
+}
+
+#[tokio::test]
+async fn finish_run_preserves_pause_write_failure_through_shutdown() {
+    let run = member_session(64, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("inject failure");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let finish = handle.finish_run().await.expect_err("pause failed");
+        let shutdown = handle
+            .shutdown()
+            .await
+            .expect_err("terminal result preserves failure");
+        for error in [finish, shutdown] {
+            assert!(
+                error.to_string().contains("injected journal write failure"),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .expect("failed finish releases the session");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn finish_run_is_interruptible_without_draining_the_final_pause() {
+    for drop_reader in [false, true] {
+        let mut run = member_session(1, false, IdleWake::CallerDriven, Vec::new()).await;
+        let handle = run.handle.as_ref().expect("controller");
+        let hold = HeldWrite::new(handle, "member_state").await;
+        let mut finish = Box::pin(handle.finish_run());
+        // Drain earlier records until the actor is inside the final pause.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let entered = hold.entered();
+            tokio::pin!(entered);
+            loop {
+                tokio::select! {
+                    () = &mut entered => break,
+                    result = &mut finish => panic!("premature finish: {result:?}"),
+                    event = run.events.as_mut().unwrap().recv() => assert!(event.is_some()),
+                }
+            }
+        })
+        .await
+        .expect("pause started");
+        if drop_reader {
+            drop(run.events.take());
+        }
+        hold.release();
+        // One slot cannot hold both the pause and warning. Neither explicit
+        // shutdown nor receiver drop may depend on the missing reader.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            if !drop_reader {
+                while !run.events.as_ref().unwrap().is_full() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(futures_util::poll!(finish.as_mut()).is_pending());
+                let _ = handle.shutdown().await;
+            }
+            assert!(finish.await.is_err());
+            let _ = handle.shutdown().await;
+            wait_watch_closed(&mut run.watch_agents).await;
+        })
+        .await
+        .expect("cleanup does not wait for a reader");
+        run.gate.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn finish_run_returns_plain_summary_and_closes_stream_after_pausing_member() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("member reply").with_gate(Arc::clone(&gate)),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 64)
+        .await
+        .expect("session opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut watch_agents = handle.watch_agents();
+
+    let spawned = handle
+        .submit(Prompt::new("spawn a worker"))
+        .await
+        .expect("spawn prompt admitted");
+    let mut received = Vec::new();
+    let _ = collect_turn(spawned, &mut events, &mut received)
+        .await
+        .expect("spawn turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("member reaches the provider");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+            })
+            .await
+            .expect("member working");
+    })
+    .await
+    .expect("member starts working");
+
+    let summary = tokio::time::timeout(Duration::from_secs(10), handle.finish_run())
+        .await
+        .expect("finish_run settles")
+        .expect("finish_run succeeds");
+    assert!(summary.is_none(), "a plain run has no swarm summary");
+
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(record) = events.recv().await {
+            tail.push(record);
+        }
+    })
+    .await
+    .expect("finish_run closes the stream");
+    let public: Vec<_> = tail
+        .into_iter()
+        .filter_map(|record| match record.kind {
+            EventKind::Agent { event, .. } => Some(*event),
+            EventKind::Transition(_) => None,
+        })
+        .collect();
+    assert!(
+        public.iter().any(|event| matches!(
+            event,
+            AgentEvent::MemberState {
+                status: dx_core::subagent::ChildStatus::Paused,
+                ..
+            }
+        )),
+        "the working member is paused: {public:?}"
+    );
+    assert!(
+        matches!(
+            public.last(),
+            Some(AgentEvent::Warning { message })
+                if message.contains("paused 1 child agent when the headless run ended")
+        ),
+        "the pause warning is the last public record: {public:?}"
+    );
+    assert!(
+        !public
+            .iter()
+            .any(|event| matches!(event, AgentEvent::RunFinished { .. })),
+        "a plain run never synthesizes RunFinished"
+    );
+    handle.shutdown().await.expect("shutdown");
+    gate.notify_one();
+}
+
+#[tokio::test]
+async fn finish_run_snapshots_a_live_swarm_after_pausing() {
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let session_id = active_swarm_session_with_sleeping_member(&fixture).await;
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::Resume(session_id),
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 32)
+        .await
+        .expect("active swarm opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let summary = tokio::time::timeout(Duration::from_secs(10), handle.finish_run())
+        .await
+        .expect("finish_run settles")
+        .expect("finish_run succeeds")
+        .expect("the active swarm has a summary");
+    assert_eq!(summary.name, "audit");
+    assert_eq!(summary.phase, dx_core::swarm::SwarmPhase::Live);
+    assert_eq!(summary.budget_usd, "5");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .expect("the ordered stream drains to EOF");
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn finish_run_quiesces_process_progress_before_final_pause_warning() {
+    let child_gate = Arc::new(Notify::new());
+    let fixture = Fixture::new();
+    let exit_gate = fixture.temp.path().join("process-a-exit");
+    let process_a = format!(
+        "while [ ! -e '{}' ]; do sleep 0.02; done; printf exit-a",
+        exit_gate.display()
+    );
+    let process_b = "trap '' TERM; exec sleep 30".to_owned();
+    let server = TestServer::start(vec![
+        batch_tool_reply(&[
+            (
+                "call-spawn",
+                "spawn_agents",
+                json!({ "agents": [{ "prompt": "member task" }] }),
+            ),
+            (
+                "call-a",
+                "bash",
+                json!({ "command": process_a, "background": true }),
+            ),
+            (
+                "call-b",
+                "bash",
+                json!({ "command": process_b, "background": true }),
+            ),
+        ]),
+        text_reply("child reply").with_gate(Arc::clone(&child_gate)),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 64)
+        .await
+        .expect("session opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut watch_agents = handle.watch_agents();
+    let mut watch_processes = handle.watch_processes();
+
+    let prompt = handle
+        .submit(Prompt::new("start background work and a member"))
+        .await
+        .expect("prompt admitted");
+    let mut received = Vec::new();
+    let _ = collect_turn(prompt, &mut events, &mut received)
+        .await
+        .expect("root turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("member reaches the provider");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+            })
+            .await
+            .expect("agent watcher stays open");
+    })
+    .await
+    .expect("member is working");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_processes
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .processes
+                    .iter()
+                    .filter(|process| process.state == dx_core::event::ProcessState::Running)
+                    .count()
+                    >= 2
+            })
+            .await
+            .expect("process watcher stays open");
+    })
+    .await
+    .expect("both background processes are running");
+
+    let (parked, release) = handle
+        .arm_progress_exit_park_for_test()
+        .await
+        .expect("progress exit park armed");
+    std::fs::write(&exit_gate, b"exit").expect("release process a");
+    tokio::time::timeout(Duration::from_secs(10), parked)
+        .await
+        .expect("process exit reaches the progress producer")
+        .expect("park signal");
+
+    let mut finish = Box::pin(handle.finish_run());
+    let drain = async {
+        let mut release = Some(release);
+        while let Some(record) = events.recv().await {
+            assert!(
+                release.is_some(),
+                "event after final pause warning: {:?}",
+                record.kind
+            );
+            if let EventKind::Agent { event, .. } = record.kind
+                && matches!(*event, AgentEvent::Warning { ref message } if message.contains("paused 1 child agent"))
+            {
+                // In the broken ordering, the still-running progress task can
+                // publish this exit while process B is being stopped.
+                let _ = release.take().unwrap().send(());
+            }
+        }
+        assert!(release.is_none(), "missing final pause warning");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(&mut finish, drain);
+        result.expect("finish_run succeeds");
+    })
+    .await
+    .expect("finish_run settles and closes the stream");
+    handle.shutdown().await.expect("shutdown");
+    child_gate.notify_one();
 }
