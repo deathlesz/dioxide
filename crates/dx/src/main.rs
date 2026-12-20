@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 
 use clap::Parser;
 
-use dx_core::policy::Mode;
 use dx_tui::{DriverEnd, Header, TuiConfig, UsageTotals};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -18,53 +17,21 @@ use crate::cli::{
 use crate::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings, resolve,
 };
-use crate::session::{LoadedSession, SessionId};
+
 use crate::state::StatePaths;
 use crate::text::terminal_safe_line;
 use crate::trust::ProjectTrust;
-use crate::usage::UsageLedger;
+
 use dx_core::question::{Question, QuestionOption, QuestionRequest};
 
-mod attachments;
-mod auth;
-mod catalog_cache;
-mod chatgpt_auth;
-mod child_journal;
-mod children;
 mod cli;
-mod codemode;
-mod compaction;
-mod compose;
-mod config;
 mod doctor;
-mod driver;
-mod exit;
-mod headless;
-mod headless_run;
-mod history;
-mod images;
-mod instructions;
-mod landing;
-mod metrics;
-mod model_select;
-mod private_state;
-mod project_fs;
-mod providers;
-mod recall;
-mod root;
-pub mod runtime;
-mod session;
-mod skills;
-mod spawner;
-mod state;
-mod swarm_hub;
-mod system_prompt;
-mod text;
-mod trust;
-mod tui_adapter;
-mod usage;
-mod worktrees;
-
+mod login;
+use dx_headless::{exit, swarm_command_guidance, text};
+use dx_session::{
+    AuthSources, SessionId, auth, chatgpt_auth, config, instructions, providers, root, runtime,
+    session_rows, skills, state, trust,
+};
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
 
@@ -155,7 +122,7 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
 async fn chatgpt_cli(proxy: Option<&dx_http::ProxyPolicy>, paths: &StatePaths) -> i32 {
     let path = auth::path(paths);
     let result = if let Some(proxy) = proxy {
-        chatgpt_auth::terminal_login(path, proxy).await
+        login::terminal_login(path, proxy).await
     } else {
         chatgpt_auth::logout(&path).await
     };
@@ -185,7 +152,7 @@ fn api_key_cli(login: bool, provider: &'static str, paths: &StatePaths) -> i32 {
     let path = auth::path(paths);
     let label = providers::Route::from_id(provider).map_or(provider, providers::Route::label);
     let outcome = if login {
-        auth::masked_api_key(provider)
+        login::masked_api_key(provider)
             .and_then(|key| {
                 let key = auth::validate_api_key(key.expose())?;
 
@@ -457,13 +424,10 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
     let openrouter = resolve(auth::OPENROUTER, settings.openrouter_api_key.as_deref())?;
     let opencode = resolve(auth::OPENCODE_GO, settings.opencode_go_api_key.as_deref())?;
     let auth_path = auth::path(paths);
-    let connected = auth::read_chatgpt(&auth_path)
-        .map_err(|error| {
-            eprintln!("dx: {error}");
-            exit::FAILURE
-        })?
-        .and_then(|registration| registration.grant)
-        .is_some_and(|grant| grant.tokens.is_some());
+    let connected = auth::chatgpt_connected(&auth_path).map_err(|error| {
+        eprintln!("dx: {error}");
+        exit::FAILURE
+    })?;
     settings.chatgpt_auth_path = connected.then_some(auth_path);
 
     settings.openrouter_api_key = openrouter.key;
@@ -480,22 +444,6 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
     })
 }
 
-/// Where each provider's active credential came from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AuthSources {
-    pub openrouter: auth::AuthSource,
-    pub opencode_go: auth::AuthSource,
-    pub chatgpt: auth::AuthSource,
-}
-
-fn ledger(paths: &StatePaths) -> Arc<UsageLedger> {
-    Arc::new(UsageLedger::open(paths))
-}
-
-/// The session-recall backend shared by the terminal and headless entry points.
-///
-/// It reads the journals this process already writes; it keeps no index and
-/// makes no provider request, so constructing it costs nothing.
 async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     if !std::io::stdout().is_terminal() {
         eprintln!(
@@ -532,7 +480,6 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Ok(source) => source,
         Err(code) => return code,
     };
-    let ledger = ledger(paths);
     let max_image_encoded_bytes = settings.max_image_encoded_bytes;
     let target = match &cli.resume {
         Some(raw) => match SessionId::parse(raw) {
@@ -558,7 +505,6 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         },
         services: runtime::Services {
             auth_sources,
-            ledger,
             catalog: None,
             instructions,
         },
@@ -576,7 +522,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         eprintln!("dx: warning: {warning}");
     }
 
-    if !compose::sandbox_available() {
+    if !dx_session::sandbox_available() {
         eprintln!(
             "dx: warning: the planning sandbox is unavailable; plan-mode shell commands will fail \
              closed"
@@ -595,7 +541,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     };
     let usage = UsageTotals::from_records(&info.usage);
     let (bridge, endpoints) = bridge_start;
-    let adapter = tui_adapter::spawn(handle, events, endpoints, max_image_encoded_bytes);
+    let adapter = dx_tui::spawn_session(handle, events, endpoints, max_image_encoded_bytes);
     let (driver_end_tx, driver_end_rx) = tokio::sync::oneshot::channel();
     let driver_watch = tokio::spawn(async move {
         let result = adapter.await;
@@ -648,26 +594,9 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     }
 }
 
-/// A `/swarm` command or an argument-leading `/swarm` is refused before any
-/// session exists: swarm commands and active swarms need the terminal
-/// interface, while lookalike prompts remain ordinary prompts.
-fn swarm_command_guidance(prompt: &str) -> Option<&'static str> {
-    let trimmed = prompt.trim();
-    let rest = trimmed.strip_prefix("/swarm")?;
-
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-
-    Some(
-        "cannot run /swarm from dx run: swarm commands and active swarms need the terminal \
-         interface; finish an active swarm with `/swarm finish` there",
-    )
-}
-
 async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
     match headless_inputs(cli, args, paths) {
-        Ok(run) => headless_run::run(run).await,
+        Ok((options, input)) => dx_headless::run(options, input).await,
         Err(code) => code,
     }
 }
@@ -679,7 +608,7 @@ fn headless_inputs(
     cli: &Cli,
     args: &RunArgs,
     paths: &StatePaths,
-) -> Result<headless_run::HeadlessRun, i32> {
+) -> Result<(runtime::OpenOptions, dx_headless::RunInput), i32> {
     let prompt = read_prompt(args.prompt.as_deref()).map_err(|message| {
         eprintln!("dx: {message}");
 
@@ -702,7 +631,6 @@ fn headless_inputs(
     let instructions = startup_instructions(&settings)?;
 
     let auth_sources = apply_auth(&mut settings, paths)?;
-    let ledger = ledger(paths);
 
     // Resolve every requested skill before creating a journal or contacting the
     // provider, so a typo leaves no partial session behind.
@@ -737,21 +665,30 @@ fn headless_inputs(
         None => runtime::OpenTarget::New { lazy: false },
     };
 
-    Ok(headless_run::HeadlessRun {
-        settings,
-        paths: paths.clone(),
-        target,
-        explicit_model: args.model.is_some(),
-        explicit_mode: cli.mode.is_some(),
-        auth_sources,
-        instructions,
-        catalog,
-        ledger,
-        prompt,
-        skills: args.skill.clone(),
-        attachments: args.attach.clone(),
-        format: args.format,
-    })
+    Ok((
+        runtime::OpenOptions {
+            settings,
+            paths: paths.clone(),
+            target,
+            explicit_model: args.model.is_some(),
+            explicit_mode: cli.mode.is_some(),
+            capabilities: runtime::Capabilities::default(),
+            services: runtime::Services {
+                auth_sources,
+                instructions,
+                catalog: Some(catalog),
+            },
+        },
+        dx_headless::RunInput {
+            prompt,
+            skills: args.skill.clone(),
+            attachments: args.attach.clone(),
+            format: match args.format {
+                OutputFormat::Json => dx_headless::OutputFormat::Json,
+                OutputFormat::Text => dx_headless::OutputFormat::Text,
+            },
+        },
+    ))
 }
 
 async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
@@ -826,7 +763,7 @@ async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
                     // instead of filtering a fixed menu. The precedence is the
                     // same one the picker uses: catalog row, then the derived
                     // default, then any configured per-model map.
-                    "reasoning_levels": crate::model_select::reasoning_profile(
+                    "reasoning_levels": dx_session::model_select::reasoning_profile(
                         std::slice::from_ref(model),
                         &settings.reasoning_models,
                         &model.id,
@@ -939,96 +876,6 @@ fn report_provider_warning(routing: &providers::RoutingProvider) {
             );
         }
     }
-}
-
-/// One row of the session listing.
-///
-/// Listing a session decodes its whole journal, so the row keeps only the
-/// columns the listing prints: holding the decoded conversations alive until
-/// the table is written cost memory proportional to every session's history.
-struct SessionRow {
-    id: SessionId,
-    created_at: u64,
-    /// Unix seconds of the newest message, never earlier than the header's time.
-    last_message_at: u64,
-    project_root: PathBuf,
-    model: Option<String>,
-    mode: Mode,
-    messages: usize,
-    records: u64,
-    title: String,
-}
-
-impl SessionRow {
-    /// Reduce a decoded session to the row it lists as, or `None` when it holds
-    /// no prompt.
-    ///
-    /// A session with no prompt has nothing to resume, so it is not listed. Its
-    /// journal may still exist: a mode change, an attachment, or a queued
-    /// follow-up is recorded before the first prompt.
-    fn from_loaded(loaded: LoadedSession) -> Option<Self> {
-        let LoadedSession {
-            header,
-            conversation,
-            model,
-            mode,
-            records,
-            last_message_at,
-            ..
-        } = loaded;
-
-        if !session::has_prompt(&conversation) {
-            return None;
-        }
-
-        Some(Self {
-            id: header.id,
-            created_at: header.created_at,
-            last_message_at: last_message_at.max(header.created_at),
-            project_root: header.project_root,
-            model,
-            mode,
-            messages: conversation.messages().len(),
-            records,
-            title: session::title_from_prompt(&conversation),
-        })
-    }
-}
-
-/// The compact rows for every listed session, newest message first, plus one
-/// warning per journal that could not be read.
-///
-/// A journal that fails to load is reported and skipped rather than failing the
-/// whole listing, so one damaged session cannot hide the others.
-fn session_rows(paths: &StatePaths) -> std::io::Result<(Vec<SessionRow>, Vec<String>)> {
-    let entries = std::fs::read_dir(&paths.sessions)?;
-    let mut rows = Vec::new();
-    let mut warnings = Vec::new();
-
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Ok(id) = SessionId::parse(name) else {
-            continue;
-        };
-
-        match session::load_read_only(paths, &id) {
-            // The row takes what it prints and drops the conversation with it.
-            Ok(loaded) => rows.extend(SessionRow::from_loaded(loaded)),
-            Err(error) => warnings.push(format!("skipping session {id}: {error}")),
-        }
-    }
-
-    rows.sort_by(|left, right| {
-        right
-            .last_message_at
-            .cmp(&left.last_message_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-
-    Ok((rows, warnings))
 }
 
 fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
@@ -1505,7 +1352,7 @@ fn run_usage(args: &UsageArgs, paths: &StatePaths) -> i32 {
     };
 
     if args.rebuild {
-        match ledger(paths).rebuild(paths) {
+        match dx_session::rebuild_usage(paths) {
             Ok(_) => {}
             Err(error) => {
                 eprintln!("dx: {error}");
@@ -1515,7 +1362,7 @@ fn run_usage(args: &UsageArgs, paths: &StatePaths) -> i32 {
         }
     }
 
-    let snapshot = match metrics::load_snapshot(paths, scope) {
+    let snapshot = match dx_session::load_snapshot(paths, scope) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             eprintln!("dx: cannot read usage: {error}");
@@ -1746,643 +1593,21 @@ fn read_stdin() -> Result<String, String> {
     Ok(buffer)
 }
 
-#[cfg(test)]
-mod session_rows_tests {
-    use super::*;
-
-    use dx_core::message::Message;
-    use tempfile::TempDir;
-
-    use crate::session::JournalRecord;
-
-    fn paths(dir: &TempDir) -> StatePaths {
-        StatePaths {
-            root: dir.path().join("state"),
-            sessions: dir.path().join("state/sessions"),
-            usage: dir.path().join("state/usage"),
-        }
+#[test]
+fn swarm_lookalike_prompts_remain_ordinary_prompts() {
+    for prompt in [
+        "audit the parser",
+        "/swarms are not a command",
+        "/swarmy",
+        "/ swarming",
+        "/swarm-lane",
+    ] {
+        assert_eq!(crate::swarm_command_guidance(prompt), None, "{prompt:?}");
     }
 
-    /// One journal line, framed exactly as the session writer frames it.
-    fn line(at: u64, record: JournalRecord) -> String {
-        #[derive(serde::Serialize)]
-        struct Line {
-            v: u64,
-            at: u64,
-            #[serde(flatten)]
-            record: JournalRecord,
-        }
-
-        serde_json::to_string(&Line { v: 1, at, record }).unwrap()
-    }
-
-    fn header(id: &str, project: &std::path::Path, created_at: u64) -> JournalRecord {
-        JournalRecord::Header {
-            session_id: id.to_owned(),
-            project_root: project.display().to_string(),
-            created_at,
-            model: Some("openrouter:vendor/test-model".to_owned()),
-            mode: Mode::Plan,
-        }
-    }
-
-    fn message(text: &str) -> JournalRecord {
-        JournalRecord::Message {
-            queue_id: None,
-            message: Message::user_text(text),
-        }
-    }
-
-    fn write_journal(paths: &StatePaths, id: &str, lines: Vec<String>) {
-        let dir = paths.sessions.join(id);
-
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("journal.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
-    }
-
-    #[test]
-    fn compact_rows_keep_the_listing_order_and_columns() {
-        let dir = TempDir::new().unwrap();
-        let paths = paths(&dir);
-        let project = dir.path().join("project");
-
-        std::fs::create_dir_all(&project).unwrap();
-
-        // The newest message wins over directory order and over creation time.
-        write_journal(
-            &paths,
-            "session-old",
-            vec![
-                line(10, header("session-old", &project, 10)),
-                line(11, message("teach the picker to sort")),
-            ],
-        );
-        write_journal(
-            &paths,
-            "session-new",
-            vec![
-                line(20, header("session-new", &project, 20)),
-                line(21, message("keep the rows compact\nand drop the history")),
-                line(40, message("now review it")),
-            ],
-        );
-        // No prompt anywhere: nothing to resume, so it is not listed. Its mode
-        // change is journaled before the first prompt.
-        write_journal(
-            &paths,
-            "session-empty",
-            vec![line(50, header("session-empty", &project, 50))],
-        );
-        // A journal that cannot be decoded is reported and skipped.
-        write_journal(&paths, "session-broken", vec!["{not json".to_owned()]);
-
-        let (rows, warnings) = session_rows(&paths).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-            vec!["session-new", "session-old"]
-        );
-
-        let newest = rows.first().unwrap();
-
-        assert_eq!(newest.created_at, 20);
-        assert_eq!(newest.last_message_at, 40);
-        assert_eq!(newest.project_root, project);
-        assert_eq!(
-            newest.model.as_deref(),
-            Some("openrouter:vendor/test-model")
-        );
-        assert_eq!(newest.mode, Mode::Plan);
-        assert_eq!(newest.messages, 2);
-        assert_eq!(newest.records, 3);
-        assert_eq!(newest.title, "keep the rows compact");
-
-        assert_eq!(rows[1].title, "teach the picker to sort");
-        assert_eq!(rows[1].last_message_at, 11);
-
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].starts_with("skipping session session-broken: "),
-            "{warnings:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! Crate-level suites.
-    //!
-    //! Each of these spans several modules, so none of them belongs beside a single
-    //! source file. The crate-root slot for unit tests is `src/tests.rs`; because
-    //! there is more than one suite, that slot is this directory module.
-
-    #[cfg(test)]
-    mod headless_exit {
-        //! Characterization tests for the headless exit-code contract.
-        //!
-        //! The codes themselves are documented in `exit.rs`; these tables pin which
-        //! outcome of a finished turn produces which code, including the precedence
-        //! between a failed write and the turn's own result.
-
-        use dx_core::AgentError;
-        use dx_core::agent::{TurnFinish, TurnOutcome};
-
-        use crate::exit;
-        use crate::headless_run::headless_exit_code;
-        use crate::runtime::SessionError;
-
-        fn turn(finish: TurnFinish) -> TurnOutcome {
-            TurnOutcome { steps: 1, finish }
-        }
-
-        #[test]
-        fn a_finished_headless_run_maps_to_its_documented_exit_code() {
-            let cases = [
-                (Ok(turn(TurnFinish::Stop)), None, None, exit::SUCCESS),
-                (Ok(turn(TurnFinish::Length)), None, None, exit::SUCCESS),
-                (Ok(turn(TurnFinish::MaxSteps)), None, None, exit::SUCCESS),
-                (
-                    Ok(turn(TurnFinish::InputRequired)),
-                    None,
-                    None,
-                    exit::INPUT_REQUIRED,
-                ),
-                (
-                    Err(SessionError::Agent(AgentError::Cancelled)),
-                    None,
-                    None,
-                    exit::INTERRUPTED,
-                ),
-                (
-                    Err(SessionError::Agent(AgentError::EventSinkClosed)),
-                    None,
-                    None,
-                    exit::FAILURE,
-                ),
-                (
-                    Err(SessionError::Storage("disk full".to_owned())),
-                    None,
-                    None,
-                    exit::FAILURE,
-                ),
-                (
-                    Ok(turn(TurnFinish::Stop)),
-                    Some(exit::FAILURE),
-                    None,
-                    exit::FAILURE,
-                ),
-                (
-                    Ok(turn(TurnFinish::InputRequired)),
-                    Some(exit::FAILURE),
-                    None,
-                    exit::FAILURE,
-                ),
-            ];
-
-            for (outcome, write_error, termination, expected) in cases {
-                let described = format!(
-                    "outcome {outcome:?} with write_error {write_error:?} and termination \
-                     {termination:?}"
-                );
-
-                assert_eq!(
-                    headless_exit_code(outcome, write_error, termination),
-                    expected,
-                    "{described}"
-                );
-            }
-
-            assert_eq!(
-                headless_exit_code(
-                    Err(SessionError::Agent(AgentError::Cancelled)),
-                    Some(exit::FAILURE),
-                    Some(143),
-                ),
-                143,
-                "a termination signal owns the exit code after graceful cleanup"
-            );
-        }
-
-        #[test]
-        fn swarm_lookalike_prompts_remain_ordinary_prompts() {
-            for prompt in [
-                "audit the parser",
-                "/swarms are not a command",
-                "/swarmy",
-                "/ swarming",
-                "/swarm-lane",
-            ] {
-                assert_eq!(crate::swarm_command_guidance(prompt), None, "{prompt:?}");
-            }
-
-            for prompt in ["/swarm", "/swarm start", "/swarm finish", "  /swarm audit"] {
-                let guidance = crate::swarm_command_guidance(prompt).expect("refused command");
-                assert!(guidance.contains("terminal interface"), "{prompt:?}");
-                assert!(guidance.contains("/swarm finish"), "{prompt:?}");
-            }
-        }
-    }
-    #[cfg(test)]
-    mod journal_read {
-        //! Characterization tests for the journal readers.
-        //!
-        //! Resume, session listing, recall, and prompt history all read the same JSONL
-        //! journal, but each keeps its own recovery policy and its own idea of which
-        //! user messages count as prompts. These tables pin the observable behavior of
-        //! every reader against one journal body, so shared framing and classification
-        //! cannot quietly change one consumer while another stays as it was.
-
-        use std::path::{Path, PathBuf};
-
-        use dx_tools::recall::{RecallReport, RecallRequest, RecallScope, SessionRecall};
-
-        use crate::history::prompt_history;
-        use crate::recall::{JournalRecall, RecallLimits};
-        use crate::session::{SessionError, SessionId, has_prompt, load_read_only, summaries};
-        use crate::state::StatePaths;
-
-        struct Fixture {
-            dir: tempfile::TempDir,
-        }
-
-        impl Fixture {
-            fn new() -> Self {
-                Self {
-                    dir: tempfile::TempDir::new().expect("temp dir"),
-                }
-            }
-
-            fn paths(&self) -> StatePaths {
-                StatePaths {
-                    root: self.dir.path().join("state"),
-                    sessions: self.dir.path().join("state/sessions"),
-                    usage: self.dir.path().join("state/usage"),
-                }
-            }
-
-            fn project(&self) -> PathBuf {
-                let project = self.dir.path().join("project");
-
-                std::fs::create_dir_all(&project).expect("project dir");
-
-                project
-            }
-
-            fn write(&self, paths: &StatePaths, id: &str, body: &str) {
-                std::fs::create_dir_all(paths.session_dir(id)).expect("session dir");
-                std::fs::write(paths.journal_path(id), body).expect("journal");
-            }
-        }
-
-        fn header(id: &str, root: &Path) -> String {
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "v": 1,
-                    "at": 1_000,
-                    "kind": "header",
-                    "session_id": id,
-                    "project_root": root.display().to_string(),
-                    "created_at": 1_000,
-                    "model": "vendor/model",
-                    "mode": "coding",
-                })
-            )
-        }
-
-        fn record(at: u64, role: &str, text: &str) -> String {
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "v": 1,
-                    "at": at,
-                    "kind": "message",
-                    "message": {
-                        "role": role,
-                        "content": [{ "kind": "text", "text": text }],
-                    },
-                })
-            )
-        }
-
-        fn listed_titles(paths: &StatePaths) -> Vec<String> {
-            summaries(paths)
-                .into_iter()
-                .map(|listing| listing.title)
-                .collect()
-        }
-
-        fn recall(paths: &StatePaths, project_root: &Path) -> RecallReport {
-            JournalRecall::new(paths.clone(), RecallLimits::default())
-                .search(&RecallRequest {
-                    query: "needle".to_owned(),
-                    scope: RecallScope::Project,
-                    limit: 6,
-                    project_root: project_root.to_path_buf(),
-                    current_session: None,
-                })
-                .expect("search")
-        }
-
-        struct Case {
-            /// Write the journal and return what each reader should make of it.
-            fixture: Fixture,
-            paths: StatePaths,
-            project: PathBuf,
-        }
-
-        impl Case {
-            fn new() -> Self {
-                let fixture = Fixture::new();
-                let paths = fixture.paths();
-                let project = fixture.project();
-
-                Self {
-                    fixture,
-                    paths,
-                    project,
-                }
-            }
-
-            fn id(&self) -> SessionId {
-                SessionId::parse("session-a").expect("session id")
-            }
-
-            fn write(&self, body: &str) {
-                self.fixture.write(&self.paths, self.id().as_str(), body);
-            }
-        }
-
-        /// How the readers treat one journaled user message holding `text`.
-        struct PromptCase {
-            name: &'static str,
-            role: &'static str,
-            text: &'static str,
-            /// Whether resume finds a prompt in the loaded conversation.
-            resume_prompt: bool,
-            /// The title the session listing derives, or `None` when it skips the
-            /// session.
-            listed_title: Option<&'static str>,
-            history: &'static [&'static str],
-            recall_hits: usize,
-            recall_title: Option<&'static str>,
-        }
-
-        #[test]
-        fn each_reader_decides_for_itself_whether_a_message_is_a_prompt() {
-            let cases = [
-                PromptCase {
-                    name: "typed prompt",
-                    role: "user",
-                    text: "find the needle",
-                    resume_prompt: true,
-                    listed_title: Some("find the needle"),
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                    recall_title: Some("find the needle"),
-                },
-                PromptCase {
-                    name: "loaded skill wrapper",
-                    role: "user",
-                    text: "<skill name=\"review\">\ncheck the needle\n</skill>",
-                    resume_prompt: false,
-                    listed_title: None,
-                    history: &[],
-                    recall_hits: 0,
-                    recall_title: None,
-                },
-                PromptCase {
-                    name: "child agent notice",
-                    role: "user",
-                    text: "<agent_notice agent=\"a1\" status=\"completed\">\nfound the needle\n</agent_notice>",
-                    resume_prompt: true,
-                    listed_title: Some("<agent_notice agent=\"a1\" status=\"completed\">"),
-                    history: &[],
-                    recall_hits: 2,
-                    recall_title: Some("<agent_notice agent=\"a1\" status=\"completed\">"),
-                },
-                PromptCase {
-                    name: "process notice",
-                    role: "user",
-                    text: "<process_notice id=\"p1\" state=\"exited\" code=\"0\">\nneedle done\n</process_notice>",
-                    resume_prompt: true,
-                    listed_title: Some("<process_notice id=\"p1\" state=\"exited\" code=\"0\">"),
-                    history: &[],
-                    recall_hits: 2,
-                    recall_title: Some("<process_notice id=\"p1\" state=\"exited\" code=\"0\">"),
-                },
-                PromptCase {
-                    name: "blank text",
-                    role: "user",
-                    text: "   \n\t",
-                    resume_prompt: false,
-                    listed_title: None,
-                    history: &[],
-                    recall_hits: 0,
-                    recall_title: None,
-                },
-                PromptCase {
-                    name: "system text",
-                    role: "system",
-                    text: "find the needle",
-                    resume_prompt: false,
-                    listed_title: None,
-                    history: &[],
-                    recall_hits: 0,
-                    recall_title: None,
-                },
-            ];
-
-            for case in cases {
-                let case_fixture = Case::new();
-
-                case_fixture.write(&format!(
-                    "{}{}{}",
-                    header(case_fixture.id().as_str(), &case_fixture.project),
-                    record(1_001, case.role, case.text),
-                    record(1_002, "assistant", "the needle is fine"),
-                ));
-
-                let loaded = load_read_only(&case_fixture.paths, &case_fixture.id())
-                    .unwrap_or_else(|error| panic!("{}: resume failed: {error}", case.name));
-
-                assert_eq!(
-                    has_prompt(&loaded.conversation),
-                    case.resume_prompt,
-                    "{}: resume",
-                    case.name
-                );
-
-                let listed = listed_titles(&case_fixture.paths);
-
-                match case.listed_title {
-                    Some(title) => {
-                        assert_eq!(listed, vec![title.to_owned()], "{}: listing", case.name)
-                    }
-                    None => assert!(listed.is_empty(), "{}: listing {listed:?}", case.name),
-                }
-
-                assert_eq!(
-                    prompt_history(&case_fixture.paths, &case_fixture.project, None),
-                    case.history,
-                    "{}: history",
-                    case.name
-                );
-
-                let report = recall(&case_fixture.paths, &case_fixture.project);
-
-                assert_eq!(
-                    report.hits.len(),
-                    case.recall_hits,
-                    "{}: recall {report:?}",
-                    case.name
-                );
-                assert_eq!(
-                    report.hits.first().map(|hit| hit.title.as_str()),
-                    case.recall_title,
-                    "{}: recall title {report:?}",
-                    case.name
-                );
-            }
-        }
-
-        /// How the readers recover from a damaged journal.
-        struct DamageCase {
-            name: &'static str,
-            body: String,
-            /// `Some` when resume accepts the journal, holding whether it finds a
-            /// prompt; `None` when resume rejects it as corrupt.
-            resume: Option<bool>,
-            /// The line resume reports for a corrupt journal.
-            corrupt_line: Option<usize>,
-            listed: bool,
-            history: &'static [&'static str],
-            recall_hits: usize,
-        }
-
-        #[test]
-        fn each_reader_recovers_from_a_damaged_journal_by_its_own_policy() {
-            let fixture = Fixture::new();
-            let project = fixture.project();
-            let id = "session-a";
-            let header_line = header(id, &project);
-            let prompt = record(1_001, "user", "find the needle");
-            let reply = record(1_002, "assistant", "the needle is fine");
-            let clean = format!("{header_line}{prompt}{reply}");
-            let unterminated_prompt = prompt.trim_end_matches('\n');
-
-            let cases = [
-                DamageCase {
-                    name: "clean journal",
-                    body: clean.clone(),
-                    resume: Some(true),
-                    corrupt_line: None,
-                    listed: true,
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                },
-                DamageCase {
-                    name: "blank line between records",
-                    body: format!("{header_line}\n{prompt}{reply}"),
-                    resume: Some(true),
-                    corrupt_line: None,
-                    listed: false,
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                },
-                DamageCase {
-                    name: "unparsable record before the prompt",
-                    body: format!("{header_line}{{not json}}\n{prompt}{reply}"),
-                    resume: None,
-                    corrupt_line: Some(2),
-                    listed: false,
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                },
-                DamageCase {
-                    name: "unparsable record after the prompt",
-                    body: format!("{clean}{{not json}}\n"),
-                    resume: None,
-                    corrupt_line: Some(4),
-                    listed: true,
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                },
-                DamageCase {
-                    name: "torn record at the end",
-                    body: format!(
-                        "{header_line}{prompt}{reply}{{\"v\":1,\"kind\":\"message\",\"message\":{{\"role\":\"user\""
-                    ),
-                    resume: None,
-                    corrupt_line: Some(4),
-                    listed: true,
-                    history: &["find the needle"],
-                    recall_hits: 2,
-                },
-                DamageCase {
-                    name: "final prompt without a newline",
-                    body: format!("{header_line}{unterminated_prompt}"),
-                    resume: Some(true),
-                    corrupt_line: None,
-                    listed: false,
-                    history: &[],
-                    recall_hits: 0,
-                },
-            ];
-
-            for case in cases {
-                let fixture = Fixture::new();
-                let paths = fixture.paths();
-                let id = SessionId::parse(id).expect("session id");
-
-                fixture.write(&paths, id.as_str(), &case.body);
-
-                let loaded = load_read_only(&paths, &id);
-
-                match (case.resume, loaded) {
-                    (None, Err(SessionError::Corrupt { line, .. })) => {
-                        assert_eq!(Some(line), case.corrupt_line, "{}: corrupt line", case.name)
-                    }
-                    (Some(prompt), Ok(loaded)) => {
-                        assert_eq!(
-                            has_prompt(&loaded.conversation),
-                            prompt,
-                            "{}: resume",
-                            case.name
-                        );
-                    }
-                    (expected, actual) => panic!(
-                        "{}: expected resume {expected:?}, got {:?}",
-                        case.name,
-                        actual.map(|_| ()).map_err(|error| error.to_string())
-                    ),
-                }
-
-                let listed = listed_titles(&paths);
-
-                assert_eq!(
-                    !listed.is_empty(),
-                    case.listed,
-                    "{}: listing {listed:?}",
-                    case.name
-                );
-
-                assert_eq!(
-                    prompt_history(&paths, &project, None),
-                    case.history,
-                    "{}: history",
-                    case.name
-                );
-
-                let report = recall(&paths, &project);
-
-                assert_eq!(
-                    report.hits.len(),
-                    case.recall_hits,
-                    "{}: recall {report:?}",
-                    case.name
-                );
-            }
-        }
+    for prompt in ["/swarm", "/swarm start", "/swarm finish", "  /swarm audit"] {
+        let guidance = crate::swarm_command_guidance(prompt).expect("refused command");
+        assert!(guidance.contains("terminal interface"), "{prompt:?}");
+        assert!(guidance.contains("/swarm finish"), "{prompt:?}");
     }
 }

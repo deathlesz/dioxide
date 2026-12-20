@@ -438,11 +438,12 @@ fn check_credentials(paths: &StatePaths) -> Check {
             .map_err(|error| error.to_string())?;
         let opencode_go = auth::resolve(paths, auth::OPENCODE_GO, opencode_env.as_deref())
             .map_err(|error| error.to_string())?;
-        let chatgpt = auth::read_chatgpt(&auth_path).map_err(|error| error.to_string())?;
-        let chatgpt_source = chatgpt
-            .and_then(|registration| registration.grant)
-            .and_then(|grant| grant.tokens)
-            .map_or(AuthSource::Missing, |_| AuthSource::Stored);
+        let chatgpt_source =
+            if auth::chatgpt_connected(&auth_path).map_err(|error| error.to_string())? {
+                AuthSource::Stored
+            } else {
+                AuthSource::Missing
+            };
 
         Ok((openrouter.source, opencode_go.source, chatgpt_source))
     })();

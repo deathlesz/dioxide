@@ -928,6 +928,7 @@ mod tests {
         let mut state = state();
         let (commands, _) = crate::bridge::command_channel();
         state.processes.views.push(crate::bridge::ProcessView {
+            session_generation: 0,
             id: "process-1".to_owned(),
             command: "watch".to_owned(),
             state: dx_core::event::ProcessState::Running,

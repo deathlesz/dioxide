@@ -364,7 +364,7 @@ impl AppState {
     pub fn apply_usage_limits(&mut self, snapshot: LimitsSnapshot) {
         let panel = &mut self.overlays.usage;
 
-        if panel.open && snapshot.panel_generation == panel.generation {
+        if panel.open && snapshot.request_id == panel.generation {
             panel.limits = snapshot;
         }
     }

@@ -2,6 +2,7 @@
 //! through them.
 //!
 //! The drawer owns display state only. Swarm and agent snapshots supply the rows.
+use crate::bridge::AgentViewExt;
 use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
@@ -620,6 +621,7 @@ mod tests {
 
     fn process(id: &str, command: &str) -> ProcessView {
         ProcessView {
+            session_generation: 0,
             id: id.to_owned(),
             command: command.to_owned(),
             state: ProcessState::Running,

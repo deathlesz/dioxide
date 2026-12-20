@@ -1,6 +1,8 @@
 //! Rendering. Everything here is a pure function of [`AppState`] so it can be
 //! exercised with ratatui's `TestBackend`.
 
+use crate::bridge::ModelRowExt;
+use crate::bridge::{AuthKindExt, AuthSnapshotExt};
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
@@ -3310,6 +3312,7 @@ mod tests {
 
     fn process(id: &str, command: &str) -> ProcessView {
         ProcessView {
+            session_generation: 0,
             id: id.to_owned(),
             command: command.to_owned(),
             state: ProcessState::Running,

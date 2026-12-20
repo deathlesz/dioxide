@@ -22,6 +22,7 @@ dx-openai = { path = "crates/dx-openai" }
 dx-opencode = { path = "crates/dx-opencode" }
 dx-tools = { path = "crates/dx-tools" }
 dx-tui = { path = "crates/dx-tui" }
+dx-headless = { path = "crates/dx-headless" }
 dx-session = { path = "crates/dx-session" }
 dx-sandbox = { path = "crates/dx-sandbox" }
 dx-mcp = { path = "crates/dx-mcp" }

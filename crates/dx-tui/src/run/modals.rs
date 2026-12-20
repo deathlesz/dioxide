@@ -683,6 +683,7 @@ mod tests {
         state.processes.views = ["process-1", "process-2"]
             .into_iter()
             .map(|id| ProcessView {
+                session_generation: 0,
                 id: id.to_owned(),
                 command: "test".to_owned(),
                 state: ProcessState::Running,

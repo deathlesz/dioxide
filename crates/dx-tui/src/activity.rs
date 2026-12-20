@@ -1,5 +1,6 @@
 //! Session-local activity drawer state and snapshot navigation.
 
+use crate::bridge::AgentViewExt;
 use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::AppState;
 use dx_core::event::ProcessState;

@@ -1,3 +1,4 @@
+use crate::bridge::ModelRowExt;
 use std::collections::HashSet;
 
 use crate::bridge::{CatalogSnapshot, ContextSnapshot, ModelRow, Versioned};

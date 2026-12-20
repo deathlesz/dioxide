@@ -11,6 +11,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 dx-core.workspace = true
 dx-session.workspace = true
 async-trait.workspace = true
@@ -28,6 +29,7 @@ tracing.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+dx-openai = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 divan.workspace = true
 

@@ -4,3 +4,57 @@
 //! stays independent of terminals and the dx binary.
 
 pub mod swarm;
+
+mod attachments;
+pub mod auth;
+mod catalog_cache;
+pub mod chatgpt_auth;
+mod child_journal;
+mod children;
+mod codemode;
+mod compaction;
+mod compose;
+pub mod config;
+mod driver;
+mod history;
+mod images;
+pub mod instructions;
+mod landing;
+mod listing;
+mod metrics;
+pub mod model_select;
+mod private_state;
+mod project_fs;
+pub mod providers;
+mod recall;
+pub mod root;
+pub mod runtime;
+mod session;
+pub mod skills;
+mod spawner;
+pub mod state;
+mod swarm_hub;
+mod system_prompt;
+pub mod trust;
+mod usage;
+mod worktrees;
+pub use compose::sandbox_available;
+pub use listing::{SessionRow, session_rows};
+pub use metrics::load_snapshot;
+pub use runtime::{
+    Capabilities, IdleWake, OpenOptions, OpenTarget, Prompt, ResumeRestrictions, Services,
+    SessionError, SessionEvents, SessionHandle, StartupInfo, TurnTicket, open,
+};
+pub use session::SessionId;
+pub use usage::rebuild_usage;
+
+/// Where each provider's active credential came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuthSources {
+    pub openrouter: auth::AuthSource,
+    pub opencode_go: auth::AuthSource,
+    pub chatgpt: auth::AuthSource,
+}
+
+#[cfg(test)]
+mod journal_read;

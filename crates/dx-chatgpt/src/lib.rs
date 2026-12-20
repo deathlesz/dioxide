@@ -641,7 +641,8 @@ mod tests {
         );
         let mut conversation = dx_core::Conversation::new();
         conversation.push_user_text("go");
-        let (events, _) = dx_core::EventEmitter::channel();
+        let (sink, _) = dx_core::BoundedEventSink::new(256);
+        let events = sink.emitter(Default::default());
         agent
             .run(&mut conversation, &events, &Default::default())
             .await

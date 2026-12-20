@@ -274,6 +274,23 @@ The coordinator posts each member's brief to the board and delegates over it. Ev
 
 ## Development
 
+`dx-session` owns the bounded session runtime, provider composition, journals,
+member lifecycles and swarm coordination. `dx-tui` and `dx-headless` consume
+the same controller and event stream. The TUI owns interactive controls and
+rendering; headless owns text and JSONL output, signals and exit policy.
+`dx` parses the CLI, handles startup interaction and diagnostics, and chooses
+the frontend. Inspect the normal, build and development dependencies with:
+
+```bash
+for crate in dx-core dx-session dx-tui dx-headless; do
+  cargo tree --locked -p "$crate" --edges normal,build,dev --prefix none --depth 100
+done
+```
+
+Neither core nor session may depend on a frontend or the binary, and core
+must not depend on session. Each frontend must depend directly on session
+(check with `--depth 1`), never on its sibling or the binary.
+
 See [AGENTS.md](AGENTS.md) for build, test, and conventions, and [docs/design.md](docs/design.md) for behavior specs. The default suite is hermetic; the live provider tests in `crates/dx/tests/live.rs` talk to the real providers and spend real money, so they only run with `DX_LIVE_TESTS=1` (see AGENTS.md).
 
 To enable the repository's pre-commit hook, run `git config --local core.hooksPath .githooks`. It checks staged whitespace and, when staged changes affect Rust or Cargo, runs `cargo fmt --check` and Clippy on workspace libraries, binaries, and tests without running the tests. Cargo checks your working tree, including unstaged edits. Enable this only if you are not already using a custom hook path; the full suite still runs in CI.

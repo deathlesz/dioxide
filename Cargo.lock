@@ -914,16 +914,12 @@ name = "dx"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
- "async-trait",
- "base64 0.23.1",
  "clap",
  "crossterm",
- "dx-chatgpt",
- "dx-codemode-protocol",
  "dx-core",
+ "dx-headless",
  "dx-http",
  "dx-mcp",
- "dx-openai",
  "dx-opencode",
  "dx-openrouter",
  "dx-sandbox",
@@ -932,27 +928,17 @@ dependencies = [
  "dx-tui",
  "futures-util",
  "image",
- "jsonwebtoken",
- "memchr",
  "nix 0.32.0",
  "portable-pty",
  "predicates",
- "reqwest",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.11.1",
- "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "vt100",
- "zeroize",
 ]
 
 [[package]]
@@ -1007,6 +993,21 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "dx-headless"
+version = "0.1.0"
+dependencies = [
+ "dx-core",
+ "dx-openai",
+ "dx-session",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1104,6 +1105,39 @@ dependencies = [
 [[package]]
 name = "dx-session"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "dx-chatgpt",
+ "dx-codemode-protocol",
+ "dx-core",
+ "dx-http",
+ "dx-mcp",
+ "dx-openai",
+ "dx-opencode",
+ "dx-openrouter",
+ "dx-sandbox",
+ "dx-tools",
+ "futures-util",
+ "image",
+ "jsonwebtoken",
+ "memchr",
+ "nix 0.32.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "dx-tools"
@@ -1128,7 +1162,9 @@ dependencies = [
  "async-trait",
  "divan",
  "dx-core",
+ "dx-openai",
  "dx-session",
+ "futures-util",
  "image",
  "nix 0.32.0",
  "pulldown-cmark",
@@ -4280,6 +4316,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

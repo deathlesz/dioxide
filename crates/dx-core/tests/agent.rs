@@ -1651,7 +1651,7 @@ async fn usage_carries_cache_and_reasoning_counts() {
 }
 
 #[tokio::test]
-async fn a_process_notice_is_journaled_once_and_announced() {
+async fn a_process_notice_is_committed_once_to_the_conversation() {
     let mut harness = harness(ScriptedProvider::new(Vec::new()), Vec::new());
     let notice = Notice::Process(ProcessNotice {
         process_id: "process-1".to_owned(),
@@ -1667,7 +1667,7 @@ async fn a_process_notice_is_journaled_once_and_announced() {
 
     harness
         .agent
-        .deliver_notice(notice, &mut harness.conversation, &harness.emitter)
+        .record_notice(&notice, &mut harness.conversation)
         .await
         .expect("delivered");
 
@@ -1681,18 +1681,7 @@ async fn a_process_notice_is_journaled_once_and_announced() {
     assert!(text.contains("process-1"), "{text}");
     assert!(text.contains("cargo watch"), "{text}");
 
-    let events = harness.drain();
-    let delivered = events
-        .iter()
-        .filter(|event| matches!(event, AgentEvent::ProcessNoticeDelivered { process_id } if process_id == "process-1"))
-        .count();
-
-    assert_eq!(delivered, 1);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::AgentNoticeDelivered { .. }))
-    );
+    assert_eq!(harness.conversation.messages().len(), 1);
 }
 
 #[tokio::test]

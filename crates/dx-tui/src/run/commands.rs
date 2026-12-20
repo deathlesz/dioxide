@@ -1,6 +1,7 @@
 //! The slash-command table: one handler per command group, routed from a single
 //! thin match so the composer's command surface reads as one list.
 
+use crate::bridge::AgentViewExt;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::route;
@@ -1361,6 +1362,7 @@ mod tests {
 
         let running = crate::bridge::ProcessSnapshot::Loaded {
             processes: vec![crate::bridge::ProcessView {
+                session_generation: 0,
                 id: "process-1".to_owned(),
                 command: "cargo test".to_owned(),
                 state: ProcessState::Running,

@@ -486,22 +486,6 @@ pub struct SwarmSummary {
     pub spent_usd: String,
 }
 
-/// An event with the position it holds in its run's stream.
-///
-/// Delivery order is sequence order: a consumer that reads this stream sees
-/// `seq` strictly increase, so a number is never published after a larger one.
-/// Numbers are not necessarily contiguous — [`EventEmitter::next_seq`] reserves
-/// a position for a message carried on another channel — but every gap belongs
-/// to a message that was handed out, never to one that overtook its neighbour.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SequencedEvent {
-    pub seq: u64,
-    pub event: AgentEvent,
-}
-
-pub type ProviderFailureSender =
-    mpsc::UnboundedSender<(u64, &'static str, crate::error::ProviderFailure)>;
-
 /// Where a producer publishes one event.
 ///
 /// Publication is awaitable so a bounded transport can make producers wait for
@@ -525,47 +509,6 @@ pub trait EventSink: Send + Sync {
     /// raised by a member. A nested sink overrides this to bypass its wrapper.
     async fn publish_notification(&self, event: AgentEvent, cancel: &CancellationToken) -> bool {
         self.publish(event, None, cancel).await
-    }
-}
-
-/// The queue one legacy run's events are published to, and the counter that
-/// numbers them.
-///
-/// Both live behind one lock so taking a position and enqueuing the message are
-/// a single step; taken separately, two producers could enqueue out of order and
-/// a consumer relying on `seq` would be wrong.
-#[derive(Debug)]
-struct Stream {
-    sender: mpsc::UnboundedSender<SequencedEvent>,
-    next_seq: u64,
-}
-
-/// A legacy unbounded sink over [`Stream`].
-///
-/// It exists so a caller holding an [`EventEmitter`] can still wrap its output
-/// without going through a relay channel. New application transports implement
-/// [`EventSink`] directly with bounded capacity.
-#[derive(Debug)]
-struct LegacySink {
-    stream: Arc<Mutex<Stream>>,
-}
-
-#[async_trait]
-impl EventSink for LegacySink {
-    async fn publish(
-        &self,
-        event: AgentEvent,
-        _failure: Option<(&'static str, crate::error::ProviderFailure)>,
-        _cancel: &CancellationToken,
-    ) -> bool {
-        let mut stream = self
-            .stream
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let seq = stream.next_seq;
-        stream.next_seq += 1;
-
-        stream.sender.send(SequencedEvent { seq, event }).is_ok()
     }
 }
 
@@ -650,67 +593,27 @@ impl EventSink for BoundedEventSink {
 
 /// Producer side of the event stream.
 ///
-/// Cloning shares the stream's counter and queue, so a reporter handed to a
-/// running tool publishes into the same ordered sequence.
-///
-/// The legacy [`EventEmitter::channel`] constructor is unbounded and remains
-/// only for unmigrated consumers; new publication uses [`EventEmitter::from_sink`]
-/// with an awaiting [`EventSink`]. No unbounded queue is placed in front of a
-/// bounded sink.
+/// Clones share a sink, but can carry distinct cancellation scopes and failure routes.
 #[derive(Clone)]
 pub struct EventEmitter {
-    backend: Backend,
+    sink: Arc<dyn EventSink>,
     cancel: CancellationToken,
     failure_route: Option<&'static str>,
-}
-
-#[derive(Clone)]
-enum Backend {
-    Sink(Arc<dyn EventSink>),
-    Legacy {
-        stream: Arc<Mutex<Stream>>,
-        provider_failures: Option<ProviderFailureSender>,
-    },
 }
 
 impl std::fmt::Debug for EventEmitter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventEmitter")
-            .field("sink", &self.is_scoped_sink())
             .field("cancelled", &self.cancel.is_cancelled())
             .finish_non_exhaustive()
     }
 }
 
 impl EventEmitter {
-    /// Legacy unbounded channel constructor.
-    ///
-    /// Kept for consumers not yet migrated to the bounded publisher; its sender
-    /// is synchronous apart from the async method signature and it supports
-    /// [`EventEmitter::next_seq`] for a stamped side channel.
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<SequencedEvent>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-
-        (
-            Self {
-                backend: Backend::Legacy {
-                    stream: Arc::new(Mutex::new(Stream {
-                        sender,
-                        next_seq: 1,
-                    })),
-                    provider_failures: None,
-                },
-                cancel: CancellationToken::new(),
-                failure_route: None,
-            },
-            receiver,
-        )
-    }
-
     /// Build an emitter over a bounded or application sink, scoped to `cancel`.
     pub fn from_sink(sink: Arc<dyn EventSink>, cancel: CancellationToken) -> Self {
         Self {
-            backend: Backend::Sink(sink),
+            sink,
             cancel,
             failure_route: None,
         }
@@ -733,98 +636,13 @@ impl EventEmitter {
         emitter
     }
 
-    /// The sink this emitter publishes through.
-    ///
-    /// A legacy emitter yields a thin adapter over the same stream so wrapping
-    /// publication does not need an intermediate unbounded channel.
-    pub fn sink(&self) -> Arc<dyn EventSink> {
-        match &self.backend {
-            Backend::Sink(sink) => Arc::clone(sink),
-            Backend::Legacy { stream, .. } => Arc::new(LegacySink {
-                stream: Arc::clone(stream),
-            }),
-        }
-    }
-
-    /// Whether this emitter uses a scoped awaiting sink.
-    fn is_scoped_sink(&self) -> bool {
-        matches!(self.backend, Backend::Sink(_))
-    }
-
-    /// Allocate the next position in a legacy run's stream without publishing
-    /// an event.
-    ///
-    /// Only the legacy channel supports this; a bounded publisher assigns a
-    /// number together with the committed event so cancellation cannot strand
-    /// one.
-    pub fn next_seq(&self) -> u64 {
-        match &self.backend {
-            Backend::Legacy { stream, .. } => {
-                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
-                let seq = stream.next_seq;
-                stream.next_seq += 1;
-                seq
-            }
-            Backend::Sink(_) => {
-                panic!("next_seq is only available on the legacy event channel")
-            }
-        }
-    }
-
-    /// Send an event. Returns `false` when the consumer has gone away or
-    /// cancellation interrupted a blocked publication.
     pub async fn send(&self, event: AgentEvent) -> bool {
-        match &self.backend {
-            Backend::Sink(sink) => sink.publish(event, None, &self.cancel).await,
-            Backend::Legacy { stream, .. } => {
-                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
-                let seq = stream.next_seq;
-                stream.next_seq += 1;
-
-                stream.sender.send(SequencedEvent { seq, event }).is_ok()
-            }
-        }
+        self.sink.publish(event, None, &self.cancel).await
     }
 
-    /// Send a session-wide notification, bypassing member event nesting.
-    ///
-    /// The emitter's cancellation scope still applies: a full stream cannot
-    /// hold a notification past cancellation. Member sinks publish this event
-    /// at the top of the session stream while their own events stay nested.
+    /// Session-wide notifications bypass member nesting.
     pub async fn send_notification(&self, event: AgentEvent) -> bool {
-        match &self.backend {
-            Backend::Sink(sink) => sink.publish_notification(event, &self.cancel).await,
-            Backend::Legacy { stream, .. } => {
-                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
-                let seq = stream.next_seq;
-                stream.next_seq += 1;
-
-                stream.sender.send(SequencedEvent { seq, event }).is_ok()
-            }
-        }
-    }
-
-    /// A turn-local observer receives typed metadata before its matching error
-    /// event. The event itself stays identical for headless and serialized readers.
-    ///
-    /// This side channel belongs to the legacy unbounded stream; a scoped sink
-    /// receives the same route metadata on the error publication itself.
-    pub fn with_provider_failures(
-        &self,
-        sender: ProviderFailureSender,
-        route: &'static str,
-    ) -> Self {
-        let mut emitter = self.clone();
-        emitter.failure_route = Some(route);
-
-        if let Backend::Legacy {
-            provider_failures, ..
-        } = &mut emitter.backend
-        {
-            *provider_failures = Some(sender);
-        }
-
-        emitter
+        self.sink.publish_notification(event, &self.cancel).await
     }
 
     pub(crate) async fn send_turn_error(&self, error: &crate::AgentError) {
@@ -833,40 +651,12 @@ impl EventEmitter {
             _ => None,
         };
 
-        match &self.backend {
-            Backend::Sink(sink) => {
-                let failure = self.failure_route.zip(category);
-                let event = AgentEvent::Error {
-                    message: error.to_string(),
-                };
-
-                let _ = sink.publish(event, failure, &self.cancel).await;
-            }
-            Backend::Legacy {
-                stream,
-                provider_failures,
-            } => {
-                // The failure travels on its own channel and is matched to the
-                // event by its number, so both are published under the one lock
-                // that numbers it.
-                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
-                let seq = stream.next_seq;
-                stream.next_seq += 1;
-
-                if let (Some(category), Some(sender), Some(route)) =
-                    (category, provider_failures.as_ref(), self.failure_route)
-                {
-                    let _ = sender.send((seq, route, category));
-                }
-
-                let _ = stream.sender.send(SequencedEvent {
-                    seq,
-                    event: AgentEvent::Error {
-                        message: error.to_string(),
-                    },
-                });
-            }
-        }
+        let event = AgentEvent::Error {
+            message: error.to_string(),
+        };
+        self.sink
+            .publish(event, self.failure_route.zip(category), &self.cancel)
+            .await;
     }
 }
 
@@ -894,7 +684,8 @@ mod tests {
     #[test]
     fn concurrent_producers_deliver_events_in_sequence_order() {
         for round in 0..ROUNDS {
-            let (emitter, mut receiver) = EventEmitter::channel();
+            let (sink, mut receiver) = BoundedEventSink::new(PRODUCERS * PER_PRODUCER);
+            let emitter = sink.emitter(CancellationToken::new());
             let barrier = Arc::new(Barrier::new(PRODUCERS));
 
             let producers: Vec<_> = (0..PRODUCERS)

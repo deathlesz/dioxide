@@ -2176,6 +2176,7 @@ fn status_label(status: ToolStatus) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::bridge::{AuthSnapshotExt, ModelRowExt};
     use std::path::PathBuf;
 
     use dx_core::TurnFinishReason;

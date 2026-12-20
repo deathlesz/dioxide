@@ -1303,43 +1303,6 @@ impl Agent {
             .collect()
     }
 
-    /// Inject a completion notice from outside the loop.
-    ///
-    /// This is the single injection path: the driver uses it for an idle wake
-    /// and for the notices that precede the next submitted prompt. The notice
-    /// becomes a user-role message and is journaled exactly once; it never
-    /// touches steering, so no in-flight call is disturbed.
-    pub async fn deliver_notice(
-        &self,
-        notice: Notice,
-        conversation: &mut Conversation,
-        events: &EventEmitter,
-    ) -> Result<(), AgentError> {
-        self.record_notice(&notice, conversation).await?;
-
-        match notice {
-            Notice::Agent(notice) => {
-                events
-                    .send(AgentEvent::AgentNoticeDelivered {
-                        agent: notice.report.agent.to_string(),
-                    })
-                    .await;
-            }
-            Notice::Process(notice) => {
-                events
-                    .send(AgentEvent::ProcessNoticeDelivered {
-                        process_id: notice.process_id,
-                    })
-                    .await;
-            }
-            // A board post was announced where it was made, once; delivering the
-            // queued notice only puts it in front of the model.
-            Notice::Board { .. } => {}
-        }
-
-        Ok(())
-    }
-
     /// Commit a notice without publishing it. A session actor uses this
     /// boundary to acknowledge admission before announcing committed notices.
     pub async fn record_notice(

@@ -1,3 +1,4 @@
+use crate::bridge::AgentViewExt;
 use std::time::{Duration, Instant};
 
 use dx_core::subagent::ChildStatus;

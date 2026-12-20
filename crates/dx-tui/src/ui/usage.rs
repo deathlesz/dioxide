@@ -179,7 +179,7 @@ fn push_limits(
         Some(route) => dx_core::route::display_name(route),
         _ => "Subscription",
     };
-    let view = if limits.panel_generation == panel.generation {
+    let view = if limits.request_id == panel.generation {
         &limits.view
     } else {
         &LimitsView::Loading

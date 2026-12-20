@@ -184,66 +184,30 @@ pub enum ProcessReply {
 }
 
 /// One background process row for the `/process` report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessView {
-    pub id: String,
-    pub command: String,
-    pub state: ProcessState,
-    pub exit_code: Option<i32>,
-    pub signal: Option<i32>,
-    pub elapsed_ms: u128,
-    pub total_bytes: u64,
-    pub truncated: bool,
-    pub output_incomplete: bool,
-    pub cleanup_error: Option<String>,
-}
+pub use dx_session::runtime::subscriptions::ProcessSnapshot as ProcessView;
 
-/// TUI-only agent rows published by the driver.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentsSnapshot {
-    pub agents: Vec<AgentView>,
+pub use dx_session::runtime::requests::{
+    SessionSummary, SideAnswerUpdate as BtwUpdate, SkillSummary as SkillView,
+};
+pub use dx_session::runtime::subscriptions::{
+    AgentSnapshot as AgentView, AgentsSnapshot, AuthKind, AuthSnapshot, LimitStatus, LimitUnit,
+    LimitWindow, LimitsSnapshot, LimitsView, McpServerRow, McpSnapshot, ReasoningSnapshot,
+    Versioned,
+};
+pub trait AgentViewExt {
+    fn address(&self) -> String;
+    fn status_label(&self) -> &'static str;
 }
-
-/// One child agent as the dashboard shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentView {
-    pub id: String,
-    /// The member's public name, when the spawn gave it one.
-    pub name: Option<String>,
-    /// The group a numbered spawn belongs to.
-    pub group: Option<String>,
-    pub role: String,
-    /// The model the member runs on.
-    pub model: String,
-    /// Turns the member has completed in this session.
-    pub turns: u64,
-    /// Waiting for a concurrency slot: `status` is `Sleeping` but a turn is owed.
-    pub queued: bool,
-    /// The child's lifecycle state; the dashboard counts only running ones.
-    pub status: ChildStatus,
-    pub elapsed_ms: u128,
-    pub steps: u32,
-    /// The swarm this child was spawned into, when it has one. Routing compares
-    /// it with the active swarm's name, so an old failed member cannot be
-    /// mistaken for a target of the swarm running now.
-    pub swarm: Option<String>,
-    /// Worktree path when the agent is isolated.
-    pub worktree: Option<String>,
-    pub branch: Option<String>,
-    /// The child's report text once it stops.
-    pub report: Option<String>,
-}
-
-impl AgentView {
+impl AgentViewExt for AgentView {
     /// The address the drawer and the composer use for this member: its public
     /// name, or its id when the spawn gave it none.
-    pub fn address(&self) -> String {
+    fn address(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.id.clone())
     }
 
     /// The status a person reads, which distinguishes a queued turn from an idle
     /// member.
-    pub fn status_label(&self) -> &'static str {
+    fn status_label(&self) -> &'static str {
         if self.queued && self.status == ChildStatus::Sleeping {
             "sleeping (queued)"
         } else {
@@ -288,56 +252,17 @@ pub struct ContextSnapshot {
     pub route: Option<&'static str>,
 }
 
-/// TUI-only reasoning-capability state for the selected model.
-///
-/// Deliberately separate from [`dx_core::event::AgentEvent`] so the headless
-/// event schema and journal stay unchanged.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ReasoningSnapshot {
-    /// The driver has not published capabilities yet.
-    #[default]
-    Pending,
-    Loaded {
-        levels: Vec<ReasoningEffort>,
-    },
+pub use dx_session::runtime::{requests::CatalogModel as ModelRow, subscriptions::CatalogSnapshot};
+
+pub trait ModelRowExt {
+    fn provider_label(&self) -> Option<String>;
+    fn label(&self) -> String;
+    fn filter_text(&self) -> String;
 }
 
-/// One model in the merged catalog, with the provider that serves it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ModelRow {
-    pub id: String,
-    /// The provider-supplied human name, when the provider has one.
-    pub name: Option<String>,
-    /// A canonical route id such as `openrouter`, `opencode-go`, or
-    /// `chatgpt`; `None` when the driver published no provenance (a test, or a
-    /// catalog from a single-provider build).
-    pub provider: Option<String>,
-}
-
-impl ModelRow {
-    pub fn new(id: impl Into<String>, provider: Option<String>) -> Self {
-        Self {
-            id: id.into(),
-            name: None,
-            provider,
-        }
-    }
-
-    /// Attach the provider's friendly model name, ignoring blank values.
-    pub fn with_name(mut self, name: Option<String>) -> Self {
-        self.name = name
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty());
-        self
-    }
-
-    /// The friendly model name, falling back to the id when none was supplied.
-    pub fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or(&self.id)
-    }
-
+impl ModelRowExt for ModelRow {
     /// The friendly provider label, when the row knows its route.
-    pub fn provider_label(&self) -> Option<String> {
+    fn provider_label(&self) -> Option<String> {
         self.provider
             .as_deref()
             .filter(|provider| !provider.is_empty())
@@ -346,7 +271,7 @@ impl ModelRow {
 
     /// The row as shown outside the picker: friendly name, slug when it adds
     /// information, and the friendly provider in brackets.
-    pub fn label(&self) -> String {
+    fn label(&self) -> String {
         let display = self.display_name();
         let mut label = display.to_owned();
         if display != self.id {
@@ -364,7 +289,7 @@ impl ModelRow {
 
     /// What the fuzzy filter matches against, so `/model opencode` narrows to
     /// the Go catalog and typing a friendly name finds its model.
-    pub fn filter_text(&self) -> String {
+    fn filter_text(&self) -> String {
         let mut text = self.display_name().to_owned();
         if self.display_name() != self.id {
             text.push(' ');
@@ -392,161 +317,8 @@ pub(crate) fn provider_label(provider: &str) -> String {
     }
 }
 
-/// TUI-only model catalog state. This is deliberately separate from
-/// [`dx_core::event::AgentEvent`] so the headless event schema does not change.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum CatalogSnapshot {
-    #[default]
-    Pending,
-    Loaded {
-        models: Vec<ModelRow>,
-    },
-    Failed {
-        message: String,
-    },
-}
-
-/// TUI-only MCP startup state. Deliberately separate from
-/// [`dx_core::event::AgentEvent`] so the headless event schema does not
-/// change: startup settles after the first frame, and turns wait for it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum McpSnapshot {
-    /// The servers are still connecting; a prompt submitted now is queued.
-    #[default]
-    Pending,
-    Ready {
-        /// One row per configured server, sorted by name.
-        servers: Vec<McpServerRow>,
-    },
-}
-
-/// One configured MCP server, as the `/mcp` report shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpServerRow {
-    pub name: String,
-    /// `ready`, `skipped`, `failed`, or `stopped`.
-    pub state: String,
-    /// Model-visible tool names this server contributed, sorted.
-    pub tools: Vec<String>,
-    /// Why it is not ready; empty when it is.
-    pub detail: String,
-}
-
 /// The lifetime identity of one side-answer panel within a TUI run.
 pub type BtwRequestId = u64;
-
-/// The unit a provider reports a usage limit window in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitUnit {
-    /// A whole-number percentage of the plan's allowance (0–100).
-    Percent,
-}
-
-impl LimitUnit {
-    /// The short suffix the panel shows beside a value.
-    pub fn suffix(self) -> &'static str {
-        match self {
-            Self::Percent => "%",
-        }
-    }
-}
-
-/// Whether the provider reports a window as still usable or used up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitStatus {
-    Ok,
-    /// The provider reported the window as rate-limited.
-    RateLimited,
-    /// The provider did not report a status dx recognizes.
-    Unknown,
-}
-
-/// One usage window reported by a provider's quota endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LimitWindow {
-    /// The provider's window name: `rolling`, `weekly`, or `monthly`.
-    pub name: String,
-    /// The unit the provider reports used and remaining amounts in.
-    pub unit: LimitUnit,
-    /// Percentage used, exactly as reported, when present.
-    pub used_percent: Option<u8>,
-    /// Percentage remaining, when known; zero is distinct from absent.
-    pub remaining_percent: Option<u8>,
-    /// The provider's own status for the window.
-    pub status: LimitStatus,
-    /// When the window resets, as Unix seconds, when the provider reported it.
-    pub reset_at: Option<u64>,
-    /// When the reading was fetched, as Unix seconds.
-    pub fetched_at: u64,
-}
-
-/// The state of the active subscription's limits read for the usage panel.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum LimitsView {
-    /// A fresh read is in flight.
-    #[default]
-    Loading,
-    /// The provider reported its windows.
-    Available { windows: Vec<LimitWindow> },
-    /// The route has no supported quota source, or cannot be read right now.
-    Unavailable { reason: String },
-    /// The read failed; the message is fixed and contains no response body.
-    Failed { message: String },
-}
-
-/// One limits answer tagged with the panel and route it belongs to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LimitsSnapshot {
-    /// The generation an open usage panel chose for its limits request.
-    pub panel_generation: u64,
-    /// The canonical route id the read was for.
-    pub route: Option<String>,
-    /// The panel-visible result.
-    pub view: LimitsView,
-}
-
-/// One update from a `/btw` side request, streamed outside the agent loop.
-///
-/// Deliberately not an [`dx_core::event::AgentEvent`]: a side answer is TUI
-/// state, never a message, and must not reach the journal or a headless renderer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BtwUpdate {
-    /// The whole answer so far, so a dropped update never truncates the panel.
-    Delta {
-        id: BtwRequestId,
-        answer: String,
-    },
-    Finished {
-        id: BtwRequestId,
-        answer: String,
-    },
-    Failed {
-        id: BtwRequestId,
-        message: String,
-    },
-}
-
-impl BtwUpdate {
-    pub fn id(&self) -> BtwRequestId {
-        match self {
-            Self::Delta { id, .. } | Self::Finished { id, .. } | Self::Failed { id, .. } => *id,
-        }
-    }
-}
-
-/// One row of the TUI-only saved-session list. Deliberately separate from
-/// [`dx_core::event::AgentEvent`] so the headless event schema does not change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub id: String,
-    pub title: String,
-    /// Unix seconds of the newest message in the session.
-    pub last_message_at: u64,
-    /// File name of the project root, or its full path when it has none.
-    pub project: String,
-    /// Whether the session belongs to the current project root.
-    pub resumable: bool,
-}
 
 /// TUI-only saved-session state. Published by the driver whenever the session
 /// list may have changed.
@@ -570,19 +342,6 @@ pub struct HistorySnapshot {
     pub prompts: Vec<String>,
 }
 
-/// One skill row in the TUI snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillView {
-    pub name: String,
-    pub description: String,
-    /// `project`, `user`, `system`, or `extra`.
-    pub source: String,
-    /// Resolved commit when dx installed the skill.
-    pub commit: Option<String>,
-    /// Whether the skill body has a `$ARGUMENTS` placeholder for a value.
-    pub accepts_value: bool,
-}
-
 /// TUI-only skill state, published once when the driver starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillsSnapshot {
@@ -598,21 +357,12 @@ pub struct ProjectFilesSnapshot {
     pub files: Vec<String>,
 }
 
-/// Where one provider's active credential comes from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AuthKind {
-    /// No key is configured; run `/login`.
-    #[default]
-    Missing,
-    /// The provider's environment variable is set and overrides any stored key.
-    Environment,
-    /// The key in `auth.json` is active.
-    Stored,
+pub trait AuthKindExt {
+    fn label(self) -> &'static str;
 }
-
-impl AuthKind {
+impl AuthKindExt for AuthKind {
     /// The wording the login modal shows for this source.
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Environment => "environment",
             Self::Stored => "stored in auth.json",
@@ -621,22 +371,16 @@ impl AuthKind {
     }
 }
 
-/// TUI-only credential state, one entry per provider. Deliberately separate
-/// from [`dx_core::event::AgentEvent`] so the headless event schema does not
-/// change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AuthSnapshot {
-    pub openrouter: AuthKind,
-    pub opencode_go: AuthKind,
-    pub chatgpt: AuthKind,
+pub trait AuthSnapshotExt {
+    fn for_provider(&self, provider: &str) -> AuthKind;
+    fn any_connected(&self) -> bool;
 }
-
-impl AuthSnapshot {
+impl AuthSnapshotExt for AuthSnapshot {
     /// The source for one provider id, resolving the names a user may type.
     ///
     /// A name no route answers to keeps showing the default route's row, which
     /// is what this panel has always done for provenance it cannot place.
-    pub fn for_provider(&self, provider: &str) -> AuthKind {
+    fn for_provider(&self, provider: &str) -> AuthKind {
         match route::resolve(provider) {
             Some(route::CHATGPT) => self.chatgpt,
             Some(route::OPENCODE_GO) => self.opencode_go,
@@ -645,41 +389,10 @@ impl AuthSnapshot {
     }
 
     /// Whether any provider has a credential.
-    pub fn any_connected(&self) -> bool {
+    fn any_connected(&self) -> bool {
         [self.openrouter, self.opencode_go, self.chatgpt]
             .into_iter()
             .any(|kind| kind != AuthKind::Missing)
-    }
-}
-
-/// A session-scoped snapshot plus the session epoch it was computed for.
-///
-/// The epoch comes from the driver's [`SessionEpoch`]; see [`TuiBridge`] for
-/// which snapshots carry one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Versioned<T> {
-    epoch: u64,
-    value: T,
-}
-
-impl<T> Versioned<T> {
-    pub fn new(epoch: u64, value: T) -> Self {
-        Self { epoch, value }
-    }
-
-    /// The session epoch this value describes.
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    /// The snapshot itself.
-    pub fn value(&self) -> &T {
-        &self.value
-    }
-
-    /// The snapshot itself, discarding its epoch.
-    pub fn into_value(self) -> T {
-        self.value
     }
 }
 

@@ -4210,7 +4210,7 @@ fn usage_tabs_render_each_scope() {
 
     // A failed quota fetch never hides local measurements.
     app.apply_usage_limits(LimitsSnapshot {
-        panel_generation,
+        request_id: panel_generation,
         route: Some("opencode-go".to_owned()),
         view: LimitsView::Failed {
             message: "provider refused the limits request".to_owned(),
@@ -4398,7 +4398,7 @@ fn usage_tabs_render_each_scope() {
 
     // Limits that arrive later are shown beside the local data.
     app.apply_usage_limits(LimitsSnapshot {
-        panel_generation,
+        request_id: panel_generation,
         route: Some("opencode-go".to_owned()),
         view: LimitsView::Available {
             windows: vec![
@@ -4443,7 +4443,7 @@ fn usage_tabs_render_each_scope() {
     assert!(compact.contains("Session"), "{compact}");
     assert!(compact.contains("OpenCode Go"), "{compact}");
     app.apply_usage_limits(LimitsSnapshot {
-        panel_generation,
+        request_id: panel_generation,
         route: Some("chatgpt".into()),
         view: LimitsView::Available {
             windows: vec![dx_tui::bridge::LimitWindow {
@@ -4664,7 +4664,7 @@ fn usage_panel_empty_history_and_quota_unavailable() {
     );
 
     app.apply_usage_limits(LimitsSnapshot {
-        panel_generation,
+        request_id: panel_generation,
         route: Some("openrouter".to_owned()),
         view: LimitsView::Unavailable {
             reason: "not a subscription".to_owned(),
@@ -4737,7 +4737,7 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
     );
 
     app.apply_usage_limits(LimitsSnapshot {
-        panel_generation,
+        request_id: panel_generation,
         route: Some("opencode-go".to_owned()),
         view: LimitsView::Unavailable {
             reason: "account changed; reopen usage for current limits".to_owned(),

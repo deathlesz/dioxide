@@ -3470,25 +3470,23 @@ async fn cross_frontend_resume_round_trip() {
         );
     }
 
-    let stdout = String::from_utf8_lossy(&third.stdout);
-    let deltas = stdout
+    let stdout = std::str::from_utf8(&third.stdout).expect("UTF-8 JSONL");
+    let answer = stdout
         .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid JSONL record"))
         .filter(|event| event["event"]["type"] == "text_delta")
-        .filter_map(|event| event["event"]["text"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
+        .map(|event| {
+            event["event"]["text"]
+                .as_str()
+                .expect("delta text")
+                .to_owned()
+        })
+        .collect::<String>();
 
-    assert!(
-        deltas.iter().any(|text| text.contains("THIRD_CLI_ANSWER")),
-        "the new answer never streamed: {deltas:?}"
+    assert_eq!(
+        answer, "THIRD_CLI_ANSWER",
+        "only the new answer should stream"
     );
-
-    for historical in ["FIRST_CLI_ANSWER", "SECOND_TUI_ANSWER"] {
-        assert!(
-            !deltas.iter().any(|text| text.contains(historical)),
-            "historical delta {historical} was replayed: {deltas:?}"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

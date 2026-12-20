@@ -19,6 +19,8 @@ pub mod markdown;
 pub mod notify;
 pub mod question;
 pub mod run;
+mod session;
+pub use session::{open_browser, spawn_session};
 pub mod spinner;
 pub mod state;
 pub mod terminal;
