@@ -43,7 +43,6 @@ pub struct SpawnerState {
     /// discovery, a credential change, and a resume all publish here.
     pub catalog: Arc<std::sync::RwLock<Vec<ModelInfo>>>,
     /// Whether a finished child starts a turn on an idle parent.
-    pub wake_on_finish: bool,
     /// Shared with the driver's idle wake, so a finish can wake a sleeping parent.
     /// The runtime holds the same handle: a member loop wakes the parent itself.
     pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -311,11 +310,6 @@ impl SpawnerState {
             .wake
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(wake);
-    }
-
-    /// Whether a finished child should start a turn on an idle parent.
-    pub fn wake_on_finish(&self) -> bool {
-        self.wake_on_finish
     }
 
     /// The swarm's integration worktree, created the first time a member needs
@@ -1526,7 +1520,6 @@ mod tests {
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
             events: EventEmitter::channel().0,
             roles: std::collections::BTreeMap::new(),
-            wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: task_records,
             spawn_gates: Default::default(),
@@ -2767,7 +2760,6 @@ mod member_tests {
             events,
             roles: std::collections::BTreeMap::new(),
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),
@@ -2862,7 +2854,6 @@ mod member_tests {
             events,
             roles: std::collections::BTreeMap::new(),
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),
@@ -3030,7 +3021,6 @@ mod member_tests {
             events,
             roles: std::collections::BTreeMap::new(),
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            wake_on_finish: false,
             wake: Arc::clone(&state.wake),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),
@@ -3137,7 +3127,6 @@ mod member_tests {
             events: base.events.clone(),
             roles: std::collections::BTreeMap::new(),
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            wake_on_finish: false,
             wake: Arc::clone(&base.wake),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),
@@ -3792,7 +3781,6 @@ mod member_tests {
             events,
             roles,
             catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
-            wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),
@@ -4083,7 +4071,6 @@ mod member_tests {
             events,
             roles,
             catalog: std::sync::RwLock::new(Vec::new()).into(),
-            wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
             spawn_gates: Default::default(),

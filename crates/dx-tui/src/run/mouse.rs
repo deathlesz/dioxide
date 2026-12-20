@@ -226,7 +226,6 @@ mod tests {
         KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::layout::Rect;
-    use tokio::sync::mpsc;
 
     use super::handle_mouse;
     use crate::run::commands::run_command;
@@ -274,7 +273,7 @@ mod tests {
             "first line".to_owned(),
             dx_core::policy::Mode::Coding,
         )]);
-        let (commands, mut sent) = mpsc::unbounded_channel();
+        let (commands, mut sent) = crate::bridge::command_channel();
         let clipboard = RecordingClipboard::default();
         state.scroll_up(10);
         run_command(&mut state, &commands, "/latest");
@@ -772,7 +771,7 @@ mod tests {
         assert!(state.transcript.selection.is_some());
         state.busy = true;
 
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Esc);
 

@@ -7,116 +7,10 @@
 use std::collections::HashSet;
 
 use dx_core::CallId;
-use dx_core::event::AgentEvent;
 use dx_core::message::{Message, Role};
-use dx_tui::bridge::UiControl;
-
-use super::events::Events;
-use super::frontend;
-use super::{Discovery, Runtime};
-use crate::compose::Session;
-use crate::session::journal_read;
-
-/// `TuiCommand::Rewind`: drop the selected ordinary prompt and everything after
-/// it, refilling the composer with its text.
-pub(super) async fn command(
-    session: &mut Session,
-    runtime: &mut Runtime,
-    discovery: &Discovery,
-    user_index: usize,
-    events: &Events,
-) {
-    if let Some(pending) = discovery.pending() {
-        events
-            .send(AgentEvent::Warning {
-                message: format!("cannot rewind: {}", pending.message()),
-            })
-            .await;
-
-        return;
-    }
-
-    if !runtime.queue.is_empty() {
-        events
-            .send(AgentEvent::Warning {
-                message: "cannot rewind while follow-up messages are queued; dequeue them first"
-                    .to_owned(),
-            })
-            .await;
-
-        return;
-    }
-
-    let messages = session.conversation.messages();
-    let targets = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| journal_read::is_ordinary_prompt(message).then_some(index))
-        .collect::<Vec<_>>();
-
-    let Some(&target_index) = targets.get(user_index) else {
-        events
-            .send(AgentEvent::Warning {
-                message: format!("cannot rewind: no user message at index {user_index}"),
-            })
-            .await;
-
-        return;
-    };
-
-    let prompt = messages[target_index].text();
-    let keep_conversation = target_index;
-    let keep_messages = messages[..target_index]
-        .iter()
-        .filter(|message| message.role != Role::Tool)
-        .count();
-    let removed_attachments = dropped_attachment_paths(&messages[target_index..]);
-
-    if let Some(journal) = &session.journal
-        && let Err(error) = journal
-            .record_rewind(
-                user_index,
-                keep_messages,
-                keep_conversation,
-                prompt.clone(),
-                removed_attachments,
-            )
-            .await
-    {
-        events
-            .send(AgentEvent::Warning {
-                message: format!("cannot rewind: {error}"),
-            })
-            .await;
-
-        return;
-    }
-
-    runtime.btw.stop().await;
-    runtime.warming.reset().await;
-    runtime.snapshot.clear();
-
-    session.conversation.truncate(keep_conversation);
-
-    let projection = retained_projection(session.agent.projection(), keep_conversation);
-    session.agent.set_projection(projection);
-
-    let kept_calls = kept_call_ids(session.conversation.messages().iter());
-    prune_audit(&mut session.nested_audit, &kept_calls);
-    session
-        .reasoning_history
-        .retain(|reasoning| reasoning.before_message < keep_conversation);
-
-    let entries = frontend::history_entries_with_audit(
-        &session.conversation,
-        session.nested_audit.clone(),
-        &session.reasoning_history,
-    );
-    events.control(UiControl::Rewound { entries, prompt });
-}
 
 /// Image paths carried by user messages that the rewind drops.
-fn dropped_attachment_paths(messages: &[Message]) -> Vec<String> {
+pub(crate) fn dropped_attachment_paths(messages: &[Message]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
 
@@ -139,7 +33,7 @@ fn dropped_attachment_paths(messages: &[Message]) -> Vec<String> {
 
 /// The projection that still applies after keeping `kept` conversation
 /// messages: one covering dropped messages is discarded.
-fn retained_projection(
+pub(crate) fn retained_projection(
     projection: Option<dx_core::context::Projection>,
     kept: usize,
 ) -> Option<dx_core::context::Projection> {
@@ -147,7 +41,7 @@ fn retained_projection(
 }
 
 /// Every tool-call id a conversation message mentions.
-fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<CallId> {
+pub(crate) fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<CallId> {
     let mut ids = HashSet::new();
 
     for message in messages {
@@ -160,7 +54,7 @@ fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<Cal
 
 /// Drop nested audit calls whose parent tool call no longer exists in the kept
 /// conversation.
-fn prune_audit(audit: &mut Vec<dx_core::codemode::AuditCall>, kept: &HashSet<CallId>) {
+pub(crate) fn prune_audit(audit: &mut Vec<dx_core::codemode::AuditCall>, kept: &HashSet<CallId>) {
     let mut alive = kept.clone();
 
     loop {

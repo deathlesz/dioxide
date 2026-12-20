@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use dx_core::event::ProcessState;
 
-use crate::bridge::{ProcessSnapshot, Versioned};
+use crate::bridge::{ProcessReply, ProcessSnapshot, Versioned};
 
 use super::{AppState, Entry, PendingProcessOutput, TOOL_PROGRESS_CAP, ToolRun};
 
@@ -25,6 +25,17 @@ pub(crate) struct Processes {
 }
 
 impl AppState {
+    pub(crate) fn apply_process_reply(&mut self, reply: Versioned<ProcessReply>) {
+        if !self.session_gates.processes.accepts(reply.epoch()) {
+            return;
+        }
+        let reply = reply.into_value();
+        if let ProcessReply::Stop { id, state, error } = &reply {
+            self.process_stop_replied(id, *state, error.as_deref());
+        }
+        self.activity.accept(reply);
+    }
+
     /// Apply TUI-only background-process state published by the driver.
     pub fn apply_processes(&mut self, snapshot: Versioned<ProcessSnapshot>) {
         if let Some(snapshot) = self.session_gates.processes.offer(snapshot) {

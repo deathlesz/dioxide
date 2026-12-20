@@ -3565,7 +3565,7 @@ mod tests {
     #[test]
     fn drawer_lists_align_and_keep_selection_after_resize() {
         use crate::activity::Activity;
-        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _) = crate::bridge::command_channel();
         let mut state = state();
         state.set_input("draft");
         for i in 0..21 {
@@ -3805,7 +3805,7 @@ mod tests {
     #[test]
     fn the_board_reader_parses_the_post_once_per_post_and_width() {
         let mut state = state();
-        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.swarm.as_mut().expect("a swarm").posts = vec![
             post(1, "## first\n\nthe parser compiles"),
@@ -3896,7 +3896,7 @@ mod tests {
     #[test]
     fn a_page_key_shows_the_next_line_of_a_long_post() {
         let mut state = state();
-        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         // A full drawer: enough roster rows and posts to fill both panes, and a
         // selected post far longer than the reader.
@@ -3934,7 +3934,7 @@ mod tests {
     #[test]
     fn the_frame_publishes_the_drawer_rect_the_keys_act_on() {
         let mut state = state();
-        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.agents.views = vec![member("a2", "verifier", ChildStatus::Working, 1_000)];
         state.swarm.as_mut().expect("a swarm").posts = vec![post(1, "own the parser")];
@@ -4007,7 +4007,7 @@ mod tests {
     #[test]
     fn focused_post_reader_stays_on_its_post_when_the_board_moves() {
         let mut state = state();
-        let (commands, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let mut text = String::from("```\n");
 
         for line in 1..=60 {
@@ -4097,7 +4097,7 @@ mod tests {
     fn board_tabs_only_show_the_selected_body() {
         for width in [32, 100] {
             let mut state = state();
-            let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (commands, mut rx) = crate::bridge::command_channel();
             state.processes.views = vec![process("proc-id", "cargo test")];
             state.swarm.as_mut().unwrap().posts = vec![post(1, "TOKEN")];
             crate::board::open_board(&mut state);

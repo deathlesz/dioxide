@@ -73,10 +73,7 @@ pub struct Session {
     /// The configured automatic-compaction percentages, re-resolved for every
     /// model change instead of being persisted with the session.
     pub(crate) compaction: crate::config::CompactionSettings,
-    /// Resolved idle session-warming settings for interactive TUI sessions.
-    pub warming: crate::config::WarmingSettings,
     pub mode: Mode,
-    pub sandbox_available: bool,
     /// Whether a credential is active for this session.
     pub has_credentials: bool,
     pub max_output_tokens_setting: Option<u32>,
@@ -384,6 +381,7 @@ impl Session {
     }
 
     /// Switch models using only the exact metadata for the selected pin.
+    #[cfg(test)]
     pub fn select_model(&mut self, model: &str) -> Result<Option<String>, String> {
         let pin = ModelPin::parse(model)?;
         let selection = self.preview_model_selection(&pin.model, pin.route)?;
@@ -391,6 +389,7 @@ impl Session {
         Ok(self.install_model_selection(selection))
     }
 
+    #[cfg(test)]
     pub fn select_model_from_row(
         &mut self,
         model: &str,
@@ -600,6 +599,7 @@ pub async fn build(
 ///
 /// Without a credential the session still starts, unauthenticated, so the user
 /// can run `/login`; no request is made until then.
+#[cfg(test)]
 pub async fn build_interactive(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
     build_with(inputs, true, None).await
 }
@@ -663,7 +663,6 @@ async fn build_with(
     });
 
     let context = tool_context(settings, mode, limits, &model, questions);
-    let sandbox_available = context.sandbox.is_some();
 
     // The prompt is built from the registry MCP tools are registered into, so
     // the `<tools>` section and the registry agree once a deferred install
@@ -747,9 +746,7 @@ async fn build_with(
         model_catalog: Vec::new(),
         reasoning_models: settings.reasoning_models.clone(),
         compaction: settings.compaction.clone(),
-        warming: settings.warming.clone(),
         mode,
-        sandbox_available,
         has_credentials,
         max_output_tokens_setting: settings.max_output_tokens,
         max_output_bytes: settings.max_output_bytes,
@@ -847,6 +844,21 @@ impl Prompts {
 ///
 /// The sandbox is discovered here, so it is either available for the life of the
 /// session or absent from the start.
+/// Whether a planning sandbox backend is available in this process.
+pub(crate) fn sandbox_available() -> bool {
+    sandbox_backend().is_some()
+}
+
+fn sandbox_backend() -> Option<Arc<dyn Sandbox>> {
+    if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
+        None
+    } else {
+        dx_sandbox::Bubblewrap::discover()
+            .ok()
+            .map(|backend| Arc::new(backend) as Arc<dyn Sandbox>)
+    }
+}
+
 fn tool_context(
     settings: &Settings,
     mode: Mode,
@@ -855,14 +867,7 @@ fn tool_context(
     questions: Option<Arc<dyn QuestionRouter>>,
 ) -> ToolContext {
     let read_scope = ReadScope::new(read_roots(settings));
-    let sandbox =
-        if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
-            None
-        } else {
-            dx_sandbox::Bubblewrap::discover()
-                .ok()
-                .map(|backend| Arc::new(backend) as Arc<dyn Sandbox>)
-        };
+    let sandbox = sandbox_backend();
 
     ToolContext {
         project_root: settings.root.path.clone(),
@@ -1537,31 +1542,6 @@ pub(crate) mod tests {
         .expect("session");
 
         (session, temp)
-    }
-
-    /// Every tool a session can hold reads as a label, not as its raw id.
-    ///
-    /// The labels are a hand-written table, so nothing else fails when a tool
-    /// joins the registry without one: this walks the registry the session was
-    /// built with, which is the set the model is offered.
-    #[tokio::test]
-    async fn every_tool_a_session_holds_has_a_human_label() {
-        let (session, _temp) = agent_session().await;
-        let mut names = session.base_tools.names();
-
-        // `recall` is registered only for a session with a journal to search,
-        // and this one has none.
-        names.push("recall");
-        names.sort_unstable();
-
-        assert!(names.len() >= 24, "the registry lost tools: {names:?}");
-
-        for name in names {
-            assert!(
-                dx_tui::state::friendly_tool_name(name) != name,
-                "{name} renders as its raw id in a card header"
-            );
-        }
     }
 
     /// A selection that names one pin and otherwise inherits the parent.

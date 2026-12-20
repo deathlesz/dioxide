@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use dx_core::event::UsageKind;
+use dx_core::event::{EventEmitter, UsageKind};
 use dx_core::journal::{AgentJournal, ModelAttempt, UsageRecord};
 use dx_core::metrics::{Outcome as MetricOutcome, Purpose, RequestTracker};
 use dx_core::provider::{Provider, ProviderEvent, ProviderRequest};
@@ -16,15 +16,14 @@ use futures_util::StreamExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::events::Events;
-use super::frontend::usage_event;
 use crate::compose::Session;
 use crate::config::WarmingSettings;
+use crate::runtime::requests::usage_event;
 use crate::session::{SessionId, SessionJournal};
 
 /// Result of one background warming call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WarmingOutcome {
+pub(crate) enum WarmingOutcome {
     /// Completed without tripping the cache-miss breaker.
     Warmed,
     /// Completed, but provider cache usage showed a miss — stop warming this
@@ -70,7 +69,7 @@ impl Warming {
         }
     }
 
-    pub(super) fn has_active(&self) -> bool {
+    pub(crate) fn has_active(&self) -> bool {
         self.active.is_some()
     }
 
@@ -85,7 +84,7 @@ impl Warming {
     /// The next instant a warming request should fire, or `None` when warming
     /// is disabled, idle without prior activity, halted on a miss, already in
     /// flight, or past the active window.
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
         if !self.settings.enabled || self.halted_on_miss || self.active.is_some() {
             return None;
         }
@@ -108,7 +107,7 @@ impl Warming {
     /// that cannot warm right now (no credential, no model, empty history)
     /// waits a whole interval instead of spinning the idle loop on a deadline
     /// that has already passed.
-    pub(super) fn start(&mut self, session: &Session, events: &Events) {
+    pub(crate) fn start(&mut self, session: &Session, emitter: EventEmitter) {
         if !self.settings.enabled || self.halted_on_miss || self.active.is_some() {
             return;
         }
@@ -144,7 +143,7 @@ impl Warming {
             session.pinned_provider(),
             request,
             session.journal.clone(),
-            events.clone(),
+            emitter,
         ));
     }
 
@@ -152,7 +151,7 @@ impl Warming {
     ///
     /// Panics if called when `has_active()` is false; guard the select arm with
     /// `if runtime.warming.has_active()`.
-    pub(super) async fn wait_active(&mut self) -> WarmingOutcome {
+    pub(crate) async fn wait_active(&mut self) -> WarmingOutcome {
         let active = self
             .active
             .as_mut()
@@ -169,7 +168,7 @@ impl Warming {
     }
 
     /// Apply the outcome of a finished warming task.
-    pub(super) fn finish_active(&mut self, outcome: WarmingOutcome) {
+    pub(crate) fn finish_active(&mut self, outcome: WarmingOutcome) {
         self.active = None;
 
         if outcome == WarmingOutcome::CacheMiss {
@@ -225,7 +224,7 @@ pub(super) fn spawn_warming(
     provider: Arc<dyn Provider>,
     request: ProviderRequest,
     journal: Option<Arc<SessionJournal>>,
-    events: Events,
+    emitter: EventEmitter,
 ) -> ActiveWarming {
     let attempt = ModelAttempt {
         request_id,
@@ -245,7 +244,7 @@ pub(super) fn spawn_warming(
             provider,
             request,
             journal,
-            events,
+            emitter,
             task_cancel,
             tracker.clone(),
         )
@@ -276,7 +275,7 @@ async fn run_warming_request(
     provider: Arc<dyn Provider>,
     request: ProviderRequest,
     journal: Option<Arc<SessionJournal>>,
-    events: Events,
+    emitter: EventEmitter,
     cancel: CancellationToken,
     tracker: Option<Arc<RequestTracker>>,
 ) -> (WarmingOutcome, Option<Usage>) {
@@ -346,10 +345,10 @@ async fn run_warming_request(
         let recorded = match &journal {
             Some(journal) => match journal.record_usage(&record).await {
                 Ok(notifications) => {
-                    let emitter = events.agent().scoped(cancel.clone());
+                    let scoped = emitter.scoped(cancel.clone());
 
                     for event in notifications {
-                        emitter.send(event).await;
+                        scoped.send(event).await;
                     }
 
                     Some(())
@@ -364,8 +363,7 @@ async fn run_warming_request(
         };
 
         if recorded.is_some() {
-            events
-                .agent()
+            emitter
                 .scoped(cancel.clone())
                 .send(usage_event(&record))
                 .await;
@@ -508,7 +506,6 @@ mod tests {
             ProviderStream, ReasoningEffort,
         };
         use futures_util::stream;
-        use tokio::sync::mpsc;
 
         struct FakeProvider {
             usage: Usage,
@@ -553,8 +550,6 @@ mod tests {
             .unwrap(),
         );
         let (emitter, mut event_rx) = EventEmitter::channel();
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
-        let events = crate::driver::events::Events::new(emitter, ui_tx);
 
         let provider = Arc::new(FakeProvider {
             usage: Usage {
@@ -586,7 +581,7 @@ mod tests {
             provider.clone(),
             request,
             Some(Arc::clone(&journal)),
-            events,
+            emitter,
         );
 
         let outcome = active.task.await.unwrap();
@@ -625,7 +620,6 @@ mod tests {
             ReasoningEffort,
         };
         use futures_util::stream;
-        use tokio::sync::mpsc;
 
         /// A provider that holds its stream open until the caller drops it.
         struct HangingProvider;
@@ -642,8 +636,6 @@ mod tests {
         }
 
         let (emitter, _event_rx) = EventEmitter::channel();
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
-        let events = crate::driver::events::Events::new(emitter, ui_tx);
         let request = ProviderRequest {
             model: "anthropic/claude-sonnet-5.5".to_owned(),
             system: "sys".to_owned(),
@@ -664,7 +656,7 @@ mod tests {
             Arc::new(HangingProvider),
             request,
             None,
-            events,
+            emitter,
         ));
 
         assert!(warming.has_active());

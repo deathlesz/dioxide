@@ -13,14 +13,15 @@ use dx_core::policy::Mode;
 use dx_openai::test_support::{FakeServer, Reply, RequestRecord, sse_frame};
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::handle::{Prompt, SessionEvents, SessionHandle, TurnTicket, open};
 use super::open::{
     Capabilities, IdleWake, OpenOptions, OpenTarget, ResumeRestrictions, Services, SessionError,
 };
+use super::requests::ProcessDetail;
 use super::stream::{EventKind, SessionEvent, SessionTransition};
-use super::subscriptions::{AgentsSnapshot, Versioned};
+use super::subscriptions::{AgentsSnapshot, ContextSnapshot, Versioned};
 use crate::config::{ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings};
 use crate::instructions::Instructions;
 use crate::root::{RootInfo, RootSource};
@@ -30,6 +31,8 @@ use crate::trust::ProjectTrust;
 use crate::usage::UsageLedger;
 
 const MODEL: &str = "openrouter:vendor/model-a";
+
+pub(crate) mod migrated;
 
 /// A scripted server whose chat requests are what tests count and index.
 ///
@@ -72,16 +75,16 @@ impl TestServer {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     temp: tempfile::TempDir,
     project: PathBuf,
     other_project: PathBuf,
-    paths: StatePaths,
+    pub(crate) paths: StatePaths,
     ledger: Arc<UsageLedger>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let temp = tempfile::tempdir().expect("temp dir");
         let project = temp.path().join("project");
         let other_project = temp.path().join("other-project");
@@ -103,7 +106,7 @@ impl Fixture {
         }
     }
 
-    fn settings(&self, base_url: String, mode: Mode) -> Settings {
+    pub(crate) fn settings(&self, base_url: String, mode: Mode) -> Settings {
         let env = EnvSource::Map(BTreeMap::from([
             ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
             ("DX_BASE_URL".to_owned(), base_url),
@@ -136,7 +139,7 @@ impl Fixture {
         settings
     }
 
-    fn options(&self, settings: &Settings, target: OpenTarget) -> OpenOptions {
+    pub(crate) fn options(&self, settings: &Settings, target: OpenTarget) -> OpenOptions {
         self.options_with_wake(settings, target, IdleWake::Automatic)
     }
 
@@ -281,6 +284,21 @@ async fn initial_session_id(events: &mut SessionEvents) -> String {
     })
     .await
     .expect("the actor publishes its initial session")
+}
+
+async fn initial_empty_history(events: &mut SessionEvents) {
+    let record = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("initial history record arrives")
+        .expect("event stream stays open");
+    assert!(
+        matches!(
+            record.kind,
+            EventKind::Transition(SessionTransition::HistoryRestored { ref entries })
+                if entries.is_empty()
+        ),
+        "a fresh empty session publishes the same empty history transition as a resume"
+    );
 }
 
 async fn collect_turn(
@@ -1655,7 +1673,7 @@ async fn mode_is_acknowledged_with_a_capacity_one_stream() {
 
     let mut transitions = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while transitions.len() < 2 {
+        while transitions.len() < 3 {
             let record = events.recv().await.expect("stream stays open");
             if let EventKind::Transition(transition) = record.kind {
                 transitions.push(transition);
@@ -1670,6 +1688,10 @@ async fn mode_is_acknowledged_with_a_capacity_one_stream() {
     ));
     assert!(matches!(
         transitions[1],
+        SessionTransition::HistoryRestored { ref entries } if entries.is_empty()
+    ));
+    assert!(matches!(
+        transitions[2],
         SessionTransition::ModeChanged { mode: Mode::Plan }
     ));
 }
@@ -1700,7 +1722,7 @@ async fn model_is_acknowledged_with_a_capacity_one_stream() {
 
     let mut transitions = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while transitions.len() < 3 {
+        while transitions.len() < 4 {
             let record = events.recv().await.expect("stream stays open");
             if let EventKind::Transition(transition) = record.kind {
                 transitions.push(transition);
@@ -1715,10 +1737,14 @@ async fn model_is_acknowledged_with_a_capacity_one_stream() {
     ));
     assert!(matches!(
         transitions[1],
-        SessionTransition::ModelChanged { ref model, .. } if model == "vendor/model-b"
+        SessionTransition::HistoryRestored { ref entries } if entries.is_empty()
     ));
     assert!(matches!(
         transitions[2],
+        SessionTransition::ModelChanged { ref model, .. } if model == "vendor/model-b"
+    ));
+    assert!(matches!(
+        transitions[3],
         SessionTransition::ReasoningEffortChanged { .. }
     ));
 }
@@ -6388,6 +6414,7 @@ async fn held_member_addition_write_delays_terminal_completion_and_preserves_lat
             .expect("open succeeds");
         let session_id =
             SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+        initial_empty_history(&mut events).await;
         let mut barrier_observer = handle
             .watch_pending_write_barrier_for_test()
             .await
@@ -9387,4 +9414,325 @@ async fn wait_for_pid(pidfile: &Path) -> u32 {
     })
     .await
     .expect("managed process writes its pid")
+}
+
+/// A question router whose answers the test controls explicitly, so an old
+/// question can stay unanswered across a session switch.
+struct ChannelQuestionRouter {
+    requests: mpsc::Sender<(
+        dx_core::question::QuestionRequest,
+        oneshot::Sender<Vec<dx_core::question::QuestionAnswer>>,
+    )>,
+}
+
+#[async_trait::async_trait]
+impl dx_core::question::QuestionRouter for ChannelQuestionRouter {
+    async fn ask(
+        &self,
+        request: dx_core::question::QuestionRequest,
+    ) -> dx_core::question::QuestionOutcome {
+        let (respond, answer) = oneshot::channel();
+        if self.requests.send((request, respond)).await.is_err() {
+            return dx_core::question::QuestionOutcome::Unavailable(
+                "the test router is closed".to_owned(),
+            );
+        }
+        match answer.await {
+            Ok(answers) => dx_core::question::QuestionOutcome::Answered(answers),
+            Err(_) => dx_core::question::QuestionOutcome::Unavailable(
+                "the question was cancelled".to_owned(),
+            ),
+        }
+    }
+}
+
+fn question_choice(
+    request: &dx_core::question::QuestionRequest,
+    option: usize,
+) -> Vec<dx_core::question::QuestionAnswer> {
+    request
+        .questions
+        .iter()
+        .map(|question| dx_core::question::QuestionAnswer {
+            header: question.header.clone(),
+            question: question.question.clone(),
+            selected: vec![option],
+            custom: None,
+        })
+        .collect()
+}
+
+fn question_request(header: &str, question: &str, label: &str) -> serde_json::Value {
+    json!({
+        "questions": [{
+            "header": header,
+            "question": question,
+            "options": [
+                { "label": label },
+                { "label": format!("{label}-other") }
+            ]
+        }]
+    })
+}
+
+/// A neutral consumer that only applies records and replies from the current
+/// session epoch, the way a frontend must.
+struct EpochConsumer {
+    applied: u64,
+    context_limit: Option<u64>,
+    process_detail: String,
+}
+
+impl EpochConsumer {
+    fn new() -> Self {
+        Self {
+            applied: 0,
+            context_limit: None,
+            process_detail: String::new(),
+        }
+    }
+
+    fn observe(&mut self, record: &SessionEvent) {
+        if matches!(
+            record.kind,
+            EventKind::Transition(SessionTransition::SessionChanged { .. })
+        ) {
+            self.applied = record.epoch;
+        }
+    }
+
+    fn offer_snapshot(&mut self, snapshot: &Versioned<ContextSnapshot>) -> bool {
+        if snapshot.epoch != self.applied {
+            return false;
+        }
+        self.context_limit = snapshot.value.context_limit;
+        true
+    }
+
+    fn offer_process_detail(&mut self, detail: &ProcessDetail) -> bool {
+        if detail.epoch != self.applied {
+            return false;
+        }
+        self.process_detail = detail.text.clone();
+        true
+    }
+}
+
+async fn switch_to_new_session(
+    fixture: &Fixture,
+    handle: &SessionHandle,
+    events: &mut SessionEvents,
+    consumer: &mut EpochConsumer,
+) -> SessionId {
+    let resumed_id = {
+        let journal = SessionJournal::create(
+            &fixture.paths,
+            &fixture.project,
+            Some(MODEL.to_owned()),
+            Mode::Coding,
+            Default::default(),
+            Arc::clone(&fixture.ledger),
+        )
+        .await
+        .expect("resume candidate");
+        let id = journal.id().clone();
+        journal.record_user_message("other session").await.unwrap();
+        journal.sync().await.unwrap();
+        drop(journal);
+        id
+    };
+    handle
+        .resume(resumed_id.clone())
+        .await
+        .expect("valid resume succeeds");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            consumer.observe(&record);
+            if let EventKind::Transition(SessionTransition::SessionChanged { session_id }) =
+                &record.kind
+                && session_id == resumed_id.as_str()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the switch is announced");
+    resumed_id
+}
+
+#[tokio::test]
+async fn stale_epoch_reply_is_ignored_by_the_new_session_consumer() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let mut consumer = EpochConsumer::new();
+    let record = events.recv().await.expect("initial record");
+    consumer.observe(&record);
+    assert_eq!(consumer.applied, 1);
+
+    let mut context_rx = handle.watch_context();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        context_rx.wait_for(|s| s.version >= 1),
+    )
+    .await
+    .expect("context published")
+    .expect("watcher stays open");
+    let old_snapshot = context_rx.borrow().clone();
+    assert_eq!(old_snapshot.epoch, 1);
+    assert!(consumer.offer_snapshot(&old_snapshot));
+    let old_limit = consumer.context_limit;
+    consumer.process_detail = "current detail".to_owned();
+
+    // The detail is produced for the old session and delivered late.
+    let old_detail = handle
+        .inspect_process("process-1".to_owned())
+        .await
+        .expect("old detail reply");
+    assert_eq!(old_detail.epoch, 1);
+
+    let _resumed = switch_to_new_session(&fixture, &handle, &mut events, &mut consumer).await;
+    assert_eq!(consumer.applied, 2);
+
+    // Old snapshot and old reply are rejected at consumption.
+    assert!(!consumer.offer_snapshot(&old_snapshot));
+    assert_eq!(consumer.context_limit, old_limit);
+    assert!(!consumer.offer_process_detail(&old_detail));
+    assert_eq!(consumer.process_detail, "current detail");
+
+    // The new session's own snapshot and reply still apply.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        context_rx.wait_for(|s| s.epoch == 2),
+    )
+    .await
+    .expect("resumed context published")
+    .expect("watcher stays open");
+    let new_snapshot = context_rx.borrow().clone();
+    assert!(consumer.offer_snapshot(&new_snapshot));
+    assert_eq!(consumer.context_limit, new_snapshot.value.context_limit);
+
+    let new_detail = handle
+        .inspect_process("process-1".to_owned())
+        .await
+        .expect("new detail reply");
+    assert_eq!(new_detail.epoch, 2);
+    assert!(consumer.offer_process_detail(&new_detail));
+    assert_eq!(consumer.process_detail, new_detail.text);
+}
+
+#[tokio::test]
+async fn question_cancel_then_resume_needs_a_new_answer() {
+    let (requests_tx, mut requests_rx) = mpsc::channel(1);
+    let router = Arc::new(ChannelQuestionRouter {
+        requests: requests_tx,
+    });
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-old-ask",
+            "ask_user_question",
+            &question_request("Old", "Old question?", "old-choice-label"),
+        ),
+        tool_reply(
+            "call-new-ask",
+            "ask_user_question",
+            &question_request("New", "New question?", "new-choice-label"),
+        ),
+        text_reply("new question answered"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_capabilities(
+        &settings,
+        OpenTarget::New { lazy: true },
+        Capabilities {
+            questions: Some(router),
+            idle_wake: IdleWake::CallerDriven,
+            resume: ResumeRestrictions::default(),
+        },
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let mut consumer = EpochConsumer::new();
+    consumer.observe(&events.recv().await.expect("initial record"));
+
+    let old_ticket = handle
+        .submit(Prompt::new("ask old question"))
+        .await
+        .expect("old prompt admitted");
+    let (old_request, old_responder) =
+        tokio::time::timeout(Duration::from_secs(10), requests_rx.recv())
+            .await
+            .expect("old question arrives")
+            .expect("router stays open");
+    assert_eq!(old_request.questions[0].header, "Old");
+
+    handle.cancel().await.expect("cancel accepted");
+    let cancelled = tokio::time::timeout(Duration::from_secs(10), old_ticket.finish())
+        .await
+        .expect("old turn settles")
+        .expect_err("the old turn was cancelled");
+    assert!(matches!(
+        cancelled,
+        SessionError::Agent(dx_core::AgentError::Cancelled)
+    ));
+
+    let _resumed = switch_to_new_session(&fixture, &handle, &mut events, &mut consumer).await;
+    assert_eq!(consumer.applied, 2);
+
+    let new_ticket = handle
+        .submit(Prompt::new("ask new question"))
+        .await
+        .expect("new prompt admitted");
+    let (new_request, new_responder) =
+        tokio::time::timeout(Duration::from_secs(10), requests_rx.recv())
+            .await
+            .expect("new question arrives")
+            .expect("router stays open");
+    assert_eq!(new_request.questions[0].header, "New");
+    // A late answer for the old question cannot reach the old turn or satisfy
+    // the question the new session will ask.
+    let old_answer = question_choice(&old_request, 0);
+    assert!(old_responder.send(old_answer).is_err());
+
+    assert!(
+        requests_rx.try_recv().is_err(),
+        "the old answer did not satisfy the new question"
+    );
+    new_responder
+        .send(question_choice(&new_request, 0))
+        .expect("new answer reaches its own question");
+
+    let mut received = Vec::new();
+    let outcome = collect_turn(new_ticket, &mut events, &mut received)
+        .await
+        .expect("new turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "old tool request, new tool request, final"
+    );
+    let final_body = &requests[2].body;
+    assert!(
+        final_body.to_string().contains("new-choice-label"),
+        "the new answer reaches the new turn: {final_body}"
+    );
+    assert!(
+        !final_body.to_string().contains("old-choice-label"),
+        "the old answer never reaches the new turn: {final_body}"
+    );
 }

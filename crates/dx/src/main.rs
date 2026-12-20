@@ -47,7 +47,6 @@ mod config;
 mod doctor;
 mod driver;
 mod exit;
-mod files;
 mod headless;
 mod history;
 mod images;
@@ -70,6 +69,7 @@ mod swarm_hub;
 mod system_prompt;
 mod text;
 mod trust;
+mod tui_adapter;
 mod usage;
 mod worktrees;
 
@@ -496,24 +496,6 @@ pub struct AuthSources {
     pub chatgpt: auth::AuthSource,
 }
 
-impl AuthSources {
-    fn snapshot(self) -> dx_tui::AuthSnapshot {
-        fn kind(source: auth::AuthSource) -> dx_tui::AuthKind {
-            match source {
-                auth::AuthSource::Environment => dx_tui::AuthKind::Environment,
-                auth::AuthSource::Stored => dx_tui::AuthKind::Stored,
-                auth::AuthSource::Missing => dx_tui::AuthKind::Missing,
-            }
-        }
-
-        dx_tui::AuthSnapshot {
-            openrouter: kind(self.openrouter),
-            opencode_go: kind(self.opencode_go),
-            chatgpt: kind(self.chatgpt),
-        }
-    }
-}
-
 fn ledger(paths: &StatePaths) -> Arc<UsageLedger> {
     Arc::new(UsageLedger::open(paths))
 }
@@ -609,71 +591,43 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
 
-    let recall = recall(paths);
     let auth_sources = match apply_auth(&mut settings, paths) {
         Ok(source) => source,
         Err(code) => return code,
     };
     let ledger = ledger(paths);
-    let (journal, loaded) =
-        match prepare_journal(&mut settings, cli, paths, Arc::clone(&ledger), false, true).await {
-            Ok(value) => value,
-            Err(code) => return code,
-        };
+    let max_image_encoded_bytes = settings.max_image_encoded_bytes;
+    let target = match &cli.resume {
+        Some(raw) => match SessionId::parse(raw) {
+            Ok(id) => runtime::OpenTarget::Resume(id),
+            Err(error) => {
+                eprintln!("dx: {error}");
 
-    let (bridge, endpoints) = bridge_start;
-
-    let mode = settings.mode;
-
-    let (conversation, projection, queued, queue_paused, attachments) = match &loaded {
-        Some(loaded) => (
-            loaded.conversation.clone(),
-            loaded.projection.clone(),
-            loaded.queued.clone(),
-            loaded.queue_paused,
-            loaded.attachments.clone(),
-        ),
-        None => (
-            dx_core::message::Conversation::new(),
-            None,
-            Vec::new(),
-            false,
-            Vec::new(),
-        ),
+                return exit::USAGE;
+            }
+        },
+        None => runtime::OpenTarget::New { lazy: true },
     };
-
-    let (emitter, event_rx) = dx_core::event::EventEmitter::channel();
-    let agent_env = compose::AgentEnv {
+    let options = runtime::OpenOptions {
+        settings: settings.clone(),
         paths: paths.clone(),
-        ledger: Some(Arc::clone(&ledger)),
-        events: emitter.clone(),
-        publisher: None,
-        tasks: loaded
-            .as_ref()
-            .map(|loaded| loaded.tasks.clone())
-            .unwrap_or_default(),
-        members: loaded
-            .as_ref()
-            .map(|loaded| loaded.members.clone())
-            .unwrap_or_default(),
-        swarm: loaded.as_ref().and_then(|loaded| loaded.swarm.clone()),
+        target,
+        explicit_model: false,
+        explicit_mode: cli.mode.is_some(),
+        capabilities: runtime::Capabilities {
+            questions: Some(bridge_start.0.question_router.clone()),
+            idle_wake: runtime::IdleWake::Automatic,
+            resume: runtime::ResumeRestrictions::default(),
+        },
+        services: runtime::Services {
+            auth_sources,
+            ledger,
+            catalog: None,
+            instructions,
+        },
     };
-
-    let mut session = match compose::build_interactive(compose::SessionInputs {
-        settings: &settings,
-        instructions: &instructions,
-        questions: Some(bridge.question_router.clone()),
-        model: settings.model.clone(),
-        mode,
-        conversation,
-        projection,
-        journal: Some(journal.clone()),
-        recall: Some(recall),
-        agents: Some(agent_env),
-    })
-    .await
-    {
-        Ok(session) => session,
+    let (handle, events) = match runtime::open(options).await {
+        Ok(opened) => opened,
         Err(error) => {
             eprintln!("dx: {error}");
 
@@ -681,67 +635,41 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         }
     };
 
-    if !session.sandbox_available {
+    for warning in handle.warnings() {
+        eprintln!("dx: warning: {warning}");
+    }
+
+    if !compose::sandbox_available() {
         eprintln!(
             "dx: warning: the planning sandbox is unavailable; plan-mode shell commands will fail \
              closed"
         );
     }
 
-    report_skill_warnings(&session);
-
-    let session_id = journal.id().to_string();
+    let info = handle.startup_info().clone();
     let header = Header {
-        model: session.agent.model().to_owned(),
-        mode,
-        session_id: session.id_string(),
-        project_root: settings.root.path.clone(),
+        model: info.model.clone(),
+        mode: info.mode,
+        session_id: info.session_id.clone(),
+        project_root: info.project_root.clone(),
         launch_dir: settings.launch_dir.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         branch: root::branch(&settings.launch_dir),
     };
-
-    let init = driver::DriverInit {
-        paths: paths.clone(),
-        ledger: Arc::clone(&ledger),
-        project_root: settings.root.path.clone(),
-        queued,
-        queue_paused,
-        attachments,
-        session_id,
-        max_image_encoded_bytes: settings.max_image_encoded_bytes,
-        notify_on_exit: settings.notify_on_exit,
-        emitter,
-        event_rx,
-        sources: auth_sources,
-    };
-    let reasoning_effort = session.agent.reasoning_effort();
-    // The journal's records are the footer's starting point; the driver only
-    // replays them when a resume switches sessions at runtime.
-    let usage = loaded
-        .as_ref()
-        .map(|loaded| UsageTotals::from_records(&loaded.usage))
-        .unwrap_or_default();
-    let _ = endpoints.auth_tx.send(auth_sources.snapshot());
-
-    if let Some(loaded) = loaded {
-        session.nested_audit = loaded.nested_audit;
-        session.reasoning_history = loaded.reasoning_history;
-    }
-    let driver = tokio::spawn(driver::drive(session, endpoints, init));
-
-    // The interface waits on the driver's end as well as its events: a driver
-    // that panics or returns first leaves the dashboard with nothing to show,
-    // so it must end visibly instead of freezing. The watcher keeps the task
-    // itself awaited here, after the terminal is restored.
+    let usage = UsageTotals::from_records(&info.usage);
+    let (bridge, endpoints) = bridge_start;
+    let adapter = tui_adapter::spawn(handle, events, endpoints, max_image_encoded_bytes);
     let (driver_end_tx, driver_end_rx) = tokio::sync::oneshot::channel();
     let driver_watch = tokio::spawn(async move {
-        let end = match driver.await {
-            Ok(()) => DriverEnd::Finished,
+        let result = adapter.await;
+        let end = match &result {
+            Ok(_) => DriverEnd::Finished,
             Err(error) => DriverEnd::Panicked(error.to_string()),
         };
-
         let _ = driver_end_tx.send(end);
+        result
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
     });
 
     let result = dx_tui::run_tui(
@@ -749,7 +677,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
             header,
             usage,
             show_reasoning: settings.show_reasoning,
-            reasoning_effort,
+            reasoning_effort: info.reasoning_effort,
             models: Vec::new(),
             mouse: settings.mouse,
             notifications: settings.notifications,
@@ -760,9 +688,17 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     )
     .await;
 
-    // Let the driver finish its shutdown (journals, managed processes) before
-    // the process exits; the interface returning normally sends it `/quit`.
-    let _ = driver_watch.await;
+    // Let the session owner finish its shutdown before the process exits; the
+    // interface returning normally sends it `Quit`.
+    let shutdown = driver_watch
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+    if let Err(error) = shutdown {
+        eprintln!("dx: session failed: {error}");
+        if result.is_ok() {
+            return exit::FAILURE;
+        }
+    }
 
     match result {
         Ok(()) => exit::SUCCESS,
@@ -1872,12 +1808,6 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
     exit::SUCCESS
 }
 
-fn report_skill_warnings(session: &Session) {
-    for warning in session.skills.warnings() {
-        eprintln!("dx: warning: {warning}");
-    }
-}
-
 /// Ask about the project's configuration when it needs a decision, then resolve
 /// settings with the outcome.
 ///
@@ -2492,15 +2422,6 @@ mod usage_text_tests {
     #[test]
     fn metrics_export_text_zero_requests_keeps_the_currency_unit() {
         assert_eq!(usage_cost_label(&UsageTotalsV1::default()), "$0");
-    }
-}
-
-impl Session {
-    fn id_string(&self) -> String {
-        self.journal
-            .as_ref()
-            .map(|journal| journal.id().to_string())
-            .unwrap_or_default()
     }
 }
 

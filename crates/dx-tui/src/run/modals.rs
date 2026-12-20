@@ -3,7 +3,6 @@
 //! the pickers.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tokio::sync::mpsc;
 
 use dx_core::provider::ReasoningEffort;
 
@@ -48,7 +47,7 @@ pub(super) fn open_palette(state: &mut AppState) {
 pub(super) fn handle_palette_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     match picker_input(key, Some(&mut state.palette_filter)) {
         PickerInput::Close => {
@@ -84,7 +83,7 @@ pub(super) fn handle_palette_key(
 pub(super) fn handle_provider_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     let Some(picker) = state.login.picker.as_mut() else {
         return;
@@ -110,7 +109,7 @@ pub(super) fn handle_provider_key(
 pub(super) fn handle_login_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     let Some(modal) = state.login.modal.as_mut() else {
         return;
@@ -157,7 +156,7 @@ pub(super) fn handle_login_key(
 pub(super) fn handle_plan_choice_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) -> bool {
     match key.code {
         KeyCode::Up => {
@@ -211,7 +210,7 @@ pub(super) fn handle_plan_choice_key(
 
 fn apply_plan_action(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     action: crate::state::PlanAction,
 ) {
     let plan = state
@@ -236,6 +235,7 @@ fn apply_plan_action(
         crate::state::PlanAction::ImplementHere => {
             let _ = commands.send(TuiCommand::SetMode(dx_core::policy::Mode::Coding));
             let _ = commands.send(TuiCommand::Submit {
+                admission: None,
                 prompt: "Implement the plan you presented.".to_owned(),
                 attachments: Vec::new(),
             });
@@ -257,7 +257,7 @@ fn apply_plan_action(
 pub(super) fn handle_picker_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     match picker_input(key, Some(&mut state.catalog.filter)) {
         PickerInput::Close => {
@@ -286,7 +286,7 @@ pub(super) fn handle_picker_key(
 pub(super) fn handle_session_picker_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     match picker_input(key, Some(&mut state.sessions.filter)) {
         PickerInput::Close => {
@@ -318,7 +318,7 @@ pub(super) fn handle_reasoning_picker_key(
     state: &mut AppState,
     selected: usize,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     match picker_input(key, Some(&mut state.reasoning.filter)) {
         PickerInput::Close => {
@@ -349,7 +349,7 @@ pub(super) fn handle_reasoning_picker_key(
 
 pub(super) fn set_reasoning_effort(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     effort: ReasoningEffort,
 ) {
     if !state.reasoning_options().contains(&effort) {
@@ -378,7 +378,7 @@ mod tests {
     use dx_core::policy::Mode;
     use dx_core::provider::ReasoningEffort;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::oneshot;
 
     use crate::bridge::TuiCommand;
     use crate::question::{PendingQuestion, QuestionProgress};
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn the_plan_hand_off_starts_a_seeded_new_session() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let mut question = None;
 
         state.header.mode = Mode::Plan;
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn implementing_here_or_escape_decides_the_plan() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let mut question = None;
 
         state.overlays.plan_choice = Some(crate::state::PlanChoice {
@@ -467,7 +467,7 @@ mod tests {
         ));
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "Implement the plan you presented." && attachments.is_empty()
+            Ok(TuiCommand::Submit { prompt, attachments, .. }) if prompt == "Implement the plan you presented." && attachments.is_empty()
         ));
 
         state.overlays.plan_choice = Some(crate::state::PlanChoice {
@@ -487,7 +487,7 @@ mod tests {
             (KeyCode::Char('2'), "implement in a new session"),
         ] {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
             let mut question = None;
 
             live_swarm(&mut state);
@@ -551,7 +551,7 @@ mod tests {
             respond: sender,
         });
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.overlays.question = Some(QuestionProgress::begin(request));
 
@@ -565,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn question_option_keys_and_custom_text_choose_an_answer() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let request = question_request();
         let (respond, answer) = oneshot::channel();
         let mut pending = Some(PendingQuestion {
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(answers[0].text(&question_request().questions[0]), "b.rs");
         assert!(pending.is_none());
 
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let request = question_request();
         let (respond, answer) = oneshot::channel();
         let mut pending = Some(PendingQuestion {
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(answers[0].text(&question.questions[0]), "b.rs");
         assert!(pending.is_none());
 
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let request = question_request();
         let (respond, answer) = oneshot::channel();
         let mut pending = Some(PendingQuestion {
@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn dismissing_a_question_restores_the_palette_and_the_original_caret() {
         let mut state = state();
-        let (commands, mut sent) = mpsc::unbounded_channel();
+        let (commands, mut sent) = crate::bridge::command_channel();
         state.set_input("original draft\nsecond line");
         state.input.set_cursor(4);
         run_command(&mut state, &commands, "/help");
@@ -676,7 +676,10 @@ mod tests {
         use crate::bridge::{ProcessDetail, ProcessReply, ProcessView};
 
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.apply_event(crate::bridge::UiControl::SessionChanged {
+            session_id: "replacement".to_owned(),
+        });
         state.processes.views = ["process-1", "process-2"]
             .into_iter()
             .map(|id| ProcessView {
@@ -700,6 +703,13 @@ mod tests {
         let Ok(TuiCommand::InspectProcess { request, id }) = received.try_recv() else {
             panic!("expected a detail request")
         };
+        let reply = ProcessReply::Detail(ProcessDetail {
+            request,
+            id: id.clone(),
+            text: "process output".to_owned(),
+        });
+        state.apply_process_reply(crate::bridge::Versioned::new(0, reply.clone()));
+        assert!(state.activity.output.is_none());
         assert_eq!(id, "process-2");
         state.activity.accept(ProcessReply::Detail(ProcessDetail {
             request,
@@ -707,6 +717,8 @@ mod tests {
             text: "wrong".to_owned(),
         }));
         assert!(state.activity.output.is_none());
+        state.apply_process_reply(crate::bridge::Versioned::new(1, reply));
+        assert_eq!(state.activity.output.as_deref(), Some("process output"));
         press(&mut state, &commands, KeyCode::Esc);
         state.activity.accept(ProcessReply::Detail(ProcessDetail {
             request,
@@ -734,7 +746,7 @@ mod tests {
     #[test]
     fn drawer_routes_preserve_draft() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.set_input("keep this draft");
         run_command(&mut state, &commands, "/process");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
@@ -745,7 +757,7 @@ mod tests {
     #[test]
     fn palette_search_runs_a_local_action_without_replacing_the_draft() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.set_input("keep this draft");
         run_command(&mut state, &commands, "/help");
         for ch in "sidebar".chars() {
@@ -767,7 +779,7 @@ mod tests {
             ("chat", None),
         ] {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
             state.set_input("draft");
             run_command(&mut state, &commands, "/login");
             for ch in query.chars() {
@@ -789,7 +801,7 @@ mod tests {
     #[test]
     fn login_picker_empty_clear_cancel_and_busy() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         run_command(&mut state, &commands, "/login");
         for key in [KeyCode::Char('z'), KeyCode::Char('z'), KeyCode::Enter] {
             press(&mut state, &commands, key);
@@ -822,7 +834,7 @@ mod tests {
     #[test]
     fn api_key_login_keeps_credentials_out_of_the_composer_and_debug_output() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let secret = "test-key-not-for-logs";
 
         for provider in ["openrouter", "opencode-go"] {
@@ -848,7 +860,7 @@ mod tests {
     #[test]
     fn chatgpt_login_keeps_the_callback_out_of_the_composer() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         run_command(&mut state, &commands, "/login openai");
         assert!(state.login.modal.is_none());
         assert!(received.try_recv().is_err());
@@ -874,7 +886,7 @@ mod tests {
     #[test]
     fn bare_resume_opens_the_picker_and_enter_resumes_the_highlighted_session() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_sessions(
             &mut state,
@@ -911,7 +923,7 @@ mod tests {
     #[test]
     fn session_picker_typing_and_navigation_stay_inside_the_filtered_rows() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         load_sessions(
             &mut state,
@@ -952,7 +964,7 @@ mod tests {
     #[test]
     fn esc_closes_the_session_picker_and_tab_completes_a_resume_argument() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.open_session_picker();
         press(&mut state, &commands, KeyCode::Esc);
@@ -977,7 +989,7 @@ mod tests {
     #[test]
     fn typing_narrows_the_model_picker_and_enter_applies_the_highlighted_model() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.catalog.models = vec![row("vendor/large"), row("vendor/small"), row("other/model")];
         run_command(&mut state, &commands, "/model");
@@ -1017,7 +1029,7 @@ mod tests {
     #[test]
     fn esc_closes_the_model_picker_and_a_catalog_update_keeps_the_highlight() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.catalog.models = vec![row("vendor/large")];
         run_command(&mut state, &commands, "/model");
@@ -1055,7 +1067,7 @@ mod tests {
     fn picker_reasoning_search() {
         use ReasoningEffort::{High, Low, Medium};
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.reasoning.levels = vec![Medium, High];
         state.reasoning.effort = Medium;
         run_command(&mut state, &commands, "/reasoning");
@@ -1096,7 +1108,7 @@ mod tests {
     #[test]
     fn show_reasoning_and_the_shortcuts_open_the_picker() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/show-reasoning");
 
@@ -1147,7 +1159,7 @@ mod tests {
     #[test]
     fn levels_that_land_under_an_open_picker_keep_the_highlighted_level() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press_with(&mut state, &commands, KeyCode::Char('e'), KeyModifiers::ALT);
         press(&mut state, &commands, KeyCode::Down);

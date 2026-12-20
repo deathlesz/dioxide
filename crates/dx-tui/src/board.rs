@@ -6,9 +6,7 @@ use dx_core::subagent::ChildStatus;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use tokio::sync::mpsc;
 
-use crate::bridge::TuiCommand;
 use crate::state::{AppState, PostView, SwarmView};
 use crate::theme::Theme;
 
@@ -311,7 +309,7 @@ impl Board {
     /// A board with no swarm is still a drawer the user can close, so nothing
     /// here refuses the key outright; the actions that need a swarm are the ones
     /// that check for it.
-    pub fn key(state: &mut AppState, key: KeyCode, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn key(state: &mut AppState, key: KeyCode, commands: &crate::bridge::TuiCommandSender) {
         let mut board = std::mem::take(&mut state.board);
         board.handle(state, key, commands);
         state.board = board;
@@ -359,7 +357,7 @@ impl Board {
         &mut self,
         state: &mut AppState,
         key: KeyCode,
-        commands: &mpsc::UnboundedSender<TuiCommand>,
+        commands: &crate::bridge::TuiCommandSender,
     ) {
         if self.filtering {
             match key {
@@ -529,7 +527,7 @@ impl Board {
     }
 
     /// `Enter`: open the selected member, or open the selected post's reader.
-    fn enter(&mut self, state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    fn enter(&mut self, state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
         match self.pane {
             Pane::Roster => {
                 let rows = Self::roster(state);
@@ -584,7 +582,6 @@ mod tests {
     use dx_core::subagent::ChildStatus;
     use ratatui::crossterm::event::KeyCode;
     use ratatui::text::Line;
-    use tokio::sync::mpsc;
 
     use super::{Board, Group, Pane, open_board};
     use crate::bridge::{AgentView, ProcessView, TuiCommand};
@@ -670,7 +667,7 @@ mod tests {
         state
     }
 
-    fn press(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, code: KeyCode) {
+    fn press(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, code: KeyCode) {
         Board::key(state, code, commands);
     }
 
@@ -730,7 +727,7 @@ mod tests {
 
     #[test]
     fn the_feed_moves_with_the_movement_keys() {
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         for (keys, expected) in [
             (vec![], Some(3)),
@@ -758,7 +755,7 @@ mod tests {
     #[test]
     fn tab_switches_the_pane_and_the_roster_moves_with_j_and_k() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         assert_eq!(state.board.pane, Pane::Feed);
 
@@ -791,7 +788,7 @@ mod tests {
     #[test]
     fn follow_keeps_the_newest_post_selected_and_a_manual_move_leaves_it() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         assert!(state.board.follow);
         post(&mut state, 4, "parser", &["coordinator"], "one more");
@@ -859,7 +856,7 @@ mod tests {
     #[test]
     fn a_page_key_moves_the_reader_by_its_height_and_clamps_at_the_end() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         reader(&mut state, 12, 4);
 
         press(&mut state, &commands, KeyCode::PageDown);
@@ -883,7 +880,7 @@ mod tests {
     #[test]
     fn closing_and_reopening_the_drawer_keeps_the_pane_and_the_roster_selection() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Char('j'));
@@ -924,7 +921,7 @@ mod tests {
     #[test]
     fn enter_on_the_coordinator_returns_to_the_session_view() {
         let mut state = swarm_state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Enter);
@@ -952,7 +949,7 @@ mod tests {
 
     #[test]
     fn enter_closes_the_drawer_as_thoroughly_as_q() {
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         // The coordinator row and a member row both leave through Enter, and both
         // are the close `q` and Esc are: the filter and the reader state go with
@@ -996,7 +993,7 @@ mod tests {
     #[test]
     fn a_filter_narrows_the_feed_and_escape_clears_it_before_closing() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Char('p'));
         assert!(state.board.filtering);
@@ -1029,7 +1026,7 @@ mod tests {
     #[test]
     fn enter_on_a_member_opens_its_view_and_enter_on_a_post_opens_the_reader() {
         let mut state = swarm_state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Enter);
         assert_eq!(state.board.reader, Some(3));
@@ -1086,7 +1083,7 @@ mod tests {
 
         // A member's history is still reachable from a finished board, which is
         // the one action the drawer keeps.
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         press(&mut state, &commands, KeyCode::Tab);
         press(&mut state, &commands, KeyCode::Char('j'));
         press(&mut state, &commands, KeyCode::Enter);
@@ -1100,7 +1097,7 @@ mod tests {
     #[test]
     fn a_board_without_a_swarm_still_closes() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         // `/swarm board` before a swarm exists must not trap the keyboard.
         open_board(&mut state);
@@ -1124,7 +1121,7 @@ mod tests {
     #[test]
     fn q_closes_the_board_while_escape_clears_the_filter_first() {
         let mut state = swarm_state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Char('p'));
         for character in "parser".chars() {

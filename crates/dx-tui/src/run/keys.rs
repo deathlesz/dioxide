@@ -2,7 +2,6 @@
 //! surface, plus what `Enter` does with the composer's contents.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tokio::sync::mpsc;
 
 use crate::bridge::TuiCommand;
 use crate::question::PendingQuestion;
@@ -23,7 +22,7 @@ use super::modals::{
 pub(super) fn handle_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     question: &mut Option<PendingQuestion>,
 ) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -142,6 +141,10 @@ pub(super) fn handle_key(
         && (state.history.index.is_some() || !state.input().contains('\n'))
         && !state.completion_visible()
     {
+        if key.code == KeyCode::Up && state.history_needs_load() {
+            let _ = commands.send(TuiCommand::LoadHistory);
+            state.mark_history_requested();
+        }
         let moved = if key.code == KeyCode::Up {
             state.history_previous().map(Some)
         } else {
@@ -334,7 +337,7 @@ pub(super) fn handle_key(
 fn handle_rewind_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -388,7 +391,7 @@ fn handle_rewind_key(
 fn handle_usage_key(
     state: &mut AppState,
     key: KeyEvent,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
 ) {
     if let Some(step) = crate::state::tab_step(key.code) {
         state.step_usage_section(step > 0);
@@ -426,7 +429,7 @@ enum ComposerIntent {
 /// a member that has left the roster keeps the draft so it can be corrected.
 fn deliver_composer(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     intent: ComposerIntent,
 ) {
     let active_swarm = state
@@ -495,16 +498,7 @@ fn deliver_composer(
                     return;
                 }
 
-                // The routed text may have had its explicit address stripped.
-                state.set_input(text);
-
-                if let Some(submitted) = state.submit() {
-                    state.record_prompt(&submitted.text);
-                    let _ = commands.send(TuiCommand::Submit {
-                        prompt: submitted.text,
-                        attachments: submitted.attachments,
-                    });
-                }
+                state.send_prompt(commands, text);
             }
         },
         crate::state::ComposerRoute::Member { target, text } => {
@@ -552,7 +546,7 @@ fn refuse_route(state: &mut AppState, message: String) {
 }
 
 /// Remove the draft and tell the driver to forget exactly the images it held.
-fn clear_draft(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn clear_draft(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     for id in state.clear_input() {
         let _ = commands.send(TuiCommand::RemoveAttachment { id });
     }
@@ -561,7 +555,7 @@ fn clear_draft(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand
 /// Apply one editing command and report any image it removed.
 fn apply_edit(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     edit: crate::edit::Edit,
 ) {
     for id in state.edit_input(edit) {
@@ -569,7 +563,7 @@ fn apply_edit(
     }
 }
 
-fn enter(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn enter(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     let text = state.input().trim().to_owned();
 
     if text.is_empty() {
@@ -611,6 +605,25 @@ mod tests {
     };
     use crate::state::{AppState, Entry, PlanChoice, Point, Selection};
 
+    #[test]
+    fn full_ingress_keeps_prompt_and_skill_drafts_without_awaiting() {
+        for draft in ["send this", "/skill review check this"] {
+            let mut state = state();
+            load_skills(
+                &mut state,
+                vec![crate::run::test_support::value_skill(
+                    "review", "Review", None,
+                )],
+            );
+            let (commands, _received) = crate::bridge::command_channel();
+            while commands.send(TuiCommand::ListSessions).is_ok() {}
+            state.set_input(draft);
+            press(&mut state, &commands, KeyCode::Enter);
+            assert!(!state.busy, "{draft}");
+            assert_eq!(state.input(), draft);
+        }
+    }
+
     /// Whether a route refusal reached the visible transcript.
     fn refusal_is_visible(state: &AppState) -> bool {
         state.transcript.entries.iter().any(|entry| {
@@ -632,7 +645,7 @@ mod tests {
         }
     }
 
-    fn double_escape(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    fn double_escape(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
         press(state, commands, KeyCode::Esc);
         press(state, commands, KeyCode::Esc);
     }
@@ -646,7 +659,7 @@ mod tests {
     #[test]
     fn escape_closes_the_side_panel_before_cancelling_the_turn() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.busy = true;
         let id = state.open_btw("is the sandbox still on?");
@@ -688,7 +701,7 @@ mod tests {
     #[test]
     fn tab_does_not_ask_for_a_mode_change_while_a_swarm_is_active() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         live_swarm(&mut state);
         press(&mut state, &commands, KeyCode::Tab);
@@ -703,7 +716,7 @@ mod tests {
     #[test]
     fn arrows_recall_history_on_a_single_line_composer() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.record_prompt("earlier prompt");
         state.record_prompt("last prompt");
@@ -725,7 +738,7 @@ mod tests {
     #[test]
     fn arrows_move_the_caret_on_a_multi_line_composer() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.record_prompt("a prompt");
         state.input.set_text("first line\nsecond line");
@@ -740,7 +753,7 @@ mod tests {
     #[test]
     fn arrows_stay_with_the_completion_popup() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.record_prompt("a prompt");
         type_text(&mut state, &commands, "/re");
@@ -868,7 +881,7 @@ mod tests {
             ),
         ] {
             let mut state = state();
-            let (commands, _received) = mpsc::unbounded_channel();
+            let (commands, _received) = crate::bridge::command_channel();
 
             if agents {
                 sleeping_agent(&mut state);
@@ -887,7 +900,7 @@ mod tests {
     #[test]
     fn login_picker_shows_only_matches_without_consuming_the_draft() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.set_input("/login");
         press(&mut state, &commands, KeyCode::Enter);
         let all = draw_screen(&mut state, 54, 16);
@@ -913,7 +926,7 @@ mod tests {
     #[test]
     fn drawer_routes_are_independent() {
         let mut state = state();
-        let (commands, _) = mpsc::unbounded_channel();
+        let (commands, _) = crate::bridge::command_channel();
         state.processes.views.push(crate::bridge::ProcessView {
             id: "process-1".to_owned(),
             command: "watch".to_owned(),
@@ -952,7 +965,7 @@ mod tests {
     #[test]
     fn a_down_press_moves_the_caret_on_a_multi_line_composer() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         // An agent is present, so the drawer would be reachable if ↓ claimed the
         // press: a multi-line draft keeps it, like the recall block above.
@@ -977,7 +990,7 @@ mod tests {
     #[test]
     fn page_keys_scroll_the_member_view_and_leave_the_session_transcript_alone() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         for line in ["one", "two", "three", "four"] {
             state.push_info(line.to_owned());
@@ -1026,7 +1039,7 @@ mod tests {
     #[test]
     fn recall_and_the_completion_popup_keep_the_down_press() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         sleeping_agent(&mut state);
 
         state.record_prompt("the first prompt");
@@ -1054,7 +1067,7 @@ mod tests {
     #[test]
     fn escape_leaves_a_member_view_once_the_composer_is_empty() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         state.show_member("a1", &commands);
@@ -1072,7 +1085,7 @@ mod tests {
     #[test]
     fn submitted_and_steered_prompts_join_the_ring() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         type_text(&mut state, &commands, "idle prompt");
         press(&mut state, &commands, KeyCode::Enter);
@@ -1091,7 +1104,7 @@ mod tests {
 
     #[test]
     fn tab_switches_the_board_pane_and_never_the_mode() {
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         for member_view in [false, true] {
             let mut state = state();
@@ -1127,7 +1140,7 @@ mod tests {
     #[test]
     fn a_drawer_the_layout_clipped_away_leaves_tab_to_the_mode() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
@@ -1160,7 +1173,7 @@ mod tests {
     #[test]
     fn a_login_prompt_over_the_drawer_takes_the_keys() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
@@ -1190,7 +1203,7 @@ mod tests {
     #[test]
     fn tab_requests_the_opposite_mode() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Tab);
 
@@ -1216,7 +1229,7 @@ mod tests {
     #[test]
     fn ctrl_o_and_ctrl_r_toggle_display_only_layout() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let mut question = None;
 
         handle_key(
@@ -1239,7 +1252,7 @@ mod tests {
     #[test]
     fn ctrl_o_expands_the_member_view_and_leaves_the_session_transcript_alone() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         state.show_member("a1", &commands);
@@ -1269,7 +1282,7 @@ mod tests {
     #[test]
     fn emacs_bindings_edit_every_text_field() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.set_input("alpha beta");
         state.input.set_cursor(5);
@@ -1380,7 +1393,7 @@ mod tests {
     #[test]
     fn slash_completions_persist_until_tab_completes_or_esc_dismisses() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Char('/'));
 
@@ -1449,7 +1462,7 @@ mod tests {
 
         for (typed, expected) in cases {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
             type_text(&mut state, &commands, typed);
@@ -1476,7 +1489,7 @@ mod tests {
     #[test]
     fn enter_on_a_partial_command_or_value_never_executes_the_selected_row() {
         let mut reasoning_state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(
             &mut reasoning_state,
@@ -1495,7 +1508,7 @@ mod tests {
         assert_eq!(reasoning_state.status, "reasoning level");
 
         let mut skill_state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(
             &mut skill_state,
@@ -1513,7 +1526,7 @@ mod tests {
     #[test]
     fn tab_completes_a_partial_command_and_exact_enter_runs_it() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         type_text(&mut state, &commands, "/pla");
         press(&mut state, &commands, KeyCode::Tab);
@@ -1534,7 +1547,7 @@ mod tests {
     #[test]
     fn enter_without_a_model_keeps_the_composer_and_sends_nothing() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.header.model.clear();
         state.set_input("hello".to_owned());
@@ -1553,7 +1566,7 @@ mod tests {
     #[test]
     fn commands_still_run_without_a_model() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.header.model.clear();
         state.set_input("/help".to_owned());
@@ -1567,7 +1580,7 @@ mod tests {
     #[test]
     fn enter_with_arguments_submits_literally() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.set_input("/model vendor/other".to_owned());
         state.refresh_completions();
@@ -1583,7 +1596,7 @@ mod tests {
     #[test]
     fn down_moves_the_completion_selection() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         press(&mut state, &commands, KeyCode::Char('/'));
 
@@ -1604,7 +1617,7 @@ mod tests {
     #[test]
     fn alt_up_restores_pending_text_and_outranks_the_completion_popup() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let mut question = None;
 
         state.set_input("draft".to_owned());
@@ -1656,7 +1669,7 @@ mod tests {
     #[test]
     fn at_completion_inserts_a_project_path_without_losing_the_prompt() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.discovery.files = vec!["src/main.rs".to_owned()];
 
@@ -1679,7 +1692,7 @@ mod tests {
     #[test]
     fn enter_accepts_a_partial_mention_and_submits_an_exact_one() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.discovery.files = vec!["src/main.rs".to_owned()];
 
@@ -1702,7 +1715,7 @@ mod tests {
         );
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "read @src/main.rs" && attachments.is_empty()
+            Ok(TuiCommand::Submit { prompt, attachments, .. }) if prompt == "read @src/main.rs" && attachments.is_empty()
         ));
 
         state.apply_event(AgentEvent::UserMessage {
@@ -1724,7 +1737,7 @@ mod tests {
     #[test]
     fn tab_completes_a_skill_argument_from_the_catalog() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         load_skills(
             &mut state,
@@ -1745,7 +1758,7 @@ mod tests {
     #[test]
     fn ctrl_a_and_ctrl_e_move_within_the_visual_wrapped_row() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let draft = "x".repeat(60);
 
         state.set_input(draft.clone());
@@ -1799,7 +1812,7 @@ mod tests {
     #[test]
     fn process_command_completions_offer_the_three_actions() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         type_text(&mut state, &commands, "/process ");
 
@@ -1831,7 +1844,7 @@ mod tests {
 
         for (code, modifiers, expected, named) in cases {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             state.busy = true;
             press_with(&mut state, &commands, code, modifiers);
@@ -1842,7 +1855,7 @@ mod tests {
 
         // An idle ctrl-c still quits instead of sending anything.
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press_with(
             &mut state,
@@ -2177,7 +2190,7 @@ mod tests {
 
             state.busy = case.busy;
             state.set_input(case.input);
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             match case.key {
                 ComposerKey::Enter => press(&mut state, &commands, KeyCode::Enter),
@@ -2206,6 +2219,7 @@ mod tests {
                     assert_eq!(
                         received.try_recv(),
                         Ok(TuiCommand::Submit {
+                            admission: Some(1),
                             prompt: text.to_owned(),
                             attachments: Vec::new(),
                         }),
@@ -2261,7 +2275,7 @@ mod tests {
         slash_state.agents.views = roster.clone();
         slash_state.open_member(&roster[0]);
         slash_state.set_input("/help");
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         press(&mut slash_state, &commands, KeyCode::Enter);
 
@@ -2340,7 +2354,7 @@ mod tests {
             }
 
             state.set_input(input);
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             press(&mut state, &commands, KeyCode::Enter);
 
@@ -2393,7 +2407,7 @@ mod tests {
             state.agents.views = roster.clone();
             state.open_member(&roster[0]);
             state.set_input(input);
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             if queue {
                 press_with(
@@ -2473,7 +2487,7 @@ mod tests {
             swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
             state.open_member(&roster[0]);
             state.set_input(input);
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             if queue {
                 press_with(
@@ -2525,7 +2539,7 @@ mod tests {
     #[test]
     fn ctrl_q_still_queues_a_follow_up() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let mut question = None;
 
         state.set_input("next".to_owned());
@@ -2548,7 +2562,7 @@ mod tests {
     #[test]
     fn a_submitted_address_is_a_message_to_that_member_not_a_prompt() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         type_text(&mut state, &commands, "@worker check the loader");
@@ -2571,7 +2585,7 @@ mod tests {
     #[test]
     fn an_unknown_address_is_refused_and_never_reaches_the_model() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         type_text(&mut state, &commands, "@nobody check the loader");
@@ -2593,7 +2607,7 @@ mod tests {
     #[test]
     fn an_address_with_no_text_sends_nothing() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         type_text(&mut state, &commands, "@worker");
@@ -2607,7 +2621,7 @@ mod tests {
     #[test]
     fn a_prompt_that_mentions_a_file_is_still_a_prompt() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         type_text(&mut state, &commands, "@src/main.rs explain this");
@@ -2615,7 +2629,7 @@ mod tests {
 
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::Submit { prompt, attachments }) if prompt == "@src/main.rs explain this" && attachments.is_empty()
+            Ok(TuiCommand::Submit { prompt, attachments, .. }) if prompt == "@src/main.rs explain this" && attachments.is_empty()
         ));
     }
 
@@ -2624,7 +2638,7 @@ mod tests {
     #[test]
     fn board_tabs_open_posts_and_report_status_locally() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         sleeping_agent(&mut state);
         // The status report lists the swarm's own members, which the roster flag
@@ -2667,7 +2681,7 @@ mod tests {
     #[test]
     fn the_swarm_command_answers_a_malformed_command_with_its_usage() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         for text in [
             "/swarm start",
@@ -2685,7 +2699,7 @@ mod tests {
     #[test]
     fn a_swarm_start_is_refused_while_one_is_live_and_while_a_turn_runs() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
         run_command(&mut state, &commands, "/swarm start audit the parser");
@@ -2740,7 +2754,7 @@ mod tests {
     #[test]
     fn a_queued_address_is_a_message_to_the_member_not_a_root_prompt() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let mut question = None;
 
         sleeping_agent(&mut state);
@@ -2794,7 +2808,7 @@ mod tests {
     #[test]
     fn a_budget_below_the_spend_is_refused_and_a_raise_is_sent() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
         state.apply_event(AgentEvent::SwarmBudget {
@@ -2840,7 +2854,7 @@ mod tests {
         }
 
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         fn attach(state: &mut AppState, path: &std::path::Path) {
             state.apply_event(UiControl::AttachmentAdded {
@@ -2962,6 +2976,7 @@ mod tests {
         assert_eq!(
             received.try_recv(),
             Ok(TuiCommand::Submit {
+                admission: Some(1),
                 prompt: "send both".to_owned(),
                 attachments: vec![one.display().to_string(), three.display().to_string()],
             })
@@ -2994,7 +3009,7 @@ mod tests {
     #[test]
     fn slash_commands_keep_pending_images_and_attach_accumulates() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let one = "/state/one.png";
         let two = "/state/two.png";
 
@@ -3074,7 +3089,7 @@ mod tests {
     #[test]
     fn an_image_submit_waits_for_discovery_and_keeps_the_draft() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.discovery.mcp_pending = true;
         state.apply_event(UiControl::AttachmentAdded {
@@ -3101,7 +3116,7 @@ mod tests {
         );
     }
 
-    fn drain_usage_commands(received: &mut mpsc::UnboundedReceiver<TuiCommand>) -> Vec<TuiCommand> {
+    fn drain_usage_commands(received: &mut mpsc::Receiver<TuiCommand>) -> Vec<TuiCommand> {
         let mut commands = Vec::new();
         while let Ok(command) = received.try_recv() {
             commands.push(command);
@@ -3115,7 +3130,7 @@ mod tests {
         use dx_core::metrics::UsageScope;
 
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.set_input("half typed draft");
         state.busy = true;
         state.open_usage_panel(&commands);
@@ -3211,7 +3226,7 @@ mod tests {
         use dx_core::metrics::{ContextEstimate, Coverage, Performance, Trends, UsageSnapshotV1};
 
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.open_usage_panel(&commands);
         let opened = drain_usage_commands(&mut received);
         let (panel_generation, request_generation, scope) = opened
@@ -3328,7 +3343,7 @@ mod tests {
     #[test]
     fn double_escape_opens_rewind_on_the_newest_prompt() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
 
         press(&mut state, &commands, KeyCode::Esc);
@@ -3348,7 +3363,7 @@ mod tests {
     #[test]
     fn double_escape_without_prompts_reports_nothing_to_rewind() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state
             .transcript
             .entries
@@ -3365,7 +3380,7 @@ mod tests {
     #[test]
     fn another_key_breaks_the_escape_arm() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
 
         press(&mut state, &commands, KeyCode::Esc);
@@ -3392,7 +3407,7 @@ mod tests {
     #[test]
     fn escape_consumed_by_draft_member_or_selection_never_arms() {
         let mut draft = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         seed_prompts(&mut draft, &["first"]);
         draft.set_input("half".to_owned());
         press(&mut draft, &commands, KeyCode::Esc);
@@ -3426,7 +3441,7 @@ mod tests {
     #[test]
     fn escape_consumed_by_busy_turn_or_side_answer_never_arms() {
         let mut busy = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut busy, &["first"]);
         busy.busy = true;
 
@@ -3455,7 +3470,7 @@ mod tests {
     #[test]
     fn escape_consumed_by_completion_palette_or_drawer_never_arms() {
         let mut completion = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         seed_prompts(&mut completion, &["first"]);
         type_text(&mut completion, &commands, "/re");
         assert!(completion.completion_visible());
@@ -3492,7 +3507,7 @@ mod tests {
     #[test]
     fn rewind_walks_older_and_newer_prompts_and_ignores_modifier_chords() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second", "third"]);
 
         double_escape(&mut state, &commands);
@@ -3546,7 +3561,7 @@ mod tests {
     #[test]
     fn rewind_enter_sends_the_selected_ordinal_and_exits() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second", "third"]);
 
         double_escape(&mut state, &commands);
@@ -3566,7 +3581,7 @@ mod tests {
     #[test]
     fn rewind_escape_cancels_and_disarms() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
 
         double_escape(&mut state, &commands);
@@ -3587,7 +3602,7 @@ mod tests {
     #[test]
     fn rewind_ctrl_c_quits_when_idle_and_cancels_a_running_turn() {
         let mut idle = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut idle, &["first", "second"]);
         double_escape(&mut idle, &commands);
 
@@ -3624,7 +3639,7 @@ mod tests {
     #[test]
     fn rewind_ignores_other_keys() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
         double_escape(&mut state, &commands);
 
@@ -3648,7 +3663,7 @@ mod tests {
     #[test]
     fn question_and_plan_overlays_take_precedence_over_rewind_keys() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
         double_escape(&mut state, &commands);
         assert_eq!(state.rewind.selected, 1);
@@ -3698,7 +3713,7 @@ mod tests {
     #[test]
     fn opening_a_member_keeps_rewind_selection_intact() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         seed_prompts(&mut state, &["first", "second"]);
         double_escape(&mut state, &commands);
 

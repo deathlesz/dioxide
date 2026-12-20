@@ -629,7 +629,7 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
     bencher
         .with_inputs(|| {
             let (terminal, state, layout) = swarm_frame();
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(500);
 
             for index in 0..500 {
                 let agent = MEMBERS[index % MEMBERS.len()].0.to_owned();
@@ -661,13 +661,14 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
                     },
                 };
 
-                let _ = tx.send(
+                tx.try_send(
                     AgentEvent::AgentEvent {
                         agent,
                         event: Box::new(event),
                     }
                     .into(),
-                );
+                )
+                .expect("capacity for the full burst");
             }
 
             (terminal, state, layout, rx, tx)
@@ -693,13 +694,13 @@ fn swarm_member_view_burst_frame(bencher: Bencher) {
     bencher
         .with_inputs(|| {
             let (terminal, mut state, layout) = swarm_frame();
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(500);
             let view = state.agents.views[0].clone();
 
             state.open_member(&view);
 
             for index in 0..500 {
-                let _ = tx.send(
+                tx.try_send(
                     AgentEvent::AgentEvent {
                         agent: view.id.clone(),
                         event: Box::new(match index % 10 {
@@ -731,7 +732,8 @@ fn swarm_member_view_burst_frame(bencher: Bencher) {
                         }),
                     }
                     .into(),
-                );
+                )
+                .expect("capacity for the full burst");
             }
 
             (terminal, state, layout, rx, tx)
@@ -783,7 +785,7 @@ fn swarm_board_toggle(bencher: Bencher) {
     bencher
         .with_inputs(|| {
             let (mut terminal, mut state, mut layout) = swarm_frame();
-            let (commands, _rx) = mpsc::unbounded_channel();
+            let (commands, _rx) = dx_tui::bridge::command_channel();
 
             draw_frame(&mut terminal, &mut state, &mut layout);
 

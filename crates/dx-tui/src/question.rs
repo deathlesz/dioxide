@@ -32,11 +32,11 @@ impl PendingQuestion {
 /// Routes structured questions to the TUI.
 #[derive(Debug, Clone)]
 pub struct TuiQuestionRouter {
-    sender: mpsc::UnboundedSender<PendingQuestion>,
+    sender: mpsc::Sender<PendingQuestion>,
 }
 
 impl TuiQuestionRouter {
-    pub fn new(sender: mpsc::UnboundedSender<PendingQuestion>) -> Self {
+    pub fn new(sender: mpsc::Sender<PendingQuestion>) -> Self {
         Self { sender }
     }
 }
@@ -46,14 +46,18 @@ impl QuestionRouter for TuiQuestionRouter {
     async fn ask(&self, request: QuestionRequest) -> QuestionOutcome {
         let (respond, answer) = oneshot::channel();
 
-        if self
-            .sender
-            .send(PendingQuestion { request, respond })
-            .is_err()
-        {
-            return QuestionOutcome::Unavailable(
-                "the terminal interface is not running".to_owned(),
-            );
+        match self.sender.try_send(PendingQuestion { request, respond }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return QuestionOutcome::Unavailable(
+                    "the terminal interface is busy with another question".to_owned(),
+                );
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return QuestionOutcome::Unavailable(
+                    "the terminal interface is not running".to_owned(),
+                );
+            }
         }
 
         match answer.await {
@@ -654,7 +658,7 @@ mod tests {
 
     #[tokio::test]
     async fn questions_round_trip() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         let router = TuiQuestionRouter::new(sender);
 
         let pending = tokio::spawn(async move { router.ask(request()).await });
@@ -675,7 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_ui_is_unavailable() {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
         drop(receiver);
 
         let router = TuiQuestionRouter::new(sender);

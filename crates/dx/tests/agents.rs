@@ -3237,3 +3237,82 @@ async fn a_taken_member_name_is_refused_before_anything_starts() {
         "a refused spawn starts nothing"
     );
 }
+
+/// Every tool the model is offered reads as a label, not as its raw id.
+///
+/// The labels are a hand-written table in the terminal frontend, so nothing
+/// else fails when a tool joins the registry without one. This checks the tool
+/// metadata the binary actually sends to a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_tool_offered_to_the_model_has_a_human_label() {
+    let server = FakeServer::start(vec![Reply::sse(chunked(text_stream("done"), 4))]).await;
+    let project = Project::new(&server);
+
+    let output = project
+        .command()
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let request = server
+        .requests()
+        .into_iter()
+        .find(|request| request.body.get("tools").is_some())
+        .expect("a provider request with tool metadata");
+    let tools = request.body["tools"]
+        .as_array()
+        .expect("tools array in request body");
+    let offered = tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(
+        !offered.is_empty(),
+        "the provider request carried tool metadata"
+    );
+
+    // Availability hides process, member, board, and land tools until a run
+    // uses them; the tool metadata constants cover those catalogued names too.
+    let mut names = offered;
+    names.extend(
+        dx_tools::BUILTIN_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    names.extend(
+        dx_core::ALWAYS_EXCLUDED_CHILD_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    names.extend(
+        [
+            "recall",
+            "task_create",
+            "task_update",
+            "task_list",
+            "board_post",
+            "board_read",
+            "swarm_land",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    names.sort_unstable();
+    names.dedup();
+
+    assert!(names.len() >= 24, "the registry lost tools: {names:?}");
+
+    for name in &names {
+        assert!(
+            dx_tui::state::friendly_tool_name(name) != name.as_str(),
+            "{name} renders as its raw id in a card header"
+        );
+    }
+}

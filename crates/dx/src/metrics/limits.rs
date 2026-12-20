@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::super::runtime::subscriptions::{
+    LimitStatus, LimitUnit, LimitWindow, LimitsSnapshot, LimitsView, WatchHub,
+};
 use dx_core::error::ProviderError;
-use dx_tui::bridge::{LimitStatus, LimitUnit, LimitWindow, LimitsSnapshot, LimitsView};
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::providers::{Route, RouteLimits, RoutingProvider};
@@ -31,10 +32,11 @@ pub(crate) const MODEL_CHANGED_REASON: &str = "model changed; reopen usage for c
 /// Identifies one panel-open limits read.
 ///
 /// Carries no credential: it only lets a late answer prove it still belongs to
-/// the open panel, selected route, and current authentication generation.
+/// the source session, open panel, selected route, and authentication generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LimitsToken {
-    pub(crate) panel_generation: u64,
+    pub(crate) epoch: u64,
+    pub(crate) request_id: u64,
     pub(crate) route: Route,
     pub(crate) auth_generation: u64,
 }
@@ -57,18 +59,28 @@ struct State {
     retry_after: BTreeMap<(Route, u64), Instant>,
 }
 
+/// Where a limits answer is published.
+#[derive(Clone)]
+struct LimitsSink(Arc<WatchHub>);
+
+impl LimitsSink {
+    fn publish(&self, epoch: u64, snapshot: LimitsSnapshot) {
+        self.0.publish_limits(epoch, snapshot);
+    }
+}
+
 /// Owns the one in-flight limits read for the usage panel.
 pub(crate) struct LimitsController {
     state: Arc<Mutex<State>>,
-    snapshot: watch::Sender<LimitsSnapshot>,
+    sink: LimitsSink,
     timeout: Duration,
 }
 
 impl LimitsController {
-    pub(crate) fn new(snapshot: watch::Sender<LimitsSnapshot>) -> Self {
+    pub(crate) fn new(watches: Arc<WatchHub>) -> Self {
         Self {
             state: Arc::default(),
-            snapshot,
+            sink: LimitsSink(watches),
             timeout: LIMITS_TIMEOUT,
         }
     }
@@ -128,7 +140,7 @@ impl LimitsController {
 
         let timeout = self.timeout;
         let state_arc = Arc::clone(&self.state);
-        let sender = self.snapshot.clone();
+        let sink = self.sink.clone();
         let task_token = token.clone();
         let handle = tokio::spawn(async move {
             let outcome = match routing {
@@ -143,20 +155,20 @@ impl LimitsController {
                 None => FetchOutcome::Limits(RouteLimits::NotConnected),
             };
 
-            finish(&state_arc, &sender, &task_token, outcome, timeout);
+            finish(&state_arc, &sink, &task_token, outcome, timeout);
         });
 
         state.task = Some(handle.abort_handle());
     }
 
     /// Discard a read when its panel closes, unless a newer panel replaced it.
-    pub(crate) fn close(&self, panel_generation: u64) {
+    pub(crate) fn close(&self, request_id: u64) {
         let mut state = self.lock();
 
         if state
             .active
             .as_ref()
-            .is_some_and(|token| token.panel_generation == panel_generation)
+            .is_some_and(|token| token.request_id == request_id)
         {
             if let Some(task) = state.task.take() {
                 task.abort();
@@ -180,13 +192,16 @@ impl LimitsController {
             task.abort();
         }
 
-        let _ = self.snapshot.send(LimitsSnapshot {
-            panel_generation: token.panel_generation,
-            route: Some(route.id().to_owned()),
-            view: LimitsView::Unavailable {
-                reason: reason.to_owned(),
+        self.sink.publish(
+            self.sink.0.current_epoch(),
+            LimitsSnapshot {
+                request_id: token.request_id,
+                route: Some(route.id().to_owned()),
+                view: LimitsView::Unavailable {
+                    reason: reason.to_owned(),
+                },
             },
-        });
+        );
     }
 
     /// Stop any in-flight read when the driver exits.
@@ -201,11 +216,14 @@ impl LimitsController {
     }
 
     fn publish(&self, token: &LimitsToken, view: LimitsView) {
-        let _ = self.snapshot.send(LimitsSnapshot {
-            panel_generation: token.panel_generation,
-            route: Some(token.route.id().to_owned()),
-            view,
-        });
+        self.sink.publish(
+            token.epoch,
+            LimitsSnapshot {
+                request_id: token.request_id,
+                route: Some(token.route.id().to_owned()),
+                view,
+            },
+        );
     }
 }
 
@@ -216,7 +234,7 @@ enum FetchOutcome {
 
 fn finish(
     state: &Arc<Mutex<State>>,
-    sender: &watch::Sender<LimitsSnapshot>,
+    sink: &LimitsSink,
     token: &LimitsToken,
     outcome: FetchOutcome,
     timeout: Duration,
@@ -319,19 +337,24 @@ fn finish(
 
     state.task = None;
 
-    let _ = sender.send(LimitsSnapshot {
-        panel_generation: token.panel_generation,
-        route: Some(token.route.id().to_owned()),
-        view,
-    });
+    sink.publish(
+        token.epoch,
+        LimitsSnapshot {
+            request_id: token.request_id,
+            route: Some(token.route.id().to_owned()),
+            view,
+        },
+    );
 }
 
 #[tokio::test]
 async fn metrics_limits_close_racing_a_429_preserves_only_the_cooldown() {
-    let (sender, mut receiver) = watch::channel(LimitsSnapshot::default());
-    let controller = LimitsController::new(sender.clone());
+    let watches = std::sync::Arc::new(WatchHub::new(1));
+    let mut receiver = watches.subscribe_limits();
+    let controller = LimitsController::new(std::sync::Arc::clone(&watches));
     let mut token = LimitsToken {
-        panel_generation: 1,
+        epoch: 1,
+        request_id: 1,
         route: Route::OpencodeGo,
         auth_generation: 3,
     };
@@ -342,7 +365,7 @@ async fn metrics_limits_close_racing_a_429_preserves_only_the_cooldown() {
     // The provider already replied, but close won the state lock.
     finish(
         &controller.state,
-        &sender,
+        &controller.sink,
         &token,
         FetchOutcome::Limits(RouteLimits::Failed(ProviderError::RateLimited {
             message: String::new(),
@@ -352,16 +375,16 @@ async fn metrics_limits_close_racing_a_429_preserves_only_the_cooldown() {
     );
     assert!(!receiver.has_changed().unwrap());
 
-    token.panel_generation = 2;
+    token.request_id = 2;
     controller.open(token.clone(), None);
     assert!(
-        matches!(&receiver.borrow().view, LimitsView::Failed { message } if message.contains("retry after"))
+        matches!(&receiver.borrow().value.view, LimitsView::Failed { message } if message.contains("retry after"))
     );
 
-    token.panel_generation = 3;
+    token.request_id = 3;
     token.auth_generation += 1;
     controller.open(token, None);
-    assert!(matches!(receiver.borrow().view, LimitsView::Loading));
+    assert!(matches!(receiver.borrow().value.view, LimitsView::Loading));
     controller.shutdown();
 }
 
@@ -434,4 +457,266 @@ fn failed_view(route: Route, error: ProviderError) -> (LimitsView, Option<Instan
             None,
         ),
     }
+}
+
+#[tokio::test]
+async fn metrics_limits_supported_route_publishes_windows_and_ignores_closed_panel() {
+    use dx_openai::test_support::{FakeServer, Reply};
+    use tokio::sync::Notify;
+
+    let supported = |rolling: u8| {
+        format!(
+            r#"{{"usage":{{
+                "rolling":{{"status":"ok","percent":{rolling},"resetsAt":"2026-11-21T15:00:00.000Z"}},
+                "weekly":{{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"}},
+                "monthly":{{"status":"ok","percent":50}}
+            }}}}"#
+        )
+    };
+    let first_gate = std::sync::Arc::new(Notify::new());
+    let second_gate = std::sync::Arc::new(Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::json(supported(30)).with_gate(std::sync::Arc::clone(&first_gate)),
+        Reply::json(supported(5)).with_gate(std::sync::Arc::clone(&second_gate)),
+    ])
+    .await;
+    let routing = std::sync::Arc::new(RoutingProvider::for_loopback_opencode_go(
+        server.base_url(),
+        "test-key",
+    ));
+    let watches = std::sync::Arc::new(WatchHub::new(1));
+    let mut receiver = watches.subscribe_limits();
+    let controller = LimitsController::new(std::sync::Arc::clone(&watches));
+    let token = LimitsToken {
+        epoch: 1,
+        request_id: 1,
+        route: Route::OpencodeGo,
+        auth_generation: 0,
+    };
+
+    controller.open(token.clone(), Some(std::sync::Arc::clone(&routing)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let snapshot = receiver.borrow_and_update().clone();
+            if snapshot.value.request_id == 1 && matches!(snapshot.value.view, LimitsView::Loading)
+            {
+                return;
+            }
+            receiver.changed().await.expect("limits watcher stays open");
+        }
+    })
+    .await
+    .expect("loading limits published");
+    server.wait_for_requests(1).await;
+
+    controller.open(token.clone(), Some(std::sync::Arc::clone(&routing)));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(server.requests().len(), 1, "duplicate open shares the read");
+
+    first_gate.notify_one();
+    server.wait_for_served(1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let snapshot = receiver.borrow_and_update().clone();
+            if snapshot.value.request_id == 1
+                && matches!(snapshot.value.view, LimitsView::Available { .. })
+            {
+                let LimitsView::Available { windows } = snapshot.value.view else {
+                    unreachable!();
+                };
+                assert_eq!(
+                    windows
+                        .iter()
+                        .map(|window| window.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["rolling", "weekly", "monthly"]
+                );
+                assert_eq!(windows[0].used_percent, Some(30));
+                assert_eq!(windows[0].remaining_percent, Some(70));
+                assert_eq!(windows[0].status, LimitStatus::Ok);
+                assert_eq!(windows[1].remaining_percent, Some(0));
+                assert_eq!(windows[1].status, LimitStatus::RateLimited);
+                assert_eq!(windows[2].remaining_percent, Some(50));
+                assert_eq!(windows[2].reset_at, None);
+                return;
+            }
+            receiver.changed().await.expect("limits watcher stays open");
+        }
+    })
+    .await
+    .expect("supported windows published");
+
+    let second = LimitsToken {
+        epoch: 1,
+        request_id: 2,
+        route: Route::OpencodeGo,
+        auth_generation: 0,
+    };
+    controller.open(second, Some(std::sync::Arc::clone(&routing)));
+    server.wait_for_requests(2).await;
+    controller.close(2);
+    second_gate.notify_one();
+    server.wait_for_served(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !matches!(
+            &receiver.borrow().value,
+            value if value.request_id == 2 && matches!(value.view, LimitsView::Available { .. })
+        ),
+        "a response for a closed panel must not be published"
+    );
+    controller.shutdown();
+}
+
+#[tokio::test]
+async fn metrics_limits_timeout_is_bounded_and_reports_failure() {
+    use dx_openai::test_support::{FakeServer, Reply};
+    use tokio::sync::Notify;
+
+    let gate = std::sync::Arc::new(Notify::new());
+    let server = FakeServer::start(vec![
+        Reply::json(r#"{"usage":{"rolling":{"status":"ok","percent":10}}}"#)
+            .with_gate(std::sync::Arc::clone(&gate)),
+    ])
+    .await;
+    let routing = std::sync::Arc::new(RoutingProvider::for_loopback_opencode_go(
+        server.base_url(),
+        "test-key",
+    ));
+    let watches = std::sync::Arc::new(WatchHub::new(1));
+    let mut receiver = watches.subscribe_limits();
+    let controller = LimitsController {
+        state: std::sync::Arc::default(),
+        sink: LimitsSink(std::sync::Arc::clone(&watches)),
+        timeout: Duration::from_millis(50),
+    };
+    controller.open(
+        LimitsToken {
+            epoch: 1,
+            request_id: 1,
+            route: Route::OpencodeGo,
+            auth_generation: 0,
+        },
+        Some(routing),
+    );
+    server.wait_for_requests(1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let snapshot = receiver.borrow_and_update().clone();
+            if let LimitsView::Failed { message } = &snapshot.value.view {
+                assert!(message.contains("timed out"), "{message}");
+                return;
+            }
+            receiver.changed().await.expect("limits watcher stays open");
+        }
+    })
+    .await
+    .expect("timeout failure published");
+    gate.notify_one();
+    server.wait_for_served(1).await;
+    controller.shutdown();
+}
+
+#[tokio::test]
+async fn metrics_limits_redacts_failures_and_isolates_account_cooldowns() {
+    use dx_openai::test_support::{FakeServer, Reply};
+
+    let server = FakeServer::start(vec![
+        Reply::status(401, r#"{"error":{"message":"RAW-BODY-CANARY-401"}}"#),
+        Reply::status(429, r#"{"error":{"message":"RAW-BODY-CANARY-429"}}"#)
+            .with_header("Retry-After", "60"),
+        Reply::json(r#"{"usage":{"rolling":{"status":"ok","percent":20}}}"#),
+    ])
+    .await;
+    let routing = |key| {
+        Arc::new(RoutingProvider::for_loopback_opencode_go(
+            server.base_url(),
+            key,
+        ))
+    };
+    let watches = Arc::new(WatchHub::new(1));
+    let mut receiver = watches.subscribe_limits();
+    let controller = LimitsController::new(watches);
+    let mut token = LimitsToken {
+        epoch: 1,
+        request_id: 0,
+        route: Route::OpencodeGo,
+        auth_generation: 1,
+    };
+    for diagnostic in ["rejected the credential", "retry after", "retry after"] {
+        token.request_id += 1;
+        controller.open(token.clone(), Some(routing("test-key")));
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            receiver.wait_for(|snapshot| {
+                snapshot.value.request_id == token.request_id
+                    && matches!(snapshot.value.view, LimitsView::Failed { .. })
+            }),
+        )
+        .await
+        .expect("limits failure")
+        .expect("watch stays open");
+        let LimitsView::Failed { message } = &failed.value.view else {
+            unreachable!()
+        };
+        assert!(message.contains(diagnostic), "{message}");
+        assert!(!message.contains("CANARY"));
+    }
+    assert_eq!(server.requests().len(), 2, "cooldown suppresses a read");
+    controller.invalidate(AUTH_CHANGED_REASON, token.route);
+    token.auth_generation += 1;
+    token.request_id += 1;
+    controller.open(token.clone(), Some(routing("replacement-key")));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        receiver.wait_for(|snapshot| {
+            snapshot.value.request_id == token.request_id
+                && matches!(snapshot.value.view, LimitsView::Available { .. })
+        }),
+    )
+    .await
+    .expect("new account can read limits")
+    .expect("watch stays open");
+    let requests = server.requests();
+    assert_eq!(
+        requests[2].authorization.as_deref(),
+        Some("Bearer replacement-key")
+    );
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].path, "/v1/usage");
+    assert!(
+        requests[2]
+            .header("user-agent")
+            .is_some_and(|value| value.starts_with("dx/"))
+    );
+    controller.shutdown();
+}
+
+#[tokio::test]
+async fn metrics_limits_stale_completion_cannot_acquire_a_new_epoch() {
+    let watches = Arc::new(WatchHub::new(1));
+    let mut receiver = watches.subscribe_limits();
+    let controller = LimitsController::new(Arc::clone(&watches));
+    let token = LimitsToken {
+        epoch: 1,
+        request_id: 1,
+        route: Route::OpencodeGo,
+        auth_generation: 1,
+    };
+    controller.open(token.clone(), None);
+    receiver.borrow_and_update();
+    watches.set_epoch(2);
+    finish(
+        &controller.state,
+        &controller.sink,
+        &token,
+        FetchOutcome::TimedOut,
+        LIMITS_TIMEOUT,
+    );
+    assert!(
+        !receiver.has_changed().unwrap(),
+        "old read replaced the new epoch: {:?}",
+        receiver.borrow()
+    );
+    controller.shutdown();
 }

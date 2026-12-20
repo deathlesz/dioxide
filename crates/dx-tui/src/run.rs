@@ -1,12 +1,11 @@
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{Event, KeyEventKind};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use dx_core::provider::ReasoningEffort;
 
-use crate::bridge::{TuiBridge, TuiCommand};
+use crate::bridge::{TuiBridge, TuiCommand, TuiCommandSender};
 use crate::clipboard::{CopyCoordinator, TextClipboard};
 use crate::input::{EventReader, InputClosed};
 use crate::notify::{Attention, Notifier, SystemNotifier};
@@ -284,14 +283,13 @@ async fn run_interface<S: Screen>(
     state.apply_context(bridge.context_rx.borrow_and_update().clone());
 
     let mut copies = CopyCoordinator::new(services.clipboard);
-    let mut questions: VecDeque<PendingQuestion> = VecDeque::new();
+    let mut pending_question = None;
     let mut active_question: Option<PendingQuestion> = None;
     // A closed receiver returns `None` immediately, so an armed branch for it
     // would spin the select at 100% CPU and freeze the interface. A closed
     // branch is disarmed here; losing the driver's bus is fatal, losing the
     // side-answer stream only stops showing side answers.
     let mut events_open = true;
-    let mut btw_open = true;
     let mut failure: Option<TuiError> = None;
     let mut terminated: Option<i32> = None;
     let mut signals = TerminationSignals::new();
@@ -320,15 +318,6 @@ async fn run_interface<S: Screen>(
             dirty |= drained.applied;
         }
 
-        while let Ok(question) = bridge.question_rx.try_recv() {
-            questions.push_back(question);
-            urgent = true;
-        }
-
-        // A cancelled turn drops its answer channel. Never keep a stale prompt
-        // in front of a newer request, and never let its answer apply later.
-        questions.retain(|question| !question.is_closed());
-
         if active_question
             .as_ref()
             .is_some_and(PendingQuestion::is_closed)
@@ -339,7 +328,10 @@ async fn run_interface<S: Screen>(
         }
 
         if active_question.is_none()
-            && let Some(question) = questions.pop_front()
+            && let Some(question) = pending_question
+                .take()
+                .or_else(|| bridge.question_rx.try_recv().ok())
+            && !question.is_closed()
         {
             attention.question();
             state.overlays.question = Some(QuestionProgress::begin(question.request.clone()));
@@ -382,6 +374,12 @@ async fn run_interface<S: Screen>(
                     break;
                 }
             }
+        }
+
+        if bridge.command_tx.take_refusal() {
+            state.set_status("input queue full; command refused".to_owned());
+            dirty = true;
+            urgent = true;
         }
 
         if failure.is_some() {
@@ -493,6 +491,9 @@ async fn run_interface<S: Screen>(
                     None => failure = Some(TuiError::InputClosed),
                 }
             }
+            Some(question) = bridge.question_rx.recv(), if active_question.is_none() => {
+                pending_question = Some(question);
+            }
             event = bridge.event_rx.recv(), if events_open => {
                 match event {
                     Some(event) => {
@@ -549,10 +550,7 @@ async fn run_interface<S: Screen>(
                 dirty = true;
             }
             Some(reply) = bridge.process_detail_rx.recv() => {
-                if let crate::bridge::ProcessReply::Stop { id, state: stopped, error } = &reply {
-                    state.process_stop_replied(id, *stopped, error.as_deref());
-                }
-                state.activity.accept(reply);
+                state.apply_process_reply(reply);
                 dirty = true;
             }
             () = watch_changed(&mut bridge.sessions_rx) => {
@@ -605,16 +603,12 @@ async fn run_interface<S: Screen>(
             }
             // A side answer streams in until it settles, so it repaints at once
             // rather than waiting for the frame deadline.
-            update = bridge.btw_rx.recv(), if btw_open => {
-                match update {
-                    Some(update) => {
-                        state.apply_btw(update);
-                        dirty = true;
-                        urgent = true;
-                    }
-                    // Side answers are an extra; losing them leaves the rest of
-                    // the interface usable, so the branch is only disarmed.
-                    None => btw_open = false,
+            () = watch_changed(&mut bridge.btw_rx) => {
+                let update = bridge.btw_rx.borrow_and_update().clone();
+                if let Some(update) = update {
+                    state.apply_btw(update);
+                    dirty = true;
+                    urgent = true;
                 }
             }
             () = sleep_until(deadline) => {}
@@ -643,16 +637,13 @@ async fn run_interface<S: Screen>(
 
 /// Release the driver's limits read when a session switch closed the usage
 /// panel from inside state, where no command sender was available.
-fn flush_usage_limits_close(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn flush_usage_limits_close(state: &mut AppState, commands: &TuiCommandSender) {
     if let Some(panel_generation) = state.take_usage_limits_close() {
         let _ = commands.send(TuiCommand::UsageLimitsClosed { panel_generation });
     }
 }
 
-fn flush_pending_attachment_removals(
-    state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
-) {
+fn flush_pending_attachment_removals(state: &mut AppState, commands: &TuiCommandSender) {
     for id in state.take_pending_attachment_removals() {
         let _ = commands.send(TuiCommand::RemoveAttachment { id });
     }
@@ -683,7 +674,7 @@ enum Handled {
 fn handle_input_event(
     state: &mut AppState,
     event: Event,
-    command_tx: &mpsc::UnboundedSender<TuiCommand>,
+    command_tx: &TuiCommandSender,
     layout: &TranscriptLayout,
     active_question: &mut Option<PendingQuestion>,
     copies: &mut CopyCoordinator,
@@ -932,9 +923,8 @@ mod test_support {
     use dx_core::policy::Mode;
     use dx_core::question::{Question, QuestionOption, QuestionRequest};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use tokio::sync::mpsc;
 
-    use crate::bridge::{SessionSnapshot, SessionSummary, SkillView, SkillsSnapshot, TuiCommand};
+    use crate::bridge::{SessionSnapshot, SessionSummary, SkillView, SkillsSnapshot};
     use crate::state::{AppState, Header};
 
     use super::keys::handle_key;
@@ -1024,7 +1014,7 @@ mod test_support {
 
     pub(crate) fn type_text(
         state: &mut AppState,
-        commands: &mpsc::UnboundedSender<TuiCommand>,
+        commands: &crate::bridge::TuiCommandSender,
         text: &str,
     ) {
         for character in text.chars() {
@@ -1034,7 +1024,7 @@ mod test_support {
 
     pub(crate) fn press(
         state: &mut AppState,
-        commands: &mpsc::UnboundedSender<TuiCommand>,
+        commands: &crate::bridge::TuiCommandSender,
         code: KeyCode,
     ) {
         press_with(state, commands, code, KeyModifiers::NONE);
@@ -1042,7 +1032,7 @@ mod test_support {
 
     pub(crate) fn press_with(
         state: &mut AppState,
-        commands: &mpsc::UnboundedSender<TuiCommand>,
+        commands: &crate::bridge::TuiCommandSender,
         code: KeyCode,
         modifiers: KeyModifiers,
     ) {
@@ -1138,7 +1128,7 @@ mod tests {
     #[test]
     fn a_paste_while_the_board_drawer_is_shown_never_reaches_the_composer() {
         let mut state = super::test_support::state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let layout = TranscriptLayout::default();
         let mut copies =
             crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
@@ -1415,7 +1405,7 @@ mod tests {
     }
 
     async fn next_ui_command(
-        received: &mut mpsc::UnboundedReceiver<crate::bridge::TuiCommand>,
+        received: &mut mpsc::Receiver<crate::bridge::TuiCommand>,
     ) -> crate::bridge::TuiCommand {
         tokio::time::timeout(Duration::from_secs(2), received.recv())
             .await
@@ -1472,6 +1462,7 @@ mod tests {
             .send(UiEvent::Control(UiControl::SessionChanged {
                 session_id: "session-2".to_owned(),
             }))
+            .await
             .unwrap();
 
         let closed = next_ui_command(&mut endpoints.command_rx).await;
@@ -1563,6 +1554,7 @@ mod tests {
                     history_entry(HistoryRole::Assistant, "reply two"),
                 ],
             }))
+            .await
             .unwrap();
 
         loop {
@@ -1612,6 +1604,7 @@ mod tests {
                 height: 1,
                 bytes: 2,
             }))
+            .await
             .unwrap();
         endpoints
             .event_tx
@@ -1619,6 +1612,7 @@ mod tests {
                 entries: Vec::new(),
                 prompt: "redo".to_owned(),
             }))
+            .await
             .unwrap();
 
         assert_eq!(

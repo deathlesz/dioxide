@@ -68,14 +68,6 @@ pub enum DownView {
     Board,
 }
 
-/// An ordinary coordinator submission: typed text plus the stable identities
-/// of the inline images it carries, in draft order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubmittedPrompt {
-    pub text: String,
-    pub attachments: Vec<String>,
-}
-
 /// Static information shown in the header.
 #[derive(Debug, Clone)]
 pub struct Header {
@@ -982,6 +974,7 @@ impl AppState {
     /// describes.
     fn apply_control(&mut self, control: UiControl) {
         match control {
+            UiControl::TurnRejected { admission, message } => self.reject_turn(admission, message),
             UiControl::SkillLoaded {
                 name,
                 content,
@@ -1176,6 +1169,7 @@ impl AppState {
         self.transcript.expanded = false;
         self.busy = false;
         self.turn.awaiting = false;
+        self.turn.pending_draft = None;
         self.turn.started = None;
         self.dismiss_plan_choice();
         self.input.clear_attachments();
@@ -1318,38 +1312,6 @@ impl AppState {
         }
 
         restored
-    }
-
-    /// Take the submitted prompt, if any.
-    ///
-    /// No transcript entry is written here: the driver emits
-    /// [`AgentEvent::UserMessage`] once the prompt is journaled, so a failed
-    /// submission never leaves a phantom line. The images are named by stable
-    /// identity, in draft order, and only this ordinary submission path carries
-    /// them.
-    pub fn submit(&mut self) -> Option<SubmittedPrompt> {
-        let text = self.input.typed_text().trim().to_owned();
-        self.note_composer_activity();
-
-        if text.is_empty() {
-            // An image-only draft is not a prompt: keep both the token and the
-            // image rather than silently dropping what the user attached.
-            if self.input.attachments().is_empty() {
-                self.clear_input();
-            }
-
-            return None;
-        }
-
-        let attachments = self.input.attachment_ids();
-
-        let _ = self.input.clear();
-        let _ = self.input.take_removed_attachments();
-        self.refresh_completions();
-        self.jump_to_latest();
-        self.request_turn("requesting the model…");
-
-        Some(SubmittedPrompt { text, attachments })
     }
 
     pub fn push_char(&mut self, character: char) {
@@ -3408,6 +3370,45 @@ mod tests {
         assert!(!state.busy);
     }
 
+    #[test]
+    fn late_turn_rejection_cannot_clear_a_newer_request_or_active_turn() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        let send = |state: &mut AppState, text: &str| {
+            state.set_input(text);
+            state.send_prompt(&commands, text.to_owned());
+        };
+        send(&mut state, "first");
+        let crate::bridge::TuiCommand::Submit {
+            admission: Some(first),
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected submission");
+        };
+        let rejection = |admission| UiControl::TurnRejected {
+            admission,
+            message: "refused".to_owned(),
+        };
+        state.set_input("edited");
+        state.apply_event(rejection(first));
+        assert_eq!(state.input(), "first\nedited");
+        send(&mut state, "second");
+        let crate::bridge::TuiCommand::Submit {
+            admission: Some(second),
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected submission");
+        };
+        state.apply_event(rejection(first));
+        assert!(state.busy && state.turn.awaiting);
+        state.apply_event(AgentEvent::TurnStarted { turn: 1 });
+        state.apply_event(rejection(second));
+        assert!(state.busy && !state.turn.awaiting);
+        assert_eq!(state.input(), "");
+    }
+
     /// A submission refused before a turn starts is reported as an error; the
     /// normal error path must release the busy/awaiting state it left behind.
     #[test]
@@ -3416,9 +3417,11 @@ mod tests {
 
         state.set_input("describe it");
 
-        let submitted = state.submit().expect("the prompt is submitted");
-
-        assert_eq!(submitted.text, "describe it");
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.send_prompt(&commands, state.input());
+        assert!(
+            matches!(received.try_recv(), Ok(crate::bridge::TuiCommand::Submit {prompt,..}) if prompt == "describe it")
+        );
         assert!(state.busy, "the submission did not mark a waiting turn");
         assert!(state.turn.awaiting);
 
@@ -4314,12 +4317,10 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
         assert_eq!(state.input(), "look at this");
 
-        let submitted = state.submit().expect("the typed prompt");
-
-        assert_eq!(submitted.text, "look at this");
-        assert_eq!(
-            submitted.attachments,
-            vec![image.path.display().to_string()]
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.send_prompt(&commands, state.input());
+        assert!(
+            matches!(received.try_recv(), Ok(crate::bridge::TuiCommand::Submit {prompt,attachments,..}) if prompt == "look at this" && attachments == [image.path.display().to_string()])
         );
         assert!(state.input_editor().attachments().is_empty());
 
@@ -4812,14 +4813,16 @@ mod tests {
 
         state.set_input("   ".to_owned());
 
-        assert!(state.submit().is_none());
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.send_prompt(&commands, state.input());
+        assert!(received.try_recv().is_err());
         assert!(!state.busy);
 
         state.set_input("  explain this  ".to_owned());
 
-        assert_eq!(
-            state.submit().map(|submitted| submitted.text),
-            Some("explain this".to_owned())
+        state.send_prompt(&commands, state.input());
+        assert!(
+            matches!(received.try_recv(), Ok(crate::bridge::TuiCommand::Submit {prompt,..}) if prompt == "explain this")
         );
         assert!(state.busy);
         assert!(state.input().is_empty());

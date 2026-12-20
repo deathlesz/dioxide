@@ -4,7 +4,6 @@ use crate::bridge::{ProcessReply, TuiCommand};
 use crate::state::AppState;
 use dx_core::event::ProcessState;
 use ratatui::crossterm::event::KeyCode;
-use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Activity {
@@ -124,7 +123,7 @@ impl Activity {
         }
     }
 
-    pub fn key(state: &mut AppState, key: KeyCode, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn key(state: &mut AppState, key: KeyCode, commands: &crate::bridge::TuiCommandSender) {
         let mut drawer = std::mem::take(&mut state.activity);
         // The rows borrow the state, so the actions below are collected and
         // applied once the drawer is back in place.

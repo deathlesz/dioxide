@@ -4109,7 +4109,7 @@ fn empty_snapshot(scope: dx_core::metrics::UsageScope) -> dx_core::metrics::Usag
 }
 
 fn drain_commands(
-    received: &mut tokio::sync::mpsc::UnboundedReceiver<dx_tui::bridge::TuiCommand>,
+    received: &mut tokio::sync::mpsc::Receiver<dx_tui::bridge::TuiCommand>,
 ) -> Vec<dx_tui::bridge::TuiCommand> {
     let mut commands = Vec::new();
     while let Ok(command) = received.try_recv() {
@@ -4123,11 +4123,10 @@ fn usage_tabs_render_each_scope() {
     use dx_core::metrics::UsageScope;
     use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
     use dx_tui::state::UsagePanelScope;
-    use tokio::sync::mpsc;
 
     let mut app = state();
     app.set_input("keep this draft");
-    let (commands, mut received) = mpsc::unbounded_channel();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
     let before_entries = app.transcript.entries.clone();
     let before_usage = app.active_usage().clone();
     let before_footer = draw(&mut app, 180, 80).lines().last().unwrap().to_owned();
@@ -4640,10 +4639,9 @@ fn usage_tabs_render_each_scope() {
 fn usage_panel_empty_history_and_quota_unavailable() {
     use dx_core::metrics::UsageScope;
     use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
-    use tokio::sync::mpsc;
 
     let mut app = state();
-    let (commands, mut received) = mpsc::unbounded_channel();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
 
     app.open_usage_panel(&commands);
     let opened = drain_commands(&mut received);
@@ -4713,11 +4711,10 @@ fn usage_panel_empty_history_and_quota_unavailable() {
 fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
     use dx_core::metrics::UsageScope;
     use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
-    use tokio::sync::mpsc;
 
     let mut app = state();
     app.set_input("draft stays");
-    let (commands, mut received) = mpsc::unbounded_channel();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
 
     app.open_usage_panel(&commands);
     let opened = drain_commands(&mut received);
@@ -4772,10 +4769,9 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
 #[test]
 fn usage_context_without_performance_samples() {
     use dx_tui::bridge::TuiCommand;
-    use tokio::sync::mpsc;
 
     let mut app = state();
-    let (commands, mut received) = mpsc::unbounded_channel();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
     app.open_usage_panel(&commands);
     let opened = drain_commands(&mut received);
     let (panel_generation, request_generation, scope) = opened
@@ -4819,10 +4815,9 @@ fn usage_context_without_performance_samples() {
 fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
     use dx_core::metrics::UsageScope;
     use dx_tui::bridge::TuiCommand;
-    use tokio::sync::mpsc;
 
     let mut app = state();
-    let (commands, mut received) = mpsc::unbounded_channel();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
     app.open_usage_panel(&commands);
     drain_commands(&mut received);
     app.toggle_usage_scope(&commands);

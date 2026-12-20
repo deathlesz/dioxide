@@ -3,6 +3,10 @@ use super::{AppState, HISTORY_PROMPT_CAP};
 /// The prompt ring a recall walks and the position inside it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PromptHistory {
+    /// Whether the cross-session ring has been loaded on demand.
+    pub(crate) loaded: bool,
+    /// Whether a load request is already in flight.
+    pub(crate) requested: bool,
     /// Prompts from earlier sessions in this project, newest first.
     pub(crate) earlier: Vec<String>,
     /// Prompts sent in this session, newest first.
@@ -21,6 +25,18 @@ impl AppState {
         }
 
         self.history.earlier = snapshot.prompts;
+        self.history.loaded = true;
+        self.history.requested = true;
+    }
+
+    /// Whether pressing Up should ask for the cross-session prompt ring.
+    pub fn history_needs_load(&self) -> bool {
+        !self.history.loaded && !self.history.requested
+    }
+
+    /// Mark the one on-demand history load as requested.
+    pub fn mark_history_requested(&mut self) {
+        self.history.requested = true;
     }
 
     /// Remember a prompt this session sent, newest first.

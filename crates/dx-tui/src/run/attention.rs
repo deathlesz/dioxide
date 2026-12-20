@@ -152,7 +152,7 @@ fn unread_member_detail(state: &AppState, event: &UiEvent) -> bool {
 /// stream always coalesce, so a member's tokens cost one apply per frame.
 #[doc(hidden)]
 pub fn drain_events(
-    receiver: &mut mpsc::UnboundedReceiver<UiEvent>,
+    receiver: &mut mpsc::Receiver<UiEvent>,
     state: &mut AppState,
     attention: &mut Attention,
 ) -> Drained {
@@ -451,12 +451,12 @@ mod tests {
 
     #[test]
     fn the_event_drain_is_budgeted_and_leaves_the_rest_queued() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8192);
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
         let mut state = state();
 
         for _ in 0..(MAX_EVENTS_PER_FRAME + 10) {
-            tx.send(UiEvent::from(AgentEvent::TextDelta {
+            tx.try_send(UiEvent::from(AgentEvent::TextDelta {
                 text: "x".to_owned(),
             }))
             .unwrap();
@@ -492,12 +492,12 @@ mod tests {
 
     #[test]
     fn member_tokens_for_a_member_that_is_not_on_screen_apply_nothing() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8192);
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
         let mut state = state();
 
         for _ in 0..MAX_EVENTS_PER_FRAME {
-            tx.send(member_delta("a2", "token ")).unwrap();
+            tx.try_send(member_delta("a2", "token ")).unwrap();
         }
 
         let drained = drain_events(&mut rx, &mut state, &mut attention);
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn unread_member_reasoning_is_kept_for_opening_the_view_mid_stream() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8192);
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
         let mut state = state();
 
@@ -523,7 +523,7 @@ mod tests {
         });
 
         for chunk in ["first ", "second", " third"] {
-            tx.send(member_reasoning("a2", chunk)).unwrap();
+            tx.try_send(member_reasoning("a2", chunk)).unwrap();
         }
 
         let drained = drain_events(&mut rx, &mut state, &mut attention);
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn the_viewed_members_tokens_arrive_joined_and_structural_events_still_apply() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8192);
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
         let mut state = state();
 
@@ -577,7 +577,7 @@ mod tests {
         });
 
         // One frame's worth of messages: a structural event among the tokens.
-        tx.send(UiEvent::from(AgentEvent::AgentEvent {
+        tx.try_send(UiEvent::from(AgentEvent::AgentEvent {
             agent: "a2".to_owned(),
             event: Box::new(AgentEvent::ToolCallStarted {
                 parent_call_id: None,
@@ -589,7 +589,7 @@ mod tests {
         .unwrap();
 
         for _ in 1..MAX_EVENTS_PER_FRAME {
-            tx.send(member_delta("a2", "token ")).unwrap();
+            tx.try_send(member_delta("a2", "token ")).unwrap();
         }
 
         let drained = drain_events(&mut rx, &mut state, &mut attention);
@@ -610,37 +610,37 @@ mod tests {
 
     #[test]
     fn a_backlogged_drain_coalesces_deltas_and_drops_only_progress() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8192);
         let mut attention = Attention::new(std::sync::Arc::new(RecordingNotifier::default()));
         let mut state = state();
 
-        tx.send(UiEvent::from(AgentEvent::ToolCallStarted {
+        tx.try_send(UiEvent::from(AgentEvent::ToolCallStarted {
             parent_call_id: None,
             call_id: "call-1".to_owned(),
             tool: "bash".to_owned(),
             arguments: serde_json::json!({}),
         }))
         .unwrap();
-        tx.send(UiEvent::from(AgentEvent::ToolProgress {
+        tx.try_send(UiEvent::from(AgentEvent::ToolProgress {
             call_id: "call-1".to_owned(),
             chunk: "display only".to_owned(),
             truncated: false,
         }))
         .unwrap();
-        tx.send(UiEvent::from(AgentEvent::Warning {
+        tx.try_send(UiEvent::from(AgentEvent::Warning {
             message: "keep me".to_owned(),
         }))
         .unwrap();
 
         for _ in 0..509 {
-            tx.send(UiEvent::from(AgentEvent::TextDelta {
+            tx.try_send(UiEvent::from(AgentEvent::TextDelta {
                 text: "x".to_owned(),
             }))
             .unwrap();
         }
 
         for _ in 0..EVENT_BACKLOG_HIGH_WATER {
-            tx.send(UiEvent::from(AgentEvent::TextDelta {
+            tx.try_send(UiEvent::from(AgentEvent::TextDelta {
                 text: "y".to_owned(),
             }))
             .unwrap();

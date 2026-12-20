@@ -291,7 +291,6 @@ impl ChildInputs<'_> {
             catalog: Arc::new(RwLock::new(Vec::new())),
             events: env.events.clone(),
             roles: settings.agents.roles.clone(),
-            wake_on_finish: settings.agents.wake_on_finish,
             wake,
             task_writer: task_records,
             spawn_gates: Default::default(),

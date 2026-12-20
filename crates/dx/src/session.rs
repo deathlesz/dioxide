@@ -538,7 +538,7 @@ struct OpenJournal {
 enum WriterState {
     Pending,
     Healthy(OpenJournal),
-    Failed { held: Option<OpenJournal> },
+    Failed { _held: Option<OpenJournal> },
 }
 
 /// Shared by the sealed writer, its failed pause outcomes and retirement.
@@ -830,9 +830,9 @@ impl JournalWriter {
         params: &JournalParams,
         error: impl std::fmt::Display,
     ) -> SessionError {
-        let previous = std::mem::replace(state, WriterState::Failed { held: None });
+        let previous = std::mem::replace(state, WriterState::Failed { _held: None });
         if let WriterState::Healthy(open) = previous {
-            *state = WriterState::Failed { held: Some(open) };
+            *state = WriterState::Failed { _held: Some(open) };
         }
         let _ = self.failure.set(format!(
             "{error}; correct the storage issue and run /resume {}",
@@ -1060,6 +1060,7 @@ impl SessionJournal {
     }
 
     /// Reopen a session for resume, acquiring the exclusive writer lock.
+    #[cfg(test)]
     pub async fn open(
         paths: &StatePaths,
         id: &SessionId,
@@ -1166,18 +1167,12 @@ impl SessionJournal {
         *self.writer.in_flight.borrow() != 0
     }
 
-    pub async fn wait_for_failure(&self) {
-        let failed = self.writer.failed.notified();
-        if self.failure().is_none() {
-            failed.await;
-        }
-    }
-
+    #[cfg(test)]
     pub async fn release_failed(&self) -> Result<(), SessionError> {
         let writer = Arc::clone(&self.writer);
         tokio::task::spawn_blocking(move || {
-            if let WriterState::Failed { held } = &mut *writer.lock() {
-                drop(held.take());
+            if let WriterState::Failed { _held } = &mut *writer.lock() {
+                drop(_held.take());
             }
         })
         .await
@@ -1197,19 +1192,6 @@ impl SessionJournal {
             .fail_next_write_containing
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(needle.into());
-    }
-
-    /// Hold the next record write until the returned handle is released.
-    #[cfg(test)]
-    pub(crate) fn hold_next_write_for_test(&self) -> std::sync::Arc<WriteHold> {
-        let hold = std::sync::Arc::new(WriteHold::default());
-        *self
-            .writer
-            .hold_next_write
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&hold));
-
-        hold
     }
 
     /// Hold the next record write whose rendered bytes contain `needle`.

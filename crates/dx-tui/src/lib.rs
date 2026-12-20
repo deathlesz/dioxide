@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod clipboard;
 pub mod commands;
 pub mod edit;
+pub mod files;
 mod fuzzy;
 pub mod images;
 mod input;

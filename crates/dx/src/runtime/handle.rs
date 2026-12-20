@@ -4,19 +4,40 @@
 //! awaits its oneshot reply. Admission is acknowledged before any publication
 //! that might need the caller to drain the event stream.
 
+use dx_core::Secret;
 use dx_core::agent::TurnOutcome;
+use dx_core::metrics::UsageScope;
 use dx_core::policy::Mode;
+use dx_core::provider::ReasoningEffort;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::actor::{self, ActorCommand};
 use super::open::{OpenOptions, SessionError};
+use super::requests::{
+    AttachmentInput, MemberHistory, ProcessDetail, ProcessOutput, SessionSummary, SkillSummary,
+    UsageSnapshotReply,
+};
 use super::shutdown::{CancelAllRequest, SessionShutdown};
 use super::stream::{SessionEvent, TurnId};
 use super::subscriptions::{
-    AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot, TasksSnapshot, Versioned,
-    WatchHub,
+    AgentsSnapshot, AuthSnapshot, CatalogSnapshot, ContextSnapshot, LimitsSnapshot, McpSnapshot,
+    ProcessesSnapshot, QueueSnapshot, ReasoningSnapshot, SideAnswerSnapshot, TasksSnapshot,
+    Versioned, WatchHub,
 };
 use crate::model_select::ModelPin;
+
+/// The session state the controller opened with, before any turn runs.
+#[derive(Debug, Clone)]
+pub struct StartupInfo {
+    pub session_id: String,
+    pub project_root: std::path::PathBuf,
+    pub model: String,
+    pub mode: Mode,
+    pub reasoning_effort: ReasoningEffort,
+    pub supports_reasoning: Option<bool>,
+    pub context_limit: Option<u64>,
+    pub usage: Vec<dx_core::journal::UsageRecord>,
+}
 
 /// One user prompt and its ordered attachment identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +71,7 @@ pub struct SessionHandle {
     commands: Option<mpsc::Sender<ActorCommand>>,
     watches: std::sync::Arc<WatchHub>,
     warnings: std::sync::Arc<[String]>,
+    startup: StartupInfo,
     shutdown: std::sync::Arc<SessionShutdown>,
 }
 
@@ -70,6 +92,7 @@ impl SessionHandle {
         commands: mpsc::Sender<ActorCommand>,
         watches: std::sync::Arc<WatchHub>,
         warnings: std::sync::Arc<[String]>,
+        startup: StartupInfo,
         shutdown: std::sync::Arc<SessionShutdown>,
         #[cfg(test)] publisher: &super::stream::Publisher,
         #[cfg(test)] process_exits: tokio::sync::broadcast::Receiver<dx_tools::ProcessExit>,
@@ -84,6 +107,7 @@ impl SessionHandle {
             commands: Some(commands),
             watches,
             warnings,
+            startup,
             shutdown,
         }
     }
@@ -98,7 +122,12 @@ impl SessionHandle {
         &self.warnings
     }
 
-    async fn request<T>(
+    /// The session state this controller opened with.
+    pub fn startup_info(&self) -> &StartupInfo {
+        &self.startup
+    }
+
+    pub(super) async fn request<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> ActorCommand,
     ) -> Result<T, SessionError> {
@@ -303,6 +332,192 @@ impl SessionHandle {
             .await
     }
 
+    pub async fn dequeue(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Dequeue { reply }).await
+    }
+
+    pub async fn fork(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Fork { reply }).await
+    }
+
+    pub async fn handoff(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Handoff { reply }).await
+    }
+
+    pub async fn rewind(&self, user_index: usize) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Rewind { user_index, reply })
+            .await
+    }
+
+    pub async fn new_session(
+        &self,
+        mode: Option<Mode>,
+        seed: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::NewSession { mode, seed, reply })
+            .await
+    }
+
+    pub async fn remove_attachment(&self, id: String) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::RemoveAttachment { id, reply })
+            .await
+    }
+
+    pub async fn activate_skill(
+        &self,
+        name: String,
+        value: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ActivateSkill { name, value, reply })
+            .await
+    }
+
+    pub async fn set_reasoning_effort(&self, effort: ReasoningEffort) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::SetReasoningEffort { effort, reply })
+            .await
+    }
+
+    pub async fn stop_process(&self, id: String) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::StopProcess { id, reply })
+            .await
+    }
+
+    /// `epoch` is the session that requested the image, before any asynchronous preparation.
+    pub async fn attach(&self, epoch: u64, input: AttachmentInput) -> Result<String, SessionError> {
+        self.request(|reply| ActorCommand::Attach {
+            epoch,
+            input,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn inspect_process(&self, id: String) -> Result<ProcessDetail, SessionError> {
+        self.request(|reply| ActorCommand::InspectProcess { id, reply })
+            .await
+    }
+
+    pub async fn process_output(&self, id: String) -> Result<ProcessOutput, SessionError> {
+        self.request(|reply| ActorCommand::ProcessOutput { id, reply })
+            .await
+    }
+
+    pub async fn processes_snapshot(&self) -> Result<ProcessesSnapshot, SessionError> {
+        self.request(|reply| ActorCommand::ProcessesSnapshot { reply })
+            .await
+    }
+
+    pub async fn member_history(&self, agent: String) -> Result<MemberHistory, SessionError> {
+        self.request(|reply| ActorCommand::MemberHistory { agent, reply })
+            .await
+    }
+
+    pub async fn usage_snapshot(
+        &self,
+        scope: UsageScope,
+    ) -> Result<UsageSnapshotReply, SessionError> {
+        self.request(|reply| ActorCommand::UsageSnapshot { scope, reply })
+            .await
+    }
+
+    pub async fn open_usage_limits(&self, request_id: u64) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::OpenUsageLimits { request_id, reply })
+            .await
+    }
+
+    pub async fn close_usage_limits(&self, request_id: u64) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::CloseUsageLimits { request_id, reply })
+            .await
+    }
+
+    pub async fn save_api_key(
+        &self,
+        provider: &'static str,
+        key: Secret,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::SaveApiKey {
+            provider,
+            key,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chatgpt_login(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptLogin { reply })
+            .await
+    }
+
+    pub async fn chatgpt_paste(&self, key: Secret) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptPaste { key, reply })
+            .await
+    }
+
+    pub async fn chatgpt_cancel(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptCancel { reply })
+            .await
+    }
+
+    pub async fn logout(&self, provider: String) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Logout { provider, reply })
+            .await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
+        self.request(|reply| ActorCommand::ListSessions { reply })
+            .await
+    }
+
+    pub async fn skills(&self) -> Result<Vec<SkillSummary>, SessionError> {
+        self.request(|reply| ActorCommand::Skills { reply }).await
+    }
+
+    pub async fn prompt_history(&self) -> Result<Vec<String>, SessionError> {
+        self.request(|reply| ActorCommand::PromptHistory { reply })
+            .await
+    }
+
+    pub async fn btw(&self, id: u64, question: String) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Btw {
+            id,
+            question,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn btw_cancel(&self, id: u64) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::BtwCancel { id, reply })
+            .await
+    }
+
+    pub async fn swarm(
+        &self,
+        command: dx_session::swarm::SwarmCommand,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Swarm { command, reply })
+            .await
+    }
+
+    pub async fn message_member(&self, target: String, text: String) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::MessageMember {
+            target,
+            text,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn catalog_snapshot(&self) -> Result<CatalogSnapshot, SessionError> {
+        self.request(|reply| ActorCommand::CatalogSnapshot { reply })
+            .await
+    }
+
+    pub async fn mcp_snapshot(&self) -> Result<McpSnapshot, SessionError> {
+        self.request(|reply| ActorCommand::McpSnapshot { reply })
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn fail_next_journal_write(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::FailNextJournalWrite { reply })
@@ -359,6 +574,34 @@ impl SessionHandle {
 
     pub fn watch_context(&self) -> watch::Receiver<Versioned<ContextSnapshot>> {
         self.watches.subscribe_context()
+    }
+
+    pub fn watch_reasoning(&self) -> watch::Receiver<Versioned<ReasoningSnapshot>> {
+        self.watches.subscribe_reasoning()
+    }
+
+    pub fn watch_catalog(&self) -> watch::Receiver<Versioned<CatalogSnapshot>> {
+        self.watches.subscribe_catalog()
+    }
+
+    pub fn watch_mcp(&self) -> watch::Receiver<Versioned<McpSnapshot>> {
+        self.watches.subscribe_mcp()
+    }
+
+    pub fn watch_auth(&self) -> watch::Receiver<Versioned<AuthSnapshot>> {
+        self.watches.subscribe_auth()
+    }
+
+    pub fn watch_chatgpt_login(&self) -> watch::Receiver<Versioned<Option<Secret>>> {
+        self.watches.subscribe_chatgpt_login()
+    }
+
+    pub fn watch_limits(&self) -> watch::Receiver<Versioned<LimitsSnapshot>> {
+        self.watches.subscribe_limits()
+    }
+
+    pub fn watch_btw(&self) -> watch::Receiver<Versioned<SideAnswerSnapshot>> {
+        self.watches.subscribe_btw()
     }
 }
 
@@ -417,6 +660,11 @@ impl SessionEvents {
         shutdown: std::sync::Arc<SessionShutdown>,
     ) -> Self {
         Self { receiver, shutdown }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_full(&self) -> bool {
+        self.receiver.capacity() == 0
     }
 
     pub async fn recv(&mut self) -> Option<SessionEvent> {

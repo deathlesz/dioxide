@@ -14,6 +14,7 @@ use dx_core::error::ProviderFailure;
 use dx_core::event::{AgentEvent, EventEmitter, EventSink};
 use dx_core::policy::Mode;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 /// How many records may wait in the production session stream.
@@ -69,9 +70,17 @@ pub enum SessionTransition {
     SessionChanged {
         session_id: String,
     },
+    HistoryRestored {
+        entries: Vec<dx_core::event::HistoryEntry>,
+    },
+    Rewound {
+        entries: Vec<dx_core::event::HistoryEntry>,
+        prompt: String,
+    },
     ModeChanged {
         mode: Mode,
     },
+    /// A user-initiated mode switch, with the mode it left for the divider.
     ModelChanged {
         model: String,
         supports_reasoning: Option<bool>,
@@ -82,6 +91,47 @@ pub enum SessionTransition {
     QueueUpdated {
         items: Vec<String>,
         paused: bool,
+    },
+    SkillLoaded {
+        name: String,
+        content: String,
+        truncated: bool,
+    },
+    AttachmentAdded {
+        id: String,
+        path: String,
+        media_type: String,
+        width: u32,
+        height: u32,
+        bytes: u64,
+    },
+    AttachmentRemoved {
+        path: String,
+    },
+    PendingInputRetracted {
+        steering: Vec<String>,
+        follow_ups: Vec<String>,
+    },
+    MemberMessage {
+        target: String,
+        text: String,
+    },
+    SwarmCard {
+        name: String,
+        task: String,
+    },
+    SwarmSnapshot {
+        view: super::requests::SwarmView,
+    },
+    ProcessProgress {
+        process_id: String,
+        chunk: String,
+        truncated: bool,
+        reset: bool,
+    },
+    /// Running process rows in the session's current process table.
+    Processes {
+        processes: Vec<dx_tools::ProcessSnapshot>,
     },
 }
 
@@ -289,19 +339,45 @@ impl Publisher {
     }
 
     async fn send_record(&self, kind: EventKind, cancel: &CancellationToken) -> bool {
-        #[cfg(test)]
-        let _member_wait = matches!(self.origin, Origin::Member { .. })
-            .then(|| MemberWaitGuard::new(Arc::clone(&self.stream.member_waiting)));
-        let permit = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return false,
-            permit = self.stream.sender.reserve() => match permit {
-                Ok(permit) => permit,
-                Err(_) => return false,
-            },
+        // The actor's pause announcement is the one member-pause record for a
+        // cancellation; a paused member's own late state report must not
+        // duplicate it on a healthy stream.
+        let duplicate_member_pause = matches!(self.origin, Origin::Member { .. })
+            && matches!(
+                &kind,
+                EventKind::Agent { event, .. }
+                    if matches!(
+                        event.as_ref(),
+                        AgentEvent::MemberState {
+                            status: dx_core::subagent::ChildStatus::Paused,
+                            ..
+                        }
+                    )
+            );
+        if duplicate_member_pause && cancel.is_cancelled() {
+            return false;
+        }
+
+        // Cancellation interrupts a blocked reservation, but an immediately
+        // available slot still carries an event produced while the turn
+        // settles, such as a cancelled tool result or final turn boundary.
+        let permit = match self.stream.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(TrySendError::Closed(())) => return false,
+            Err(TrySendError::Full(())) => {
+                #[cfg(test)]
+                let _member_wait = matches!(self.origin, Origin::Member { .. })
+                    .then(|| MemberWaitGuard::new(Arc::clone(&self.stream.member_waiting)));
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return false,
+                    permit = self.stream.sender.reserve() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return false,
+                    },
+                }
+            }
         };
-        #[cfg(test)]
-        drop(_member_wait);
 
         let mut next = self
             .stream
@@ -443,6 +519,87 @@ mod tests {
                 failure: None
             } if **event == last
         ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_keeps_final_events_when_the_stream_has_capacity() {
+        let (publisher, mut receiver) = Publisher::open(4);
+        let turn = TurnId::new(3);
+        let scoped = publisher.turn(2, turn);
+        let cancel = CancellationToken::new();
+        let emitter = scoped.emitter(cancel.clone());
+        cancel.cancel();
+
+        let cancelled_tool = AgentEvent::ToolResult {
+            call_id: "call-1".to_owned(),
+            parent_call_id: None,
+            nested_arguments: None,
+            tool: "bash".to_owned(),
+            status: ToolStatus::Indeterminate,
+            content: "cancelled while running".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+        };
+        let error = AgentEvent::Error {
+            message: "turn cancelled while waiting for the model".to_owned(),
+        };
+        let finished = AgentEvent::TurnFinished {
+            turn: 1,
+            reason: dx_core::agent::TurnFinishReason::Cancelled,
+        };
+        assert!(
+            emitter.send(cancelled_tool.clone()).await,
+            "an available slot still carries the cancelled tool settlement"
+        );
+        assert!(
+            emitter.send(error.clone()).await,
+            "an available slot still carries the cancellation error"
+        );
+        assert!(
+            emitter.send(finished.clone()).await,
+            "an available slot still carries the turn boundary"
+        );
+
+        let first = receiver.recv().await.expect("tool result record");
+        assert!(matches!(
+            first.kind,
+            EventKind::Agent { event, .. } if *event == cancelled_tool
+        ));
+        let second = receiver.recv().await.expect("error record");
+        assert!(matches!(
+            second.kind,
+            EventKind::Agent { event, .. } if *event == error
+        ));
+        let third = receiver.recv().await.expect("finished record");
+        assert!(matches!(
+            third.kind,
+            EventKind::Agent { event, .. } if *event == finished
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_suppresses_a_members_late_pause_announcement() {
+        let (publisher, mut receiver) = Publisher::open(4);
+        let cancel = CancellationToken::new();
+        let emitter = publisher.member(2, "a1").emitter(cancel.clone());
+        cancel.cancel();
+
+        assert!(
+            !emitter
+                .send(AgentEvent::MemberState {
+                    agent: "a1".to_owned(),
+                    name: None,
+                    status: dx_core::subagent::ChildStatus::Paused,
+                    queued: false,
+                })
+                .await,
+            "the actor's pause cursor is the member's only pause announcement"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "no suppressed event consumes stream capacity"
+        );
     }
 
     #[tokio::test]

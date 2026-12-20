@@ -1,8 +1,9 @@
 //! Channels connecting the TUI to the agent driver task.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 use dx_core::event::{AgentEvent, HistoryEntry, ProcessState};
@@ -27,6 +28,7 @@ pub enum TuiCommand {
     /// An ordinary coordinator submission: the typed prompt plus the stable
     /// identities of the inline images it carries, in draft order.
     Submit {
+        admission: Option<u64>,
         prompt: String,
         attachments: Vec<String>,
     },
@@ -81,6 +83,8 @@ pub enum TuiCommand {
         seed: Option<String>,
     },
     ResumeSession(String),
+    /// Load the cross-session prompt ring for composer recall, on demand.
+    LoadHistory,
     /// Copy the active conversation into a new independent session and switch
     /// to it. Refused while a turn is running, a swarm is active, or pending
     /// input exists.
@@ -102,6 +106,7 @@ pub enum TuiCommand {
     /// `value` substituted for every `$ARGUMENTS` and one model turn started
     /// when a value is attached.
     ActivateSkill {
+        admission: Option<u64>,
         name: String,
         value: Option<String>,
     },
@@ -728,6 +733,16 @@ impl<T> ScopedSender<T> {
     pub fn send(&self, value: T) -> Result<(), watch::error::SendError<Versioned<T>>> {
         self.tx.send(Versioned::new(self.epoch.current(), value))
     }
+
+    /// Publish a value stamped with the epoch it was computed for, even when
+    /// that session has since been left, so the consumer's gate can drop it.
+    pub fn send_at(
+        &self,
+        epoch: u64,
+        value: T,
+    ) -> Result<(), watch::error::SendError<Versioned<T>>> {
+        self.tx.send(Versioned::new(epoch, value))
+    }
 }
 
 /// Orders session-scoped snapshots against the `SessionChanged` the TUI has
@@ -755,6 +770,10 @@ impl<T> Default for EpochGate<T> {
 impl<T> EpochGate<T> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn accepts(&self, epoch: u64) -> bool {
+        epoch == self.applied
     }
 
     /// Adopt the next session once its `SessionChanged` is applied, returning
@@ -804,6 +823,11 @@ impl<T> EpochGate<T> {
 /// feature never touches the public event schema in `dx-core`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiControl {
+    /// A specific optimistic turn request never reached admission.
+    TurnRejected {
+        admission: u64,
+        message: String,
+    },
     /// A managed process's most recent display rows, preformatted.
     ProcessSnapshot {
         entries: Vec<String>,
@@ -954,6 +978,70 @@ impl From<UiControl> for UiEvent {
     }
 }
 
+/// Coalesced signals bypass both the normal action queue and event backpressure.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TerminalSignals {
+    pub quit: bool,
+    pub cancel: u64,
+    pub cancel_all: u64,
+}
+
+/// Bounded sender for terminal actions; a full queue refuses rather than
+/// accumulating work in memory.
+#[derive(Debug, Clone)]
+pub struct TuiCommandSender {
+    tx: mpsc::Sender<TuiCommand>,
+    refused: Arc<AtomicBool>,
+    signals: Option<watch::Sender<TerminalSignals>>,
+}
+
+impl TuiCommandSender {
+    pub fn send(&self, command: TuiCommand) -> Result<(), TrySendError<TuiCommand>> {
+        if let Some(signals) = &self.signals
+            && matches!(
+                command,
+                TuiCommand::Cancel | TuiCommand::CancelAll | TuiCommand::Quit
+            )
+        {
+            if signals.is_closed() {
+                return Err(TrySendError::Closed(command));
+            }
+            signals.send_modify(|signal| match command {
+                TuiCommand::Cancel => signal.cancel = signal.cancel.wrapping_add(1),
+                TuiCommand::CancelAll => signal.cancel_all = signal.cancel_all.wrapping_add(1),
+                TuiCommand::Quit => signal.quit = true,
+                _ => unreachable!(),
+            });
+            return Ok(());
+        }
+        match self.tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(error @ TrySendError::Full(_)) => {
+                self.refused.store(true, Ordering::Release);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn take_refusal(&self) -> bool {
+        self.refused.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Build the bounded action channel and its receiver.
+pub fn command_channel() -> (TuiCommandSender, mpsc::Receiver<TuiCommand>) {
+    let (tx, rx) = mpsc::channel(64);
+    (
+        TuiCommandSender {
+            tx,
+            refused: Arc::new(AtomicBool::new(false)),
+            signals: None,
+        },
+        rx,
+    )
+}
+
 /// The TUI end of the connection plus the question router for the agent.
 ///
 /// State arrives through two unordered mechanisms: the frontend bus
@@ -981,13 +1069,13 @@ impl From<UiControl> for UiEvent {
 /// state snapshots. `btw_rx` and `process_detail_rx` are ordered by their
 /// request ids; `limits_rx` is tagged with the panel generation that asked.
 pub struct TuiBridge {
-    pub command_tx: mpsc::UnboundedSender<TuiCommand>,
-    pub event_rx: mpsc::UnboundedReceiver<UiEvent>,
-    pub question_rx: mpsc::UnboundedReceiver<PendingQuestion>,
+    pub command_tx: TuiCommandSender,
+    pub event_rx: mpsc::Receiver<UiEvent>,
+    pub question_rx: mpsc::Receiver<PendingQuestion>,
     pub question_router: Arc<TuiQuestionRouter>,
     pub catalog_rx: watch::Receiver<CatalogSnapshot>,
     pub mcp_rx: watch::Receiver<McpSnapshot>,
-    pub btw_rx: mpsc::UnboundedReceiver<BtwUpdate>,
+    pub btw_rx: watch::Receiver<Option<BtwUpdate>>,
     pub limits_rx: watch::Receiver<LimitsSnapshot>,
     pub reasoning_rx: watch::Receiver<Versioned<ReasoningSnapshot>>,
     pub auth_rx: watch::Receiver<AuthSnapshot>,
@@ -997,7 +1085,7 @@ pub struct TuiBridge {
     pub files_rx: watch::Receiver<ProjectFilesSnapshot>,
     pub history_rx: watch::Receiver<HistorySnapshot>,
     pub process_rx: watch::Receiver<Versioned<ProcessSnapshot>>,
-    pub process_detail_rx: mpsc::UnboundedReceiver<ProcessReply>,
+    pub process_detail_rx: mpsc::Receiver<Versioned<ProcessReply>>,
     pub agents_rx: watch::Receiver<Versioned<AgentsSnapshot>>,
     pub tasks_rx: watch::Receiver<Versioned<TasksSnapshot>>,
     pub context_rx: watch::Receiver<Versioned<ContextSnapshot>>,
@@ -1005,13 +1093,15 @@ pub struct TuiBridge {
 
 /// Build the channels shared by the TUI and the agent task.
 pub fn bridge() -> (TuiBridge, TuiEndpoints) {
-    let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (question_tx, question_rx) = mpsc::unbounded_channel();
+    let (mut command_tx, command_rx) = command_channel();
+    let (signals, signal_rx) = watch::channel(TerminalSignals::default());
+    command_tx.signals = Some(signals);
+    let (event_tx, event_rx) = mpsc::channel(1024);
+    let (question_tx, question_rx) = mpsc::channel(8);
     let question_router = Arc::new(TuiQuestionRouter::new(question_tx));
     let (catalog_tx, catalog_rx) = watch::channel(CatalogSnapshot::Pending);
     let (mcp_tx, mcp_rx) = watch::channel(McpSnapshot::Pending);
-    let (btw_tx, btw_rx) = mpsc::unbounded_channel();
+    let (btw_tx, btw_rx) = watch::channel(None);
     let (limits_tx, limits_rx) = watch::channel(LimitsSnapshot::default());
     let session_epoch = SessionEpoch::new();
     let (reasoning_tx, reasoning_rx) = session_epoch.scoped(ReasoningSnapshot::Pending);
@@ -1022,7 +1112,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
     let (files_tx, files_rx) = watch::channel(ProjectFilesSnapshot::default());
     let (history_tx, history_rx) = watch::channel(HistorySnapshot::default());
     let (process_tx, process_rx) = session_epoch.scoped(ProcessSnapshot::Pending);
-    let (process_detail_tx, process_detail_rx) = mpsc::unbounded_channel();
+    let (process_detail_tx, process_detail_rx) = mpsc::channel(64);
     let (agents_tx, agents_rx) = session_epoch.scoped(AgentsSnapshot::default());
     let (tasks_tx, tasks_rx) = session_epoch.scoped(TasksSnapshot::default());
     let (context_tx, context_rx) = session_epoch.scoped(ContextSnapshot::default());
@@ -1052,6 +1142,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
         },
         TuiEndpoints {
             command_rx,
+            signal_rx,
             event_tx,
             session_epoch,
             catalog_tx,
@@ -1076,14 +1167,15 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
 
 /// The driver-side ends of the same channels.
 pub struct TuiEndpoints {
-    pub command_rx: mpsc::UnboundedReceiver<TuiCommand>,
-    pub event_tx: mpsc::UnboundedSender<UiEvent>,
+    pub signal_rx: watch::Receiver<TerminalSignals>,
+    pub command_rx: mpsc::Receiver<TuiCommand>,
+    pub event_tx: mpsc::Sender<UiEvent>,
     /// The epoch the session-scoped senders below stamp their values with. The
     /// driver advances it once per `SessionChanged` it publishes.
     pub session_epoch: SessionEpoch,
     pub catalog_tx: watch::Sender<CatalogSnapshot>,
     pub mcp_tx: watch::Sender<McpSnapshot>,
-    pub btw_tx: mpsc::UnboundedSender<BtwUpdate>,
+    pub btw_tx: watch::Sender<Option<BtwUpdate>>,
     pub limits_tx: watch::Sender<LimitsSnapshot>,
     pub reasoning_tx: ScopedSender<ReasoningSnapshot>,
     pub auth_tx: watch::Sender<AuthSnapshot>,
@@ -1093,7 +1185,7 @@ pub struct TuiEndpoints {
     pub files_tx: watch::Sender<ProjectFilesSnapshot>,
     pub history_tx: watch::Sender<HistorySnapshot>,
     pub process_tx: ScopedSender<ProcessSnapshot>,
-    pub process_detail_tx: mpsc::UnboundedSender<ProcessReply>,
+    pub process_detail_tx: mpsc::Sender<Versioned<ProcessReply>>,
     pub agents_tx: ScopedSender<AgentsSnapshot>,
     pub tasks_tx: ScopedSender<TasksSnapshot>,
     pub context_tx: ScopedSender<ContextSnapshot>,
@@ -1102,6 +1194,20 @@ pub struct TuiEndpoints {
 #[cfg(test)]
 mod tests {
     use super::{EpochGate, SessionEpoch, Versioned};
+
+    #[test]
+    fn full_action_queue_refuses_work_but_not_cancellation_or_quit() {
+        let (terminal, endpoints) = super::bridge();
+        let actions = terminal.command_tx;
+        while actions.send(super::TuiCommand::ListSessions).is_ok() {}
+        assert!(actions.take_refusal());
+        actions.send(super::TuiCommand::Cancel).unwrap();
+        actions.send(super::TuiCommand::CancelAll).unwrap();
+        actions.send(super::TuiCommand::Quit).unwrap();
+        assert!(!actions.take_refusal());
+        let signals = endpoints.signal_rx.borrow();
+        assert!(signals.quit && signals.cancel != 0 && signals.cancel_all != 0);
+    }
 
     #[test]
     fn a_snapshot_for_the_session_on_screen_is_applied() {

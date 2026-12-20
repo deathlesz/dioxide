@@ -12,7 +12,6 @@ use dx_core::event::AgentEvent;
 use dx_core::journal::UsageRecord;
 use dx_core::subagent::ChildStatus;
 use dx_core::tool::ToolStatus;
-use tokio::sync::mpsc;
 
 use crate::bridge::TuiCommand;
 use crate::transcript::TranscriptLayout;
@@ -619,7 +618,7 @@ impl AppState {
     /// The drawers that list members all open a member this way, so the report
     /// text, the visible destination, and the request for the member's journal
     /// never drift apart.
-    pub fn show_member(&mut self, agent: &str, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn show_member(&mut self, agent: &str, commands: &crate::bridge::TuiCommandSender) {
         let Some(view) = self
             .agents
             .views

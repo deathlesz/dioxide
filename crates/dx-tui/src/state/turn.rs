@@ -4,6 +4,8 @@ use dx_core::TurnFinishReason;
 use dx_core::usage::Total;
 
 use super::{AppState, Entry};
+use crate::bridge::{TuiCommand, TuiCommandSender};
+use crate::edit::Editor;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TurnDisplay {
@@ -25,6 +27,8 @@ pub(crate) struct TurnState {
     pub(crate) spinner_phase: usize,
     /// The UI asked for a turn and is waiting for it to start.
     pub(crate) awaiting: bool,
+    admission: u64,
+    pub(super) pending_draft: Option<Editor>,
     /// Display-only telemetry from the live turn, never journaled.
     pub(crate) display: Option<TurnDisplay>,
 }
@@ -35,6 +39,7 @@ impl AppState {
     pub(super) fn begin_turn(&mut self, turn: u64) {
         self.busy = true;
         self.turn.awaiting = false;
+        self.turn.pending_draft = None;
         self.turn.started = Some(Instant::now());
         self.turn.display = Some(TurnDisplay {
             mode: self.header.mode,
@@ -51,7 +56,81 @@ impl AppState {
     pub fn request_turn(&mut self, status: impl Into<String>) {
         self.busy = true;
         self.turn.awaiting = true;
+        self.turn.admission = self.turn.admission.wrapping_add(1);
+        self.turn.pending_draft = None;
         self.set_status(status);
+    }
+
+    /// Keep the original editor (including image identities and addresses) until
+    /// this request starts or the adapter explicitly refuses it.
+    pub fn send_prompt(&mut self, commands: &TuiCommandSender, text: String) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let admission = self.turn.admission.wrapping_add(1);
+        if commands
+            .send(TuiCommand::Submit {
+                admission: Some(admission),
+                prompt: text.to_owned(),
+                attachments: self.input.attachment_ids(),
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        self.record_prompt(text);
+        self.note_composer_activity();
+        self.request_turn("requesting the model…");
+        self.turn.pending_draft = Some(self.input.clone());
+        self.input.clear();
+        self.input.take_removed_attachments();
+        self.refresh_completions();
+        self.jump_to_latest();
+    }
+
+    pub fn send_skill(
+        &mut self,
+        commands: &TuiCommandSender,
+        name: &str,
+        value: Option<String>,
+        argument: &str,
+    ) {
+        let admission = value.as_ref().map(|_| self.turn.admission.wrapping_add(1));
+        let draft = Editor::from_text(format!("/skill {argument}"));
+        if commands
+            .send(TuiCommand::ActivateSkill {
+                admission,
+                name: name.to_owned(),
+                value,
+            })
+            .is_err()
+        {
+            self.restore_draft(draft);
+            return;
+        }
+        if admission.is_some() {
+            self.request_turn("requesting the model…");
+            self.turn.pending_draft = Some(draft);
+        }
+        self.set_status(format!("loading skill {name}…"));
+    }
+
+    fn restore_draft(&mut self, draft: Editor) {
+        self.input.prepend_draft(draft);
+        self.refresh_completions();
+    }
+
+    pub(super) fn reject_turn(&mut self, admission: u64, message: String) {
+        if self.turn.awaiting
+            && self.turn.admission == admission
+            && let Some(draft) = self.turn.pending_draft.take()
+        {
+            self.abandon_awaiting_turn();
+            self.restore_draft(draft);
+        }
+        self.push_info(format!("warning: {message}"));
     }
 
     /// The turn ended: clear the busy state and return the summary card it
@@ -63,6 +142,7 @@ impl AppState {
     pub(super) fn finish_turn(&mut self, reason: TurnFinishReason) -> Option<Entry> {
         self.busy = false;
         self.turn.awaiting = false;
+        self.turn.pending_draft = None;
 
         let started = self.turn.started.take();
         let turn = self.turn.display.take();
@@ -100,6 +180,7 @@ impl AppState {
     pub(super) fn abandon_awaiting_turn(&mut self) {
         if self.turn.awaiting {
             self.turn.awaiting = false;
+            self.turn.pending_draft = None;
             self.busy = false;
         }
     }

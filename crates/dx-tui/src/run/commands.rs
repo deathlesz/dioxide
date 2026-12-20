@@ -1,8 +1,6 @@
 //! The slash-command table: one handler per command group, routed from a single
 //! thin match so the composer's command surface reads as one list.
 
-use tokio::sync::mpsc;
-
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::route;
@@ -20,7 +18,7 @@ use super::modals::{open_palette, set_reasoning_effort};
 /// unknown-command arm.
 pub(super) fn run_command(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     text: &str,
 ) {
     let text = text.trim();
@@ -68,7 +66,7 @@ pub(super) fn run_command(
 }
 
 /// Switch the coding mode, which the driver applies at the next turn boundary.
-fn set_mode(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, mode: Mode) {
+fn set_mode(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, mode: Mode) {
     // A live swarm locks the mode in the driver; the interface does not ask.
     if let Some(message) = state.swarm_mode_lock() {
         state.set_status(message);
@@ -116,7 +114,7 @@ fn report_mcp(state: &mut AppState) {
 
 fn ask_side_question(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     argument: &str,
 ) {
     if argument.is_empty() {
@@ -132,7 +130,7 @@ fn ask_side_question(
     }
 }
 
-fn write_handoff(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     if state.busy {
         state.push_info("finish the current turn before handing off");
     } else if state.header.model.trim().is_empty() {
@@ -145,7 +143,7 @@ fn write_handoff(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComma
 
 pub(super) fn log_in(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     argument: &str,
 ) {
     if argument.is_empty() {
@@ -177,7 +175,7 @@ pub(super) fn log_in(
     }
 }
 
-fn log_out(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, argument: &str) {
+fn log_out(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if let Some(provider) = route::resolve(argument) {
         if provider == route::CHATGPT && state.busy {
             state.push_info("ChatGPT sign-out requires an idle session");
@@ -198,7 +196,7 @@ fn log_out(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, a
 ///
 pub(super) fn open_down_view(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     view: DownView,
 ) {
     match view {
@@ -211,11 +209,7 @@ pub(super) fn open_down_view(
     }
 }
 
-fn select_model(
-    state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
-    argument: &str,
-) {
+fn select_model(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if argument.is_empty() {
         state.close_picker();
 
@@ -239,7 +233,7 @@ fn select_model(
     }
 }
 
-fn attach_file(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, argument: &str) {
+fn attach_file(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if argument.is_empty() {
         state.set_status("usage: /attach <path>".to_owned());
     } else {
@@ -252,14 +246,14 @@ fn attach_file(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand
     }
 }
 
-fn new_session(commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn new_session(commands: &crate::bridge::TuiCommandSender) {
     let _ = commands.send(TuiCommand::NewSession {
         mode: None,
         seed: None,
     });
 }
 
-fn fork_session(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn fork_session(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     if state.busy {
         state.push_info("finish the current turn before forking");
         return;
@@ -291,7 +285,7 @@ fn fork_session(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComman
     state.set_status("forking session…");
 }
 
-fn list_sessions(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn list_sessions(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     // Print the snapshot immediately, then refresh it for the next call.
     if state.sessions_loaded() {
         state
@@ -308,7 +302,7 @@ fn list_sessions(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComma
 
 fn resume_session(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     argument: &str,
 ) {
     if argument.is_empty() {
@@ -324,7 +318,7 @@ fn resume_session(
 /// typed before the snapshot arrived.
 pub(super) fn apply_skill_snapshot(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     snapshot: SkillsSnapshot,
 ) {
     state.apply_skills(snapshot);
@@ -334,7 +328,7 @@ pub(super) fn apply_skill_snapshot(
     }
 }
 
-fn load_skill(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, argument: &str) {
+fn load_skill(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if state.busy {
         state.push_info("finish the current turn before loading a skill");
     } else if !state.skills_loaded() {
@@ -373,22 +367,13 @@ fn load_skill(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>
             return;
         }
 
-        let _ = commands.send(TuiCommand::ActivateSkill {
-            name: name.to_owned(),
-            value: value.clone(),
-        });
-
-        if value.is_some() {
-            state.request_turn("requesting the model…");
-        }
-
-        state.set_status(format!("loading skill {name}…"));
+        state.send_skill(commands, name, value, argument);
     }
 }
 
 fn choose_reasoning(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     argument: &str,
 ) {
     if argument.is_empty() {
@@ -420,11 +405,7 @@ fn toggle_reasoning(state: &mut AppState) {
 
 /// `/swarm`: start, budget, and finish travel to the driver; the board and the
 /// status report are drawn from state the TUI already holds.
-fn swarm_command(
-    state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
-    argument: &str,
-) {
+fn swarm_command(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     use crate::bridge::SwarmCommand;
 
     let parsed = match crate::commands::parse_swarm(argument) {
@@ -475,7 +456,7 @@ fn report_swarm(state: &mut AppState) {
 
 fn start_swarm(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     task: String,
     budget_usd: Option<&str>,
 ) {
@@ -509,7 +490,7 @@ fn start_swarm(
     }
 }
 
-fn raise_budget(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>, usd: &str) {
+fn raise_budget(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, usd: &str) {
     let amount = match dx_core::swarm::parse_usd(usd) {
         Ok(amount) => amount,
         Err(error) => {
@@ -543,7 +524,7 @@ fn raise_budget(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComman
     state.set_status(format!("swarm budget → ${}", amount.render()));
 }
 
-fn finish_swarm(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiCommand>) {
+fn finish_swarm(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     match state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
         Some(swarm) => {
             let name = swarm.name.clone();
@@ -557,7 +538,7 @@ fn finish_swarm(state: &mut AppState, commands: &mpsc::UnboundedSender<TuiComman
 
 fn process_command(
     state: &mut AppState,
-    commands: &mpsc::UnboundedSender<TuiCommand>,
+    commands: &crate::bridge::TuiCommandSender,
     argument: &str,
 ) {
     let (action, rest) = crate::commands::split_slash_input(argument);
@@ -616,7 +597,6 @@ mod tests {
     use dx_core::event::{AgentEvent, ProcessState};
     use dx_core::policy::Mode;
     use dx_core::provider::ReasoningEffort;
-    use tokio::sync::mpsc;
 
     use super::{apply_skill_snapshot, run_command};
     use crate::bridge::{SkillsSnapshot, TaskView, TuiCommand};
@@ -629,7 +609,7 @@ mod tests {
     #[test]
     fn mode_and_model_commands_wait_for_the_driver_before_updating_the_header() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/plan");
         assert_eq!(state.header.mode, Mode::Coding);
@@ -649,7 +629,7 @@ mod tests {
     #[test]
     fn plan_and_code_are_refused_while_a_swarm_is_active() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         live_swarm(&mut state);
 
@@ -671,7 +651,7 @@ mod tests {
     #[test]
     fn the_help_command_opens_the_overlay() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/help");
 
@@ -681,7 +661,7 @@ mod tests {
     #[test]
     fn btw_requires_a_question() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/btw");
 
@@ -693,7 +673,7 @@ mod tests {
     #[test]
     fn btw_sends_what_follows_the_command_word() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/btw is the sandbox still on?");
 
@@ -715,7 +695,7 @@ mod tests {
     #[test]
     fn btw_is_allowed_while_a_turn_is_running() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.busy = true;
         run_command(&mut state, &commands, "/btw what is six times seven?");
@@ -726,7 +706,7 @@ mod tests {
     #[test]
     fn handoff_is_refused_while_a_turn_is_running() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.busy = true;
         run_command(&mut state, &commands, "/handoff");
@@ -748,7 +728,7 @@ mod tests {
     #[test]
     fn handoff_asks_the_driver_when_idle() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/handoff");
 
@@ -759,7 +739,7 @@ mod tests {
     #[test]
     fn handoff_is_refused_without_a_model() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.header.model.clear();
         run_command(&mut state, &commands, "/handoff");
@@ -771,7 +751,7 @@ mod tests {
     #[test]
     fn fork_asks_the_driver_when_idle_and_takes_no_argument() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/fork extra");
         assert_eq!(state.status, "usage: /fork");
@@ -786,7 +766,7 @@ mod tests {
     #[test]
     fn fork_is_refused_while_a_turn_is_running() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.busy = true;
         run_command(&mut state, &commands, "/fork");
@@ -804,7 +784,7 @@ mod tests {
     #[test]
     fn fork_is_refused_while_a_swarm_is_active() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         live_swarm(&mut state);
         run_command(&mut state, &commands, "/fork");
@@ -824,7 +804,7 @@ mod tests {
         // A draft image would be dropped by the session reset, so the command
         // refuses and keeps the draft instead.
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.apply_event(UiControl::AttachmentAdded {
             path: "/state/dx/sessions/session-1/attachments/image-a.png".to_owned(),
             media_type: "image/png".to_owned(),
@@ -847,7 +827,7 @@ mod tests {
         // A queued follow-up belongs to the session being forked, so it must
         // be dequeued first rather than silently discarded.
         let mut state = crate::run::test_support::state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.queue.items = vec!["later".to_owned()];
 
         run_command(&mut state, &commands, "/fork");
@@ -862,7 +842,7 @@ mod tests {
 
         // Steering not yet delivered is still pending input for the source.
         let mut state = crate::run::test_support::state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         state.remember_steering("pending steer".to_owned());
 
         run_command(&mut state, &commands, "/fork");
@@ -879,7 +859,7 @@ mod tests {
     #[test]
     fn the_mcp_command_prints_the_report() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.apply_mcp(crate::bridge::McpSnapshot::Ready {
             servers: vec![
@@ -918,7 +898,7 @@ mod tests {
     #[test]
     fn the_mcp_command_reports_startup_in_progress() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         state.apply_mcp(crate::bridge::McpSnapshot::Pending);
         run_command(&mut state, &commands, "/mcp");
@@ -937,7 +917,7 @@ mod tests {
     #[test]
     fn reasoning_levels_and_navigation_stay_inside_the_models_own_levels() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/reasoning high");
 
@@ -977,7 +957,7 @@ mod tests {
     #[test]
     fn an_unsupported_level_is_refused_but_extra_levels_are_accepted() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         // A model without reasoning offers only default and off.
         state.reasoning.levels = vec![ReasoningEffort::Default, ReasoningEffort::Off];
@@ -1009,7 +989,7 @@ mod tests {
     #[test]
     fn login_and_logout_resolve_the_shared_route_aliases() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         for typed in ["opencode", "opencode_go", " OpenCode-Go "] {
             run_command(&mut state, &commands, &format!("/login {typed}"));
@@ -1051,7 +1031,7 @@ mod tests {
     #[test]
     fn queue_and_paste_are_no_longer_commands() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         for removed in ["/queue hello", "/paste"] {
             run_command(&mut state, &commands, removed);
@@ -1078,7 +1058,7 @@ mod tests {
 
         for (typed, expected) in cases {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             run_command(&mut state, &commands, typed);
 
@@ -1097,7 +1077,7 @@ mod tests {
 
         for (typed, expected) in cases {
             let mut state = state();
-            let (commands, mut received) = mpsc::unbounded_channel();
+            let (commands, mut received) = crate::bridge::command_channel();
 
             run_command(&mut state, &commands, typed);
 
@@ -1119,7 +1099,7 @@ mod tests {
     #[test]
     fn sessions_prints_the_snapshot_and_requests_a_refresh() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1150,7 +1130,7 @@ mod tests {
     #[test]
     fn sessions_report_shows_the_newest_message_age() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1181,7 +1161,7 @@ mod tests {
     #[test]
     fn sessions_waits_for_the_first_scan() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/sessions");
 
@@ -1193,7 +1173,7 @@ mod tests {
     #[test]
     fn skill_lists_the_catalog_with_source_and_commit() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         load_skills(
             &mut state,
@@ -1220,7 +1200,7 @@ mod tests {
     #[test]
     fn skill_activation_defers_the_card_to_the_driver_event() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
         run_command(&mut state, &commands, "/skill review");
@@ -1229,14 +1209,14 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: None }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { name, value: None, .. }) if name == "review"
         ));
     }
 
     #[test]
     fn skill_without_a_placeholder_rejects_a_value_before_sending() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
         run_command(&mut state, &commands, "/skill review check the diff");
@@ -1258,7 +1238,7 @@ mod tests {
     #[test]
     fn skill_with_a_placeholder_sends_its_value_without_a_plain_prompt() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(
             &mut state,
@@ -1271,7 +1251,7 @@ mod tests {
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: Some(value) })
+            Ok(TuiCommand::ActivateSkill { name, value: Some(value), .. })
                 if name == "review" && value == "check the diff"
         ));
 
@@ -1297,7 +1277,7 @@ mod tests {
     #[test]
     fn a_failed_value_skill_activation_abandons_the_awaiting_turn() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         load_skills(
             &mut state,
@@ -1322,7 +1302,7 @@ mod tests {
     #[test]
     fn skill_rejects_an_unknown_name_without_sending_a_command() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
         run_command(&mut state, &commands, "/skill missing");
@@ -1340,7 +1320,7 @@ mod tests {
     #[test]
     fn skill_is_refused_during_a_turn() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
         state.busy = true;
@@ -1360,7 +1340,7 @@ mod tests {
     #[test]
     fn process_reports_use_the_published_snapshot() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         let empty = state.clone();
 
@@ -1458,7 +1438,7 @@ mod tests {
 
         for (name, stopped, error, expected) in cases {
             let mut state = state();
-            let (commands, _received) = mpsc::unbounded_channel();
+            let (commands, _received) = crate::bridge::command_channel();
 
             run_command(&mut state, &commands, "/process stop process-1");
             state.process_stop_replied("process-1", stopped, error);
@@ -1485,7 +1465,7 @@ mod tests {
     #[test]
     fn skill_waits_for_the_catalog_before_listing_it() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/skill");
 
@@ -1516,7 +1496,7 @@ mod tests {
     #[test]
     fn skill_activation_waits_for_the_catalog_then_sends_the_command() {
         let mut state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/skill review");
 
@@ -1538,14 +1518,14 @@ mod tests {
         assert_eq!(state.status, "loading skill review…");
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: None }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { name, value: None, .. }) if name == "review"
         ));
     }
 
     #[test]
     fn a_delivered_empty_catalog_lists_no_skills_at_once() {
         let mut state = state();
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         load_skills(&mut state, Vec::new());
         run_command(&mut state, &commands, "/skill");
@@ -1649,7 +1629,7 @@ mod tests {
         );
         assert!(long.contains('…'), "the title was not elided: {long}");
 
-        let (commands, _received) = mpsc::unbounded_channel();
+        let (commands, _received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/tasks");
 
@@ -1669,7 +1649,7 @@ mod tests {
         use dx_core::metrics::UsageScope;
 
         let mut panel_state = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
         let entries = panel_state.transcript.entries.clone();
 
         run_command(&mut panel_state, &commands, "/usage");
@@ -1721,7 +1701,7 @@ mod tests {
         // The command takes no arguments; a stray word is refused before any
         // panel opens or request is sent.
         let mut refused = state();
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut refused, &commands, "/usage extra");
 

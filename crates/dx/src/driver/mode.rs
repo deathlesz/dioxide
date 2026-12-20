@@ -7,15 +7,11 @@
 //! process. A swarm locks the mode outright: its members were started in the
 //! swarm's mode and the swarm is retired before the mode may change again.
 
-use dx_core::event::AgentEvent;
 use dx_core::policy::Mode;
 use dx_core::subagent::{ChildStatus, RestoredMember};
 use dx_core::swarm::Swarm;
 use dx_tools::ManagedProcesses;
 
-use super::events::Events;
-use super::lifecycle;
-use super::mcp::McpRun;
 use crate::compose::Session;
 
 /// What a loaded journal's live swarm says about the mode it may restore.
@@ -128,34 +124,6 @@ pub(crate) fn active_swarm(session: &Session) -> Option<String> {
         .and_then(|state| state.swarm.active_name())
 }
 
-/// `TuiCommand::SetMode`: apply an idle or turn-boundary mode switch.
-pub(super) async fn switch(session: &mut Session, mode: Mode, mcp: &mut McpRun, events: &Events) {
-    // A mid-turn request stopped dispatch; it did not authorize the switch.
-    session.agent.set_mode(session.mode);
-    if session.mode == mode {
-        return;
-    }
-
-    let replaces_hub = super::mcp::replaces_hub(mcp.recipe.as_ref(), session);
-    if blocked_for_session(session, mode, replaces_hub, events).await {
-        return;
-    }
-
-    if replaces_hub {
-        mcp.retire(session, events).await;
-    }
-    if mcp.report_retirement_failure(events).await {
-        return;
-    }
-    if let Some(recipe) = mcp.recipe.clone() {
-        let mut context = session.agent.tool_context().clone();
-        context.mode = mode;
-        mcp.restart(recipe, context);
-    }
-
-    lifecycle::commit_mode(session, mode, events).await;
-}
-
 /// Whether the switch has to be refused.
 ///
 /// Three things block it, and each is about work the new mode would leave
@@ -193,20 +161,6 @@ pub(crate) fn switch_refusal(session: &Session, mode: Mode, replaces_hub: bool) 
         )
     } else {
         None
-    }
-}
-
-pub(super) async fn blocked_for_session(
-    session: &Session,
-    mode: Mode,
-    replaces_hub: bool,
-    events: &Events,
-) -> bool {
-    if let Some(message) = switch_refusal(session, mode, replaces_hub) {
-        events.send(AgentEvent::Warning { message }).await;
-        true
-    } else {
-        false
     }
 }
 

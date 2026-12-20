@@ -1,5 +1,4 @@
 use ratatui::crossterm::event::KeyCode;
-use tokio::sync::mpsc;
 
 use dx_core::metrics::{UsageScope, UsageSnapshotV1};
 
@@ -258,7 +257,7 @@ impl AppState {
 
     /// Open `/usage` for the current session and ask for both the local
     /// snapshot and the selected subscription route's limits.
-    pub fn open_usage_panel(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn open_usage_panel(&mut self, commands: &crate::bridge::TuiCommandSender) {
         self.board.open = false;
         self.activity.open = false;
 
@@ -292,7 +291,7 @@ impl AppState {
     }
 
     /// Close the open `/usage` panel and release the driver's panel generation.
-    pub fn close_usage_panel(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn close_usage_panel(&mut self, commands: &crate::bridge::TuiCommandSender) {
         let Some(panel_generation) = self.close_usage_panel_locally() else {
             return;
         };
@@ -334,7 +333,7 @@ impl AppState {
 
     /// Switch between Session and All time, requesting only a new local
     /// snapshot; limits stay attached to the panel open.
-    pub fn toggle_usage_scope(&mut self, commands: &mpsc::UnboundedSender<TuiCommand>) {
+    pub fn toggle_usage_scope(&mut self, commands: &crate::bridge::TuiCommandSender) {
         if !self.overlays.usage.open {
             return;
         }

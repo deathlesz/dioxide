@@ -193,6 +193,25 @@ impl Editor {
         std::mem::take(&mut self.removed)
     }
 
+    /// Restore a refused submission without discarding intervening edits. Insert
+    /// tokens by identity so their displayed numbers cannot collide.
+    pub(crate) fn prepend_draft(&mut self, draft: Self) {
+        if self.is_empty() {
+            *self = draft;
+            return;
+        }
+
+        self.set_cursor(0);
+        let mut start = 0;
+        for token in &draft.attachments {
+            self.insert_str(&draft.text[start..draft.byte(token.start)]);
+            self.insert_attachment(token.id.clone());
+            start = draft.byte(token.end);
+        }
+        self.insert_str(&draft.text[start..]);
+        self.insert('\n');
+    }
+
     /// Insert one pending image token at the cursor and return its label.
     pub fn insert_attachment(&mut self, id: impl Into<String>) -> usize {
         self.set_cursor(self.cursor);

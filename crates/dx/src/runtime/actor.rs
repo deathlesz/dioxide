@@ -6,9 +6,15 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use dx_core::event::{AgentEvent, EventEmitter, UserMessageSource};
+use dx_core::Secret;
+use dx_core::agent::ConversationSnapshot;
+use dx_core::content::ImageInput;
+use dx_core::event::{AgentEvent, EventEmitter, HistoryEntry, HistoryReasoning, UserMessageSource};
+use dx_core::journal::UsageRecord;
+use dx_core::metrics::UsageScope;
 use dx_core::notice::ProcessNotice;
 use dx_core::policy::Mode;
+use dx_core::provider::ReasoningEffort;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -18,20 +24,31 @@ use super::open::{
     IdleWake, OpenOptions, ResumeRestrictions, SessionError, compose_session, map_session_error,
     prepare_journal,
 };
+use super::processes::Reported;
+use super::requests::{
+    AttachmentInput, MemberHistory, ProcessDetail, ProcessOutput, SessionSummary, SkillSummary,
+    UsageSnapshotReply, usage_event,
+};
 use super::shutdown::{SessionShutdown, TerminalFailure, TerminalResult};
+use super::side::SideQuestions;
 use super::stream::{Origin, Publisher, STREAM_CAPACITY, SessionTransition, TurnId};
 use super::subscriptions::{
     AgentSnapshot, AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot,
-    TasksSnapshot, WatchHub,
+    ReasoningSnapshot, TasksSnapshot, WatchHub,
 };
 use crate::compose::Session;
 use crate::driver::mode;
 use crate::driver::notices::{NoticeScope, deliver_pending};
 use crate::driver::{
-    Adoption, Attachments, Queue, ResumePolicyError, TurnContext, Warming, bind_prepared_session,
-    commit_prompt_message, journal_failure, prepare_turn, resume_policy, session_has_model,
+    Adoption, Attachments, Queue, ResumePolicyError, TurnContext, Warming, WarmingOutcome,
+    bind_prepared_session, commit_prompt_message, journal_failure, prepare_turn, resume_policy,
+    session_has_model,
+};
+use crate::metrics::limits::{
+    AUTH_CHANGED_REASON, LimitsController, LimitsToken, MODEL_CHANGED_REASON,
 };
 use crate::model_select::ModelPin;
+use crate::providers::Route;
 use crate::session::{PauseFailureReceipt, QueuedInput, SessionId, SessionJournal};
 use crate::skills::SkillCatalog;
 use crate::state::StatePaths;
@@ -106,8 +123,140 @@ pub(super) enum ActorCommand {
         pin: ModelPin,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    Dequeue {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Fork {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Handoff {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Rewind {
+        user_index: usize,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    NewSession {
+        mode: Option<Mode>,
+        seed: Option<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    RemoveAttachment {
+        id: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ActivateSkill {
+        name: String,
+        value: Option<String>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SetReasoningEffort {
+        effort: dx_core::provider::ReasoningEffort,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    StopProcess {
+        id: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Attach {
+        epoch: u64,
+        input: super::requests::AttachmentInput,
+        reply: oneshot::Sender<Result<String, SessionError>>,
+    },
+    InspectProcess {
+        id: String,
+        reply: oneshot::Sender<Result<super::requests::ProcessDetail, SessionError>>,
+    },
+    ProcessOutput {
+        id: String,
+        reply: oneshot::Sender<Result<super::requests::ProcessOutput, SessionError>>,
+    },
+    ProcessesSnapshot {
+        reply: oneshot::Sender<Result<ProcessesSnapshot, SessionError>>,
+    },
+    MemberHistory {
+        agent: String,
+        reply: oneshot::Sender<Result<super::requests::MemberHistory, SessionError>>,
+    },
+    UsageSnapshot {
+        scope: dx_core::metrics::UsageScope,
+        reply: oneshot::Sender<Result<super::requests::UsageSnapshotReply, SessionError>>,
+    },
+    OpenUsageLimits {
+        request_id: u64,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    CloseUsageLimits {
+        request_id: u64,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SaveApiKey {
+        provider: &'static str,
+        key: dx_core::Secret,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ChatGptLogin {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ChatGptPaste {
+        key: dx_core::Secret,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ChatGptCancel {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Logout {
+        provider: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    ListSessions {
+        reply: oneshot::Sender<Result<Vec<super::requests::SessionSummary>, SessionError>>,
+    },
+    Skills {
+        reply: oneshot::Sender<Result<Vec<super::requests::SkillSummary>, SessionError>>,
+    },
+    PromptHistory {
+        reply: oneshot::Sender<Result<Vec<String>, SessionError>>,
+    },
+    Btw {
+        id: u64,
+        question: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    BtwCancel {
+        id: u64,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    Swarm {
+        command: dx_session::swarm::SwarmCommand,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    MessageMember {
+        target: String,
+        text: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    CatalogSnapshot {
+        reply: oneshot::Sender<Result<super::subscriptions::CatalogSnapshot, SessionError>>,
+    },
+    McpSnapshot {
+        reply: oneshot::Sender<Result<super::subscriptions::McpSnapshot, SessionError>>,
+    },
     #[cfg(test)]
     FailNextJournalWrite {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    SeedSteering {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    UseLoopbackGo {
+        url: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    PressureProcessStop {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     #[cfg(test)]
@@ -174,6 +323,116 @@ pub(super) enum ActorCommand {
     },
 }
 
+// Reserve status, cleanup warning and the ordered process snapshot before stopping.
+async fn stop_managed_process(
+    session: &Session,
+    reported: &Reported,
+    pending: &mut Publications,
+    publisher: &Publisher,
+    id: &str,
+) -> Result<(), SessionError> {
+    if !pending.has_space(3) {
+        return Err(publication_busy());
+    }
+    let epoch = publisher.epoch();
+    let result = session
+        .processes
+        .stop(id)
+        .await
+        .map_err(|error| SessionError::InvalidInput(error.to_string()));
+    #[cfg(test)]
+    let result = result.map(|mut snapshot| {
+        if let Some(message) = reported.stop_cleanup_error.lock().unwrap().take() {
+            snapshot.cleanup_error = Some(message);
+        }
+        snapshot
+    });
+    if let Ok(snapshot) = &result {
+        if reported.insert(&snapshot.id) {
+            pending.push_available(PendingPublication::agent(
+                publisher,
+                epoch,
+                AgentEvent::ProcessStatus {
+                    process_id: snapshot.id.clone(),
+                    state: snapshot.state,
+                    exit_code: snapshot.exit_code,
+                },
+            ));
+        }
+        if let Some(message) = &snapshot.cleanup_error {
+            pending.push_available(PendingPublication::agent(
+                publisher,
+                epoch,
+                AgentEvent::Warning {
+                    message: message.clone(),
+                },
+            ));
+        }
+    }
+    pending.push_available(PendingPublication::transition(
+        publisher,
+        epoch,
+        SessionTransition::Processes {
+            processes: session.processes.list(),
+        },
+    ));
+    result.map(|_| ())
+}
+
+async fn persist_attachment(
+    session: &Session,
+    paths: &StatePaths,
+    attachments: &Attachments,
+    publisher: &Publisher,
+    epoch: u64,
+    input: AttachmentInput,
+) -> Result<ImageInput, SessionError> {
+    if epoch != publisher.epoch() {
+        return Err(SessionError::Busy(
+            "session changed before the image was attached".into(),
+        ));
+    }
+    let Some(journal) = session.journal.clone() else {
+        return Err(SessionError::InvalidInput(
+            "attachments require a saved session".into(),
+        ));
+    };
+
+    let image = store_image(
+        paths.clone(),
+        journal.id().clone(),
+        input,
+        attachments.max_encoded_bytes(),
+    )
+    .await?;
+
+    journal
+        .record_attachment(image.clone())
+        .await
+        .map_err(|error| map_session_error("could not record the attachment".into(), error))?;
+
+    Ok(image)
+}
+
+async fn store_image(
+    paths: StatePaths,
+    id: SessionId,
+    input: AttachmentInput,
+    limit: usize,
+) -> Result<ImageInput, SessionError> {
+    tokio::task::spawn_blocking(move || match input {
+        AttachmentInput::Path(path) => {
+            crate::images::attach_path(&paths, &id, std::path::Path::new(&path), limit)
+        }
+        AttachmentInput::Bytes { bytes, media_type } => {
+            crate::images::attach_bytes(&paths, &id, &bytes, media_type.as_deref(), limit)
+        }
+    })
+    .await
+    .map_err(|error| SessionError::Storage(format!("attachment task failed: {error}")))?
+    .map_err(SessionError::InvalidInput)
+}
+
 struct PendingTurn {
     id: TurnId,
     finish: Option<oneshot::Sender<Result<dx_core::agent::TurnOutcome, SessionError>>>,
@@ -198,6 +457,10 @@ enum PendingPublication {
     Batch {
         publisher: Publisher,
         events: Box<dyn Iterator<Item = AgentEvent> + Send>,
+    },
+    Transitions {
+        publisher: Publisher,
+        transitions: Box<dyn Iterator<Item = SessionTransition> + Send>,
     },
     Transition {
         publisher: Publisher,
@@ -247,6 +510,17 @@ impl PendingPublication {
             Self::Batch { publisher, events } => {
                 for event in events {
                     if !publisher.publish_agent(event, &cancel).await {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::Transitions {
+                publisher,
+                transitions,
+            } => {
+                for transition in transitions {
+                    if !publisher.publish_transition(transition, &cancel).await {
                         return false;
                     }
                 }
@@ -427,6 +701,30 @@ impl Publications {
             warnings.map(|message| AgentEvent::Warning { message }),
         );
     }
+
+    fn push_transitions(
+        &mut self,
+        publisher: &Publisher,
+        epoch: u64,
+        transitions: impl Iterator<Item = SessionTransition> + Send + 'static,
+    ) {
+        let mut transitions = transitions.peekable();
+        if transitions.peek().is_some() {
+            self.push_available(PendingPublication::Transitions {
+                publisher: publisher.scoped(epoch, None, Origin::Root),
+                transitions: Box::new(transitions),
+            });
+        }
+    }
+}
+
+/// A model, mode or session switch picked while a turn is running, applied at
+/// its boundary so the running request keeps the configuration it started with.
+#[derive(Default)]
+struct Boundary {
+    model: Option<ModelPin>,
+    mode: Option<Mode>,
+    new_session: Option<(Option<Mode>, Option<String>)>,
 }
 
 struct ActorState {
@@ -465,6 +763,20 @@ struct ActorState {
     retired: Option<RetiredJournal>,
     terminal_failure: Option<TerminalFailure>,
     wake: Option<Arc<Notify>>,
+    snapshot: ConversationSnapshot,
+    btw: SideQuestions,
+    auth_sources: crate::AuthSources,
+    auth_generation: u64,
+    limits: LimitsController,
+    reported_processes: Reported,
+    progress_task: Option<tokio::task::JoinHandle<()>>,
+    pending_skill_turn: bool,
+    login_paste: Option<mpsc::Sender<Secret>>,
+    login_cancel: Option<CancellationToken>,
+    login_result: Option<oneshot::Receiver<Result<(), crate::chatgpt_auth::Error>>>,
+    login_link_active: bool,
+    deferred_login: Option<Result<(), crate::chatgpt_auth::Error>>,
+    boundary: Boundary,
     command_rx: mpsc::Receiver<ActorCommand>,
 }
 
@@ -506,12 +818,15 @@ async fn finalize_journal(
 
 enum IdleEvent {
     Command(Option<ActorCommand>),
+    Login(Result<Result<(), crate::chatgpt_auth::Error>, oneshot::error::RecvError>),
     Publication(bool),
     ProcessExit(Result<ProcessExit, broadcast::error::RecvError>),
     Watch,
     Pause,
     Wake,
     Discovery,
+    WarmingDeadline,
+    WarmingFinished(WarmingOutcome),
     Shutdown,
 }
 
@@ -861,16 +1176,33 @@ fn publish_watches(
                     .registry
                     .snapshots()
                     .into_iter()
-                    .map(|snapshot| AgentSnapshot {
-                        id: snapshot.id.to_string(),
-                        name: snapshot.name,
-                        role: snapshot.role,
-                        status: snapshot.status,
-                        queued: snapshot.queued,
-                        model: snapshot.model,
-                        turns: snapshot.turns,
-                        steps: snapshot.steps,
-                        swarm: snapshot.swarm,
+                    .map(|snapshot| {
+                        let report = state
+                            .registry
+                            .report(&snapshot.id)
+                            .map(|report| report.render());
+                        AgentSnapshot {
+                            id: snapshot.id.to_string(),
+                            name: snapshot.name,
+                            group: snapshot.group,
+                            role: snapshot.role,
+                            status: snapshot.status,
+                            queued: snapshot.queued,
+                            model: snapshot.model,
+                            turns: snapshot.turns,
+                            elapsed_ms: snapshot.elapsed.as_millis(),
+                            steps: snapshot.steps,
+                            swarm: snapshot.swarm,
+                            worktree: snapshot
+                                .worktree
+                                .as_ref()
+                                .map(|tree| tree.path.display().to_string()),
+                            branch: snapshot
+                                .worktree
+                                .as_ref()
+                                .and_then(|tree| tree.branch.clone()),
+                            report,
+                        }
                     })
                     .collect()
             })
@@ -882,7 +1214,7 @@ fn publish_watches(
         let tasks = session
             .tasks
             .as_ref()
-            .map(|tasks| tasks.graph().tasks().to_vec())
+            .map(|tasks| tasks.graph().rows())
             .unwrap_or_default();
 
         watches.publish_tasks(epoch, TasksSnapshot { tasks }, force);
@@ -897,6 +1229,15 @@ fn publish_watches(
                 mode: session.mode,
                 reasoning_effort: session.agent.reasoning_effort(),
                 context_limit: session.agent.config().model.context_limit,
+            },
+            force,
+        );
+    }
+    if watches.reasoning_subscribed() {
+        watches.publish_reasoning(
+            epoch,
+            ReasoningSnapshot::Loaded {
+                levels: session.agent.reasoning_profile().levels(),
             },
             force,
         );
@@ -937,6 +1278,7 @@ pub(super) async fn open_with_capacity(
     warnings.extend(catalog.warnings().iter().cloned());
 
     let (publisher, receiver) = Publisher::open(capacity);
+    let publisher_for_btw = publisher.clone();
     let shutdown = SessionShutdown::new();
     let session_cancel = shutdown.lifetime().clone();
     let base_emitter = EventEmitter::from_sink(Arc::new(publisher.clone()), session_cancel.clone());
@@ -948,6 +1290,8 @@ pub(super) async fn open_with_capacity(
         base_emitter.clone(),
     )
     .await?;
+    let snapshot = ConversationSnapshot::default();
+    session.agent.set_snapshot(snapshot.clone());
     let discovery = RuntimeDiscovery::start(&mut session).await;
 
     let session_id = prepared.journal.id().to_string();
@@ -960,15 +1304,19 @@ pub(super) async fn open_with_capacity(
     let notify_on_exit = options.settings.notify_on_exit;
     let resume_restrictions = options.capabilities.resume;
     let paths = options.paths.clone();
+    let auth_sources = options.services.auth_sources;
 
-    let (queued, queue_paused, attachments) = match prepared.loaded.as_ref() {
+    let (queued, queue_paused, attachments, initial_usage) = match prepared.loaded.as_ref() {
         Some(loaded) => (
             loaded.queued.clone(),
             loaded.queue_paused,
             loaded.attachments.clone(),
+            loaded.usage.clone(),
         ),
-        None => (Vec::new(), false, Vec::new()),
+        None => (Vec::new(), false, Vec::new(), Vec::new()),
     };
+    let initial_attachments = attachments.clone();
+    let initial_queued = queued.clone();
     let mut attachment_state = Attachments::new(max_image_encoded_bytes);
     attachment_state.replace_pending(attachments);
 
@@ -982,6 +1330,17 @@ pub(super) async fn open_with_capacity(
         None
     };
     let process_exits = session.processes.subscribe_exits();
+    let process_progress = session.processes.subscribe_progress();
+    let process_progress_exits = session.processes.subscribe_exits();
+    let reported_processes = Reported::default();
+    let progress_task = tokio::spawn(super::processes::forward_progress(
+        Arc::clone(&session.processes),
+        publisher.clone(),
+        session_cancel.clone(),
+        process_progress,
+        process_progress_exits,
+        reported_processes.clone(),
+    ));
     let process_changes = session.processes.subscribe_changes();
     let agent_changes = session
         .agents
@@ -1008,12 +1367,25 @@ pub(super) async fn open_with_capacity(
     }
 
     let watches = Arc::new(WatchHub::new(publisher.epoch()));
+    let watches_for_btw = Arc::clone(&watches);
+    let watches_for_limits = Arc::clone(&watches);
     let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
     let warnings: Arc<[String]> = warnings.into();
+    let startup = super::handle::StartupInfo {
+        session_id: session_id.clone(),
+        project_root: project_root.clone(),
+        model: session.agent.model().to_owned(),
+        mode: session.mode,
+        reasoning_effort: session.agent.reasoning_effort(),
+        supports_reasoning: session.agent.supports_reasoning(),
+        context_limit: session.agent.config().model.context_limit,
+        usage: initial_usage.clone(),
+    };
     let handle = SessionHandle::new(
         command_tx,
         Arc::clone(&watches),
         Arc::clone(&warnings),
+        startup,
         Arc::clone(&shutdown),
         #[cfg(test)]
         &publisher,
@@ -1067,16 +1439,23 @@ pub(super) async fn open_with_capacity(
         retired: None,
         terminal_failure: None,
         wake,
+        snapshot,
+        btw: SideQuestions::new(publisher_for_btw, watches_for_btw),
+        auth_sources,
+        auth_generation: 0,
+        limits: LimitsController::new(watches_for_limits),
+        reported_processes,
+        progress_task: Some(progress_task),
+        pending_skill_turn: false,
+        login_paste: None,
+        login_cancel: None,
+        login_result: None,
+        login_link_active: false,
+        deferred_login: None,
+        boundary: Boundary::default(),
         command_rx,
     };
-    let initial = PendingPublication::transition(
-        &state.publisher,
-        state.publisher.epoch(),
-        SessionTransition::SessionChanged {
-            session_id: state.session_id.clone(),
-        },
-    );
-    state.pending_publications.push_available(initial);
+    state.enqueue_initial_publications(initial_queued, initial_attachments);
 
     tokio::spawn(run_actor(state));
 
@@ -1089,6 +1468,14 @@ async fn run_actor(mut state: ActorState) {
             break;
         }
 
+        if let Some(outcome) = state.deferred_login.take() {
+            if state.pending_publications.has_space(4) {
+                state.finish_login(outcome).await;
+            } else {
+                state.deferred_login = Some(outcome);
+            }
+        }
+
         // A pause request outranks queued turns, automatic wakeups and normal
         // command traffic while the lifetime is live.
         if state.shutdown.pause_pending() {
@@ -1099,6 +1486,20 @@ async fn run_actor(mut state: ActorState) {
         if state.discovery.has_ready() && state.discovery_fits() {
             state.resolve_discovery().await;
             continue;
+        }
+
+        if !state.discovery.pending()
+            && state.pending_skill_turn
+            && state
+                .pending_publications
+                .has_space(TURN_PUBLICATION_RESERVE + 2)
+        {
+            state.pending_skill_turn = false;
+            if state.pending_publications.reserve_turn() {
+                state.run_pending_skill_turn().await;
+                continue;
+            }
+            state.pending_skill_turn = true;
         }
 
         if !state.discovery.pending() {
@@ -1117,6 +1518,17 @@ async fn run_actor(mut state: ActorState) {
             }
         }
 
+        let journal_failed = state
+            .session
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.failure().is_some());
+        let warming_deadline = if !journal_failed && !state.shutdown.is_suppressed() {
+            state.warming.next_deadline()
+        } else {
+            None
+        };
+
         let event = {
             let ActorState {
                 command_rx,
@@ -1130,10 +1542,19 @@ async fn run_actor(mut state: ActorState) {
                 discovery,
                 wake,
                 pause_rx,
+                login_result,
+                warming,
                 ..
             } = &mut state;
             let has_pending = !pending_publications.is_empty();
             let can_process_exit = pending_publications.has_space(1);
+            let has_login = login_result.is_some();
+            let has_warming = warming.has_active();
+            let warming_wait = warming.wait_active();
+            let warming_sleep = async move {
+                tokio::time::sleep_until(warming_deadline.expect("guarded by warming_deadline"))
+                    .await
+            };
             let publication = async {
                 pending_publications
                     .flush_front((*session_cancel).clone())
@@ -1146,6 +1567,12 @@ async fn run_actor(mut state: ActorState) {
             let has_discovery = discovery.has_receivers();
             let discovery_changed = discovery.wait_ready();
             let pause_changed = pause_rx.changed();
+            let login_finished = async {
+                match login_result.as_mut() {
+                    Some(receiver) => receiver.await,
+                    None => std::future::pending().await,
+                }
+            };
             let shutdown = session_cancel.cancelled();
             let agent_wake = async {
                 match wake.as_ref() {
@@ -1162,6 +1589,9 @@ async fn run_actor(mut state: ActorState) {
                 () = discovery_changed, if has_discovery => IdleEvent::Discovery,
                 _ = pause_changed => IdleEvent::Pause,
                 command = command_rx.recv() => IdleEvent::Command(command),
+                result = login_finished, if has_login => IdleEvent::Login(result),
+                outcome = warming_wait, if has_warming => IdleEvent::WarmingFinished(outcome),
+                () = warming_sleep, if warming_deadline.is_some() => IdleEvent::WarmingDeadline,
                 () = watches_changed => IdleEvent::Watch,
                 () = process_changed => IdleEvent::Watch,
                 () = agent_changed => IdleEvent::Watch,
@@ -1173,6 +1603,7 @@ async fn run_actor(mut state: ActorState) {
         match event {
             IdleEvent::Command(Some(command)) => state.handle_idle_command(command).await,
             IdleEvent::Command(None) | IdleEvent::Shutdown => break,
+            IdleEvent::Login(result) => state.receive_login_result(result).await,
             IdleEvent::Publication(sent) => {
                 if sent {
                     if state.pending_publications.complete_front() {
@@ -1189,6 +1620,8 @@ async fn run_actor(mut state: ActorState) {
                 }
             }
             IdleEvent::Pause => state.settle_pause_request().await,
+            IdleEvent::WarmingDeadline => state.start_warming(),
+            IdleEvent::WarmingFinished(outcome) => state.warming.finish_active(outcome),
             IdleEvent::Watch => state.publish_watches_now(),
             IdleEvent::Wake => {
                 #[cfg(test)]
@@ -1205,6 +1638,58 @@ async fn run_actor(mut state: ActorState) {
 }
 
 impl ActorState {
+    fn enqueue_initial_publications(
+        &mut self,
+        queued: Vec<QueuedInput>,
+        attachments: Vec<ImageInput>,
+    ) {
+        let epoch = self.publisher.epoch();
+        self.enqueue_transition(SessionTransition::SessionChanged {
+            session_id: self.session_id.clone(),
+        });
+        self.enqueue_swarm_snapshot();
+        let entries = super::requests::history_entries_with_audit(
+            &self.session.conversation,
+            self.session.nested_audit.clone(),
+            &self.session.reasoning_history,
+        );
+        self.enqueue_transition(SessionTransition::HistoryRestored { entries });
+        if !attachments.is_empty() {
+            self.pending_publications.push_transitions(
+                &self.publisher,
+                epoch,
+                attachments.into_iter().map(|image| {
+                    let id = image.path.display().to_string();
+                    SessionTransition::AttachmentAdded {
+                        id,
+                        path: image.path.display().to_string(),
+                        media_type: image.media_type.clone(),
+                        width: image.width,
+                        height: image.height,
+                        bytes: image.bytes,
+                    }
+                }),
+            );
+        }
+        if !queued.is_empty() || self.queue.paused() {
+            self.enqueue_queue_update();
+        }
+        if !self.session.processes.list().is_empty() {
+            self.enqueue_processes();
+        }
+        let stopped = crate::spawner::interrupted_members(&self.session.agents);
+        if !stopped.is_empty() {
+            self.pending_publications.push_warnings(
+                &self.publisher,
+                epoch,
+                stopped
+                    .into_iter()
+                    .map(|label| crate::spawner::interrupted_warning(&label)),
+            );
+        }
+        self.publish_watches_now();
+    }
+
     async fn settle_pause_request(&mut self) {
         settle_pause_if_requested(
             &self.session,
@@ -1220,6 +1705,16 @@ impl ActorState {
         fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
         let pending_pause = self.shutdown.take_pending_pause();
         self.pending_publications.clear();
+        self.btw.stop().await;
+        self.limits.shutdown();
+        if let Some(cancel) = self.login_cancel.take() {
+            cancel.cancel();
+        }
+        self.login_paste.take();
+        if let Some(result) = self.login_result.take() {
+            let _ = result.await;
+        }
+        self.login_link_active = false;
 
         // Cleanup makes a best effort through every stage and retains the first
         // meaningful failure for the shared terminal result, including a
@@ -1285,6 +1780,10 @@ impl ActorState {
         }
 
         self.session.processes.shutdown().await;
+        if let Some(task) = self.progress_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
 
         if let Some(journal) = &self.session.journal {
             dx_core::metrics::flush_sink(Some(journal.metrics_sink())).await;
@@ -1338,6 +1837,14 @@ impl ActorState {
         };
     }
 
+    fn start_warming(&mut self) {
+        let emitter = self
+            .publisher
+            .scoped(self.publisher.epoch(), None, Origin::Root)
+            .emitter(self.session_cancel.clone());
+        self.warming.start(&self.session, emitter);
+    }
+
     fn publish_watches_now(&self) {
         publish_watches(
             &self.session,
@@ -1346,6 +1853,11 @@ impl ActorState {
             self.publisher.epoch(),
             &self.session_id,
         );
+        self.watches
+            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.watches
+            .publish_catalog(self.discovery.catalog_snapshot());
+        self.watches.publish_mcp(self.discovery.mcp_snapshot());
     }
 
     fn discovery_fits(&self) -> bool {
@@ -1379,6 +1891,9 @@ impl ActorState {
             }
             self.publish_watches_now();
         }
+        self.watches
+            .publish_catalog(self.discovery.catalog_snapshot());
+        self.watches.publish_mcp(self.discovery.mcp_snapshot());
     }
 
     fn enqueue_queue_update(&mut self) {
@@ -1520,6 +2035,1315 @@ impl ActorState {
         true
     }
 
+    async fn apply_credentials(
+        &mut self,
+        route: Route,
+        api_key: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.warming.reset().await;
+        if let Err(error) = self.session.set_credential(route, api_key.as_deref()) {
+            return Err(SessionError::InvalidInput(format!(
+                "cannot switch credentials: {error}"
+            )));
+        }
+
+        if route == Route::ChatGpt {
+            return Ok(());
+        }
+
+        let environment = super::auth::environment_key(route.id()).is_some();
+        let source = match (&api_key, environment) {
+            (Some(_), true) => crate::auth::AuthSource::Environment,
+            (Some(_), false) => crate::auth::AuthSource::Stored,
+            (None, _) => crate::auth::AuthSource::Missing,
+        };
+        match route {
+            Route::OpenRouter => self.auth_sources.openrouter = source,
+            Route::OpencodeGo => self.auth_sources.opencode_go = source,
+            Route::ChatGpt => {}
+        }
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.watches
+            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.limits
+            .invalidate(AUTH_CHANGED_REASON, self.session.selected_route());
+        self.refresh_catalog_after_credentials().await?;
+
+        Ok(())
+    }
+
+    async fn refresh_catalog_after_credentials(&mut self) -> Result<(), SessionError> {
+        self.require_space(3)?;
+        if self.session.has_credentials {
+            self.discovery.seed_catalog(&mut self.session).await;
+            self.enqueue_transition(SessionTransition::ModelChanged {
+                model: self.session.agent.model().to_owned(),
+                supports_reasoning: self.session.agent.supports_reasoning(),
+            });
+            self.enqueue_transition(SessionTransition::ReasoningEffortChanged {
+                effort: self.session.agent.reasoning_effort(),
+            });
+            self.discovery.restart_catalog(&mut self.session);
+        } else {
+            self.discovery.publish_unauthenticated(&mut self.session);
+        }
+        self.publish_watches_now();
+
+        Ok(())
+    }
+
+    async fn save_api_key_command(
+        &mut self,
+        provider: &'static str,
+        key: Secret,
+    ) -> Result<(), SessionError> {
+        let Some(route) = Route::from_id(provider).filter(|route| route.stores_api_key()) else {
+            return Ok(());
+        };
+        self.require_space(3)?;
+        let paths = self.paths.clone();
+        let active =
+            tokio::task::spawn_blocking(move || super::auth::save_api_key(&paths, provider, key))
+                .await
+                .map_err(|error| {
+                    SessionError::Storage(format!("credential save task failed: {error}"))
+                })?
+                .map_err(SessionError::InvalidInput)?;
+        self.apply_credentials(route, active).await
+    }
+
+    async fn update_chatgpt(&mut self, connected: bool) -> Result<(), SessionError> {
+        self.require_space(4)?;
+        let Some(routing) = self.session.routing.clone() else {
+            return Ok(());
+        };
+        routing
+            .set_chatgpt(&crate::auth::path(&self.paths), connected)
+            .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
+        self.session.has_credentials = routing.has_credentials();
+        self.auth_sources.chatgpt = if connected {
+            crate::auth::AuthSource::Stored
+        } else {
+            crate::auth::AuthSource::Missing
+        };
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.watches
+            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.limits
+            .invalidate(AUTH_CHANGED_REASON, self.session.selected_route());
+        self.refresh_catalog_after_credentials().await?;
+        let message = if connected {
+            crate::chatgpt_auth::CONNECTED
+        } else {
+            crate::chatgpt_auth::SIGNED_OUT
+        };
+        self.enqueue_warning(message.to_owned());
+
+        Ok(())
+    }
+
+    async fn logout_command(&mut self, provider: String) -> Result<(), SessionError> {
+        let Some(route) = crate::model_select::route(&provider) else {
+            return Err(SessionError::InvalidInput(format!(
+                "unknown provider `{provider}`; use `openrouter`, `opencode-go`, or `chatgpt`"
+            )));
+        };
+        self.require_space(4)?;
+        if route == Route::ChatGpt {
+            super::auth::logout_chatgpt(&self.paths)
+                .await
+                .map_err(SessionError::InvalidInput)?;
+            self.update_chatgpt(false).await?;
+            return Ok(());
+        }
+
+        let environment = super::auth::remove_api_key(&self.paths, route)
+            .await
+            .map_err(SessionError::InvalidInput)?;
+        self.apply_credentials(route, environment).await?;
+        if let Some((variable, _)) = crate::auth::environment_credential(route.id())
+            && self.pending_publications.has_space(1)
+        {
+            self.enqueue_warning(format!("{variable} is set, so the session stays connected"));
+        }
+
+        Ok(())
+    }
+
+    async fn start_chatgpt_login(&mut self) -> Result<(), SessionError> {
+        if self.login_result.is_some() {
+            return Ok(());
+        }
+        self.require_space(4)?;
+        let path = crate::auth::path(&self.paths);
+        let proxy = self.session.prompt_inputs.settings.proxy.clone();
+        let attempt = crate::chatgpt_auth::begin(path.clone())
+            .await
+            .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
+        let url = attempt.url.to_string();
+        self.watches.publish_chatgpt_login(Some(Secret::new(url)));
+        self.login_link_active = true;
+        let (paste, paste_rx) = mpsc::channel(1);
+        self.login_paste = Some(paste);
+        let cancel = CancellationToken::new();
+        self.login_cancel = Some(cancel.clone());
+        let (result_tx, result_rx) = oneshot::channel();
+        self.login_result = Some(result_rx);
+        tokio::spawn(async move {
+            let finish = attempt.finish(path, paste_rx, &proxy);
+            tokio::pin!(finish);
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(crate::chatgpt_auth::Error::Cancelled),
+                result = &mut finish => result,
+            };
+            let _ = result_tx.send(result);
+        });
+
+        Ok(())
+    }
+
+    async fn receive_login_result(
+        &mut self,
+        result: Result<Result<(), crate::chatgpt_auth::Error>, oneshot::error::RecvError>,
+    ) {
+        let outcome = match result {
+            Ok(result) => result,
+            Err(_) => Err(crate::chatgpt_auth::Error::Service(
+                "the sign-in task stopped unexpectedly".to_owned(),
+            )),
+        };
+        self.login_paste = None;
+        self.login_cancel = None;
+        self.login_result = None;
+        self.login_link_active = false;
+        self.watches.publish_chatgpt_login(None);
+
+        if self.pending_publications.has_space(4) {
+            self.finish_login(outcome).await;
+        } else {
+            self.deferred_login = Some(outcome);
+        }
+    }
+
+    async fn finish_login(&mut self, outcome: Result<(), crate::chatgpt_auth::Error>) {
+        match outcome {
+            Ok(()) => {
+                if let Err(error) = self.update_chatgpt(true).await {
+                    self.enqueue_warning(error.to_string());
+                }
+            }
+            Err(error) => {
+                self.enqueue_warning(error.to_string());
+            }
+        }
+    }
+
+    fn require_space(&self, slots: usize) -> Result<(), SessionError> {
+        if self.pending_publications.has_space(slots) {
+            Ok(())
+        } else {
+            Err(publication_busy())
+        }
+    }
+
+    fn enqueue_processes(&mut self) {
+        let epoch = self.publisher.epoch();
+        let processes = self.session.processes.list();
+        self.pending_publications
+            .push_available(PendingPublication::transition(
+                &self.publisher,
+                epoch,
+                SessionTransition::Processes { processes },
+            ));
+    }
+
+    fn enqueue_attachment(&mut self, image: &ImageInput) {
+        let id = image.path.display().to_string();
+        self.enqueue_transition(SessionTransition::AttachmentAdded {
+            id: id.clone(),
+            path: id,
+            media_type: image.media_type.clone(),
+            width: image.width,
+            height: image.height,
+            bytes: image.bytes,
+        });
+    }
+
+    fn current_recorded_session(&self) -> Option<String> {
+        self.session
+            .current_session
+            .lock()
+            .map(|id| id.clone())
+            .unwrap_or_else(|poison| poison.into_inner().clone())
+            .or_else(|| {
+                self.session
+                    .journal
+                    .as_ref()
+                    .map(|journal| journal.id().to_string())
+            })
+    }
+
+    async fn retract_pending(&mut self) -> Result<(), SessionError> {
+        self.require_space(2)?;
+        if let Some(journal) = &self.session.journal
+            && let Err(error) = journal.queue_retract().await
+        {
+            return Err(map_session_error(
+                "could not retract pending input".into(),
+                error,
+            ));
+        }
+
+        let steering = self
+            .session
+            .agent
+            .take_pending_steering()
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        fail_pending_queued(&mut self.pending_queued, || {
+            dx_core::AgentError::Cancelled.into()
+        });
+        let follow_ups = self.queue.drain_texts();
+        self.enqueue_queue_update();
+        self.enqueue_transition(SessionTransition::PendingInputRetracted {
+            steering,
+            follow_ups,
+        });
+        self.shutdown.rearm();
+
+        Ok(())
+    }
+
+    async fn remove_pending_attachment(&mut self, id: String) -> Result<(), SessionError> {
+        let Ok(images) = self.attachments.select(std::slice::from_ref(&id)) else {
+            return Ok(());
+        };
+        let Some(image) = images.into_iter().next() else {
+            return Ok(());
+        };
+        self.require_space(2)?;
+
+        if let Some(journal) = &self.session.journal
+            && let Err(error) = journal.record_attachment_removed(id.clone()).await
+        {
+            return Err(map_session_error(
+                "could not record the image removal".into(),
+                error,
+            ));
+        }
+
+        let _ = image;
+        if self.attachments.remove_pending(&id) {
+            self.enqueue_transition(SessionTransition::AttachmentRemoved { path: id });
+        }
+
+        Ok(())
+    }
+
+    async fn rewind_conversation(&mut self, user_index: usize) -> Result<(), SessionError> {
+        if let Some(cause) = self
+            .session
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.failure())
+        {
+            return Err(SessionError::Busy(format!(
+                "Session writes are blocked: {cause}"
+            )));
+        }
+        if let Some(message) = self.discovery.pending_message() {
+            return Err(SessionError::Busy(format!("cannot rewind: {message}")));
+        }
+        if !self.queue.is_empty() {
+            return Err(SessionError::Busy(
+                "cannot rewind while follow-up messages are queued; dequeue them first".into(),
+            ));
+        }
+
+        let messages = self.session.conversation.messages();
+        let targets = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                crate::session::journal_read::is_ordinary_prompt(message).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let Some(&target_index) = targets.get(user_index) else {
+            return Err(SessionError::InvalidInput(format!(
+                "cannot rewind: no user message at index {user_index}"
+            )));
+        };
+
+        self.require_space(1)?;
+        let prompt = messages[target_index].text();
+        let keep_conversation = target_index;
+        let keep_messages = messages[..target_index]
+            .iter()
+            .filter(|message| message.role != dx_core::Role::Tool)
+            .count();
+        let removed_attachments =
+            crate::driver::rewind::dropped_attachment_paths(&messages[target_index..]);
+
+        if let Some(journal) = &self.session.journal
+            && let Err(error) = journal
+                .record_rewind(
+                    user_index,
+                    keep_messages,
+                    keep_conversation,
+                    prompt.clone(),
+                    removed_attachments,
+                )
+                .await
+        {
+            return Err(map_session_error("cannot rewind".into(), error));
+        }
+
+        self.btw.stop().await;
+        self.warming.reset().await;
+        self.snapshot.clear();
+        self.session.conversation.truncate(keep_conversation);
+
+        let projection = crate::driver::rewind::retained_projection(
+            self.session.agent.projection(),
+            keep_conversation,
+        );
+        self.session.agent.set_projection(projection);
+        let kept_calls =
+            crate::driver::rewind::kept_call_ids(self.session.conversation.messages().iter());
+        crate::driver::rewind::prune_audit(&mut self.session.nested_audit, &kept_calls);
+        self.session
+            .reasoning_history
+            .retain(|reasoning| reasoning.before_message < keep_conversation);
+
+        let entries = super::requests::history_entries_with_audit(
+            &self.session.conversation,
+            self.session.nested_audit.clone(),
+            &self.session.reasoning_history,
+        );
+        self.enqueue_transition(SessionTransition::Rewound { entries, prompt });
+        self.publish_watches_now();
+
+        Ok(())
+    }
+
+    async fn run_pending_skill_turn(&mut self) {
+        let text = self
+            .session
+            .conversation
+            .messages()
+            .last()
+            .map(|message| message.text())
+            .unwrap_or_default();
+        let id = allocate_turn_id(&mut self.next_turn);
+        let cancel = self.shutdown.begin_explicit_turn(id);
+        self.run_registered_turn(
+            TurnSpec {
+                id,
+                text,
+                images: Vec::new(),
+                source: UserMessageSource::Submitted,
+                announce: false,
+                finish: None,
+            },
+            cancel,
+        )
+        .await;
+    }
+
+    async fn activate_skill_command(
+        &mut self,
+        name: String,
+        value: Option<String>,
+    ) -> Result<(), SessionError> {
+        let value = value.filter(|value| !value.trim().is_empty());
+        let skills = Arc::clone(&self.session.skills);
+        let skill = name.clone();
+        let document = tokio::task::spawn_blocking(move || skills.load(&skill))
+            .await
+            .map_err(|error| SessionError::Storage(format!("skill task failed: {error}")))?
+            .map_err(SessionError::InvalidInput)?;
+        let (text, truncated) = dx_tools::skill::format_skill(
+            &document,
+            dx_tools::SkillLoadSource::User,
+            value.as_deref(),
+            self.session.max_output_bytes,
+        )
+        .map_err(SessionError::InvalidInput)?;
+
+        let required = 1 + usize::from(truncated) + usize::from(value.is_some());
+        self.require_space(required)?;
+
+        if truncated {
+            self.enqueue_warning(format!(
+                "skill `{name}` was truncated to fit the output limit"
+            ));
+        }
+
+        commit_prompt_message(
+            &mut self.session,
+            &text,
+            Vec::new(),
+            None,
+            UserMessageSource::Submitted,
+        )
+        .await
+        .map_err(|error| map_session_error("cannot record the skill message".into(), error))?;
+
+        self.enqueue_transition(SessionTransition::SkillLoaded {
+            name,
+            content: text,
+            truncated,
+        });
+
+        if value.is_some() {
+            self.pending_skill_turn = true;
+            if let Some(message) = self.discovery.pending_message() {
+                self.enqueue_warning(message.to_owned());
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn set_effort(&mut self, effort: ReasoningEffort) -> Result<(), SessionError> {
+        self.require_space(1)?;
+        self.session.agent.set_reasoning_effort(effort);
+        if let Some(journal) = &self.session.journal {
+            let _ = journal
+                .record_settings(None, self.session.mode, effort)
+                .await;
+        }
+        self.enqueue_transition(SessionTransition::ReasoningEffortChanged { effort });
+        Ok(())
+    }
+
+    fn process_detail(&self, id: &str) -> ProcessDetail {
+        let text = match self.session.processes.output(id) {
+            Ok((body, truncated, _)) => {
+                let tail = ProcessNotice::tail(&body);
+                if truncated || tail.len() < body.len() {
+                    format!("Output truncated\n{tail}")
+                } else {
+                    tail
+                }
+            }
+            Err(error) => error.to_string(),
+        };
+        ProcessDetail {
+            epoch: self.publisher.epoch(),
+            id: id.to_owned(),
+            text,
+        }
+    }
+
+    fn process_output(&self, id: String) -> Result<ProcessOutput, SessionError> {
+        self.session
+            .processes
+            .output(&id)
+            .map(|(chunk, truncated, _)| ProcessOutput {
+                process_id: id,
+                chunk,
+                truncated,
+            })
+            .map_err(|error| SessionError::InvalidInput(error.to_string()))
+    }
+
+    async fn usage_snapshot_reply(
+        &mut self,
+        scope: UsageScope,
+        reply: oneshot::Sender<Result<UsageSnapshotReply, SessionError>>,
+    ) {
+        let scope = match scope {
+            UsageScope::AllTime => UsageScope::AllTime,
+            UsageScope::Session { .. } => match self.current_recorded_session() {
+                Some(session_id) => UsageScope::Session { session_id },
+                None => {
+                    let _ = reply.send(Ok(UsageSnapshotReply {
+                        scope,
+                        result: Err("this session has not been recorded yet".to_owned()),
+                    }));
+                    return;
+                }
+            },
+        };
+        let paths = self.paths.clone();
+        let reply_scope = scope.clone();
+        tokio::spawn(async move {
+            let loaded =
+                tokio::task::spawn_blocking(move || crate::metrics::load_snapshot(&paths, scope));
+            let result = match loaded.await {
+                Ok(result) => result.map(Box::new),
+                Err(error) => Err(format!("usage snapshot task failed: {error}")),
+            };
+            let _ = reply.send(Ok(UsageSnapshotReply {
+                scope: reply_scope,
+                result,
+            }));
+        });
+    }
+
+    fn open_limits(&mut self, request_id: u64) -> Result<(), SessionError> {
+        let token = LimitsToken {
+            epoch: self.publisher.epoch(),
+            request_id,
+            route: self.session.selected_route(),
+            auth_generation: self.auth_generation,
+        };
+        self.limits.open(token, self.session.routing.clone());
+        Ok(())
+    }
+
+    fn close_limits(&mut self, request_id: u64) -> Result<(), SessionError> {
+        self.limits.close(request_id);
+        Ok(())
+    }
+
+    async fn member_history_reply(
+        &mut self,
+        agent: String,
+        reply: oneshot::Sender<Result<MemberHistory, SessionError>>,
+    ) {
+        let (known, working) = member_state(&self.session, &agent);
+        let session_id = self.current_recorded_session();
+        let view_session = session_id.clone().unwrap_or_default();
+        let paths = self.paths.clone();
+        let target = agent.clone();
+        let transcript = tokio::task::spawn_blocking(move || {
+            member_transcript(&paths, session_id.as_deref(), known, &target, working)
+        });
+
+        match transcript.await {
+            Ok(Ok((entries, usage))) => {
+                let _ = reply.send(Ok(MemberHistory {
+                    session_id: view_session,
+                    agent,
+                    entries,
+                    usage,
+                }));
+            }
+            Ok(Err(message)) => {
+                if self.pending_publications.has_space(1) {
+                    self.enqueue_warning(message);
+                }
+                let _ = reply.send(Ok(MemberHistory {
+                    session_id: view_session,
+                    agent,
+                    entries: Vec::new(),
+                    usage: Vec::new(),
+                }));
+            }
+            Err(error) => {
+                if self.pending_publications.has_space(1) {
+                    self.enqueue_warning(format!("cannot show @{agent}: {error}"));
+                }
+                let _ = reply.send(Ok(MemberHistory {
+                    session_id: view_session,
+                    agent,
+                    entries: Vec::new(),
+                    usage: Vec::new(),
+                }));
+            }
+        }
+    }
+
+    fn list_sessions_reply(
+        &self,
+        reply: oneshot::Sender<Result<Vec<SessionSummary>, SessionError>>,
+    ) {
+        let paths = self.paths.clone();
+        let root = self.project_root.clone();
+        tokio::spawn(async move {
+            let listed = tokio::task::spawn_blocking(move || {
+                let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+                crate::session::summaries(&paths)
+                    .into_iter()
+                    .map(|listing| SessionSummary {
+                        id: listing.id.to_string(),
+                        title: listing.title,
+                        last_message_at: listing.last_message_at,
+                        project: listing
+                            .project_root
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| listing.project_root.display().to_string()),
+                        resumable: listing.project_root == canonical_root,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+
+            let result = listed
+                .map_err(|error| SessionError::Storage(format!("cannot list sessions: {error}")));
+            let _ = reply.send(result);
+        });
+    }
+
+    fn prompt_history_reply(&self, reply: oneshot::Sender<Result<Vec<String>, SessionError>>) {
+        let paths = self.paths.clone();
+        let project_root = self.project_root.clone();
+        let current = self.current_recorded_session();
+        tokio::spawn(async move {
+            let scanned = tokio::task::spawn_blocking(move || {
+                crate::history::prompt_history(&paths, &project_root, current.as_deref())
+            })
+            .await;
+            let result = scanned.map_err(|error| {
+                SessionError::Storage(format!("prompt history task failed: {error}"))
+            });
+            let _ = reply.send(result);
+        });
+    }
+
+    async fn btw_ask(&mut self, id: u64, question: String) -> Result<(), SessionError> {
+        super::side::ask_idle(&mut self.btw, &self.session, id, question).await;
+        Ok(())
+    }
+
+    async fn btw_cancel(&mut self, id: u64) -> Result<(), SessionError> {
+        self.btw.cancel(id).await;
+        Ok(())
+    }
+
+    async fn new_session_command(
+        &mut self,
+        mode: Option<Mode>,
+        seed: Option<String>,
+    ) -> Result<(), SessionError> {
+        let mode = mode.unwrap_or(self.session.mode);
+        if mode != self.session.mode {
+            let replaces_hub = self.discovery.replaces_hub(&self.session);
+            if let Some(message) = mode::switch_refusal(&self.session, mode, replaces_hub) {
+                return Err(SessionError::Locked(message));
+            }
+        }
+        self.require_space(12)?;
+
+        self.btw.stop().await;
+        self.warming.reset().await;
+        crate::metrics::flush_journal(self.session.journal.as_ref()).await;
+        let errors = self
+            .discovery
+            .stop_for_session_switch(&mut self.session)
+            .await;
+        for warning in errors {
+            self.enqueue_warning(warning);
+        }
+
+        let model = self.session.agent.model().to_owned();
+        let effort = self.session.agent.reasoning_effort();
+        let pending = SessionJournal::pending(
+            &self.paths,
+            &self.project_root,
+            Some(format!("{}:{model}", self.session.selected_route().id())),
+            mode,
+            effort,
+            None,
+            Some(Arc::clone(&self.ledger)),
+        )
+        .map_err(|error| SessionError::Storage(format!("cannot create a new session: {error}")))?;
+
+        self.session.agent.set_mode(mode);
+        self.session.mode = mode;
+        let id = pending.id().to_string();
+        self.adopt_session(
+            id,
+            Arc::new(pending),
+            None,
+            dx_core::message::Conversation::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await?;
+
+        if let Some(seed) = seed {
+            self.require_space(1)?;
+            let item_id = uuid::Uuid::new_v4().to_string();
+            queue_add_journal(&self.session, item_id.clone(), seed.clone()).await?;
+            let id = allocate_turn_id(&mut self.next_turn);
+            self.pending_queued.insert(
+                item_id.clone(),
+                PendingTurn {
+                    id,
+                    finish: None,
+                    explicit: false,
+                    images: Vec::new(),
+                },
+            );
+            self.queue.commit_add(QueuedInput {
+                id: item_id,
+                text: seed,
+            });
+            self.enqueue_queue_update();
+        }
+
+        Ok(())
+    }
+
+    fn reset_session_inputs(
+        &mut self,
+        queued: Vec<QueuedInput>,
+        paused: bool,
+        attachments: Vec<ImageInput>,
+    ) {
+        self.pending_skill_turn = false;
+        self.process_notices.clear();
+        self.wake_pending = false;
+        self.reported_journal_failure = false;
+        self.snapshot.clear();
+        self.attachments.replace_pending(attachments);
+        fail_pending_queued(&mut self.pending_queued, || {
+            SessionError::Busy("the session changed before the queued prompt started".into())
+        });
+        for item in &queued {
+            let id = allocate_turn_id(&mut self.next_turn);
+            self.pending_queued.insert(
+                item.id.clone(),
+                PendingTurn {
+                    id,
+                    finish: None,
+                    explicit: false,
+                    images: Vec::new(),
+                },
+            );
+        }
+        self.queue.reset(queued, paused);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn adopt_session(
+        &mut self,
+        id: String,
+        journal: Arc<SessionJournal>,
+        projection: Option<dx_core::context::Projection>,
+        conversation: dx_core::message::Conversation,
+        nested_audit: Vec<dx_core::codemode::AuditCall>,
+        reasoning_history: Vec<HistoryReasoning>,
+        tasks: Vec<dx_core::task::TaskRecord>,
+        queued: Vec<QueuedInput>,
+        queue_paused: bool,
+        attachments: Vec<ImageInput>,
+        usage: Vec<UsageRecord>,
+        members: Vec<dx_core::subagent::RestoredMember>,
+        swarm: Option<dx_core::swarm::Swarm>,
+        reasoning: bool,
+    ) -> Result<(), SessionError> {
+        self.require_space(12)?;
+        let old_epoch = self.publisher.epoch();
+        let adoption = Adoption {
+            id: id.clone(),
+            journal,
+            projection,
+            conversation,
+            nested_audit,
+            reasoning_history,
+            tasks,
+            queued,
+            queue_paused,
+            attachments,
+            usage,
+            members,
+            swarm,
+            reasoning,
+        };
+        let bound = crate::driver::bind_session(&mut self.session, adoption).await;
+        let republish_reasoning = bound.reasoning;
+        let bound_id = bound.id;
+        let queued = bound.queued;
+        let queue_paused = bound.queue_paused;
+        let attachments = bound.attachments;
+        let usage = bound.usage;
+        let paused = bound.paused;
+
+        self.pending_publications
+            .push_batch(&self.publisher, old_epoch, paused.events());
+        self.reset_session_inputs(queued, queue_paused, attachments.clone());
+        self.session_id = bound_id.clone();
+        self.publisher.advance_epoch();
+        self.watches.set_epoch(self.publisher.epoch());
+        self.limits
+            .invalidate("session changed", self.session.selected_route());
+        let epoch = self.publisher.epoch();
+
+        self.enqueue_transition(SessionTransition::SessionChanged {
+            session_id: bound_id,
+        });
+        self.enqueue_swarm_snapshot();
+        let entries = super::requests::history_entries_with_audit(
+            &self.session.conversation,
+            self.session.nested_audit.clone(),
+            &self.session.reasoning_history,
+        );
+        self.enqueue_transition(SessionTransition::HistoryRestored { entries });
+        self.pending_publications.push_batch(
+            &self.publisher,
+            epoch,
+            usage.into_iter().map(|record| usage_event(&record)),
+        );
+        self.enqueue_transition(SessionTransition::ModeChanged {
+            mode: self.session.mode,
+        });
+        self.enqueue_transition(SessionTransition::ModelChanged {
+            model: self.session.agent.model().to_owned(),
+            supports_reasoning: self.session.agent.supports_reasoning(),
+        });
+        self.enqueue_transition(SessionTransition::ReasoningEffortChanged {
+            effort: self.session.agent.reasoning_effort(),
+        });
+        self.pending_publications.push_transitions(
+            &self.publisher,
+            epoch,
+            attachments.into_iter().map(|image| {
+                let id = image.path.display().to_string();
+                SessionTransition::AttachmentAdded {
+                    id,
+                    path: image.path.display().to_string(),
+                    media_type: image.media_type.clone(),
+                    width: image.width,
+                    height: image.height,
+                    bytes: image.bytes,
+                }
+            }),
+        );
+        self.enqueue_queue_update();
+        self.enqueue_processes();
+        let stopped = crate::spawner::interrupted_members(&self.session.agents);
+        self.pending_publications.push_warnings(
+            &self.publisher,
+            epoch,
+            stopped
+                .into_iter()
+                .map(|label| crate::spawner::interrupted_warning(&label)),
+        );
+        if republish_reasoning {
+            self.publish_reasoning_forced();
+        }
+        self.publish_watches_now();
+
+        Ok(())
+    }
+
+    fn has_swarm_snapshot(&self) -> bool {
+        self.session
+            .agents
+            .as_ref()
+            .and_then(|state| state.swarm.view())
+            .is_some()
+    }
+
+    fn publish_reasoning_forced(&self) {
+        if self.watches.reasoning_subscribed() {
+            self.watches.publish_reasoning(
+                self.publisher.epoch(),
+                ReasoningSnapshot::Loaded {
+                    levels: self.session.agent.reasoning_profile().levels(),
+                },
+                true,
+            );
+        }
+    }
+
+    fn enqueue_swarm_snapshot(&mut self) {
+        let Some(state) = &self.session.agents else {
+            return;
+        };
+        let Some(view) = state.swarm.view() else {
+            return;
+        };
+        let posts = view
+            .posts
+            .into_iter()
+            .map(|post| super::requests::SwarmPost {
+                id: post.id,
+                from: post.from,
+                to: post.to,
+                text: post.text,
+                at_ms: post.at_ms,
+                done: post.done,
+            })
+            .collect();
+        let integration_branch = view.integration.and_then(|worktree| worktree.branch);
+        self.enqueue_transition(SessionTransition::SwarmSnapshot {
+            view: super::requests::SwarmView {
+                name: view.name,
+                phase: view.phase,
+                budget_usd: view.budget_usd,
+                spent_usd: view.spent_usd,
+                posts,
+                integration_branch,
+            },
+        });
+    }
+
+    async fn fork_command(&mut self) -> Result<(), SessionError> {
+        let Some(source_journal) = self.session.journal.clone() else {
+            return Err(SessionError::InvalidInput(
+                "cannot fork: this session has no journal".into(),
+            ));
+        };
+        if let Some(cause) = source_journal.failure() {
+            return Err(SessionError::Busy(format!(
+                "Session writes are blocked: {cause}"
+            )));
+        }
+        if let Some(message) =
+            crate::driver::session::fork_refusal(&self.session, !self.queue.is_empty())
+        {
+            return Err(SessionError::InvalidInput(message));
+        }
+        self.require_space(12)?;
+        if let Err(error) = source_journal.sync().await {
+            return Err(SessionError::Storage(format!(
+                "cannot fork: the session journal could not be synced: {error}"
+            )));
+        }
+        let source_id = source_journal.id().clone();
+        let source = {
+            let paths = self.paths.clone();
+            tokio::task::spawn_blocking(move || crate::session::load_read_only(&paths, &source_id))
+                .await
+                .map_err(|error| {
+                    SessionError::Storage(format!("cannot read fork source: {error}"))
+                })?
+        };
+        let (source_audit, source_reasoning) = match source {
+            Ok(loaded) => (loaded.nested_audit, loaded.reasoning_history),
+            Err(SessionError::NotFound(_)) => (
+                self.session.nested_audit.clone(),
+                self.session.reasoning_history.clone(),
+            ),
+            Err(error) => {
+                return Err(SessionError::Storage(format!(
+                    "cannot fork: cannot read the session journal: {error}"
+                )));
+            }
+        };
+        let model = self.session.agent.model().to_owned();
+        let effort = self.session.agent.reasoning_effort();
+        let pending = SessionJournal::pending(
+            &self.paths,
+            &self.project_root,
+            Some(format!("{}:{model}", self.session.selected_route().id())),
+            self.session.mode,
+            effort,
+            None,
+            Some(Arc::clone(&self.ledger)),
+        )
+        .map_err(|error| SessionError::Storage(format!("cannot fork session: {error}")))?;
+        let target_id = pending.id().clone();
+        let source = self.session.conversation.clone();
+        let projection = self.session.agent.projection();
+        let paths = self.paths.clone();
+        let target = target_id.clone();
+        let limit = self.attachments.max_encoded_bytes();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::driver::session::prepare_fork(
+                &source,
+                projection,
+                &model,
+                &source_audit,
+                &source_reasoning,
+                &paths,
+                &target,
+                limit,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(pending);
+                let _ = tokio::fs::remove_dir_all(self.paths.session_dir(target_id.as_str())).await;
+                return Err(SessionError::Storage(format!(
+                    "cannot fork session: {error}"
+                )));
+            }
+        };
+        if let Err(error) = pending.append_records_durable(prepared.records).await {
+            drop(pending);
+            let _ = tokio::fs::remove_dir_all(self.paths.session_dir(target_id.as_str())).await;
+            return Err(SessionError::Storage(format!(
+                "cannot fork session: {error}"
+            )));
+        }
+
+        self.btw.stop().await;
+        self.warming.reset().await;
+        crate::metrics::flush_journal(self.session.journal.as_ref()).await;
+        let errors = self
+            .discovery
+            .stop_for_session_switch(&mut self.session)
+            .await;
+        for warning in errors {
+            self.enqueue_warning(warning);
+        }
+        self.session.journal = None;
+        self.snapshot.clear();
+        self.adopt_session(
+            target_id.to_string(),
+            Arc::new(pending),
+            prepared.projection,
+            prepared.conversation,
+            prepared.nested_audit,
+            prepared.reasoning_history,
+            Vec::new(),
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    async fn prepare_handoff(&mut self) -> Result<TurnSpec, SessionError> {
+        if !session_has_model(&self.session) {
+            return Err(SessionError::InvalidInput(
+                "no model is selected: choose one with /model before handing off".into(),
+            ));
+        }
+        if let Some(message) = self.discovery.pending_message() {
+            return Err(SessionError::Busy(message.to_owned()));
+        }
+        if !self.pending_publications.reserve_turn() {
+            return Err(publication_busy());
+        }
+        if let Err(error) = self.require_space(2) {
+            self.pending_publications.finish_turn();
+            return Err(error);
+        }
+        let id = allocate_turn_id(&mut self.next_turn);
+        let text = crate::driver::handoff::HANDOFF_INSTRUCTION.to_owned();
+        match commit_prompt_message(
+            &mut self.session,
+            &text,
+            Vec::new(),
+            None,
+            UserMessageSource::Submitted,
+        )
+        .await
+        {
+            Ok(_) => Ok(TurnSpec {
+                id,
+                text,
+                images: Vec::new(),
+                source: UserMessageSource::Submitted,
+                announce: true,
+                finish: None,
+            }),
+            Err(error) => {
+                self.pending_publications.finish_turn();
+                Err(map_session_error("cannot record prompt".into(), error))
+            }
+        }
+    }
+
+    async fn run_handoff(
+        &mut self,
+        mut spec: TurnSpec,
+        response: oneshot::Sender<Result<(), SessionError>>,
+    ) {
+        let epoch = self.publisher.epoch();
+        let boundary = self.session.conversation.len();
+        let (finish, outcome) = oneshot::channel();
+        spec.finish = Some(finish);
+        let cancel = self.shutdown.begin_explicit_turn(spec.id);
+        reply(response, Ok(()));
+        self.run_registered_turn(spec, cancel).await;
+        if self.session_cancel.is_cancelled() || self.publisher.epoch() != epoch {
+            return;
+        }
+        let result = outcome.await.unwrap_or(Err(SessionError::Closed));
+        let warning = match crate::driver::handoff::handoff_seed(
+            &result,
+            &self.session.conversation,
+            boundary,
+        ) {
+            Some(seed) => match self
+                .new_session_command(Some(self.session.mode), Some(seed))
+                .await
+            {
+                Ok(()) => return,
+                Err(error) => error.to_string(),
+            },
+            None => "the handoff produced no brief; no new session was started by the handoff"
+                .to_owned(),
+        };
+        if self.pending_publications.has_space(1) {
+            self.enqueue_warning(warning);
+        }
+    }
+
+    async fn swarm_command(
+        &mut self,
+        command: dx_session::swarm::SwarmCommand,
+    ) -> Result<Option<TurnSpec>, SessionError> {
+        use dx_session::swarm::SwarmCommand;
+        match command {
+            SwarmCommand::Start { task, budget_usd } => {
+                let task = task.trim().to_owned();
+                if task.is_empty() {
+                    return Err(SessionError::InvalidInput(
+                        "usage: /swarm [--budget <usd>] <task>".into(),
+                    ));
+                }
+                let Some(agents) = self.session.agents.clone() else {
+                    return Err(SessionError::InvalidInput(
+                        "this session cannot run a swarm: child agents are disabled".into(),
+                    ));
+                };
+                if !session_has_model(&self.session) {
+                    return Err(SessionError::InvalidInput(
+                        "no model is selected: choose one with /model before starting a swarm"
+                            .into(),
+                    ));
+                }
+                if let Some(message) = self.discovery.pending_message() {
+                    return Err(SessionError::Busy(message.to_owned()));
+                }
+                self.require_space(TURN_PUBLICATION_RESERVE + 2)?;
+                let (name, prompt) =
+                    crate::driver::swarm::open_swarm(&agents.swarm, &task, budget_usd.as_deref())
+                        .await
+                        .map_err(SessionError::InvalidInput)?;
+                if !self.pending_publications.reserve_turn() {
+                    return Err(publication_busy());
+                }
+                self.enqueue_transition(SessionTransition::SwarmCard {
+                    name,
+                    task: crate::driver::swarm::card_task(&task),
+                });
+                let id = allocate_turn_id(&mut self.next_turn);
+                match commit_prompt_message(
+                    &mut self.session,
+                    &prompt,
+                    Vec::new(),
+                    None,
+                    UserMessageSource::Swarm,
+                )
+                .await
+                {
+                    Ok(_) => Ok(Some(TurnSpec {
+                        id,
+                        text: prompt,
+                        images: Vec::new(),
+                        source: UserMessageSource::Swarm,
+                        announce: true,
+                        finish: None,
+                    })),
+                    Err(error) => {
+                        self.pending_publications.finish_turn();
+                        Err(map_session_error("cannot record prompt".into(), error))
+                    }
+                }
+            }
+            SwarmCommand::Budget { usd } => {
+                let Some(agents) = self.session.agents.as_ref() else {
+                    return Err(SessionError::InvalidInput(
+                        "this session cannot run a swarm".into(),
+                    ));
+                };
+                let amount = dx_core::swarm::parse_usd(&usd).map_err(|error| {
+                    SessionError::InvalidInput(format!("usage: /swarm budget <usd> ({error})"))
+                })?;
+                agents
+                    .swarm
+                    .raise_budget(amount)
+                    .await
+                    .map_err(SessionError::InvalidInput)?;
+                Ok(None)
+            }
+            SwarmCommand::Finish => {
+                let Some(agents) = self.session.agents.clone() else {
+                    return Err(SessionError::InvalidInput(
+                        "this session cannot run a swarm".into(),
+                    ));
+                };
+                self.require_space(1)?;
+                if agents.finish_swarm().await.is_none() {
+                    return Err(SessionError::InvalidInput(
+                        "no active swarm to finish".into(),
+                    ));
+                }
+                Ok(None)
+            }
+            SwarmCommand::Board | SwarmCommand::Status => Ok(None),
+        }
+    }
+
+    async fn message_member_command(
+        &mut self,
+        target: String,
+        text: String,
+    ) -> Result<(), SessionError> {
+        let Some(agents) = self.session.agents.clone() else {
+            return Err(SessionError::InvalidInput(format!(
+                "no agent named @{target}: this session has no child agents"
+            )));
+        };
+        if text.trim().is_empty() {
+            return Err(SessionError::InvalidInput(format!(
+                "nothing to send to @{target}"
+            )));
+        }
+        self.require_space(4)?;
+        let mut warnings = Vec::new();
+        let mut delivered = false;
+        match agents.swarm.active_name() {
+            Some(_) if agents.swarm.addresses(&target) => {
+                let post = format!("@{target} {text}");
+                match agents.swarm.post(dx_core::board::USER, post, false).await {
+                    Ok(posted) => {
+                        delivered = true;
+                        warnings.extend(posted.errors);
+                    }
+                    Err(error) => warnings.push(error),
+                }
+            }
+            Some(swarm) => {
+                warnings.push(format!(
+                    "@{target} is not a member of swarm `{swarm}`; the message was delivered to \
+                     the child directly"
+                ));
+                match wake_members(&agents.registry, &target, &text) {
+                    Ok((woken, reports)) => {
+                        delivered = woken > 0;
+                        warnings.extend(reports);
+                    }
+                    Err(error) => warnings.push(error),
+                }
+            }
+            None => match wake_members(&agents.registry, &target, &text) {
+                Ok((woken, reports)) => {
+                    delivered = woken > 0;
+                    warnings.extend(reports);
+                }
+                Err(error) => warnings.push(error),
+            },
+        }
+        for warning in warnings {
+            self.enqueue_warning(warning);
+        }
+        if delivered {
+            self.enqueue_transition(SessionTransition::MemberMessage { target, text });
+        }
+        Ok(())
+    }
+
     async fn handle_idle_command(&mut self, command: ActorCommand) {
         // Re-arm automatic wake only after successful qualifying explicit
         // operations: submissions, steers and queues re-arm inside their
@@ -1571,9 +3395,260 @@ impl ActorState {
             } => {
                 let result = self.set_model(pin).await;
                 if result.is_ok() {
+                    self.limits
+                        .invalidate(MODEL_CHANGED_REASON, self.session.selected_route());
                     self.shutdown.rearm();
                 }
                 reply(response, result);
+            }
+            ActorCommand::Dequeue { reply: response } => {
+                let result = self.retract_pending().await;
+                reply(response, result);
+            }
+            ActorCommand::Fork { reply: response } => {
+                let result = self.fork_command().await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::Handoff { reply: response } => match self.prepare_handoff().await {
+                Ok(spec) => self.run_handoff(spec, response).await,
+                Err(error) => reply(response, Err(error)),
+            },
+            ActorCommand::Rewind {
+                user_index,
+                reply: response,
+            } => {
+                let result = self.rewind_conversation(user_index).await;
+                reply(response, result);
+            }
+            ActorCommand::NewSession {
+                mode,
+                seed,
+                reply: response,
+            } => {
+                let result = self.new_session_command(mode, seed).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::RemoveAttachment {
+                id,
+                reply: response,
+            } => {
+                let result = self.remove_pending_attachment(id).await;
+                reply(response, result);
+            }
+            ActorCommand::ActivateSkill {
+                name,
+                value,
+                reply: response,
+            } => {
+                let result = self.activate_skill_command(name, value).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::SetReasoningEffort {
+                effort,
+                reply: response,
+            } => {
+                let result = self.set_effort(effort).await;
+                reply(response, result);
+            }
+            ActorCommand::StopProcess {
+                id,
+                reply: response,
+            } => {
+                let result = stop_managed_process(
+                    &self.session,
+                    &self.reported_processes,
+                    &mut self.pending_publications,
+                    &self.publisher,
+                    &id,
+                )
+                .await;
+                self.publish_watches_now();
+                reply(response, result);
+            }
+            ActorCommand::Attach {
+                epoch,
+                input,
+                reply: response,
+            } => {
+                let result = async {
+                    self.require_space(1)?;
+                    let image = persist_attachment(
+                        &self.session,
+                        &self.paths,
+                        &self.attachments,
+                        &self.publisher,
+                        epoch,
+                        input,
+                    )
+                    .await?;
+                    let id = image.path.display().to_string();
+                    self.enqueue_attachment(&image);
+                    self.attachments.push_pending(image);
+                    Ok(id)
+                }
+                .await;
+                reply(response, result);
+            }
+            ActorCommand::InspectProcess {
+                id,
+                reply: response,
+            } => {
+                let detail = self.process_detail(&id);
+                reply(response, Ok(detail));
+            }
+            ActorCommand::ProcessOutput {
+                id,
+                reply: response,
+            } => {
+                let result = self.process_output(id);
+                reply(response, result);
+            }
+            ActorCommand::ProcessesSnapshot { reply: response } => {
+                let snapshot = ProcessesSnapshot {
+                    processes: self.session.processes.list(),
+                };
+                reply(response, Ok(snapshot));
+            }
+            ActorCommand::MemberHistory {
+                agent,
+                reply: response,
+            } => {
+                self.member_history_reply(agent, response).await;
+            }
+            ActorCommand::UsageSnapshot {
+                scope,
+                reply: response,
+            } => {
+                self.usage_snapshot_reply(scope, response).await;
+            }
+            ActorCommand::OpenUsageLimits {
+                request_id,
+                reply: response,
+            } => {
+                let result = self.open_limits(request_id);
+                reply(response, result);
+            }
+            ActorCommand::CloseUsageLimits {
+                request_id,
+                reply: response,
+            } => {
+                let result = self.close_limits(request_id);
+                reply(response, result);
+            }
+            ActorCommand::SaveApiKey {
+                provider,
+                key,
+                reply: response,
+            } => {
+                let result = self.save_api_key_command(provider, key).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::ChatGptLogin { reply: response } => {
+                let result = self.start_chatgpt_login().await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::ChatGptPaste {
+                key,
+                reply: response,
+            } => {
+                if let Some(paste) = &self.login_paste {
+                    let _ = paste.try_send(key);
+                }
+                reply(response, Ok(()));
+            }
+            ActorCommand::ChatGptCancel { reply: response } => {
+                if let Some(cancel) = &self.login_cancel {
+                    cancel.cancel();
+                }
+                reply(response, Ok(()));
+            }
+            ActorCommand::Logout {
+                provider,
+                reply: response,
+            } => {
+                let result = self.logout_command(provider).await;
+                reply(response, result);
+            }
+            ActorCommand::ListSessions { reply: response } => {
+                self.list_sessions_reply(response);
+            }
+            ActorCommand::Skills { reply: response } => {
+                let skills = self
+                    .session
+                    .skills
+                    .skills()
+                    .iter()
+                    .map(|skill| SkillSummary {
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                        source: skill.source.label().to_owned(),
+                        commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
+                        accepts_value: skill.accepts_value,
+                    })
+                    .collect();
+                reply(response, Ok(skills));
+            }
+            ActorCommand::PromptHistory { reply: response } => {
+                self.prompt_history_reply(response);
+            }
+            ActorCommand::Btw {
+                id,
+                question,
+                reply: response,
+            } => {
+                let result = self.btw_ask(id, question).await;
+                reply(response, result);
+            }
+            ActorCommand::BtwCancel {
+                id,
+                reply: response,
+            } => {
+                let result = self.btw_cancel(id).await;
+                reply(response, result);
+            }
+            ActorCommand::Swarm {
+                command,
+                reply: response,
+            } => match self.swarm_command(command).await {
+                Ok(Some(spec)) => {
+                    let cancel = self.shutdown.begin_explicit_turn(spec.id);
+                    reply(response, Ok(()));
+                    self.run_registered_turn(spec, cancel).await;
+                }
+                Ok(None) => {
+                    self.shutdown.rearm();
+                    reply(response, Ok(()));
+                }
+                Err(error) => reply(response, Err(error)),
+            },
+            ActorCommand::MessageMember {
+                target,
+                text,
+                reply: response,
+            } => {
+                let result = self.message_member_command(target, text).await;
+                reply(response, result);
+            }
+            ActorCommand::CatalogSnapshot { reply: response } => {
+                reply(response, Ok(self.discovery.catalog_snapshot()));
+            }
+            ActorCommand::McpSnapshot { reply: response } => {
+                reply(response, Ok(self.discovery.mcp_snapshot()));
             }
             #[cfg(test)]
             ActorCommand::FailNextJournalWrite { reply: response } => {
@@ -1733,6 +3808,34 @@ impl ActorState {
                 reply(response, Ok(()));
             }
             #[cfg(test)]
+            ActorCommand::PressureProcessStop { reply: response } => {
+                *self.reported_processes.stop_cleanup_error.lock().unwrap() =
+                    Some("injected process cleanup failure".into());
+                while self.pending_publications.available() > 2 {
+                    self.enqueue_warning("pressure".to_owned());
+                }
+                assert_eq!(self.pending_publications.available(), 2);
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::SeedSteering { reply: response } => {
+                self.session.agent.steer("pending");
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::UseLoopbackGo {
+                url,
+                reply: response,
+            } => {
+                self.session.routing = Some(Arc::new(
+                    crate::providers::RoutingProvider::for_loopback_opencode_go(url, "test-key"),
+                ));
+                self.session
+                    .select_model("opencode-go:vendor/model-a")
+                    .unwrap();
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
             ActorCommand::ObserveState { reply: response } => {
                 let config = self.session.agent.config();
                 reply(
@@ -1830,10 +3933,15 @@ impl ActorState {
         }
 
         if self.discovery.pending() {
-            if !self.pending_publications.has_space(1) {
+            if !self.pending_publications.has_space(2) {
                 reply(response, Err(publication_busy()));
                 return;
             }
+            let message = self
+                .discovery
+                .pending_message()
+                .unwrap_or_default()
+                .to_owned();
             let item_id = uuid::Uuid::new_v4().to_string();
             match queue_add_journal(&self.session, item_id.clone(), text.clone()).await {
                 Ok(()) => {
@@ -1852,6 +3960,7 @@ impl ActorState {
                     self.queue.commit_add(QueuedInput { id: item_id, text });
                     self.shutdown.rearm();
                     let _ = response.send(Ok(ticket));
+                    self.enqueue_warning(message);
                     self.enqueue_queue_update();
                 }
                 Err(error) => reply(response, Err(error)),
@@ -1943,10 +4052,15 @@ impl ActorState {
         }
 
         if self.discovery.pending() {
-            if !self.pending_publications.has_space(1) {
+            if !self.pending_publications.has_space(2) {
                 reply(response, Err(publication_busy()));
                 return;
             }
+            let message = self
+                .discovery
+                .pending_message()
+                .unwrap_or_default()
+                .to_owned();
             let item_id = uuid::Uuid::new_v4().to_string();
             match queue_add_journal(&self.session, item_id.clone(), text.clone()).await {
                 Ok(()) => {
@@ -1963,6 +4077,7 @@ impl ActorState {
                     self.queue.commit_add(QueuedInput { id: item_id, text });
                     self.shutdown.rearm();
                     let _ = response.send(Ok(()));
+                    self.enqueue_warning(message);
                     self.enqueue_queue_update();
                 }
                 Err(error) => reply(response, Err(error)),
@@ -2218,9 +4333,12 @@ impl ActorState {
             })?;
 
         let old_epoch = self.publisher.epoch();
-        // Five transitions, two selection warnings, pause and interruption
-        // cursors, and optionally the old hub's diagnostics.
-        let required = 9 + usize::from(replaces_hub);
+        // SessionChanged, restored swarm snapshot, restored history, usage,
+        // mode, model, reasoning, attachments, queue and interruption warnings,
+        // plus the pause and selection warnings and optionally the old hub's
+        // diagnostics.
+        let restored_swarm = self.has_swarm_snapshot();
+        let required = 13 + usize::from(replaces_hub) + usize::from(restored_swarm);
         if !self.pending_publications.has_space(required) {
             return Err(publication_busy());
         }
@@ -2271,6 +4389,7 @@ impl ActorState {
         // Quiescence is irreversible. From here on a failed switch must
         // close the owner, not restart a watchdog on an abandoned roster.
         let old_journal = self.session.journal.clone();
+        self.btw.stop().await;
         self.warming.reset().await;
         let old_paused = if let Some(agents) = &self.session.agents {
             agents.pause_members_collecting().await
@@ -2293,6 +4412,8 @@ impl ActorState {
             ))
         })?;
 
+        let model_changed = self.session.selected_route() != policy.pin.route
+            || self.session.agent.model() != policy.pin.model;
         let _ = self.session.install_model_selection(selection);
         let selection_warning = self.session.take_selection_warning();
         self.session.agent.set_mode(policy.mode);
@@ -2323,41 +4444,16 @@ impl ActorState {
             reasoning: true,
         };
         let bound = bind_prepared_session(&mut self.session, adoption).await;
+        let republish_reasoning = bound.reasoning;
         if let Some(journal) = old_journal {
             self.retire_journal(journal).await;
         }
         self.restore_watchdog(had_watchdog);
         let bound_paused = bound.paused;
 
-        let restored_ids = bound
-            .queued
-            .iter()
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
-        self.queue.reset(bound.queued, bound.queue_paused);
-        self.attachments.replace_pending(bound.attachments);
-        self.process_notices.clear();
-        self.wake_pending = false;
-        self.reported_journal_failure = false;
-        for (_, pending) in self.pending_queued.drain() {
-            if let Some(finish) = pending.finish {
-                let _ = finish.send(Err(SessionError::Busy(
-                    "the session changed before the queued prompt started".into(),
-                )));
-            }
-        }
-        for item_id in restored_ids {
-            let id = allocate_turn_id(&mut self.next_turn);
-            self.pending_queued.insert(
-                item_id,
-                PendingTurn {
-                    id,
-                    finish: None,
-                    explicit: false,
-                    images: Vec::new(),
-                },
-            );
-        }
+        let restored_attachments = bound.attachments.clone();
+        let restored_usage = bound.usage;
+        self.reset_session_inputs(bound.queued, bound.queue_paused, bound.attachments);
         self.session_id = bound.id;
 
         // Old-member announcements belong to the epoch being left.
@@ -2367,7 +4463,24 @@ impl ActorState {
             old_paused.events().chain(bound_paused.events()),
         );
         self.publisher.advance_epoch();
-        self.enqueue_resumed_transitions(selection_warning, clamp_warning);
+        self.watches.set_epoch(self.publisher.epoch());
+        self.limits.invalidate(
+            if model_changed {
+                MODEL_CHANGED_REASON
+            } else {
+                "session changed"
+            },
+            self.session.selected_route(),
+        );
+        self.enqueue_resumed_transitions(
+            selection_warning,
+            clamp_warning,
+            restored_usage,
+            restored_attachments,
+        );
+        if republish_reasoning {
+            self.publish_reasoning_forced();
+        }
         self.publish_watches_now();
 
         Ok(())
@@ -2393,10 +4506,27 @@ impl ActorState {
         &mut self,
         selection_warning: Option<String>,
         clamp_warning: Option<String>,
+        usage: Vec<UsageRecord>,
+        attachments: Vec<ImageInput>,
     ) {
+        let epoch = self.publisher.epoch();
         self.enqueue_transition(SessionTransition::SessionChanged {
             session_id: self.session_id.clone(),
         });
+        self.enqueue_swarm_snapshot();
+        let entries = super::requests::history_entries_with_audit(
+            &self.session.conversation,
+            self.session.nested_audit.clone(),
+            &self.session.reasoning_history,
+        );
+        self.enqueue_transition(SessionTransition::HistoryRestored { entries });
+        if !usage.is_empty() {
+            self.pending_publications.push_batch(
+                &self.publisher,
+                epoch,
+                usage.into_iter().map(|record| usage_event(&record)),
+            );
+        }
         self.enqueue_transition(SessionTransition::ModeChanged {
             mode: self.session.mode,
         });
@@ -2407,8 +4537,21 @@ impl ActorState {
         self.enqueue_transition(SessionTransition::ReasoningEffortChanged {
             effort: self.session.agent.reasoning_effort(),
         });
-
-        let epoch = self.publisher.epoch();
+        self.pending_publications.push_transitions(
+            &self.publisher,
+            epoch,
+            attachments.into_iter().map(|image| {
+                let id = image.path.display().to_string();
+                SessionTransition::AttachmentAdded {
+                    id,
+                    path: image.path.display().to_string(),
+                    media_type: image.media_type.clone(),
+                    width: image.width,
+                    height: image.height,
+                    bytes: image.bytes,
+                }
+            }),
+        );
         for message in selection_warning.into_iter().chain(clamp_warning) {
             self.pending_publications
                 .push_available(PendingPublication::agent(
@@ -2560,7 +4703,40 @@ impl ActorState {
     async fn run_registered_turn(&mut self, spec: TurnSpec, cancel: CancellationToken) {
         let turn_id = spec.id;
         self.drive_turn_and_commands(spec, cancel).await;
+        if let Err(error) = self.apply_boundary().await
+            && self.pending_publications.has_space(1)
+        {
+            self.enqueue_warning(error.to_string());
+        }
         self.shutdown.finish_turn(turn_id);
+    }
+
+    async fn apply_boundary(&mut self) -> Result<(), SessionError> {
+        if let Some(pin) = self.boundary.model.take() {
+            self.warming.reset().await;
+            match self.set_model(pin).await {
+                Ok(()) => self
+                    .limits
+                    .invalidate(MODEL_CHANGED_REASON, self.session.selected_route()),
+                Err(error) if self.pending_publications.has_space(1) => {
+                    self.enqueue_warning(error.to_string())
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(mode) = self.boundary.mode.take() {
+            self.warming.reset().await;
+            let result = self.set_mode(mode).await;
+            if let Err(error) = result
+                && self.pending_publications.has_space(1)
+            {
+                self.enqueue_warning(error.to_string());
+            }
+        }
+        if let Some((mode, seed)) = self.boundary.new_session.take() {
+            self.new_session_command(mode, seed).await?;
+        }
+        Ok(())
     }
 
     async fn drive_turn_and_commands(&mut self, spec: TurnSpec, cancel: CancellationToken) {
@@ -2586,6 +4762,15 @@ impl ActorState {
             notify_on_exit,
             idle_wake,
             session_id,
+            attachments,
+            paths,
+            project_root,
+            btw,
+            limits,
+            reported_processes,
+            auth_generation,
+            discovery,
+            boundary,
             command_rx,
             ..
         } = self;
@@ -2773,6 +4958,15 @@ impl ActorState {
                             session: &*session,
                             shutdown: &*session_shutdown,
                             queue,
+                            attachments,
+                            paths,
+                            project_root,
+                            btw,
+                            limits,
+                            reported_processes,
+                            auth_generation: *auth_generation,
+                            discovery,
+                            boundary,
                             publisher,
                             watches,
                             next_turn,
@@ -2919,6 +5113,15 @@ impl ActorState {
                                 session: &*session,
                                 shutdown: &*session_shutdown,
                                 queue,
+                                attachments,
+                                paths,
+                                project_root,
+                                btw,
+                                limits,
+                                reported_processes,
+                                auth_generation: *auth_generation,
+                                discovery,
+                                boundary,
                                 publisher,
                                 watches,
                                 next_turn,
@@ -2935,6 +5138,7 @@ impl ActorState {
             }
         };
         prepared.restore_conversation(conversation);
+        let cancelled = matches!(&outcome, Err(dx_core::AgentError::Cancelled));
 
         let settlement = prepared.settle(session, queue, warming, &outcome).await;
         let mut queue_published = false;
@@ -3000,6 +5204,22 @@ impl ActorState {
             let _ = finish.send(ticket_result);
         }
 
+        if cancelled
+            && session_shutdown.is_suppressed()
+            && !session_cancel.is_cancelled()
+            && let Some(message) = interrupt_warning(session)
+        {
+            let event = PendingPublication::turn_agent(
+                turn_publisher.clone(),
+                AgentEvent::Warning { message },
+            );
+            if pending_publications.turn_reserved > 0 {
+                pending_publications.push_turn(event);
+            } else if pending_publications.has_space(1) {
+                pending_publications.push_available(event);
+            }
+        }
+
         if !closed && !queue_published {
             let transition = queue_transition(queue, watches, epoch);
             pending_publications.push_turn(PendingPublication::turn_transition(
@@ -3008,6 +5228,26 @@ impl ActorState {
             ));
         }
         pending_publications.finish_turn();
+    }
+}
+
+/// Say what an interrupt left running so Esc does not read as stopping children.
+fn interrupt_warning(session: &Session) -> Option<String> {
+    let state = session.agents.as_ref()?;
+    let members = state.swarm.working_member_count();
+    let children = state.registry.working().saturating_sub(members);
+
+    match (members, children) {
+        (0, 0) => None,
+        (0, children) => Some(format!(
+            "{children} child agent{} still working · ctrl-c stops {} too",
+            if children == 1 { "" } else { "s" },
+            if children == 1 { "it" } else { "them" }
+        )),
+        (members, _) => Some(format!(
+            "{members} member{} still working · ctrl-c stops them too · /swarm finish ends the swarm",
+            if members == 1 { "" } else { "s" }
+        )),
     }
 }
 
@@ -3059,6 +5299,15 @@ struct ActiveTurns<'a> {
     session: &'a Session,
     shutdown: &'a SessionShutdown,
     queue: &'a mut Queue,
+    attachments: &'a mut Attachments,
+    paths: &'a StatePaths,
+    project_root: &'a PathBuf,
+    btw: &'a mut SideQuestions,
+    limits: &'a LimitsController,
+    reported_processes: &'a Reported,
+    auth_generation: u64,
+    discovery: &'a RuntimeDiscovery,
+    boundary: &'a mut Boundary,
     publisher: &'a Publisher,
     watches: &'a WatchHub,
     next_turn: &'a mut u64,
@@ -3069,7 +5318,58 @@ struct ActiveTurns<'a> {
 }
 
 impl ActiveTurns<'_> {
-    async fn handle(self, command: ActorCommand) {
+    fn require_space(&self, slots: usize) -> Result<(), SessionError> {
+        if self.pending_publications.has_space(slots) {
+            Ok(())
+        } else {
+            Err(publication_busy())
+        }
+    }
+
+    fn enqueue_transition(&mut self, transition: SessionTransition) {
+        let epoch = self.publisher.epoch();
+        self.pending_publications
+            .push_available(PendingPublication::transition(
+                self.publisher,
+                epoch,
+                transition,
+            ));
+    }
+
+    fn enqueue_agent(&mut self, event: AgentEvent) {
+        let epoch = self.publisher.epoch();
+        self.pending_publications
+            .push_available(PendingPublication::agent(self.publisher, epoch, event));
+    }
+
+    fn enqueue_warning(&mut self, message: String) {
+        self.enqueue_agent(AgentEvent::Warning { message });
+    }
+
+    fn enqueue_queue_update(&mut self) {
+        let epoch = self.publisher.epoch();
+        let transition = queue_transition(self.queue, self.watches, epoch);
+        self.pending_publications
+            .push_available(PendingPublication::transition(
+                self.publisher,
+                epoch,
+                transition,
+            ));
+    }
+
+    fn enqueue_attachment(&mut self, image: &ImageInput) {
+        let id = image.path.display().to_string();
+        self.enqueue_transition(SessionTransition::AttachmentAdded {
+            id: id.clone(),
+            path: id,
+            media_type: image.media_type.clone(),
+            width: image.width,
+            height: image.height,
+            bytes: image.bytes,
+        });
+    }
+
+    async fn handle(mut self, command: ActorCommand) {
         match command {
             ActorCommand::Submit {
                 prompt,
@@ -3221,32 +5521,581 @@ impl ActiveTurns<'_> {
             ActorCommand::Resume {
                 reply: response, ..
             } => {
-                reply(
-                    response,
-                    Err(SessionError::Busy(
-                        "finish the current turn before switching sessions".into(),
-                    )),
-                );
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning(
+                        "finish the current turn before switching sessions".to_owned(),
+                    );
+                });
+                reply(response, result);
             }
             ActorCommand::SetMode {
-                reply: response, ..
+                mode,
+                reply: response,
             } => {
-                reply(
-                    response,
-                    Err(SessionError::Busy(
-                        "finish the current turn before changing modes".into(),
-                    )),
-                );
+                let result = self.require_space(1).map(|()| {
+                    self.boundary.mode = Some(mode);
+                    self.session.agent.request_mode(mode);
+                });
+                reply(response, result);
             }
             ActorCommand::SetModel {
+                pin,
+                reply: response,
+            } => {
+                let result = self.require_space(2).map(|()| {
+                    self.limits
+                        .invalidate(MODEL_CHANGED_REASON, self.session.selected_route());
+                    let label = format!("{}:{}", pin.route.id(), pin.model);
+                    self.enqueue_warning(format!(
+                        "model `{label}` will be applied at the next turn boundary"
+                    ));
+                    self.boundary.model = Some(pin);
+                });
+                reply(response, result);
+            }
+            ActorCommand::Dequeue { reply: response } => {
+                if let Err(error) = self.require_space(2) {
+                    reply(response, Err(error));
+                    return;
+                }
+                if let Some(journal) = &self.session.journal
+                    && let Err(error) = journal.queue_retract().await
+                {
+                    reply(
+                        response,
+                        Err(map_session_error(
+                            "could not retract pending input".into(),
+                            error,
+                        )),
+                    );
+                    return;
+                }
+                let steering = self
+                    .session
+                    .agent
+                    .take_pending_steering()
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                fail_pending_queued(self.pending_queued, || {
+                    dx_core::AgentError::Cancelled.into()
+                });
+                let follow_ups = self.queue.drain_texts();
+                self.enqueue_queue_update();
+                self.enqueue_transition(SessionTransition::PendingInputRetracted {
+                    steering,
+                    follow_ups,
+                });
+                self.shutdown.rearm();
+                reply(response, Ok(()));
+            }
+            ActorCommand::Fork { reply: response } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning("finish the current turn before forking".to_owned());
+                });
+                reply(response, result);
+            }
+            ActorCommand::Handoff { reply: response } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning("finish the current turn before handing off".to_owned());
+                });
+                reply(response, result);
+            }
+            ActorCommand::Rewind {
                 reply: response, ..
             } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning("finish the current turn before rewinding".to_owned());
+                });
+                reply(response, result);
+            }
+            ActorCommand::NewSession {
+                mode,
+                seed,
+                reply: response,
+            } => {
+                let result = self.require_space(2).map(|()| {
+                    self.boundary.new_session = Some((mode, seed));
+                    self.enqueue_warning("the new session starts at the turn boundary".to_owned());
+                });
+                reply(response, result);
+            }
+            ActorCommand::RemoveAttachment {
+                id,
+                reply: response,
+            } => {
+                let result = async {
+                    let Ok(images) = self.attachments.select(std::slice::from_ref(&id)) else {
+                        return Ok(());
+                    };
+                    let Some(_image) = images.into_iter().next() else {
+                        return Ok(());
+                    };
+                    self.require_space(2)?;
+                    if let Some(journal) = &self.session.journal
+                        && let Err(error) = journal.record_attachment_removed(id.clone()).await
+                    {
+                        return Err(map_session_error(
+                            "could not record the image removal".into(),
+                            error,
+                        ));
+                    }
+                    if self.attachments.remove_pending(&id) {
+                        self.enqueue_transition(SessionTransition::AttachmentRemoved { path: id });
+                    }
+                    Ok(())
+                }
+                .await;
+                reply(response, result);
+            }
+            ActorCommand::ActivateSkill {
+                reply: response, ..
+            } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning(
+                        "finish the current turn before loading a skill".to_owned(),
+                    );
+                });
+                reply(response, result);
+            }
+            ActorCommand::SetReasoningEffort {
+                effort,
+                reply: response,
+            } => {
+                let result = if let Err(error) = self.require_space(1) {
+                    Err(error)
+                } else {
+                    self.session.agent.set_reasoning_effort(effort);
+                    if let Some(journal) = &self.session.journal {
+                        let _ = journal
+                            .record_settings(None, self.session.mode, effort)
+                            .await;
+                    }
+                    self.enqueue_transition(SessionTransition::ReasoningEffortChanged { effort });
+                    Ok(())
+                };
+                reply(response, result);
+            }
+            ActorCommand::StopProcess {
+                id,
+                reply: response,
+            } => {
+                let result = stop_managed_process(
+                    self.session,
+                    self.reported_processes,
+                    self.pending_publications,
+                    self.publisher,
+                    &id,
+                )
+                .await;
+
+                reply(response, result);
+            }
+            ActorCommand::Attach {
+                epoch,
+                input,
+                reply: response,
+            } => {
+                let result = async {
+                    self.require_space(1)?;
+                    let image = persist_attachment(
+                        self.session,
+                        self.paths,
+                        self.attachments,
+                        self.publisher,
+                        epoch,
+                        input,
+                    )
+                    .await?;
+                    let id = image.path.display().to_string();
+                    self.enqueue_attachment(&image);
+                    self.attachments.push_pending(image);
+                    Ok(id)
+                }
+                .await;
+                reply(response, result);
+            }
+            ActorCommand::InspectProcess {
+                id,
+                reply: response,
+            } => {
+                let text = match self.session.processes.output(&id) {
+                    Ok((body, truncated, _)) => {
+                        let tail = ProcessNotice::tail(&body);
+                        if truncated || tail.len() < body.len() {
+                            format!("Output truncated\n{tail}")
+                        } else {
+                            tail
+                        }
+                    }
+                    Err(error) => error.to_string(),
+                };
                 reply(
                     response,
-                    Err(SessionError::Busy(
-                        "finish the current turn before changing models".into(),
-                    )),
+                    Ok(ProcessDetail {
+                        epoch: self.publisher.epoch(),
+                        id,
+                        text,
+                    }),
                 );
+            }
+            ActorCommand::ProcessOutput {
+                id,
+                reply: response,
+            } => {
+                let result = self
+                    .session
+                    .processes
+                    .output(&id)
+                    .map(|(chunk, truncated, _)| ProcessOutput {
+                        process_id: id,
+                        chunk,
+                        truncated,
+                    })
+                    .map_err(|error| SessionError::InvalidInput(error.to_string()));
+                reply(response, result);
+            }
+            ActorCommand::ProcessesSnapshot { reply: response } => {
+                reply(
+                    response,
+                    Ok(ProcessesSnapshot {
+                        processes: self.session.processes.list(),
+                    }),
+                );
+            }
+            ActorCommand::MemberHistory {
+                agent,
+                reply: response,
+            } => {
+                let (known, working) = member_state(self.session, &agent);
+                let session_id = self
+                    .session
+                    .current_session
+                    .lock()
+                    .map(|id| id.clone())
+                    .unwrap_or_else(|poison| poison.into_inner().clone())
+                    .or_else(|| {
+                        self.session
+                            .journal
+                            .as_ref()
+                            .map(|journal| journal.id().to_string())
+                    });
+                let view_session = session_id.clone().unwrap_or_default();
+                let paths = self.paths.clone();
+                let target = agent.clone();
+                let transcript = tokio::task::spawn_blocking(move || {
+                    member_transcript(&paths, session_id.as_deref(), known, &target, working)
+                })
+                .await;
+                let result = match transcript {
+                    Ok(Ok((entries, usage))) => Ok(MemberHistory {
+                        session_id: view_session,
+                        agent,
+                        entries,
+                        usage,
+                    }),
+                    Ok(Err(message)) => {
+                        if self.pending_publications.has_space(1) {
+                            self.enqueue_warning(message);
+                        }
+                        Ok(MemberHistory {
+                            session_id: view_session,
+                            agent,
+                            entries: Vec::new(),
+                            usage: Vec::new(),
+                        })
+                    }
+                    Err(error) => {
+                        if self.pending_publications.has_space(1) {
+                            self.enqueue_warning(format!("cannot show @{agent}: {error}"));
+                        }
+                        Ok(MemberHistory {
+                            session_id: view_session,
+                            agent,
+                            entries: Vec::new(),
+                            usage: Vec::new(),
+                        })
+                    }
+                };
+                reply(response, result);
+            }
+            ActorCommand::UsageSnapshot {
+                scope,
+                reply: response,
+            } => {
+                let scope = match scope {
+                    UsageScope::AllTime => UsageScope::AllTime,
+                    UsageScope::Session { .. } => {
+                        let current = self
+                            .session
+                            .current_session
+                            .lock()
+                            .map(|id| id.clone())
+                            .unwrap_or_else(|poison| poison.into_inner().clone())
+                            .or_else(|| {
+                                self.session
+                                    .journal
+                                    .as_ref()
+                                    .map(|journal| journal.id().to_string())
+                            });
+                        match current {
+                            Some(session_id) => UsageScope::Session { session_id },
+                            None => {
+                                let _ =
+                                    response.send(Ok(UsageSnapshotReply {
+                                        scope,
+                                        result: Err(
+                                            "this session has not been recorded yet".to_owned()
+                                        ),
+                                    }));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let paths = self.paths.clone();
+                let reply_scope = scope.clone();
+                tokio::spawn(async move {
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        crate::metrics::load_snapshot(&paths, scope)
+                    });
+                    let result = match loaded.await {
+                        Ok(result) => result.map(Box::new),
+                        Err(error) => Err(format!("usage snapshot task failed: {error}")),
+                    };
+                    let _ = response.send(Ok(UsageSnapshotReply {
+                        scope: reply_scope,
+                        result,
+                    }));
+                });
+            }
+            ActorCommand::OpenUsageLimits {
+                request_id,
+                reply: response,
+            } => {
+                self.limits.open(
+                    LimitsToken {
+                        epoch: self.publisher.epoch(),
+                        request_id,
+                        route: self.session.selected_route(),
+                        auth_generation: self.auth_generation,
+                    },
+                    self.session.routing.clone(),
+                );
+                reply(response, Ok(()));
+            }
+            ActorCommand::CloseUsageLimits {
+                request_id,
+                reply: response,
+            } => {
+                self.limits.close(request_id);
+                reply(response, Ok(()));
+            }
+            ActorCommand::SaveApiKey {
+                reply: response, ..
+            }
+            | ActorCommand::ChatGptLogin { reply: response }
+            | ActorCommand::Logout {
+                reply: response, ..
+            } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning(
+                        "finish the current turn before logging in/out".to_owned(),
+                    );
+                });
+                reply(response, result);
+            }
+            ActorCommand::ChatGptPaste {
+                reply: response, ..
+            }
+            | ActorCommand::ChatGptCancel { reply: response } => {
+                reply(response, Ok(()));
+            }
+            ActorCommand::ListSessions { reply: response } => {
+                let paths = self.paths.clone();
+                let root = self.project_root.clone();
+                tokio::spawn(async move {
+                    let listed = tokio::task::spawn_blocking(move || {
+                        let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+                        crate::session::summaries(&paths)
+                            .into_iter()
+                            .map(|listing| SessionSummary {
+                                id: listing.id.to_string(),
+                                title: listing.title,
+                                last_message_at: listing.last_message_at,
+                                project: listing
+                                    .project_root
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| listing.project_root.display().to_string()),
+                                resumable: listing.project_root == canonical_root,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                    let result = listed.map_err(|error| {
+                        SessionError::Storage(format!("cannot list sessions: {error}"))
+                    });
+                    let _ = response.send(result);
+                });
+            }
+            ActorCommand::Skills { reply: response } => {
+                let skills = self
+                    .session
+                    .skills
+                    .skills()
+                    .iter()
+                    .map(|skill| SkillSummary {
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                        source: skill.source.label().to_owned(),
+                        commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
+                        accepts_value: skill.accepts_value,
+                    })
+                    .collect();
+                reply(response, Ok(skills));
+            }
+            ActorCommand::PromptHistory { reply: response } => {
+                let paths = self.paths.clone();
+                let project_root = self.project_root.clone();
+                let current = self
+                    .session
+                    .current_session
+                    .lock()
+                    .map(|id| id.clone())
+                    .unwrap_or_else(|poison| poison.into_inner().clone())
+                    .or_else(|| {
+                        self.session
+                            .journal
+                            .as_ref()
+                            .map(|journal| journal.id().to_string())
+                    });
+                tokio::spawn(async move {
+                    let scanned = tokio::task::spawn_blocking(move || {
+                        crate::history::prompt_history(&paths, &project_root, current.as_deref())
+                    })
+                    .await;
+                    let result = scanned.map_err(|error| {
+                        SessionError::Storage(format!("prompt history task failed: {error}"))
+                    });
+                    let _ = response.send(result);
+                });
+            }
+            ActorCommand::Btw {
+                id,
+                question,
+                reply: response,
+            } => {
+                super::side::ask_during_turn(self.btw, self.session, id, question).await;
+                reply(response, Ok(()));
+            }
+            ActorCommand::BtwCancel {
+                id,
+                reply: response,
+            } => {
+                self.btw.cancel(id).await;
+                reply(response, Ok(()));
+            }
+            ActorCommand::Swarm {
+                command,
+                reply: response,
+            } => {
+                use dx_session::swarm::SwarmCommand;
+                let result = match command {
+                    SwarmCommand::Finish => match self.session.agents.clone() {
+                        Some(agents) => {
+                            if self.require_space(1).is_err() {
+                                Err(publication_busy())
+                            } else if agents.finish_swarm().await.is_none() {
+                                Err(SessionError::InvalidInput(
+                                    "no active swarm to finish".into(),
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        None => Err(SessionError::InvalidInput(
+                            "this session cannot run a swarm".into(),
+                        )),
+                    },
+                    SwarmCommand::Start { .. }
+                    | SwarmCommand::Budget { .. }
+                    | SwarmCommand::Board
+                    | SwarmCommand::Status => self.require_space(1).map(|()| {
+                        self.enqueue_warning(
+                            "finish the current turn before changing the swarm".to_owned(),
+                        );
+                    }),
+                };
+                reply(response, result);
+            }
+            ActorCommand::MessageMember {
+                target,
+                text,
+                reply: response,
+            } => {
+                let result = async {
+                    let Some(agents) = self.session.agents.clone() else {
+                        return Err(SessionError::InvalidInput(format!(
+                            "no agent named @{target}: this session has no child agents"
+                        )));
+                    };
+                    if text.trim().is_empty() {
+                        return Err(SessionError::InvalidInput(format!(
+                            "nothing to send to @{target}"
+                        )));
+                    }
+                    self.require_space(4)?;
+                    let mut warnings = Vec::new();
+                    let mut delivered = false;
+                    match agents.swarm.active_name() {
+                        Some(_) if agents.swarm.addresses(&target) => {
+                            let post = format!("@{target} {text}");
+                            match agents.swarm.post(dx_core::board::USER, post, false).await {
+                                Ok(posted) => {
+                                    delivered = true;
+                                    warnings.extend(posted.errors);
+                                }
+                                Err(error) => warnings.push(error),
+                            }
+                        }
+                        Some(swarm) => {
+                            warnings.push(format!(
+                                "@{target} is not a member of swarm `{swarm}`; the message was \
+                                 delivered to the child directly"
+                            ));
+                            match wake_members(&agents.registry, &target, &text) {
+                                Ok((woken, reports)) => {
+                                    delivered = woken > 0;
+                                    warnings.extend(reports);
+                                }
+                                Err(error) => warnings.push(error),
+                            }
+                        }
+                        None => match wake_members(&agents.registry, &target, &text) {
+                            Ok((woken, reports)) => {
+                                delivered = woken > 0;
+                                warnings.extend(reports);
+                            }
+                            Err(error) => warnings.push(error),
+                        },
+                    }
+                    for warning in warnings {
+                        self.enqueue_warning(warning);
+                    }
+                    if delivered {
+                        self.enqueue_transition(SessionTransition::MemberMessage { target, text });
+                    }
+                    Ok(())
+                }
+                .await;
+                reply(response, result);
+            }
+            ActorCommand::CatalogSnapshot { reply: response } => {
+                reply(response, Ok(self.discovery.catalog_snapshot()));
+            }
+            ActorCommand::McpSnapshot { reply: response } => {
+                reply(response, Ok(self.discovery.mcp_snapshot()));
             }
             #[cfg(test)]
             ActorCommand::FailNextJournalWrite { reply: response } => {
@@ -3377,6 +6226,21 @@ impl ActiveTurns<'_> {
                 );
             }
             #[cfg(test)]
+            ActorCommand::PressureProcessStop { reply: response } => {
+                *self.reported_processes.stop_cleanup_error.lock().unwrap() =
+                    Some("injected process cleanup failure".into());
+                while self.pending_publications.available() > 2 {
+                    self.enqueue_warning("pressure".to_owned());
+                }
+                assert_eq!(self.pending_publications.available(), 2);
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::SeedSteering { reply: response }
+            | ActorCommand::UseLoopbackGo {
+                reply: response, ..
+            } => reply(response, Err(SessionError::Busy("active turn".into()))),
+            #[cfg(test)]
             ActorCommand::ObserveState { reply: response } => {
                 reply(
                     response,
@@ -3407,12 +6271,127 @@ impl ActiveTurns<'_> {
     }
 }
 
+/// Whether the session knows `agent`, and whether it is inside a turn.
+fn member_state(session: &Session, agent: &str) -> (bool, bool) {
+    let Some(member) = session.agents.as_ref().and_then(|state| {
+        state
+            .registry
+            .snapshots_of(&[])
+            .into_iter()
+            .find(|snapshot| snapshot.id.to_string() == agent)
+    }) else {
+        return (false, false);
+    };
+
+    (
+        true,
+        member.status == dx_core::subagent::ChildStatus::Working,
+    )
+}
+
+type MemberViewCapture = (Vec<HistoryEntry>, Vec<UsageRecord>);
+
+fn member_transcript(
+    paths: &StatePaths,
+    session_id: Option<&str>,
+    known: bool,
+    agent: &str,
+    working: bool,
+) -> Result<MemberViewCapture, String> {
+    if !known {
+        return Err(format!("@{agent} is not a member of this session"));
+    }
+
+    let Some(session_id) = session_id else {
+        return Err(format!(
+            "@{agent} has no journal: this session was never recorded"
+        ));
+    };
+
+    let view = crate::child_journal::ChildJournal::load_view(
+        &paths.session_dir(session_id),
+        agent,
+        working,
+    )
+    .map_err(|error| format!("cannot show @{agent}: {error}"))?;
+
+    Ok((
+        super::requests::history_entries_with_audit(
+            &view.conversation,
+            view.nested_audit,
+            &view.reasoning_history,
+        ),
+        view.usage,
+    ))
+}
+
+fn wake_members(
+    registry: &dx_core::subagent::AgentRegistry,
+    target: &str,
+    text: &str,
+) -> Result<(usize, Vec<String>), String> {
+    let ids = match registry.resolve(target) {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return Err(format!("no agent named @{target}")),
+        Err(error) => return Err(error),
+    };
+    let mut failures = Vec::new();
+    let mut reports = Vec::new();
+    let mut woken = 0;
+
+    for id in &ids {
+        match registry.wake(id, text.to_owned()) {
+            Ok(outcome) => {
+                woken += 1;
+                reports.push(wake_report(registry, id, outcome));
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+
+    if woken == 0 && !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    reports.extend(failures);
+
+    Ok((woken, reports))
+}
+
+fn wake_report(
+    registry: &dx_core::subagent::AgentRegistry,
+    id: &dx_core::subagent::AgentId,
+    outcome: dx_core::subagent::WakeOutcome,
+) -> String {
+    let label = registry
+        .snapshots_of(std::slice::from_ref(id))
+        .first()
+        .and_then(|snapshot| snapshot.name.clone())
+        .unwrap_or_else(|| id.to_string());
+
+    match outcome {
+        dx_core::subagent::WakeOutcome::Started => {
+            format!("@{label} is working on your message")
+        }
+        dx_core::subagent::WakeOutcome::Queued => {
+            format!("@{label} is queued; it starts when a slot frees")
+        }
+        dx_core::subagent::WakeOutcome::Steered => format!(
+            "@{label} is working; your message reaches it at its next step, or as its next \
+             turn's input if this one is finishing"
+        ),
+        dx_core::subagent::WakeOutcome::Buffered => {
+            format!("@{label} is working; your message becomes its next turn's input")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ActiveEvent, ActorCommand, PUBLICATION_CAPACITY, PendingPublication, Publications,
         select_active_step,
     };
+    use dx_core::AgentJournal;
     use dx_core::agent::{TurnFinish, TurnOutcome};
     use dx_core::event::AgentEvent;
     use dx_core::policy::Mode;
@@ -3842,6 +6821,418 @@ mod tests {
         assert!(
             records.windows(2).all(|pair| pair[0].seq < pair[1].seq),
             "delivered sequence numbers strictly increase"
+        );
+    }
+
+    struct RecordingMembers {
+        turns: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl dx_core::subagent::MemberLauncher for RecordingMembers {
+        fn launch(
+            &self,
+            request: dx_core::subagent::SpawnRequest,
+            mut handle: dx_core::subagent::MemberHandle,
+        ) {
+            let turns = std::sync::Arc::clone(&self.turns);
+
+            tokio::spawn(async move {
+                while let Some(command) = handle.commands.recv().await {
+                    let dx_core::subagent::MemberCommand::Turn { input, .. } = command else {
+                        continue;
+                    };
+
+                    turns
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push(format!("{}: {input}", request.id));
+                }
+            });
+        }
+    }
+
+    fn spawn_request(id: &str, name: Option<&str>) -> dx_core::subagent::SpawnRequest {
+        dx_core::subagent::SpawnRequest {
+            id: dx_core::subagent::AgentId::new(id),
+            name: name.map(str::to_owned),
+            group: None,
+            swarm: None,
+            brief: None,
+            role: "general".to_owned(),
+            prompt: "work".to_owned(),
+            system_prompt: None,
+            isolation: dx_core::subagent::Isolation::Shared,
+            tools: None,
+            profile: dx_core::subagent::ChildProfile {
+                route: None,
+                model: "vendor/model".to_owned(),
+                context_limit: 8_192,
+                max_output_tokens: Some(1_024),
+                supports_images: None,
+                supports_reasoning: None,
+                reasoning_effort: dx_core::provider::ReasoningEffort::Default,
+                reasoning_profile: dx_core::provider::ReasoningProfile::unknown(),
+            },
+            mode: Mode::Coding,
+            session_id: "session-1".to_owned(),
+            worktree: None,
+        }
+    }
+
+    fn agent_report(id: &str) -> dx_core::subagent::AgentReport {
+        dx_core::subagent::AgentReport {
+            agent: dx_core::subagent::AgentId::new(id),
+            role: "general".to_owned(),
+            status: ChildStatus::Sleeping,
+            summary: "done".to_owned(),
+            steps: 1,
+            usage: dx_core::usage::Usage::default(),
+            worktree: None,
+            elapsed_ms: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_without_a_swarm_wakes_the_member_it_names() {
+        let registry = dx_core::subagent::AgentRegistry::new(Default::default());
+        let turns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        registry.set_launcher(std::sync::Arc::new(RecordingMembers {
+            turns: std::sync::Arc::clone(&turns),
+        }));
+        registry
+            .register(spawn_request("a1", Some("parser")))
+            .expect("a member");
+        registry.end_turn(agent_report("a1"), &dx_core::subagent::AgentId::root());
+
+        let (woken, reports) =
+            super::wake_members(&registry, "parser", "check the loader").expect("wake accepted");
+
+        assert_eq!(woken, 1);
+        assert!(
+            reports
+                .iter()
+                .any(|message| message.contains("@parser is working on your message")),
+            "{reports:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let woken = turns
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .contains(&"a1: check the loader".to_owned());
+
+                if woken {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the member was woken with the message");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_address_wakes_nobody_and_draws_no_card() {
+        let registry = dx_core::subagent::AgentRegistry::new(Default::default());
+        let turns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        registry.set_launcher(std::sync::Arc::new(RecordingMembers {
+            turns: std::sync::Arc::clone(&turns),
+        }));
+        registry
+            .register(spawn_request("a1", Some("parser")))
+            .expect("a member");
+
+        let error = super::wake_members(&registry, "nobody", "look here")
+            .expect_err("unknown address is refused");
+
+        assert!(
+            turns
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "nobody was woken"
+        );
+        assert!(error.contains("no agent named `nobody`"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_partial_wake_reports_the_failed_member_and_delivers_the_rest() {
+        let registry = dx_core::subagent::AgentRegistry::new(Default::default());
+        let turns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        registry.set_launcher(std::sync::Arc::new(RecordingMembers {
+            turns: std::sync::Arc::clone(&turns),
+        }));
+
+        for (id, name) in [("a1", "parser"), ("a2", "verifier")] {
+            let mut member = spawn_request(id, Some(name));
+
+            member.group = Some("crew".to_owned());
+            registry.register(member).expect("a member");
+            registry.end_turn(agent_report(id), &dx_core::subagent::AgentId::root());
+        }
+
+        let mut failed = agent_report("a1");
+
+        failed.status = ChildStatus::Failed;
+        registry.end_turn(failed, &dx_core::subagent::AgentId::root());
+
+        let (woken, reports) =
+            super::wake_members(&registry, "crew", "status").expect("partial wake accepted");
+
+        assert_eq!(woken, 1);
+        assert!(
+            reports
+                .iter()
+                .any(|message| message.contains("failed; it cannot be woken")),
+            "the failed member was not reported: {reports:?}"
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|message| message.contains("@verifier is working on your message")),
+            "the successful recipient was not reported: {reports:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let delivered = turns
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .iter()
+                    .any(|turn| turn == "a2: status");
+
+                if delivered {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the live member took the message");
+    }
+
+    fn member_view_paths(temp: &tempfile::TempDir) -> crate::state::StatePaths {
+        crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_view_rebuilds_the_conversation_the_member_journaled() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&dx_core::message::Message::user_text("check the parser"))
+            .await
+            .unwrap();
+        journal
+            .record_message(&dx_core::message::Message::new(
+                dx_core::Role::Assistant,
+                vec![dx_core::Content::text("the parser is clean")],
+            ))
+            .await
+            .unwrap();
+        journal
+            .record_message(&dx_core::message::Message::delivered_user_text(
+                "also check the lexer",
+            ))
+            .await
+            .unwrap();
+        journal
+            .record_usage(&dx_core::journal::UsageRecord {
+                request_id: "member-1".to_owned(),
+                model: "test/model".to_owned(),
+                agent: "a2".to_owned(),
+                kind: "turn".to_owned(),
+                usage: dx_core::usage::Usage {
+                    input_tokens: Some(120),
+                    output_tokens: Some(8),
+                    cost_usd: Some("0.20".to_owned()),
+                    ..dx_core::usage::Usage::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        let (entries, usage) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+
+        let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "check the parser",
+                "the parser is clean",
+                "also check the lexer"
+            ],
+            "{entries:?}"
+        );
+        assert_eq!(
+            entries[2].role,
+            dx_core::event::HistoryRole::Message,
+            "a delivered message was rebuilt as input the member typed: {entries:?}"
+        );
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(usage[0].request_id, "member-1");
+        assert_eq!(usage[0].usage.cost_usd.as_deref(), Some("0.20"));
+
+        let (entries, usage) =
+            super::member_transcript(&paths, Some("session-1"), true, "a9", false).unwrap();
+
+        assert!(entries.is_empty());
+        assert!(usage.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_member_view_rebuilds_every_reasoning_block_from_its_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&dx_core::message::Message::user_text("check the parser"))
+            .await
+            .unwrap();
+        journal
+            .record_reasoning(&dx_core::ReasoningRecord {
+                text: "first thought".to_owned(),
+            })
+            .await
+            .unwrap();
+        journal
+            .record_message(&dx_core::message::Message::assistant(vec![
+                dx_core::Content::text("first answer"),
+            ]))
+            .await
+            .unwrap();
+        journal
+            .record_reasoning(&dx_core::ReasoningRecord {
+                text: "second thought".to_owned(),
+            })
+            .await
+            .unwrap();
+        journal
+            .record_message(&dx_core::message::Message::assistant(vec![
+                dx_core::Content::text("second answer"),
+            ]))
+            .await
+            .unwrap();
+
+        let (entries, _usage) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.role, entry.text.as_str()))
+            .collect();
+
+        assert_eq!(
+            rows,
+            vec![
+                (dx_core::event::HistoryRole::User, "check the parser"),
+                (dx_core::event::HistoryRole::Reasoning, "first thought"),
+                (dx_core::event::HistoryRole::Assistant, "first answer"),
+                (dx_core::event::HistoryRole::Reasoning, "second thought"),
+                (dx_core::event::HistoryRole::Assistant, "second answer"),
+            ],
+            "a member view lost reasoning for earlier messages: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_view_reports_why_it_has_nothing_to_show() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+
+        journal
+            .record_message(&dx_core::message::Message::user_text("check the parser"))
+            .await
+            .unwrap();
+
+        let (entries, usage) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert!(usage.is_empty());
+
+        let (entries, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a1", false).unwrap();
+
+        assert!(entries.is_empty());
+        assert_eq!(
+            super::member_transcript(&paths, Some("session-1"), false, "a9", false).unwrap_err(),
+            "@a9 is not a member of this session"
+        );
+        assert_eq!(
+            super::member_transcript(&paths, None, true, "a2", false).unwrap_err(),
+            "@a2 has no journal: this session was never recorded"
+        );
+
+        let path = crate::child_journal::ChildJournal::path_for(&dir, "a2");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not a record\n")
+            .unwrap();
+
+        let error =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap_err();
+        assert!(error.starts_with("cannot show @a2: "), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_member_inside_a_turn_answers_its_view_with_a_running_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+        let call = dx_core::tool::ToolCall::new(
+            "call-1",
+            "bash",
+            serde_json::json!({ "command": "cargo test" }),
+        );
+
+        journal
+            .record_message(&dx_core::message::Message::assistant(vec![
+                dx_core::Content::ToolCall(call.clone()),
+            ]))
+            .await
+            .unwrap();
+        journal.record_dispatch(&call).await.unwrap();
+
+        let (entries, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", true).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.running && entry.call_id.as_deref() == Some("call-1")),
+            "a working member's unanswered call is not running: {entries:?}"
+        );
+
+        let (idle, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+        assert!(idle.iter().all(|entry| !entry.running), "{idle:?}");
+        assert!(
+            idle.iter().any(|entry| entry.text.contains("interrupted")),
+            "an idle member's unanswered call does not say it was interrupted: {idle:?}"
         );
     }
 }
