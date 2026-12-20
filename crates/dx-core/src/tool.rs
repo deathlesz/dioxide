@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -124,8 +126,9 @@ impl ToolResult {
 /// Streaming output callback handed to a running tool.
 ///
 /// Progress is display-only: the tool's returned output stays authoritative, and
-/// a reporter that has reached its byte budget simply drops later chunks.
-type ProgressCallback = dyn Fn(&[u8]) + Send + Sync;
+/// a reporter that has reached its byte budget simply drops later chunks. The
+/// returned future is awaited, so a bounded consumer can apply backpressure.
+type ProgressCallback = dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 #[derive(Clone)]
 pub struct ProgressReporter {
@@ -133,14 +136,22 @@ pub struct ProgressReporter {
 }
 
 impl ProgressReporter {
-    pub fn new(callback: impl Fn(&[u8]) + Send + Sync + 'static) -> Self {
+    pub fn new<F, Fut>(callback: F) -> Self
+    where
+        F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         Self {
-            callback: Arc::new(callback),
+            callback: Arc::new(
+                move |bytes: Vec<u8>| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                    Box::pin(callback(bytes))
+                },
+            ),
         }
     }
 
-    pub fn report(&self, bytes: &[u8]) {
-        (self.callback)(bytes);
+    pub async fn report(&self, bytes: &[u8]) {
+        (self.callback)(bytes.to_vec()).await;
     }
 }
 
@@ -247,20 +258,20 @@ impl Utf8Progress {
         }
     }
 
-    pub fn report(&mut self, bytes: &[u8]) {
+    pub async fn report(&mut self, bytes: &[u8]) {
         let text = self.stream.push(bytes);
 
         if !text.is_empty() {
-            self.reporter.report(text.as_bytes());
+            self.reporter.report(text.as_bytes()).await;
         }
     }
 
     /// Flush an incomplete tail when the stream ends.
-    pub fn finish(&mut self) {
+    pub async fn finish(&mut self) {
         let tail = self.stream.finish();
 
         if !tail.is_empty() {
-            self.reporter.report(tail.as_bytes());
+            self.reporter.report(tail.as_bytes()).await;
         }
     }
 }
@@ -368,9 +379,9 @@ impl ToolContext {
     }
 
     /// Report a display-only output chunk to the agent loop, if it asked.
-    pub fn report_progress(&self, bytes: &[u8]) {
+    pub async fn report_progress(&self, bytes: &[u8]) {
         if let Some(progress) = &self.progress {
-            progress.report(bytes);
+            progress.report(bytes).await;
         }
     }
 }
@@ -725,8 +736,8 @@ mod tests {
     use async_trait::async_trait;
 
     use super::{
-        Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec, Utf8Stream,
-        truncate_output,
+        ProgressReporter, Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolRegistry,
+        ToolSpec, Utf8Progress, Utf8Stream, truncate_output,
     };
 
     use crate::provider::ReasoningEffort;
@@ -789,6 +800,81 @@ mod tests {
         assert_eq!(stream.push(&[0xa9]), "é");
         assert!(!stream.has_pending());
         assert_eq!(stream.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn progress_waits_for_consumer() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let reporter = ProgressReporter::new(move |bytes: Vec<u8>| {
+            let sender = sender.clone();
+
+            async move {
+                let _ = sender.send(bytes).await;
+            }
+        });
+
+        reporter.report(b"first").await;
+
+        let pending = reporter.report(b"second");
+        tokio::pin!(pending);
+
+        tokio::select! {
+            biased;
+            () = pending.as_mut() => {
+                panic!("the second report completed while the channel was full")
+            }
+            () = std::future::ready(()) => {}
+        }
+
+        assert_eq!(
+            receiver.recv().await.expect("first item"),
+            b"first".to_vec()
+        );
+
+        tokio::select! {
+            biased;
+            () = pending.as_mut() => {}
+            () = std::future::ready(()) => {
+                panic!("the second report did not arrive after the drain")
+            }
+        }
+
+        assert_eq!(
+            receiver.recv().await.expect("second item"),
+            b"second".to_vec()
+        );
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let reporter = ProgressReporter::new(move |bytes: Vec<u8>| {
+            let sender = sender.clone();
+
+            async move {
+                let _ = sender.send(bytes).await;
+            }
+        });
+        let mut progress = Utf8Progress::new(reporter);
+
+        progress.report(&[0xe2]).await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "a partial character emitted early"
+        );
+        progress.report(&[0x82]).await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "a partial character emitted early"
+        );
+        progress.report(&[0xac]).await;
+
+        let chunk = receiver.recv().await.expect("one character");
+
+        assert_eq!(String::from_utf8(chunk).expect("UTF-8"), "€");
+
+        progress.finish().await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "no extra tail after the character"
+        );
     }
 
     #[test]

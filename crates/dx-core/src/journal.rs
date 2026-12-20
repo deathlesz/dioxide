@@ -12,6 +12,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::event::AgentEvent;
 use crate::message::Message;
 use crate::tool::{ToolCall, ToolResult};
 use crate::usage::Usage;
@@ -119,7 +120,12 @@ pub trait AgentJournal: Send + Sync {
         ))
     }
 
-    async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError>;
+    /// Record one billable request's usage.
+    ///
+    /// Accounting and budget enforcement finish before this returns; any
+    /// display events they produced are returned for the caller to publish in
+    /// its own cancellation scope rather than awaited inside the journal.
+    async fn record_usage(&self, usage: &UsageRecord) -> Result<Vec<AgentEvent>, JournalError>;
 
     async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError>;
 
@@ -172,8 +178,8 @@ impl AgentJournal for NullJournal {
         Ok(())
     }
 
-    async fn record_usage(&self, _usage: &UsageRecord) -> Result<(), JournalError> {
-        Ok(())
+    async fn record_usage(&self, _usage: &UsageRecord) -> Result<Vec<AgentEvent>, JournalError> {
+        Ok(Vec::new())
     }
 
     async fn record_compaction(&self, _projection: &CompactionRecord) -> Result<(), JournalError> {
@@ -279,7 +285,7 @@ mod tests {
             journal
                 .record_tool_result(&ToolResult::new(&call, ToolStatus::Ok, "done", false))
                 .await,
-            journal.record_usage(&usage).await,
+            journal.record_usage(&usage).await.map(|_| ()),
             journal.record_compaction(&compaction).await,
         ];
 

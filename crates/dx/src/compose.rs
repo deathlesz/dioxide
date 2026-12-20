@@ -167,7 +167,7 @@ impl Session {
     /// so both frontends see the same set. A later call with a different hub
     /// replaces the previous one's tools instead of stacking them, because the
     /// registry is rebuilt from the pre-MCP snapshot every time.
-    pub fn install_mcp(
+    pub async fn install_mcp(
         &mut self,
         hub: dx_mcp::McpHub,
         warnings: &[String],
@@ -177,9 +177,11 @@ impl Session {
             tracing::warn!(target: "dx::mcp", "MCP startup warning");
 
             if let Some(events) = events {
-                events.send(dx_core::event::AgentEvent::Warning {
-                    message: warning.clone(),
-                });
+                events
+                    .send(dx_core::event::AgentEvent::Warning {
+                        message: warning.clone(),
+                    })
+                    .await;
             }
         }
 
@@ -198,7 +200,9 @@ impl Session {
                 tracing::warn!(target: "dx::mcp", "disabled MCP tool unavailable");
 
                 if let Some(events) = events {
-                    events.send(dx_core::event::AgentEvent::Warning { message });
+                    events
+                        .send(dx_core::event::AgentEvent::Warning { message })
+                        .await;
                 }
             }
         }
@@ -684,7 +688,9 @@ async fn build_with(
         )
         .await;
 
-        session.install_mcp(hub, &warnings, agents_env.as_ref().map(|env| &env.events));
+        session
+            .install_mcp(hub, &warnings, agents_env.as_ref().map(|env| &env.events))
+            .await;
     }
 
     Ok(session)
@@ -2151,7 +2157,7 @@ pub(crate) mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
 
         let (emitter, mut events) = dx_core::event::EventEmitter::channel();
-        session.install_mcp(hub, &warnings, Some(&emitter));
+        session.install_mcp(hub, &warnings, Some(&emitter)).await;
         drop(emitter);
 
         let reported: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
@@ -2198,7 +2204,7 @@ pub(crate) mod tests {
         )
         .await;
 
-        session.install_mcp(hub, &warnings, None);
+        session.install_mcp(hub, &warnings, None).await;
 
         assert_eq!(
             session.agent.tool_names().len(),
@@ -2209,7 +2215,7 @@ pub(crate) mod tests {
         // Installing a hub that offers nothing must withdraw the previous
         // hub's tools. Extending the live registry instead of rebuilding from
         // the base would leave them registered after their server stopped.
-        session.install_mcp(dx_mcp::McpHub::new(), &[], None);
+        session.install_mcp(dx_mcp::McpHub::new(), &[], None).await;
 
         assert!(
             session

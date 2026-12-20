@@ -113,30 +113,36 @@ async fn fork_session(
     events: &Events,
 ) {
     let Some(source_journal) = session.journal.clone() else {
-        events.send(AgentEvent::Warning {
-            message: "cannot fork: this session has no journal".to_owned(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: "cannot fork: this session has no journal".to_owned(),
+            })
+            .await;
         return;
     };
 
     if let Some(cause) = source_journal.failure() {
-        events.send(AgentEvent::Warning {
-            message: format!("Session writes are blocked: {cause}"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("Session writes are blocked: {cause}"),
+            })
+            .await;
         return;
     }
 
     if let Some(message) = fork_refusal(session, !runtime.queue.is_empty()) {
-        events.send(AgentEvent::Warning { message });
+        events.send(AgentEvent::Warning { message }).await;
         return;
     }
 
     // Flush the source before reading its nested audit so the fork copies what
     // the active conversation already recorded.
     if let Err(error) = source_journal.sync().await {
-        events.send(AgentEvent::Warning {
-            message: format!("cannot fork: the session journal could not be synced: {error}"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("cannot fork: the session journal could not be synced: {error}"),
+            })
+            .await;
         return;
     }
 
@@ -149,9 +155,11 @@ async fn fork_session(
                 session.reasoning_history.clone(),
             ),
             Err(error) => {
-                events.send(AgentEvent::Warning {
-                    message: format!("cannot fork: cannot read the session journal: {error}"),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message: format!("cannot fork: cannot read the session journal: {error}"),
+                    })
+                    .await;
                 return;
             }
         };
@@ -169,9 +177,11 @@ async fn fork_session(
     ) {
         Ok(journal) => journal,
         Err(error) => {
-            events.send(AgentEvent::Error {
-                message: format!("cannot fork session: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("cannot fork session: {error}"),
+                })
+                .await;
             return;
         }
     };
@@ -191,9 +201,11 @@ async fn fork_session(
         Err(error) => {
             drop(pending);
             let _ = std::fs::remove_dir_all(runtime.paths.session_dir(target_id.as_str()));
-            events.send(AgentEvent::Error {
-                message: format!("cannot fork session: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("cannot fork session: {error}"),
+                })
+                .await;
             return;
         }
     };
@@ -201,9 +213,11 @@ async fn fork_session(
     if let Err(error) = pending.append_records_durable(prepared.records).await {
         drop(pending);
         let _ = std::fs::remove_dir_all(runtime.paths.session_dir(target_id.as_str()));
-        events.send(AgentEvent::Error {
-            message: format!("cannot fork session: {error}"),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("cannot fork session: {error}"),
+            })
+            .await;
         return;
     }
 
@@ -370,7 +384,7 @@ pub(super) async fn new_session(
 
     // The target mode may differ for any reason (`/plan`'s hand-off, a future
     // caller), and a live swarm locks it in both directions.
-    if mode != session.mode && mode::blocked_for_session(session, mode, false, events) {
+    if mode != session.mode && mode::blocked_for_session(session, mode, false, events).await {
         return;
     }
 
@@ -386,7 +400,9 @@ pub(super) async fn new_session(
     // advertises a tool whose server is gone. Leaving the processes running
     // would outlive the work they were started for.
     discovery.mcp.stop_for_session_switch(session, events).await;
-    if mode == Mode::Plan && mode != session.mode && discovery.mcp.report_retirement_failure(events)
+    if mode == Mode::Plan
+        && mode != session.mode
+        && discovery.mcp.report_retirement_failure(events).await
     {
         return;
     }
@@ -439,16 +455,18 @@ pub(super) async fn new_session(
             )
             .await;
 
-            lifecycle::warn_interrupted_members(session, events);
+            lifecycle::warn_interrupted_members(session, events).await;
 
             if let Some(seed) = seed {
                 runtime.queue.add(seed, &session.journal, events).await;
             }
         }
         Err(error) => {
-            events.send(AgentEvent::Error {
-                message: format!("cannot create a new session: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("cannot create a new session: {error}"),
+                })
+                .await;
         }
     }
 }
@@ -467,58 +485,67 @@ async fn resume_session(
     let id = match SessionId::parse(raw) {
         Ok(id) => id,
         Err(error) => {
-            events.send(AgentEvent::Warning {
-                message: error.to_string(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: error.to_string(),
+                })
+                .await;
 
             return;
         }
     };
 
-    let recovering = if let Some(journal) = session
-        .journal
-        .as_ref()
-        .filter(|journal| journal.id() == &id)
-    {
-        if journal.failure().is_none() {
-            events.send(AgentEvent::Warning {
-                message: format!("session {id} is already open"),
-            });
-            return;
-        }
+    let recovering =
+        if let Some(journal) = session
+            .journal
+            .as_ref()
+            .filter(|journal| journal.id() == &id)
+        {
+            if journal.failure().is_none() {
+                events
+                    .send(AgentEvent::Warning {
+                        message: format!("session {id} is already open"),
+                    })
+                    .await;
+                return;
+            }
 
-        if let Some(state) = &session.agents {
-            if state.registry.working() != 0 {
-                events.send(AgentEvent::Warning {
+            if let Some(state) = &session.agents {
+                if state.registry.working() != 0 {
+                    events.send(AgentEvent::Warning {
                     message:
                         "wait for the working child agents to end their turns (or pause them), \
                          then retry /resume"
                             .to_owned(),
-                });
+                }).await;
+                    return;
+                }
+
+                // Child completion enqueues its task update before marking itself
+                // settled. Drain those updates against the old, sealed binding.
+                if let Err(error) = state.flush_task_writer().await {
+                    events
+                        .send(AgentEvent::Error {
+                            message: format!("cannot recover session {id}: {error}"),
+                        })
+                        .await;
+                    return;
+                }
+            }
+
+            if let Err(error) = journal.release_failed().await {
+                events
+                    .send(AgentEvent::Error {
+                        message: format!("cannot release failed session {id}: {error}"),
+                    })
+                    .await;
                 return;
             }
 
-            // Child completion enqueues its task update before marking itself
-            // settled. Drain those updates against the old, sealed binding.
-            if let Err(error) = state.flush_task_writer().await {
-                events.send(AgentEvent::Error {
-                    message: format!("cannot recover session {id}: {error}"),
-                });
-                return;
-            }
-        }
-
-        if let Err(error) = journal.release_failed().await {
-            events.send(AgentEvent::Error {
-                message: format!("cannot release failed session {id}: {error}"),
-            });
-            return;
-        }
-
-        true
-    } else {
-        false
-    };
+            true
+        } else {
+            false
+        };
 
     match SessionJournal::open(
         &runtime.paths,
@@ -535,9 +562,11 @@ async fn resume_session(
             ) {
                 Ok(pin) => pin,
                 Err(error) => {
-                    events.send(AgentEvent::Error {
-                        message: format!("cannot resume session {id}: {error}"),
-                    });
+                    events
+                        .send(AgentEvent::Error {
+                            message: format!("cannot resume session {id}: {error}"),
+                        })
+                        .await;
                     return;
                 }
             };
@@ -551,23 +580,25 @@ async fn resume_session(
             ) {
                 Ok(mode) => mode,
                 Err(message) => {
-                    events.send(AgentEvent::Warning { message });
+                    events.send(AgentEvent::Warning { message }).await;
                     return;
                 }
             };
-            if mode::blocked_for_session(session, mode, false, events) {
+            if mode::blocked_for_session(session, mode, false, events).await {
                 return;
             }
 
             // The resumed session starts without the old session's MCP tools.
             discovery.mcp.stop_for_session_switch(session, events).await;
-            if mode != session.mode && discovery.mcp.report_retirement_failure(events) {
+            if mode != session.mode && discovery.mcp.report_retirement_failure(events).await {
                 return;
             }
             if let Err(error) = session.select_model_from_row(&pin.model, Some(pin.route.id())) {
-                events.send(AgentEvent::Error {
-                    message: format!("cannot select resumed model: {error}"),
-                });
+                events
+                    .send(AgentEvent::Error {
+                        message: format!("cannot select resumed model: {error}"),
+                    })
+                    .await;
                 return;
             }
 
@@ -584,7 +615,7 @@ async fn resume_session(
                 .into_iter()
                 .flatten()
             {
-                events.send(AgentEvent::Warning { message });
+                events.send(AgentEvent::Warning { message }).await;
             }
 
             let journal = Arc::new(journal);
@@ -622,7 +653,7 @@ async fn resume_session(
             )
             .await;
 
-            lifecycle::warn_interrupted_members(session, events);
+            lifecycle::warn_interrupted_members(session, events).await;
         }
         Err(error) => {
             events.send(AgentEvent::Error {
@@ -631,7 +662,7 @@ async fn resume_session(
                 } else {
                     format!("cannot resume session {id}: {error}")
                 },
-            });
+            }).await;
         }
     }
 }

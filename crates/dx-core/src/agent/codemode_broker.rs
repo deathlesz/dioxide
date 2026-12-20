@@ -260,7 +260,9 @@ impl<'a> Broker<'a> {
                             return Ok(Stop::Failed("invalid codemode request sequence"));
                         }
                         self.expected_id += 1;
-                        self.admit(id, request).map(|reply| reply.into_iter().collect::<Vec<_>>())
+                        self.admit(id, request)
+                            .await
+                            .map(|reply| reply.into_iter().collect::<Vec<_>>())
                     }
                     Ok(WorkerEvent::Finished(Ok(content))) if !self.pending() && content.len() <= OUTPUT_LIMIT => return Ok(Stop::Complete(content)),
                     Ok(WorkerEvent::Finished(_)) if self.pending() => return Ok(Stop::Failed("codemode stopped with pending calls")),
@@ -289,7 +291,7 @@ impl<'a> Broker<'a> {
         !self.active.is_empty() || !self.queued.is_empty()
     }
 
-    fn admit(&mut self, id: u32, request: Request) -> Result<Option<(u32, Reply)>, Stop> {
+    async fn admit(&mut self, id: u32, request: Request) -> Result<Option<(u32, Reply)>, Stop> {
         let reply = match request {
             Request::Search { query } => {
                 let query = query.trim();
@@ -349,12 +351,14 @@ impl<'a> Broker<'a> {
                 }
 
                 let call = ToolCall::new(format!("nested-{}", uuid::Uuid::new_v4()), name, args);
-                self.events.send(AgentEvent::ToolCallStarted {
-                    call_id: call.id.as_str().to_owned(),
-                    parent_call_id: Some(self.parent.as_str().to_owned()),
-                    tool: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                });
+                self.events
+                    .send(AgentEvent::ToolCallStarted {
+                        call_id: call.id.as_str().to_owned(),
+                        parent_call_id: Some(self.parent.as_str().to_owned()),
+                        tool: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })
+                    .await;
                 let parallel = self
                     .agent
                     .tools
@@ -505,7 +509,7 @@ impl<'a> Broker<'a> {
             self.record_unresolved(&staged.outcome);
             return Err(error);
         }
-        Ok(self.publish_reply(staged).1)
+        Ok(self.publish_reply(staged).await.1)
     }
 
     async fn complete_ready(
@@ -535,10 +539,13 @@ impl<'a> Broker<'a> {
             return Err(error);
         }
 
-        Ok(staged
-            .into_iter()
-            .map(|reply| self.publish_reply(reply))
-            .collect())
+        let mut published = Vec::with_capacity(staged.len());
+
+        for reply in staged {
+            published.push(self.publish_reply(reply).await);
+        }
+
+        Ok(published)
     }
 
     fn stage_reply(&mut self, id: u32, invocation: Invocation) -> StagedReply {
@@ -588,8 +595,8 @@ impl<'a> Broker<'a> {
         }
     }
 
-    fn publish_reply(&mut self, staged: StagedReply) -> (u32, Reply) {
-        self.publish_outcome(staged.outcome);
+    async fn publish_reply(&mut self, staged: StagedReply) -> (u32, Reply) {
+        self.publish_outcome(staged.outcome).await;
 
         // Activation follows the journal: an unrecorded search offers
         // nothing to the next request.
@@ -684,11 +691,11 @@ impl<'a> Broker<'a> {
             .map_err(|error| AgentError::Journal(error.0))
     }
 
-    fn publish_outcome(&mut self, outcome: Outcome) {
+    async fn publish_outcome(&mut self, outcome: Outcome) {
         self.record_metric(&outcome.metric, &outcome.audit.call);
         self.effects
             .push((outcome.audit.call.name, outcome.audit.result.status));
-        self.events.send(outcome.event);
+        self.events.send(outcome.event).await;
     }
 
     async fn persist(
@@ -707,7 +714,7 @@ impl<'a> Broker<'a> {
             self.record_unresolved(&outcome);
             return Err(error);
         }
-        self.publish_outcome(outcome);
+        self.publish_outcome(outcome).await;
         Ok(())
     }
 

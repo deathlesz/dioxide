@@ -15,11 +15,12 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 use crate::env::EnvFilter;
 use crate::paths;
 use crate::process::{
-    GroupSignal, ProcessManager, READER_GRACE, REAP_TIMEOUT, TERM_GRACE, kill_group,
+    GroupSignal, ProcessManager, REAP_TIMEOUT, ReaderTask, TERM_GRACE, drain_readers, kill_group,
 };
 
 #[derive(Debug, Deserialize)]
@@ -501,13 +502,38 @@ async fn execute_sandboxed(
     let stdout_budget = Arc::clone(&budget);
     let stdout_progress = progress.clone();
     let stdout_shared = Arc::clone(&stdout_output);
-    let mut stdout_task = tokio::spawn(async move {
-        read_bounded(&mut stdout, stdout_budget, stdout_progress, stdout_shared).await;
-    });
+    let stdout_stop = CancellationToken::new();
+    let stdout_task_stop = stdout_stop.clone();
+    let mut readers = vec![ReaderTask::new(
+        stdout_stop,
+        tokio::spawn(async move {
+            read_bounded(
+                &mut stdout,
+                stdout_budget,
+                stdout_progress,
+                stdout_shared,
+                stdout_task_stop,
+            )
+            .await
+        }),
+    )];
     let stderr_shared = Arc::clone(&stderr_output);
-    let mut stderr_task = tokio::spawn(async move {
-        read_bounded(&mut stderr, budget, progress, stderr_shared).await;
-    });
+    let stderr_stop = CancellationToken::new();
+    let stderr_task_stop = stderr_stop.clone();
+
+    readers.push(ReaderTask::new(
+        stderr_stop,
+        tokio::spawn(async move {
+            read_bounded(
+                &mut stderr,
+                budget,
+                progress,
+                stderr_shared,
+                stderr_task_stop,
+            )
+            .await
+        }),
+    ));
 
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let timed_out = waited.is_err();
@@ -519,12 +545,10 @@ async fn execute_sandboxed(
         Err(_) => terminate_sandboxed(child).await?,
     };
 
-    // A descendant that inherited the pipes can outlive the command, so the
-    // readers are bounded the way the managed-process path bounds them.
-    let deadline = Instant::now() + READER_GRACE;
-    let mut output_incomplete = drain_reader(&mut stdout_task, deadline).await;
-
-    output_incomplete |= drain_reader(&mut stderr_task, deadline).await;
+    // A descendant that inherited the pipes can outlive the command, so input
+    // waits are bounded like the managed-process path; a reader blocked on
+    // progress delivery is not cut off by that deadline.
+    let output_incomplete = drain_readers(&mut readers, None, timed_out).await;
 
     let (out, out_total, out_error) = take_collected(&stdout_output);
     let (err, err_total, err_error) = take_collected(&stderr_output);
@@ -648,21 +672,6 @@ fn leads_process_group(pid: u32) -> bool {
     }
 }
 
-/// Wait a bounded time for one reader to reach EOF, then abort it.
-///
-async fn drain_reader(task: &mut tokio::task::JoinHandle<()>, deadline: Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-
-    if !remaining.is_zero() && tokio::time::timeout(remaining, &mut *task).await.is_ok() {
-        return false;
-    }
-
-    task.abort();
-    let _ = task.await;
-
-    true
-}
-
 /// Output one reader task collected, shared so aborting the task does not
 /// discard what it already read.
 #[derive(Debug, Default)]
@@ -689,14 +698,22 @@ async fn read_bounded<R>(
     budget: Arc<Mutex<usize>>,
     progress: Option<ProgressReporter>,
     collected: Arc<Mutex<Collected>>,
-) where
+    input_stop: CancellationToken,
+) -> bool
+where
     R: AsyncRead + Unpin + ?Sized,
 {
     let mut buffer = [0_u8; 8192];
     let mut progress = progress.map(Utf8Progress::new);
 
     loop {
-        let read = match reader.read(&mut buffer).await {
+        let read = tokio::select! {
+            biased;
+            read = reader.read(&mut buffer) => read,
+            () = input_stop.cancelled() => return true,
+        };
+
+        let read = match read {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) => {
@@ -709,31 +726,32 @@ async fn read_bounded<R>(
             }
         };
 
-        let mut collected = collected
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        {
+            let mut collected = collected
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
 
-        collected.total += read;
+            collected.total += read;
 
-        let mut remaining = budget.lock().unwrap_or_else(|poison| poison.into_inner());
-        let take = (*remaining).min(read);
+            let mut remaining = budget.lock().unwrap_or_else(|poison| poison.into_inner());
+            let take = (*remaining).min(read);
 
-        if take > 0 {
-            collected.kept.extend_from_slice(&buffer[..take]);
-            *remaining -= take;
+            if take > 0 {
+                collected.kept.extend_from_slice(&buffer[..take]);
+                *remaining -= take;
+            }
         }
 
-        drop(remaining);
-        drop(collected);
-
         if let Some(progress) = &mut progress {
-            progress.report(&buffer[..read]);
+            progress.report(&buffer[..read]).await;
         }
     }
 
     if let Some(progress) = &mut progress {
-        progress.finish();
+        progress.finish().await;
     }
+
+    false
 }
 
 fn status_parts(status: &std::process::ExitStatus) -> (&'static str, Option<i32>) {

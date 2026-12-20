@@ -67,7 +67,7 @@ async fn start(
     let task = task.trim().to_owned();
 
     if task.is_empty() {
-        warn(events, "usage: /swarm [--budget <usd>] <task>".to_owned());
+        warn(events, "usage: /swarm [--budget <usd>] <task>".to_owned()).await;
 
         return;
     }
@@ -76,7 +76,8 @@ async fn start(
         warn(
             events,
             "this session cannot run a swarm: child agents are disabled".to_owned(),
-        );
+        )
+        .await;
 
         return;
     };
@@ -88,13 +89,14 @@ async fn start(
         warn(
             events,
             "no model is selected: choose one with /model before starting a swarm".to_owned(),
-        );
+        )
+        .await;
 
         return;
     }
 
     if let Some(pending) = discovery.pending() {
-        warn(events, pending.message().to_owned());
+        warn(events, pending.message().to_owned()).await;
 
         return;
     }
@@ -102,7 +104,7 @@ async fn start(
     let (name, prompt) = match open_swarm(&agents.swarm, &task, budget_usd.as_deref()).await {
         Ok(opened) => opened,
         Err(error) => {
-            warn(events, error);
+            warn(events, error).await;
 
             return;
         }
@@ -170,9 +172,11 @@ pub(crate) async fn deliver_board_notices(
     match deliver_in_order(board, &mut delivery).await {
         Ok(delivered) => Ok(delivered),
         Err(error) => {
-            events.send(AgentEvent::Error {
-                message: format!("could not deliver a board post: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("could not deliver a board post: {error}"),
+                })
+                .await;
 
             Err(())
         }
@@ -237,7 +241,7 @@ async fn deliver_in_order(
 /// `/swarm budget <usd>`: raise the swarm's budget mid-run.
 async fn budget(session: &Session, usd: &str, events: &Events) {
     let Some(agents) = session.agents.clone() else {
-        warn(events, "this session cannot run a swarm".to_owned());
+        warn(events, "this session cannot run a swarm".to_owned()).await;
 
         return;
     };
@@ -245,14 +249,14 @@ async fn budget(session: &Session, usd: &str, events: &Events) {
     let amount = match parse_usd(usd) {
         Ok(amount) => amount,
         Err(error) => {
-            warn(events, format!("usage: /swarm budget <usd> ({error})"));
+            warn(events, format!("usage: /swarm budget <usd> ({error})")).await;
 
             return;
         }
     };
 
     if let Err(error) = agents.swarm.raise_budget(amount).await {
-        warn(events, error);
+        warn(events, error).await;
     }
 }
 
@@ -262,13 +266,13 @@ async fn budget(session: &Session, usd: &str, events: &Events) {
 /// journals, and the user is entitled to end a swarm they are paying for.
 pub(super) async fn finish(session: &Session, events: &Events) {
     let Some(agents) = session.agents.clone() else {
-        warn(events, "this session cannot run a swarm".to_owned());
+        warn(events, "this session cannot run a swarm".to_owned()).await;
 
         return;
     };
 
     if agents.finish_swarm().await.is_none() {
-        warn(events, "no active swarm to finish".to_owned());
+        warn(events, "no active swarm to finish".to_owned()).await;
     }
 }
 
@@ -283,13 +287,14 @@ pub(super) async fn message_member(session: &Session, target: &str, text: &str, 
         warn(
             events,
             format!("no agent named @{target}: this session has no child agents"),
-        );
+        )
+        .await;
 
         return;
     };
 
     if text.trim().is_empty() {
-        warn(events, format!("nothing to send to @{target}"));
+        warn(events, format!("nothing to send to @{target}")).await;
 
         return;
     }
@@ -309,10 +314,11 @@ pub(super) async fn message_member(session: &Session, target: &str, text: &str, 
                     "@{target} is not a member of swarm `{swarm}`; the message was delivered to \
                      the child directly"
                 ),
-            );
-            wake_members(&agents.registry, target, text, events);
+            )
+            .await;
+            wake_members(&agents.registry, target, text, events).await;
         }
-        None => wake_members(&agents.registry, target, text, events),
+        None => wake_members(&agents.registry, target, text, events).await,
     }
 }
 
@@ -333,10 +339,10 @@ async fn post_to_board(agents: &SpawnerState, target: &str, text: &str, events: 
             });
 
             for error in posted.errors {
-                warn(events, error);
+                warn(events, error).await;
             }
         }
-        Err(error) => warn(events, error),
+        Err(error) => warn(events, error).await,
     }
 }
 
@@ -345,16 +351,16 @@ async fn post_to_board(agents: &SpawnerState, target: &str, text: &str, events: 
 /// A group wakes every member of it and reports each one, because the user
 /// addressed the group. The card is drawn only when at least one member took the
 /// message, so a refused name never leaves a card claiming it was delivered.
-fn wake_members(registry: &AgentRegistry, target: &str, text: &str, events: &Events) {
+async fn wake_members(registry: &AgentRegistry, target: &str, text: &str, events: &Events) {
     let ids = match registry.resolve(target) {
         Ok(ids) if !ids.is_empty() => ids,
         Ok(_) => {
-            warn(events, format!("no agent named @{target}"));
+            warn(events, format!("no agent named @{target}")).await;
 
             return;
         }
         Err(error) => {
-            warn(events, error);
+            warn(events, error).await;
 
             return;
         }
@@ -368,7 +374,7 @@ fn wake_members(registry: &AgentRegistry, target: &str, text: &str, events: &Eve
         match registry.wake(id, text.to_owned()) {
             Ok(outcome) => {
                 woken += 1;
-                warn(events, wake_report(registry, id, outcome));
+                warn(events, wake_report(registry, id, outcome)).await;
             }
             Err(error) => failures.push(error),
         }
@@ -382,7 +388,7 @@ fn wake_members(registry: &AgentRegistry, target: &str, text: &str, events: &Eve
     }
 
     for failure in failures {
-        warn(events, failure);
+        warn(events, failure).await;
     }
 }
 
@@ -409,8 +415,8 @@ fn wake_report(registry: &AgentRegistry, id: &AgentId, outcome: WakeOutcome) -> 
     }
 }
 
-fn warn(events: &Events, message: String) {
-    events.send(AgentEvent::Warning { message });
+async fn warn(events: &Events, message: String) {
+    events.send(AgentEvent::Warning { message }).await;
 }
 
 /// The user turn that starts a coordinator on a swarm.
@@ -577,7 +583,7 @@ mod tests {
 
         let (events, mut control, mut public) = events();
 
-        super::wake_members(&registry, "parser", "check the loader", &events);
+        super::wake_members(&registry, "parser", "check the loader", &events).await;
 
         // The wake launches a turn; the member loop records it as it starts.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -627,7 +633,7 @@ mod tests {
 
         let (events, mut control, mut public) = events();
 
-        super::wake_members(&registry, "nobody", "look here", &events);
+        super::wake_members(&registry, "nobody", "look here", &events).await;
 
         assert!(
             turns
@@ -675,7 +681,7 @@ mod tests {
 
         let (events, mut control, mut public) = events();
 
-        super::wake_members(&registry, "crew", "status", &events);
+        super::wake_members(&registry, "crew", "status", &events).await;
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {

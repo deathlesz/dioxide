@@ -343,12 +343,32 @@ async fn run_warming_request(
             usage,
         };
 
-        if let Some(journal) = &journal
-            && let Err(_error) = journal.record_usage(&record).await
-        {
-            tracing::warn!("could not record warming usage");
-        } else {
-            events.send(usage_event(&record));
+        let recorded = match &journal {
+            Some(journal) => match journal.record_usage(&record).await {
+                Ok(notifications) => {
+                    let emitter = events.agent().scoped(cancel.clone());
+
+                    for event in notifications {
+                        emitter.send(event).await;
+                    }
+
+                    Some(())
+                }
+                Err(_error) => {
+                    tracing::warn!("could not record warming usage");
+
+                    None
+                }
+            },
+            None => Some(()),
+        };
+
+        if recorded.is_some() {
+            events
+                .agent()
+                .scoped(cancel.clone())
+                .send(usage_event(&record))
+                .await;
         }
     }
 

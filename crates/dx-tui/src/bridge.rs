@@ -15,6 +15,8 @@ use dx_core::task::TaskState;
 
 use crate::question::{PendingQuestion, TuiQuestionRouter};
 
+pub use dx_session::swarm::SwarmCommand;
+
 /// A credential in transit.
 ///
 use dx_core::Secret;
@@ -157,26 +159,6 @@ pub enum TuiCommand {
         user_index: usize,
     },
     Quit,
-}
-
-/// What `/swarm` asked the driver to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SwarmCommand {
-    /// Start a swarm for this task, which submits the coordinator's turn. The
-    /// budget is the dollar amount `/swarm --budget <usd>` named, or the
-    /// configured one when the user gave none.
-    Start {
-        task: String,
-        budget_usd: Option<String>,
-    },
-    /// Show the board. Drawn from state the TUI holds.
-    Board,
-    /// Raise the swarm's budget, as a dollar amount.
-    Budget { usd: String },
-    /// Finish the swarm: pause its members and keep everything they made.
-    Finish,
-    /// Report the swarm. Drawn from state the TUI holds.
-    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

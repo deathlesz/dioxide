@@ -645,92 +645,154 @@ fn background_reporter(
         announced: bool,
     }
 
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
     let state = Arc::new(Mutex::new(State {
         stream: Utf8Stream::new(),
         sent: 0,
         announced: false,
     }));
 
-    ProgressReporter::new(move |bytes: &[u8]| {
-        if bytes.is_empty() {
-            return;
+    ProgressReporter::new(move |bytes: Vec<u8>| {
+        let gate = Arc::clone(&gate);
+        let state = Arc::clone(&state);
+        let sender = sender.clone();
+        let id = id.clone();
+
+        async move {
+            if bytes.is_empty() {
+                return;
+            }
+
+            let _gate = gate.lock().await;
+            let chunk = {
+                let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+
+                if state.announced {
+                    None
+                } else {
+                    let text = state.stream.push(&bytes);
+
+                    if text.is_empty() {
+                        None
+                    } else {
+                        let mut take = text.len().min(budget.saturating_sub(state.sent));
+
+                        while take > 0 && !text.is_char_boundary(take) {
+                            take -= 1;
+                        }
+
+                        state.sent += take;
+
+                        let truncated = state.sent >= budget;
+
+                        if truncated {
+                            state.announced = true;
+                        }
+
+                        Some(ProcessChunk {
+                            id,
+                            chunk: text[..take].to_owned(),
+                            truncated,
+                        })
+                    }
+                }
+            };
+
+            if let Some(chunk) = chunk {
+                let _ = sender.send(chunk);
+            }
         }
-
-        let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-
-        if state.announced {
-            return;
-        }
-
-        let text = state.stream.push(bytes);
-
-        if text.is_empty() {
-            return;
-        }
-
-        let mut take = text.len().min(budget.saturating_sub(state.sent));
-
-        while take > 0 && !text.is_char_boundary(take) {
-            take -= 1;
-        }
-
-        state.sent += take;
-
-        let truncated = state.sent >= budget;
-
-        if truncated {
-            state.announced = true;
-        }
-
-        let chunk = text[..take].to_owned();
-        drop(state);
-
-        let _ = sender.send(ProcessChunk {
-            id: id.clone(),
-            chunk,
-            truncated,
-        });
     })
+}
+
+/// One spawned pipe reader and the token that stops waiting for pipe input.
+///
+/// Dropping the task aborts it, so dropping a caller cannot detach a reader
+/// that is suspended on progress publication.
+pub(crate) struct ReaderTask {
+    input_stop: CancellationToken,
+    handle: Option<JoinHandle<bool>>,
+}
+
+impl ReaderTask {
+    pub(crate) fn new(input_stop: CancellationToken, handle: JoinHandle<bool>) -> Self {
+        Self {
+            input_stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
 }
 
 fn take_readers(
     child: &mut Child,
     output: Arc<Mutex<OutputBuffer>>,
     progress: Option<ProgressReporter>,
-) -> Vec<JoinHandle<()>> {
+) -> Vec<ReaderTask> {
     let mut readers = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
-        readers.push(tokio::spawn(pump(
-            stdout,
-            Arc::clone(&output),
-            progress.clone().map(Utf8Progress::new),
-        )));
+        let input_stop = CancellationToken::new();
+
+        readers.push(ReaderTask::new(
+            input_stop.clone(),
+            tokio::spawn(pump(
+                stdout,
+                Arc::clone(&output),
+                progress.clone().map(Utf8Progress::new),
+                input_stop,
+            )),
+        ));
     }
 
     if let Some(stderr) = child.stderr.take() {
-        readers.push(tokio::spawn(pump(
-            stderr,
-            output,
-            progress.map(Utf8Progress::new),
-        )));
+        let input_stop = CancellationToken::new();
+
+        readers.push(ReaderTask::new(
+            input_stop.clone(),
+            tokio::spawn(pump(
+                stderr,
+                output,
+                progress.map(Utf8Progress::new),
+                input_stop,
+            )),
+        ));
     }
 
     readers
 }
 
+/// Read one pipe into the authoritative buffer and await display progress.
+///
+/// Returns `true` when waiting for pipe input ended at the inherited-pipe
+/// deadline instead of EOF; progress publication is never interrupted here.
 async fn pump<R>(
     mut reader: R,
     output: Arc<Mutex<OutputBuffer>>,
     mut progress: Option<Utf8Progress>,
-) where
+    input_stop: CancellationToken,
+) -> bool
+where
     R: AsyncRead + Unpin,
 {
     let mut buffer = [0_u8; 8192];
 
     loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
+        let read = tokio::select! {
+            biased;
+            read = reader.read(&mut buffer) => read,
+            () = input_stop.cancelled() => return true,
+        };
+
+        match read {
+            Ok(0) => break,
             Ok(read) => {
                 output
                     .lock()
@@ -738,15 +800,18 @@ async fn pump<R>(
                     .push(&buffer[..read]);
 
                 if let Some(progress) = &mut progress {
-                    progress.report(&buffer[..read]);
+                    progress.report(&buffer[..read]).await;
                 }
             }
+            Err(_) => break,
         }
     }
 
     if let Some(progress) = &mut progress {
-        progress.finish();
+        progress.finish().await;
     }
+
+    false
 }
 
 struct CallerGuard(CancellationToken);
@@ -813,7 +878,7 @@ struct SupervisorOutcome {
 struct ChildSupervisor {
     child: OwnedChild,
     pid: u32,
-    readers: Vec<JoinHandle<()>>,
+    readers: Vec<ReaderTask>,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -830,10 +895,10 @@ impl ChildSupervisor {
             }
 
             match leader_exited(self.pid) {
-                LeaderPoll::Exited => return self.finish_normally().await,
+                LeaderPoll::Exited => return self.finish_normally(cancel).await,
                 LeaderPoll::Running => {}
                 LeaderPoll::OwnershipLost => {
-                    return self.lost_ownership(timed_out, cancelled).await;
+                    return self.lost_ownership(cancel, timed_out, cancelled).await;
                 }
                 LeaderPoll::Failed(message) => {
                     cleanup_error = Some(message);
@@ -870,10 +935,11 @@ impl ChildSupervisor {
             }
         }
 
-        self.terminate(timed_out, cancelled, cleanup_error).await
+        self.terminate(cancel, timed_out, cancelled, cleanup_error)
+            .await
     }
 
-    async fn finish_normally(mut self) -> SupervisorOutcome {
+    async fn finish_normally(mut self, cancel: &CancellationToken) -> SupervisorOutcome {
         let mut cleanup_error = None;
 
         // The shell leader is a zombie and keeps the group id allocated. Kill
@@ -888,10 +954,12 @@ impl ChildSupervisor {
             cleanup_error = reap_error;
         }
 
-        let output_incomplete = self.drain_readers().await;
+        // The report timeout covers command execution, not waiting for a slow
+        // progress consumer to resume.
         let timed_out = self
             .deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        let output_incomplete = drain_readers(&mut self.readers, Some(cancel), false).await;
 
         SupervisorOutcome {
             status,
@@ -904,6 +972,7 @@ impl ChildSupervisor {
 
     async fn terminate(
         mut self,
+        cancel: &CancellationToken,
         timed_out: bool,
         cancelled: bool,
         mut cleanup_error: Option<String>,
@@ -927,7 +996,8 @@ impl ChildSupervisor {
                 LeaderPoll::OwnershipLost => {
                     self.child.disarm();
 
-                    let output_incomplete = self.drain_readers().await;
+                    let output_incomplete =
+                        drain_readers(&mut self.readers, Some(cancel), true).await;
 
                     return SupervisorOutcome {
                         status: None,
@@ -957,7 +1027,7 @@ impl ChildSupervisor {
             cleanup_error = reap_error;
         }
 
-        let output_incomplete = self.drain_readers().await;
+        let output_incomplete = drain_readers(&mut self.readers, Some(cancel), true).await;
 
         SupervisorOutcome {
             status,
@@ -968,10 +1038,15 @@ impl ChildSupervisor {
         }
     }
 
-    async fn lost_ownership(mut self, timed_out: bool, cancelled: bool) -> SupervisorOutcome {
+    async fn lost_ownership(
+        mut self,
+        cancel: &CancellationToken,
+        timed_out: bool,
+        cancelled: bool,
+    ) -> SupervisorOutcome {
         self.child.disarm();
 
-        let output_incomplete = self.drain_readers().await;
+        let output_incomplete = drain_readers(&mut self.readers, Some(cancel), true).await;
 
         SupervisorOutcome {
             status: None,
@@ -991,30 +1066,127 @@ impl ChildSupervisor {
             Err(_) => (None, Some("timed out while reaping the command".to_owned())),
         }
     }
+}
 
-    /// Wait a bounded time for the readers to reach EOF, then abort them.
-    async fn drain_readers(&mut self) -> bool {
-        let deadline = Instant::now() + READER_GRACE;
-        let mut incomplete = false;
+async fn wait_for_cancel(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
 
-        for mut reader in self.readers.drain(..) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+enum ReaderWait {
+    Finished(bool),
+    TimedOut,
+}
 
-            if remaining.is_zero() {
-                reader.abort();
-                incomplete = true;
-                continue;
+async fn wait_for_reader(reader: &mut ReaderTask, deadline: tokio::time::Instant) -> ReaderWait {
+    let Some(handle) = reader.handle.as_mut() else {
+        return ReaderWait::Finished(false);
+    };
+
+    match tokio::time::timeout_at(deadline, &mut *handle).await {
+        Ok(result) => ReaderWait::Finished(result.unwrap_or(true)),
+        Err(_) => ReaderWait::TimedOut,
+    }
+}
+
+enum PendingWait {
+    Finished(Result<bool, tokio::task::JoinError>),
+    Cancelled,
+}
+
+async fn wait_for_pending(
+    handle: &mut JoinHandle<bool>,
+    cancel: Option<&CancellationToken>,
+) -> PendingWait {
+    let abort = handle.abort_handle();
+
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => {
+            abort.abort();
+            PendingWait::Cancelled
+        }
+        result = &mut *handle => PendingWait::Finished(result),
+    }
+}
+
+/// Wait up to the inherited-pipe grace for the readers to reach EOF.
+///
+/// Readers waiting for pipe input are stopped at the deadline and mark the
+/// output incomplete. A reader blocked delivering progress is not waiting for
+/// pipe input: it may finish its publication first, unless the command was
+/// terminated/cancelled or cancellation arrives during the wait. The grace
+/// itself always runs, so an explicit stop can still collect final output from
+/// readers whose pipes already closed.
+pub(crate) async fn drain_readers(
+    readers: &mut [ReaderTask],
+    cancel: Option<&CancellationToken>,
+    abort_pending: bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + READER_GRACE;
+    let mut incomplete = false;
+
+    for reader in readers.iter_mut() {
+        if let ReaderWait::Finished(reader_incomplete) = wait_for_reader(reader, deadline).await {
+            incomplete |= reader_incomplete;
+            reader.handle = None;
+        }
+    }
+
+    if abort_pending {
+        let mut had_pending = false;
+
+        for reader in readers.iter_mut() {
+            if reader.handle.is_some() {
+                had_pending = true;
+                reader.input_stop.cancel();
+
+                if let Some(handle) = reader.handle.as_ref() {
+                    handle.abort();
+                }
             }
+        }
 
-            if tokio::time::timeout(remaining, &mut reader).await.is_err() {
-                reader.abort();
-                let _ = reader.await;
+        for reader in readers.iter_mut() {
+            if let Some(handle) = reader.handle.take() {
+                let _ = handle.await;
+            }
+        }
+
+        incomplete |= had_pending;
+
+        return incomplete;
+    }
+
+    for reader in readers.iter_mut() {
+        if reader.handle.is_some() {
+            reader.input_stop.cancel();
+        }
+    }
+
+    for reader in readers.iter_mut() {
+        let Some(handle) = reader.handle.as_mut() else {
+            continue;
+        };
+
+        match wait_for_pending(handle, cancel).await {
+            PendingWait::Finished(Ok(reader_incomplete)) => incomplete |= reader_incomplete,
+            PendingWait::Finished(Err(_)) => incomplete = true,
+            PendingWait::Cancelled => {
+                if let Some(handle) = reader.handle.take() {
+                    let _ = handle.await;
+                }
+
                 incomplete = true;
             }
         }
 
-        incomplete
+        reader.handle = None;
     }
+
+    incomplete
 }
 
 #[derive(Clone, Copy)]
@@ -1122,10 +1294,14 @@ mod tests {
         command.arg("-c").arg("printf 'alpha'; printf 'beta'");
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let sink = std::sync::Arc::clone(&seen);
-        let progress = dx_core::tool::ProgressReporter::new(move |bytes| {
-            sink.lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .push_str(&String::from_utf8_lossy(bytes));
+        let progress = dx_core::tool::ProgressReporter::new(move |bytes: Vec<u8>| {
+            let sink = std::sync::Arc::clone(&sink);
+
+            async move {
+                sink.lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push_str(&String::from_utf8_lossy(&bytes));
+            }
         });
         let outcome = manager
             .run_foreground_with_progress(
@@ -1145,6 +1321,87 @@ mod tests {
             .clone();
 
         assert_eq!(seen, "alphabeta", "every byte is reported exactly once");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn foreground_progress_waits_past_drain_grace_for_the_consumer() {
+        use std::sync::Arc;
+
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+
+        let manager = super::ProcessManager::new(32 * 1024);
+        let expected = format!("{}TAIL", "a".repeat(9000));
+        let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(1);
+
+        sender
+            .send(b"PRIME".to_vec())
+            .await
+            .expect("prime the capacity-one channel");
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_reporter = Arc::clone(&entered);
+        let progress = dx_core::tool::ProgressReporter::new(move |bytes: Vec<u8>| {
+            let sender = sender.clone();
+            let entered = Arc::clone(&entered_reporter);
+
+            async move {
+                entered.notify_one();
+                let _ = sender.send(bytes).await;
+            }
+        });
+        let mut command = tokio::process::Command::new("bash");
+
+        command
+            .arg("-c")
+            .arg("head -c 9000 /dev/zero | tr '\\0' 'a'; printf 'TAIL'");
+
+        let handle = tokio::spawn(async move {
+            manager
+                .run_foreground_with_progress(command, Duration::from_secs(10), Some(progress))
+                .await
+        });
+
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the reader reaches the blocked report");
+        tokio::time::sleep(super::READER_GRACE + Duration::from_millis(300)).await;
+
+        assert!(
+            !handle.is_finished(),
+            "a pending report must survive the drain grace"
+        );
+
+        let reported = timeout(Duration::from_secs(5), async {
+            let mut reported = Vec::new();
+            let mut primed = false;
+
+            while let Some(chunk) = receiver.recv().await {
+                if !primed {
+                    assert_eq!(chunk, b"PRIME");
+                    primed = true;
+                    continue;
+                }
+
+                reported.extend(chunk);
+            }
+
+            reported
+        })
+        .await
+        .expect("progress completes after the consumer resumes");
+        let outcome = timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the run completes after the consumer resumes")
+            .expect("the supervisor task joins")
+            .expect("the command runs");
+
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.output, expected);
+        assert!(!outcome.output_incomplete);
+        assert_eq!(reported, expected.as_bytes());
     }
 
     #[test]
@@ -1237,6 +1494,127 @@ mod tests {
         );
 
         manager.stop(&id).await.expect("stop");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_foreground_wait_releases_a_blocked_publication() {
+        use std::sync::Arc;
+
+        use tokio::time::timeout;
+
+        let manager = Arc::new(super::ProcessManager::new(4096));
+        let runner = Arc::clone(&manager);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_slot = Arc::new(std::sync::Mutex::new(Some(release_tx)));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_reporter = Arc::clone(&entered);
+        let progress = dx_core::tool::ProgressReporter::new(move |_bytes: Vec<u8>| {
+            let pending_sender = release_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            let entered = Arc::clone(&entered_reporter);
+
+            async move {
+                let _pending_sender = pending_sender;
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        });
+        let mut command = tokio::process::Command::new("bash");
+
+        command.arg("-c").arg("printf 'blocked'");
+
+        let handle = tokio::spawn(async move {
+            runner
+                .run_foreground_with_progress(command, Duration::from_secs(10), Some(progress))
+                .await
+        });
+
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the reader reaches the pending report");
+        tokio::time::sleep(super::READER_GRACE + Duration::from_millis(300)).await;
+
+        assert!(
+            !handle.is_finished(),
+            "normal drain must wait for the pending publication"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let released = timeout(Duration::from_secs(1), release_rx).await;
+
+        assert!(
+            released.is_ok(),
+            "cancellation must interrupt an indefinite publication wait"
+        );
+
+        timeout(Duration::from_secs(2), manager.shutdown())
+            .await
+            .expect("the cancelled supervisor finishes cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn explicit_stop_after_pipes_close_reports_complete_output() {
+        let manager = super::ProcessManager::new(4096);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("closed");
+        let mut command = tokio::process::Command::new("bash");
+
+        command.arg("-c").arg(format!(
+            "printf 'OUT-MARK'; printf 'ERR-MARK' >&2; exec 1>&- 2>&-; echo closed > '{}'; sleep 30",
+            marker.display()
+        ));
+
+        let id = manager
+            .spawn_background(command, "close pipes then sleep".to_owned())
+            .await
+            .expect("spawn");
+
+        for _ in 0..500 {
+            if marker.exists() {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(marker.exists(), "the command closed its pipes");
+
+        let mut buffered = String::new();
+
+        for _ in 0..500 {
+            let (text, _, _) = manager.output(&id).expect("output");
+
+            if text.contains("OUT-MARK") && text.contains("ERR-MARK") {
+                buffered = text;
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(buffered.len(), 16, "{buffered:?}");
+
+        let snapshot = manager.stop(&id).await.expect("stop");
+
+        assert!(
+            !snapshot.output_incomplete,
+            "closing both pipes must not be reported as incomplete output"
+        );
+
+        let (output, truncated, total) = manager.output(&id).expect("output");
+
+        assert!(!truncated);
+        assert_eq!(total, 16);
+        assert!(output.contains("OUT-MARK"), "{output:?}");
+        assert!(output.contains("ERR-MARK"), "{output:?}");
+
+        manager.shutdown().await;
     }
 
     #[cfg(target_os = "linux")]

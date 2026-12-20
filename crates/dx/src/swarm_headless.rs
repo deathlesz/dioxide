@@ -15,7 +15,7 @@ use dx_core::board::DX;
 use dx_core::error::AgentError;
 use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
 use dx_core::swarm::SwarmPhase;
-use dx_tui::bridge::SwarmCommand;
+use dx_session::swarm::{SwarmCommand, parse_swarm};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -68,7 +68,7 @@ pub fn parse_prompt(prompt: &str) -> SwarmPrompt {
         return SwarmPrompt::Prompt;
     };
 
-    match dx_tui::parse_swarm(argument) {
+    match parse_swarm(argument) {
         Ok(SwarmCommand::Start { task, budget_usd }) => {
             SwarmPrompt::Start(SwarmStart { task, budget_usd })
         }

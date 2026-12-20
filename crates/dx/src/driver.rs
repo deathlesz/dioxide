@@ -201,7 +201,7 @@ fn request_usage_snapshot(
 }
 
 impl Runtime {
-    fn report_journal_failure(&mut self, session: &Session, events: &Events) -> bool {
+    async fn report_journal_failure(&mut self, session: &Session, events: &Events) -> bool {
         let Some(cause) = session
             .journal
             .as_ref()
@@ -215,9 +215,11 @@ impl Runtime {
             self.reported_journal_failure = true;
             self.queue.pause();
             self.queue.emit(events);
-            events.send(AgentEvent::Error {
-                message: format!("Session writes are blocked: {cause}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("Session writes are blocked: {cause}"),
+                })
+                .await;
         }
 
         true
@@ -408,11 +410,12 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
             reasoning: false,
         },
         &events,
-    );
+    )
+    .await;
 
     // A member the restored session left interrupted says so once, after the
     // transcript it belongs next to is on screen.
-    lifecycle::warn_interrupted_members(&session, &events);
+    lifecycle::warn_interrupted_members(&session, &events).await;
 
     // A child that finishes while the parent is idle wakes the driver, which
     // starts a turn to deliver the notice. The wake is created once and handed
@@ -513,9 +516,10 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
         discovery
             .catalog
-            .apply_ready(&mut session, &runtime.lifecycle, &events);
+            .apply_ready(&mut session, &runtime.lifecycle, &events)
+            .await;
         discovery.catalog.gated = discovery.catalog.result.is_some() && !session.catalog_warm();
-        let journal_failed = runtime.report_journal_failure(&session, &events);
+        let journal_failed = runtime.report_journal_failure(&session, &events).await;
         let journal = session.journal.clone();
 
         if runtime.pending_skill_turn && discovery.pending().is_none() {
@@ -610,11 +614,14 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
 
                     discovery
                         .catalog
-                        .finish(&mut session, result, &runtime.lifecycle, &events);
+                        .finish(&mut session, result, &runtime.lifecycle, &events)
+                        .await;
                 }
                 DiscoveryEvent::Mcp(result) => {
                     let (hub, warnings) = discovery.mcp.finish(result);
-                    session.install_mcp(hub, &warnings, Some(events.agent()));
+                    session
+                        .install_mcp(hub, &warnings, Some(events.agent()))
+                        .await;
                 }
             }
 
@@ -632,7 +639,15 @@ pub async fn drive(mut session: Session, endpoints: TuiEndpoints, init: DriverIn
             biased;
             result = async { discovery.catalog.result.as_mut().expect("catalog receiver").await },
                 if discovery.catalog.result.is_some() => {
-                    discovery.catalog.finish(&mut session, result.unwrap_or_else(model::catalog_task_stopped), &runtime.lifecycle, &events);
+                    discovery
+                        .catalog
+                        .finish(
+                            &mut session,
+                            result.unwrap_or_else(model::catalog_task_stopped),
+                            &runtime.lifecycle,
+                            &events,
+                        )
+                        .await;
                     continue;
                 }
             command = command_rx.recv() => command,
@@ -744,7 +759,7 @@ async fn handle_command(
     command: TuiCommand,
     events: &Events,
 ) -> bool {
-    if runtime.report_journal_failure(session, events) {
+    if runtime.report_journal_failure(session, events).await {
         match &command {
             // With the journal blocked, neither interrupt can report what it
             // left running, so both stop the members outright.
@@ -764,9 +779,11 @@ async fn handle_command(
                     .as_ref()
                     .and_then(|journal| journal.failure())
                     .unwrap_or_default();
-                events.send(AgentEvent::Warning {
-                    message: format!("Session writes are blocked: {cause}"),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message: format!("Session writes are blocked: {cause}"),
+                    })
+                    .await;
                 return true;
             }
             _ => {}
@@ -963,7 +980,7 @@ async fn handle_command(
             true
         }
         TuiCommand::ProcessView(id) => {
-            processes::view(&session.processes, id, events);
+            processes::view(&session.processes, id, events).await;
 
             true
         }
@@ -1054,7 +1071,7 @@ async fn open_member(session: &Session, runtime: &Runtime, agent: String, events
         Err(error) => Err(format!("cannot show @{agent}: {error}")),
     };
 
-    answer_member_view(agent, view_session, transcript, events);
+    answer_member_view(agent, view_session, transcript, events).await;
 }
 
 /// Whether the session knows `agent`, and whether it is inside a turn.
@@ -1087,7 +1104,7 @@ type MemberViewCapture = (
 ///
 /// A refusal still answers the view: an empty history clears the row that says
 /// the transcript is loading, and the warning says why the transcript is empty.
-fn answer_member_view(
+async fn answer_member_view(
     agent: String,
     session_id: String,
     transcript: Result<MemberViewCapture, String>,
@@ -1096,7 +1113,7 @@ fn answer_member_view(
     let (entries, usage) = match transcript {
         Ok(view) => view,
         Err(message) => {
-            events.send(AgentEvent::Warning { message });
+            events.send(AgentEvent::Warning { message }).await;
 
             (Vec::new(), Vec::new())
         }
@@ -2178,7 +2195,7 @@ mod tests {
             let (emitter, mut rx) = EventEmitter::channel();
             let events = test_events(&emitter);
 
-            super::turn::interrupt_turn(&session, &events);
+            super::turn::interrupt_turn(&session, &events).await;
 
             assert_eq!(
                 state.registry.snapshots_of(std::slice::from_ref(&member))[0].status,
@@ -2488,6 +2505,7 @@ mod tests {
             ledger: Some(Arc::clone(&ledger)),
             registry,
             events: child_emitter.clone(),
+            publisher: None,
             wake,
             swarm,
         });
@@ -2839,7 +2857,7 @@ mod tests {
         let (emitter, mut rx) = EventEmitter::channel();
         let events = test_events(&emitter);
 
-        super::turn::interrupt_turn(&session, &events);
+        super::turn::interrupt_turn(&session, &events).await;
 
         assert!(rx.try_recv().is_err(), "nothing was running to report");
     }
@@ -3208,8 +3226,8 @@ mod tests {
 
     /// A refused member view still answers the request, so the interface can
     /// clear its loading row, and says why the transcript is empty.
-    #[test]
-    fn a_refused_member_view_answers_with_an_empty_history_then_says_why() {
+    #[tokio::test]
+    async fn a_refused_member_view_answers_with_an_empty_history_then_says_why() {
         use dx_tui::bridge::UiControl;
 
         let (emitter, mut rx) = dx_core::EventEmitter::channel();
@@ -3220,7 +3238,8 @@ mod tests {
             "session-1".to_owned(),
             Err("@a9 is not a member of this session".to_owned()),
             &events,
-        );
+        )
+        .await;
 
         let (_, answer) = control.try_recv().expect("a member history answer");
 
@@ -3242,8 +3261,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_member_history_answer_carries_the_entries_it_was_given() {
+    #[tokio::test]
+    async fn a_member_history_answer_carries_the_entries_it_was_given() {
         use dx_tui::bridge::UiControl;
 
         let (emitter, _rx) = dx_core::EventEmitter::channel();
@@ -3277,7 +3296,8 @@ mod tests {
             "session-1".to_owned(),
             Ok((entries.clone(), usage.clone())),
             &events,
-        );
+        )
+        .await;
 
         let (_, answer) = control.try_recv().expect("a member history answer");
 
@@ -3868,7 +3888,7 @@ mod tests {
         .await
         .unwrap();
         let (hub, warnings) = mcp.finish(result);
-        session.install_mcp(hub, &warnings, None);
+        session.install_mcp(hub, &warnings, None).await;
     }
 
     fn pending_mcp() -> (
@@ -4667,7 +4687,8 @@ mod tests {
 
             // A recovery runs twice, as it does after a second lag.
             for _recovery in 0..2 {
-                super::processes::report_missed_exits(&processes, &events, &mut pending, &reported);
+                super::processes::report_missed_exits(&processes, &events, &mut pending, &reported)
+                    .await;
             }
 
             let expected = if already_reported || session_advanced {
@@ -4696,7 +4717,8 @@ mod tests {
                     &mut pending,
                     &reported,
                     exit,
-                );
+                )
+                .await;
 
                 let repeated = drain(&mut agent_stream);
 
@@ -4770,7 +4792,8 @@ mod tests {
             &mut pending,
             &panels.reported(),
             exit,
-        );
+        )
+        .await;
 
         let mut repeated = Vec::new();
 

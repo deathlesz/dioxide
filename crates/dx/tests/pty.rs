@@ -82,6 +82,73 @@ impl TuiFixture {
         .expect("skill file");
     }
 
+    /// The isolated environment shared by the TUI and CLI invocations.
+    fn environment(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("HOME", self.home.path().display().to_string()),
+            (
+                "XDG_CACHE_HOME",
+                self.home.path().join("cache").display().to_string(),
+            ),
+            (
+                "XDG_CONFIG_HOME",
+                self.home.path().join("config").display().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME",
+                self.home.path().join("state").display().to_string(),
+            ),
+            (
+                "XDG_CONFIG_DIRS",
+                self.home.path().join("xdg").display().to_string(),
+            ),
+            ("OPENROUTER_API_KEY", "test-key".to_owned()),
+            ("DX_BASE_URL", self.base_url.clone()),
+            ("DX_LOG", "off".to_owned()),
+            ("TERM", "xterm-256color".to_owned()),
+            ("DX_IMAGE_PROTOCOL", "halfblocks".to_owned()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null".to_owned()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null".to_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
+            // Shadow any real `notify-send` so a finished turn never raises a
+            // desktop notification from the developer's machine.
+            (
+                "PATH",
+                format!(
+                    "{}:{}",
+                    notify_shim_dir(self.home.path()).display(),
+                    std::env::var("PATH").expect("test PATH")
+                ),
+            ),
+            (
+                "DX_NOTIFY_LOG",
+                notify_log(self.home.path()).display().to_string(),
+            ),
+        ]
+    }
+
+    /// Environment variables the host must not leak into a test process.
+    const REMOVED_ENVIRONMENT: &'static [&'static str] = &[
+        // A run over SSH or Mosh skips the native clipboard helpers, which
+        // would copy to the wrong machine. A developer's own SSH session must
+        // not decide which clipboard path a test takes.
+        "SSH_CONNECTION",
+        "MOSH_CONNECTION",
+        // The loopback fake server is the only endpoint; a proxy from the
+        // developer shell would intercept it.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "TMUX",
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "DX_MODEL",
+        "DX_MODE",
+    ];
+
     fn command(&self) -> CommandBuilder {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_dx"));
 
@@ -90,67 +157,35 @@ impl TuiFixture {
         }
 
         command.cwd(self.project.path());
-        command.env("HOME", self.home.path().display().to_string());
-        command.env(
-            "XDG_CACHE_HOME",
-            self.home.path().join("cache").display().to_string(),
-        );
-        command.env(
-            "XDG_CONFIG_HOME",
-            self.home.path().join("config").display().to_string(),
-        );
-        command.env(
-            "XDG_STATE_HOME",
-            self.home.path().join("state").display().to_string(),
-        );
-        command.env(
-            "XDG_CONFIG_DIRS",
-            self.home.path().join("xdg").display().to_string(),
-        );
-        command.env("OPENROUTER_API_KEY", "test-key");
-        // A run over SSH or Mosh skips the native clipboard helpers, which
-        // would copy to the wrong machine. A developer's own SSH session must
-        // not decide which clipboard path a test takes.
-        command.env_remove("SSH_CONNECTION");
-        command.env_remove("MOSH_CONNECTION");
-        // The loopback fake server is the only endpoint; a proxy from the
-        // developer shell would intercept it.
-        for variable in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            command.env_remove(variable);
+
+        for (key, value) in self.environment() {
+            command.env(key, value);
         }
-        command.env("DX_BASE_URL", &self.base_url);
-        command.env("DX_LOG", "off");
-        command.env("TERM", "xterm-256color");
-        command.env("DX_IMAGE_PROTOCOL", "halfblocks");
-        command.env_remove("TMUX");
-        command.env_remove("TERM_PROGRAM");
-        command.env_remove("KITTY_WINDOW_ID");
-        command.env_remove("DX_MODEL");
-        command.env_remove("DX_MODE");
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        command.env("GIT_CONFIG_SYSTEM", "/dev/null");
-        command.env("GIT_CONFIG_NOSYSTEM", "1");
-        // Shadow any real `notify-send` so a finished turn never raises a
-        // desktop notification from the developer's machine.
-        command.env(
-            "PATH",
-            format!(
-                "{}:{}",
-                notify_shim_dir(self.home.path()).display(),
-                std::env::var("PATH").expect("test PATH")
-            ),
-        );
-        command.env(
-            "DX_NOTIFY_LOG",
-            notify_log(self.home.path()).display().to_string(),
-        );
+
+        for key in Self::REMOVED_ENVIRONMENT {
+            command.env_remove(key);
+        }
+
+        command
+    }
+
+    /// The same isolated environment as a CLI subprocess.
+    fn cli_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dx"));
+
+        if self.trusted {
+            command.arg("--trust-project");
+        }
+
+        command.current_dir(self.project.path());
+
+        for (key, value) in self.environment() {
+            command.env(key, value);
+        }
+
+        for key in Self::REMOVED_ENVIRONMENT {
+            command.env_remove(key);
+        }
 
         command
     }
@@ -3315,6 +3350,145 @@ async fn resuming_a_session_restores_its_transcript() {
     let (success, _screen) = resumed.quit();
 
     assert!(success);
+}
+
+/// An explicit session id is portable across the CLI and the TUI: each
+/// frontend resumes the same journal, history travels with it, and a resumed
+/// run emits only its own turn's deltas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_frontend_resume_round_trip() {
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("FIRST_CLI_ANSWER")),
+        Reply::body(text_stream("SECOND_TUI_ANSWER")),
+        Reply::body(text_stream("THIRD_CLI_ANSWER")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+
+    let first = fixture
+        .cli_command()
+        .args(["run", "FIRST_CLI_PROMPT"])
+        .output()
+        .expect("the first CLI turn");
+
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let id = single_session_id(&fixture);
+    let mut command = fixture.command();
+
+    command.arg("--resume");
+    command.arg(&id);
+
+    let mut session = Session::start_command(command);
+
+    assert!(
+        session.wait_for_ready(Duration::from_secs(20)),
+        "the resumed TUI never became ready: {:?}",
+        session.screen
+    );
+    session.send(b"SECOND_TUI_PROMPT\r");
+
+    assert!(
+        session.wait_for("SECOND_TUI_ANSWER", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    wait_for_journal(&fixture, "SECOND_TUI_ANSWER").await;
+    assert!(
+        session.wait_for_idle(Duration::from_secs(20)),
+        "the TUI turn never finished: {:?}",
+        session.screen
+    );
+
+    let (success, screen) = session.quit();
+
+    assert!(success, "the TUI did not quit cleanly: {screen:?}");
+    assert_eq!(single_session_id(&fixture), id);
+
+    let third = fixture
+        .cli_command()
+        .args([
+            "run",
+            "--resume",
+            &id,
+            "THIRD_CLI_PROMPT",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("the final CLI resume");
+
+    assert!(
+        third.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(
+        single_session_id(&fixture),
+        id,
+        "resuming must reuse the explicit session id"
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(
+        requests.len(),
+        3,
+        "one model request per turn: {requests:?}"
+    );
+
+    let messages = requests[2].body["messages"]
+        .as_array()
+        .expect("the third request carries messages");
+
+    assert_eq!(
+        messages[1..]
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "FIRST_CLI_PROMPT",
+            "FIRST_CLI_ANSWER",
+            "SECOND_TUI_PROMPT",
+            "SECOND_TUI_ANSWER",
+            "THIRD_CLI_PROMPT",
+        ],
+        "history did not carry across the frontends: {messages:?}"
+    );
+
+    let body = requests[2].body.to_string();
+
+    for prompt in ["FIRST_CLI_PROMPT", "SECOND_TUI_PROMPT"] {
+        assert_eq!(
+            body.matches(prompt).count(),
+            1,
+            "{prompt} appears more than once in the third request: {body}"
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&third.stdout);
+    let deltas = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"]["type"] == "text_delta")
+        .filter_map(|event| event["event"]["text"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+
+    assert!(
+        deltas.iter().any(|text| text.contains("THIRD_CLI_ANSWER")),
+        "the new answer never streamed: {deltas:?}"
+    );
+
+    for historical in ["FIRST_CLI_ANSWER", "SECOND_TUI_ANSWER"] {
+        assert!(
+            !deltas.iter().any(|text| text.contains(historical)),
+            "historical delta {historical} was replayed: {deltas:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

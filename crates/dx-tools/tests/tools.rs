@@ -2214,6 +2214,77 @@ async fn a_process_wait_timeout_reports_the_process_still_running() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn process_stop_after_pipes_close_reports_complete_output() {
+    let fixture = Fixture::new();
+    let marker = fixture.path("pipes-closed");
+
+    let started = fixture
+        .ok(
+            "bash",
+            json!({
+                "command": format!(
+                    "printf 'OUT-MARK'; printf 'ERR-MARK' >&2; exec 1>&- 2>&-; echo closed > '{}'; sleep 30",
+                    marker.display()
+                ),
+                "background": true
+            }),
+        )
+        .await;
+    let process_id = started["metadata"]["process_id"]
+        .as_str()
+        .expect("process id")
+        .to_owned();
+
+    for _ in 0..500 {
+        if marker.exists() {
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(marker.exists(), "the command closed its pipes");
+
+    let mut buffered = false;
+
+    for _ in 0..500 {
+        let current = fixture
+            .ok("process_output", json!({ "process_id": process_id }))
+            .await;
+
+        if content(&current).contains("OUT-MARK") && content(&current).contains("ERR-MARK") {
+            buffered = true;
+            break;
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(buffered, "both pipe readers collected output before stop");
+
+    let stopped = fixture
+        .ok("process_stop", json!({ "process_id": process_id }))
+        .await;
+
+    assert_eq!(
+        stopped["metadata"]["output_incomplete"],
+        json!(false),
+        "{stopped}"
+    );
+
+    let output = fixture
+        .ok("process_output", json!({ "process_id": process_id }))
+        .await;
+
+    assert_eq!(output["metadata"]["output_incomplete"], json!(false));
+    assert_eq!(output["metadata"]["total_bytes"], json!(16));
+    assert!(content(&output).contains("OUT-MARK"));
+    assert!(content(&output).contains("ERR-MARK"));
+    assert!(!content(&output).contains("output may be incomplete"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn managed_stop_is_idempotent() {
     let fixture = Fixture::new();
 
@@ -2398,6 +2469,52 @@ impl dx_core::sandbox::Sandbox for FakeSandbox {
     }
 }
 
+/// A capacity-one progress consumer that starts full, so the first report waits.
+async fn stalled_progress_reporter() -> (
+    dx_core::tool::ProgressReporter,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+    Arc<tokio::sync::Notify>,
+) {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+
+    sender
+        .send(b"PRIME".to_vec())
+        .await
+        .expect("prime the capacity-one channel");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_reporter = Arc::clone(&entered);
+    let reporter = dx_core::tool::ProgressReporter::new(move |bytes: Vec<u8>| {
+        let sender = sender.clone();
+        let entered = Arc::clone(&entered_reporter);
+
+        async move {
+            entered.notify_one();
+            let _ = sender.send(bytes).await;
+        }
+    });
+
+    (reporter, receiver, entered)
+}
+
+/// Drain a primed reporter channel once consumption resumes.
+async fn collect_stalled_progress(mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    let mut reported = Vec::new();
+    let mut primed = false;
+
+    while let Some(chunk) = receiver.recv().await {
+        if !primed {
+            assert_eq!(chunk, b"PRIME");
+            primed = true;
+            continue;
+        }
+
+        reported.extend(chunk);
+    }
+
+    reported
+}
+
 #[tokio::test]
 async fn plan_shell_reports_that_the_command_was_sandboxed() {
     let mut fixture = Fixture::new();
@@ -2544,11 +2661,17 @@ async fn plan_shell_streams_progress_before_the_command_exits() {
     let seen = Arc::new(std::sync::Mutex::new(String::new()));
     let sink = Arc::clone(&seen);
 
-    fixture.context.progress = Some(dx_core::tool::ProgressReporter::new(move |bytes| {
-        sink.lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_str(&String::from_utf8_lossy(bytes));
-    }));
+    fixture.context.progress = Some(dx_core::tool::ProgressReporter::new(
+        move |bytes: Vec<u8>| {
+            let sink = Arc::clone(&sink);
+
+            async move {
+                sink.lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push_str(&String::from_utf8_lossy(&bytes));
+            }
+        },
+    ));
 
     let tool = fixture.registry.get("bash").expect("bash tool").clone();
     let context = fixture.context.clone();
@@ -2598,11 +2721,17 @@ async fn coding_shell_streams_progress_before_the_command_exits() {
     let seen = Arc::new(std::sync::Mutex::new(String::new()));
     let sink = Arc::clone(&seen);
 
-    fixture.context.progress = Some(dx_core::tool::ProgressReporter::new(move |bytes| {
-        sink.lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push_str(&String::from_utf8_lossy(bytes));
-    }));
+    fixture.context.progress = Some(dx_core::tool::ProgressReporter::new(
+        move |bytes: Vec<u8>| {
+            let sink = Arc::clone(&sink);
+
+            async move {
+                sink.lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push_str(&String::from_utf8_lossy(&bytes));
+            }
+        },
+    ));
 
     let tool = fixture.registry.get("bash").expect("bash tool").clone();
     let context = fixture.context.clone();
@@ -2639,6 +2768,178 @@ async fn coding_shell_streams_progress_before_the_command_exits() {
     let output = handle.await.expect("task joins").expect("foreground run");
 
     assert!(output.content.contains("done"), "{}", output.content);
+}
+
+#[tokio::test]
+async fn coding_shell_delivers_pending_progress_and_output_after_the_drain_grace() {
+    let mut fixture = Fixture::new();
+    let expected = format!("{}TAIL", "a".repeat(9000));
+    let (reporter, receiver, entered) = stalled_progress_reporter().await;
+
+    fixture.context.progress = Some(reporter);
+
+    let tool = fixture.registry.get("bash").expect("bash tool").clone();
+    let context = fixture.context.clone();
+    fixture.context.progress = None;
+    let command = "head -c 9000 /dev/zero | tr '\\0' 'a'; printf 'TAIL'";
+    let call = ToolCall::new("call-progress", "bash", json!({ "command": command }));
+    let handle = tokio::spawn(async move { tool.execute(&call, &context).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the reader reaches the blocked report");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    assert!(
+        !handle.is_finished(),
+        "a pending report must survive the managed drain grace"
+    );
+
+    let reported = tokio::time::timeout(Duration::from_secs(5), collect_stalled_progress(receiver))
+        .await
+        .expect("progress completes after the consumer resumes");
+    let output = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the shell call completes after the consumer resumes")
+        .expect("the tool task joins")
+        .expect("foreground run");
+
+    assert_eq!(String::from_utf8(reported).expect("UTF-8"), expected);
+    assert!(output.content.contains(&expected), "{}", output.content);
+    assert!(
+        output.content.contains("[exit code 0"),
+        "{}",
+        output.content
+    );
+    assert!(
+        !output.content.contains("output may be incomplete"),
+        "{}",
+        output.content
+    );
+    assert_eq!(output.metadata.as_ref().unwrap()["timed_out"], json!(false));
+    assert_eq!(
+        output.metadata.as_ref().unwrap()["output_incomplete"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn plan_shell_delivers_pending_progress_and_output_after_the_drain_grace() {
+    let mut fixture = Fixture::new();
+
+    fixture.context.mode = dx_core::policy::Mode::Plan;
+    fixture.context.sandbox = Some(Arc::new(FakeSandbox));
+    fixture.context.read_scope = Some(dx_core::readscope::ReadScope::new([fixture
+        .dir
+        .path()
+        .to_path_buf()]));
+
+    let expected = format!("{}TAIL", "a".repeat(9000));
+    let (reporter, receiver, entered) = stalled_progress_reporter().await;
+
+    fixture.context.progress = Some(reporter);
+
+    let tool = fixture.registry.get("bash").expect("bash tool").clone();
+    let context = fixture.context.clone();
+    fixture.context.progress = None;
+    let command = "head -c 9000 /dev/zero | tr '\\0' 'a'; printf 'TAIL'";
+    let call = ToolCall::new("call-progress", "bash", json!({ "command": command }));
+    let handle = tokio::spawn(async move { tool.execute(&call, &context).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the reader reaches the blocked report");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    assert!(
+        !handle.is_finished(),
+        "a pending report must survive the sandbox drain grace"
+    );
+
+    let reported = tokio::time::timeout(Duration::from_secs(5), collect_stalled_progress(receiver))
+        .await
+        .expect("progress completes after the consumer resumes");
+    let output = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the shell call completes after the consumer resumes")
+        .expect("the tool task joins")
+        .expect("sandboxed run");
+
+    assert_eq!(String::from_utf8(reported).expect("UTF-8"), expected);
+    assert!(output.content.contains(&expected), "{}", output.content);
+    assert!(
+        output.content.contains("[exit code 0"),
+        "{}",
+        output.content
+    );
+    assert!(
+        !output.content.contains("output may be incomplete"),
+        "{}",
+        output.content
+    );
+    assert_eq!(output.metadata.as_ref().unwrap()["timed_out"], json!(false));
+    assert_eq!(
+        output.metadata.as_ref().unwrap()["output_incomplete"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn cancelling_plan_shell_releases_readers_blocked_on_progress() {
+    let mut fixture = Fixture::new();
+
+    fixture.context.mode = dx_core::policy::Mode::Plan;
+    fixture.context.sandbox = Some(Arc::new(FakeSandbox));
+    fixture.context.read_scope = Some(dx_core::readscope::ReadScope::new([fixture
+        .dir
+        .path()
+        .to_path_buf()]));
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_slot = Arc::new(std::sync::Mutex::new(Some(release_tx)));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_reporter = Arc::clone(&release_slot);
+    let entered_reporter = Arc::clone(&entered);
+
+    fixture.context.progress = Some(dx_core::tool::ProgressReporter::new(
+        move |_bytes: Vec<u8>| {
+            let pending_sender = release_reporter
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
+            let entered = Arc::clone(&entered_reporter);
+
+            async move {
+                let _pending_sender = pending_sender;
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        },
+    ));
+
+    let tool = fixture.registry.get("bash").expect("bash tool").clone();
+    let context = fixture.context.clone();
+    fixture.context.progress = None;
+    let call = ToolCall::new(
+        "call-cancel",
+        "bash",
+        json!({ "command": "printf 'blocked'; read" }),
+    );
+    let handle = tokio::spawn(async move { tool.execute(&call, &context).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the reader reaches the pending progress callback");
+
+    handle.abort();
+    let _ = handle.await;
+
+    let released = tokio::time::timeout(Duration::from_secs(1), release_rx).await;
+
+    assert!(
+        released.is_ok(),
+        "cancelling the sandbox execution must release readers blocked on progress"
+    );
 }
 
 #[tokio::test]

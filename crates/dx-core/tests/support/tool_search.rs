@@ -431,7 +431,8 @@ async fn an_activated_schema_updates_the_measured_context_estimate() {
     );
     let mut conversation = Conversation::new();
     conversation.push_user_text("go");
-    let (events, _) = EventEmitter::channel();
+    let (sink, _events) = dx_core::event::BoundedEventSink::new(64);
+    let events = sink.emitter(tokio_util::sync::CancellationToken::new());
 
     // The oversized exact match is queued, but the normal context check still
     // applies even though the previous provider measurement was small.

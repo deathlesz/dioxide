@@ -358,8 +358,13 @@ impl<'a> CompactionAccounting for JournalCompactionAccounting<'a> {
     }
 
     async fn record_usage(&self, usage: &UsageRecord) -> Result<(), crate::journal::JournalError> {
-        self.journal.record_usage(usage).await?;
-        self.events.send(usage_event(usage));
+        let notifications = self.journal.record_usage(usage).await?;
+
+        for event in notifications {
+            self.events.send_notification(event).await;
+        }
+
+        self.events.send(usage_event(usage)).await;
 
         Ok(())
     }
@@ -1321,14 +1326,18 @@ impl Agent {
 
         match notice {
             Notice::Agent(notice) => {
-                events.send(AgentEvent::AgentNoticeDelivered {
-                    agent: notice.report.agent.to_string(),
-                });
+                events
+                    .send(AgentEvent::AgentNoticeDelivered {
+                        agent: notice.report.agent.to_string(),
+                    })
+                    .await;
             }
             Notice::Process(notice) => {
-                events.send(AgentEvent::ProcessNoticeDelivered {
-                    process_id: notice.process_id,
-                });
+                events
+                    .send(AgentEvent::ProcessNoticeDelivered {
+                        process_id: notice.process_id,
+                    })
+                    .await;
             }
             // A board post was announced where it was made, once; delivering the
             // queued notice only puts it in front of the model.
@@ -1359,7 +1368,7 @@ impl Agent {
 
         self.steps.store(0, Ordering::Relaxed);
 
-        events.send(AgentEvent::TurnStarted { turn });
+        events.send(AgentEvent::TurnStarted { turn }).await;
 
         let started = Instant::now();
         let namespace = self.config.request_namespace.as_str();
@@ -1374,7 +1383,7 @@ impl Agent {
             // read as an error: it is announced by its own reason.
             Err(AgentError::Stopped) => TurnFinishReason::Stopped,
             Err(error) => {
-                events.send_turn_error(error);
+                events.send_turn_error(error).await;
                 TurnFinishReason::Error
             }
         };
@@ -1386,7 +1395,7 @@ impl Agent {
             elapsed_ms = started.elapsed().as_millis(),
             "turn finished"
         );
-        events.send(AgentEvent::TurnFinished { turn, reason });
+        events.send(AgentEvent::TurnFinished { turn, reason }).await;
         outcome
     }
 
@@ -1521,7 +1530,7 @@ impl Agent {
                 let projection = self.projection();
                 let messages = Self::request_messages(conversation, projection.as_ref());
 
-                self.check_image_support(&messages, events)?;
+                self.check_image_support(&messages, events).await?;
 
                 step += 1;
 
@@ -1556,10 +1565,12 @@ impl Agent {
                     snapshot.publish(Arc::clone(&messages), projection.clone());
                 }
 
-                events.send(AgentEvent::ModelStarted {
-                    model: self.config.model.model.clone(),
-                    step,
-                });
+                events
+                    .send(AgentEvent::ModelStarted {
+                        model: self.config.model.model.clone(),
+                        step,
+                    })
+                    .await;
 
                 let summary = projection
                     .as_ref()
@@ -1694,7 +1705,9 @@ impl Agent {
                 conversation.push(message);
 
                 if !text.is_empty() {
-                    events.send(AgentEvent::TextCompleted { text: text.clone() });
+                    events
+                        .send(AgentEvent::TextCompleted { text: text.clone() })
+                        .await;
                 }
             }
 
@@ -1705,12 +1718,14 @@ impl Agent {
 
             if calls.is_empty() {
                 if let Some(tag) = fabricated_markup(&text) {
-                    events.send(AgentEvent::Warning {
-                        message: format!(
-                            "the model wrote a `<{tag}>` block as text instead of calling a tool; \
-                             nothing was dispatched"
-                        ),
-                    });
+                    events
+                        .send(AgentEvent::Warning {
+                            message: format!(
+                                "the model wrote a `<{tag}>` block as text instead of calling a tool; \
+                                 nothing was dispatched"
+                            ),
+                        })
+                        .await;
                 }
 
                 if self.has_steering() {
@@ -1789,12 +1804,14 @@ impl Agent {
                 break;
             }
 
-            events.send(AgentEvent::ToolCallStarted {
-                call_id: call.id.as_str().to_owned(),
-                tool: call.name.clone(),
-                arguments: call.arguments.clone(),
-                parent_call_id: None,
-            });
+            events
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: call.id.as_str().to_owned(),
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    parent_call_id: None,
+                })
+                .await;
 
             let mut search_scope = None;
             let authorized = self.authorize_tool(call, &caller).and_then(|tool| {
@@ -2145,7 +2162,7 @@ impl Agent {
             return Err(AgentError::Journal(error.0));
         }
 
-        events.send(tool_result_event(&result, process_id));
+        events.send(tool_result_event(&result, process_id)).await;
         results.push(result);
 
         Ok(())
@@ -2177,7 +2194,7 @@ impl Agent {
             BatchOutcome::InputRequired => Ok(Some(TurnFinish::InputRequired)),
             BatchOutcome::PlanPresented { plan } => {
                 if let Some(plan) = plan {
-                    events.send(AgentEvent::PlanPresented { plan });
+                    events.send(AgentEvent::PlanPresented { plan }).await;
                 }
 
                 Ok(Some(TurnFinish::PlanPresented))
@@ -2250,9 +2267,11 @@ impl Agent {
             let next = tokio::select! {
                 () = cancel.cancelled() => {
                     self.persist_reasoning_best_effort(&reasoning).await;
-                    events.send(AgentEvent::Error {
-                        message: "turn cancelled while waiting for the model".to_owned(),
-                    });
+                    events
+                        .send(AgentEvent::Error {
+                            message: "turn cancelled while waiting for the model".to_owned(),
+                        })
+                        .await;
                     tracker.finish(crate::metrics::Outcome::Cancelled, last_usage.as_ref());
 
                     return Err(AgentError::Cancelled);
@@ -2279,13 +2298,15 @@ impl Agent {
                 }
                 Ok(ProviderEvent::ReasoningDelta(delta)) => {
                     tracker.observe_delta(&delta);
-                    events.send(AgentEvent::ReasoningDelta {
-                        text: delta.clone(),
-                    });
+                    events
+                        .send(AgentEvent::ReasoningDelta {
+                            text: delta.clone(),
+                        })
+                        .await;
                     reasoning.push_str(&delta);
                 }
                 Ok(ProviderEvent::Warning(message)) => {
-                    events.send(AgentEvent::Warning { message });
+                    events.send(AgentEvent::Warning { message }).await;
                 }
                 Ok(ProviderEvent::TextDelta(delta)) => {
                     // Content is starting, so the reasoning that preceded it is
@@ -2304,9 +2325,11 @@ impl Agent {
                     }
 
                     tracker.observe_delta(&delta);
-                    events.send(AgentEvent::TextDelta {
-                        text: delta.clone(),
-                    });
+                    events
+                        .send(AgentEvent::TextDelta {
+                            text: delta.clone(),
+                        })
+                        .await;
                     text.push_str(&delta);
                 }
                 Ok(ProviderEvent::ToolCallComplete(call)) => calls.push(call),
@@ -2335,14 +2358,21 @@ impl Agent {
                         usage,
                     };
 
-                    if let Err(error) = self.journal.record_usage(&record).await {
-                        self.persist_reasoning_best_effort(&reasoning).await;
-                        tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+                    let notifications = match self.journal.record_usage(&record).await {
+                        Ok(notifications) => notifications,
+                        Err(error) => {
+                            self.persist_reasoning_best_effort(&reasoning).await;
+                            tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
-                        return Err(AgentError::Journal(error.0));
+                            return Err(AgentError::Journal(error.0));
+                        }
+                    };
+
+                    for event in notifications {
+                        events.send_notification(event).await;
                     }
 
-                    events.send(usage_event(&record));
+                    events.send(usage_event(&record)).await;
                 }
                 Ok(ProviderEvent::Finished(reason)) => finish = Some(reason),
             }
@@ -2357,14 +2387,21 @@ impl Agent {
                 usage: crate::usage::Usage::default(),
             };
 
-            if let Err(error) = self.journal.record_usage(&record).await {
-                self.persist_reasoning_best_effort(&reasoning).await;
-                tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
+            let notifications = match self.journal.record_usage(&record).await {
+                Ok(notifications) => notifications,
+                Err(error) => {
+                    self.persist_reasoning_best_effort(&reasoning).await;
+                    tracker.finish(crate::metrics::Outcome::Error, last_usage.as_ref());
 
-                return Err(AgentError::Journal(error.0));
+                    return Err(AgentError::Journal(error.0));
+                }
+            };
+
+            for event in notifications {
+                events.send_notification(event).await;
             }
 
-            events.send(usage_event(&record));
+            events.send(usage_event(&record)).await;
         }
 
         let Some(finish) = finish else {
@@ -2431,15 +2468,17 @@ impl Agent {
                     .map_err(|error| AgentError::Journal(error.0))?;
                 conversation.push(message);
 
-                events.send(AgentEvent::UserMessage {
-                    text,
-                    source: match delivered_here {
-                        true => crate::event::UserMessageSource::Delivered,
-                        false => crate::event::UserMessageSource::Steered,
-                    },
-                    delivery_id,
-                    images: Vec::new(),
-                });
+                events
+                    .send(AgentEvent::UserMessage {
+                        text,
+                        source: match delivered_here {
+                            true => crate::event::UserMessageSource::Delivered,
+                            false => crate::event::UserMessageSource::Steered,
+                        },
+                        delivery_id,
+                        images: Vec::new(),
+                    })
+                    .await;
             }
 
             // Journaled and in the conversation, so the board post it carries is
@@ -2526,54 +2565,69 @@ impl Agent {
             .map(|cap| cap.min(self.context.max_output_bytes))
             .unwrap_or(self.context.max_output_bytes);
         context.max_output_bytes = limit;
-        // stdout and stderr report concurrently, so the decoder and the byte
-        // budget share one lock: a split character is held until its tail, and
-        // the combined chunks never exceed the limit.
+        // stdout and stderr report concurrently, so a per-reporter async gate
+        // serializes their deliveries while the decoder and byte budget share
+        // one short synchronous update: a split character is held until its
+        // tail, and the combined chunks never exceed the limit.
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
         let state = Arc::new(std::sync::Mutex::new((
             crate::tool::Utf8Stream::new(),
             0_usize,
         )));
         let events = events.clone();
 
-        context.progress = Some(crate::tool::ProgressReporter::new(move |bytes: &[u8]| {
-            if bytes.is_empty() {
-                return;
+        context.progress = Some(crate::tool::ProgressReporter::new(move |bytes: Vec<u8>| {
+            let gate = Arc::clone(&gate);
+            let state = Arc::clone(&state);
+            let events = events.clone();
+            let call_id = call_id.clone();
+
+            async move {
+                if bytes.is_empty() {
+                    return;
+                }
+
+                let _gate = gate.lock().await;
+                let piece = {
+                    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+                    let (stream, sent) = &mut *state;
+
+                    if *sent >= limit {
+                        None
+                    } else {
+                        let text = stream.push(&bytes);
+
+                        if text.is_empty() {
+                            None
+                        } else {
+                            let mut take = text.len().min(limit - *sent);
+
+                            while take > 0 && !text.is_char_boundary(take) {
+                                take -= 1;
+                            }
+
+                            let chunk = text[..take].to_owned();
+
+                            *sent += take;
+
+                            // The event that reaches the budget announces that
+                            // later chunks are dropped; the frontend keeps what
+                            // it already rendered.
+                            Some((chunk, *sent >= limit))
+                        }
+                    }
+                };
+
+                if let Some((chunk, truncated)) = piece {
+                    let _ = events
+                        .send(AgentEvent::ToolProgress {
+                            call_id,
+                            chunk,
+                            truncated,
+                        })
+                        .await;
+                }
             }
-
-            let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-            let (stream, sent) = &mut *state;
-
-            if *sent >= limit {
-                return;
-            }
-
-            let text = stream.push(bytes);
-
-            if text.is_empty() {
-                return;
-            }
-
-            let mut take = text.len().min(limit - *sent);
-
-            while take > 0 && !text.is_char_boundary(take) {
-                take -= 1;
-            }
-
-            let chunk = text[..take].to_owned();
-
-            *sent += take;
-
-            // The event that reaches the budget announces that later chunks are
-            // dropped; the frontend keeps whatever it already rendered.
-            let truncated = *sent >= limit;
-
-            drop(state);
-
-            let _ = events.send(AgentEvent::ToolProgress {
-                call_id: call_id.clone(),
-                chunk,
-                truncated,
-            });
         }));
 
         context
@@ -2610,7 +2664,7 @@ impl Agent {
                 failure.get_or_insert(AgentError::Journal(error.0));
             }
 
-            events.send(tool_result_event(&result, None));
+            events.send(tool_result_event(&result, None)).await;
             results.push(result);
         }
 
@@ -2718,7 +2772,9 @@ impl Agent {
                     .to_owned(),
             );
 
-            return self.keep_projection_after_failure(previous.as_ref(), error, events);
+            return self
+                .keep_projection_after_failure(previous.as_ref(), error, events)
+                .await;
         };
 
         let estimated = self.estimated_context_tokens(conversation, tools, system);
@@ -2739,22 +2795,26 @@ impl Agent {
             // expected, so only the reserve crossing reports it: warning about
             // nothing a user can act on would repeat on every early turn.
             if budget.should_compact(estimated) {
-                events.send(AgentEvent::Warning {
-                    message:
-                        "there is no safe compactable prefix: the recent context already fills \
-                              the retention budget; continuing without compaction"
-                            .to_owned(),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message:
+                            "there is no safe compactable prefix: the recent context already fills \
+                                  the retention budget; continuing without compaction"
+                                .to_owned(),
+                    })
+                    .await;
             }
 
             return Ok(());
         };
         let cut_index = covered + cut.cut;
 
-        events.send(AgentEvent::CompactionStarted {
-            estimated_tokens: estimated,
-            context_limit: limit,
-        });
+        events
+            .send(AgentEvent::CompactionStarted {
+                estimated_tokens: estimated,
+                context_limit: limit,
+            })
+            .await;
 
         let sequence = self.compactions.fetch_add(1, Ordering::Relaxed);
         let request_prefix = format!("{}-compaction-{sequence}", self.config.request_namespace);
@@ -2780,7 +2840,9 @@ impl Agent {
         {
             Ok(output) => output,
             Err(error) => {
-                return self.keep_projection_after_failure(previous.as_ref(), error, events);
+                return self
+                    .keep_projection_after_failure(previous.as_ref(), error, events)
+                    .await;
             }
         };
         let limits = crate::compaction::CompactionLimits {
@@ -2790,9 +2852,12 @@ impl Agent {
         let (summary, capped) = crate::compaction::cap_summary(output.summary, limits);
 
         if capped {
-            events.send(AgentEvent::Warning {
-                message: "the context summary was truncated to fit the context window".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "the context summary was truncated to fit the context window"
+                        .to_owned(),
+                })
+                .await;
         }
 
         let output = CompactionOutput {
@@ -2818,10 +2883,12 @@ impl Agent {
         self.set_projection(Some(projection));
         self.clear_usage_baseline();
 
-        events.send(AgentEvent::CompactionFinished {
-            covered_messages: cut_index,
-            summary_chars: output.summary.chars().count(),
-        });
+        events
+            .send(AgentEvent::CompactionFinished {
+                covered_messages: cut_index,
+                summary_chars: output.summary.chars().count(),
+            })
+            .await;
 
         Ok(())
     }
@@ -2861,12 +2928,14 @@ impl Agent {
         }
 
         if self.projection() != before {
-            events.send(AgentEvent::Warning {
-                message: format!(
-                    "the provider rejected the request for context length ({provider_error}); \
-                     compacted older context and retrying"
-                ),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: format!(
+                        "the provider rejected the request for context length ({provider_error}); \
+                         compacted older context and retrying"
+                    ),
+                })
+                .await;
 
             return Ok(());
         }
@@ -2890,7 +2959,7 @@ impl Agent {
                 ),
             };
 
-            events.send(AgentEvent::Warning { message });
+            events.send(AgentEvent::Warning { message }).await;
 
             return Ok(());
         }
@@ -2909,7 +2978,7 @@ impl Agent {
     }
 
     /// A failed compaction is fatal only when there is no older summary to use.
-    fn keep_projection_after_failure(
+    async fn keep_projection_after_failure(
         &self,
         previous: Option<&Projection>,
         error: AgentError,
@@ -2921,9 +2990,11 @@ impl Agent {
             return Err(error);
         }
 
-        events.send(AgentEvent::Warning {
-            message: format!("{error}; keeping the existing summary projection and continuing"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("{error}; keeping the existing summary projection and continuing"),
+            })
+            .await;
 
         Ok(())
     }
@@ -3099,7 +3170,7 @@ impl Agent {
         }
     }
 
-    fn check_image_support(
+    async fn check_image_support(
         &self,
         messages: &[Message],
         events: &EventEmitter,
@@ -3117,12 +3188,14 @@ impl Agent {
                 ),
             ))),
             None if !self.warned_unknown_images.swap(true, Ordering::Relaxed) => {
-                events.send(AgentEvent::Warning {
-                    message: format!(
-                        "image capability for `{}` is unknown; attempting the request",
-                        self.config.model.model
-                    ),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message: format!(
+                            "image capability for `{}` is unknown; attempting the request",
+                            self.config.model.model
+                        ),
+                    })
+                    .await;
 
                 Ok(())
             }
@@ -3496,10 +3569,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::event::EventEmitter;
+    use crate::event::{BoundedEvent, BoundedEventSink, EventEmitter};
     use crate::journal::JournalError;
     use crate::provider::{ModelInfo, ProviderStream};
     use crate::tool::{Tool, ToolEffect, ToolOutput, ToolSpec};
+
+    fn bounded_channel() -> (EventEmitter, tokio::sync::mpsc::Receiver<BoundedEvent>) {
+        let (sink, receiver) = BoundedEventSink::new(64);
+
+        (sink.emitter(CancellationToken::new()), receiver)
+    }
 
     /// A journal whose barrier the tools and the provider can see.
     #[derive(Default)]
@@ -3533,10 +3612,13 @@ mod tests {
             Ok(())
         }
 
-        async fn record_usage(&self, _usage: &UsageRecord) -> Result<(), JournalError> {
+        async fn record_usage(
+            &self,
+            _usage: &UsageRecord,
+        ) -> Result<Vec<AgentEvent>, JournalError> {
             self.push("usage");
 
-            Ok(())
+            Ok(Vec::new())
         }
 
         async fn record_compaction(
@@ -3758,7 +3840,7 @@ mod tests {
 
         agent.set_journal(Arc::clone(&journal) as Arc<dyn AgentJournal>);
 
-        let (emitter, _events) = EventEmitter::channel();
+        let (emitter, _events) = bounded_channel();
         let mut conversation = Conversation::new();
 
         conversation.push_user_text("go");
@@ -3905,7 +3987,7 @@ mod tests {
             .steering
             .push_board_message(NOTICE.to_owned(), 7, STEER.to_owned());
 
-        let (emitter, mut events) = EventEmitter::channel();
+        let (emitter, mut events) = bounded_channel();
         let mut conversation = Conversation::new();
 
         agent
@@ -3970,7 +4052,7 @@ mod tests {
 
         agent.steering.push_delivered(MESSAGE.to_owned());
 
-        let (emitter, mut events) = EventEmitter::channel();
+        let (emitter, mut events) = bounded_channel();
         let mut conversation = Conversation::new();
 
         agent

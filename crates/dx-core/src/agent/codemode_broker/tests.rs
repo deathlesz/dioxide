@@ -6,7 +6,14 @@ use serde_json::json;
 
 use super::*;
 use crate::codemode::{self, Reply, Request, Runner, Worker, WorkerEvent};
+use crate::event::{BoundedEvent, BoundedEventSink};
 use crate::tool::{Tool, ToolEffect, ToolOutput};
+
+fn bounded_channel() -> (EventEmitter, tokio::sync::mpsc::Receiver<BoundedEvent>) {
+    let (sink, receiver) = BoundedEventSink::new(64);
+
+    (sink.emitter(CancellationToken::new()), receiver)
+}
 
 struct NoProvider;
 
@@ -115,7 +122,7 @@ impl Tool for FileTool {
                 self.controls.release.notified().await;
             }
             "progress" => {
-                context.report_progress(b"working");
+                context.report_progress(b"working").await;
                 tokio::task::yield_now().await;
             }
             _ => tokio::task::yield_now().await,
@@ -356,7 +363,7 @@ async fn plan_admits_shell_and_denies_mutating_targets() {
             call("read_file", "read"),
         ],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let parent = ToolCall::new("outer", codemode::NAME, json!({"code":"return 1"}));
     let result = agent
         .run_codemode(&parent, &events, &CancellationToken::new())
@@ -423,7 +430,7 @@ async fn excluded_tools_are_invisible_to_search_schema_and_call() {
             call("codemode", "recurse"),
         ],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -475,7 +482,7 @@ async fn read_only_native_and_mcp_calls_overlap_while_barriers_wait() {
         ],
         &[("mcp__fake__read", None, ToolEffect::ReadOnly)],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     assert_eq!(
         agent
             .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -513,7 +520,7 @@ async fn read_only_tools_can_require_exclusive_dispatch() {
         vec![call("mcp__fake__exclusive", "a"), call("read_file", "b")],
         &[("mcp__fake__exclusive", None, ToolEffect::ReadOnly)],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -529,7 +536,7 @@ async fn read_only_tools_can_require_exclusive_dispatch() {
 #[tokio::test]
 async fn nested_metadata_and_the_process_card_reach_the_outer_audit() {
     let Fixture { agent, replies, .. } = fixture(Mode::Coding, vec![call("bash", "process")]);
-    let (events, mut seen) = EventEmitter::channel();
+    let (events, mut seen) = bounded_channel();
     let parent = parent();
     let result = agent
         .run_codemode(&parent, &events, &CancellationToken::new())
@@ -564,7 +571,7 @@ async fn nested_metadata_and_the_process_card_reach_the_outer_audit() {
 #[tokio::test]
 async fn nested_progress_streams_under_the_nested_call() {
     let Fixture { agent, .. } = fixture(Mode::Coding, vec![call("bash", "progress")]);
-    let (events, mut seen) = EventEmitter::channel();
+    let (events, mut seen) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -601,7 +608,7 @@ async fn a_nested_search_activates_deferred_schemas() {
             ..FixtureOptions::default()
         },
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -654,7 +661,7 @@ async fn nested_search_without_a_scope_is_hidden_and_denied() {
                 ..FixtureOptions::default()
             },
         );
-        let (events, _) = EventEmitter::channel();
+        let (events, _) = bounded_channel();
         let result = agent
             .run_codemode(&parent(), &events, &CancellationToken::new())
             .await
@@ -707,7 +714,7 @@ async fn the_configured_timeout_replaces_the_default_wall() {
             ..FixtureOptions::default()
         },
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -739,7 +746,7 @@ async fn read_concurrency_stops_at_exclusive_barriers() {
             call("read_file", "c"),
         ],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let parent = ToolCall::new("outer", codemode::NAME, json!({"code":"return 1"}));
     assert_eq!(
         agent
@@ -764,7 +771,7 @@ async fn nested_attempts_and_concurrent_reads_are_bounded() {
                 .map(|id| call("read_file", &id.to_string()))
                 .collect(),
         );
-        let (events, _) = EventEmitter::channel();
+        let (events, _) = bounded_channel();
         let result = agent
             .run_codemode(&parent(), &events, &CancellationToken::new())
             .await
@@ -844,8 +851,8 @@ impl AgentJournal for AuditJournal {
     async fn record_usage(
         &self,
         _: &crate::journal::UsageRecord,
-    ) -> Result<(), crate::journal::JournalError> {
-        Ok(())
+    ) -> Result<Vec<crate::event::AgentEvent>, crate::journal::JournalError> {
+        Ok(Vec::new())
     }
     async fn record_compaction(
         &self,
@@ -955,7 +962,7 @@ async fn cancellation_during_worker_handshake_waits_for_cleanup() {
             ..FixtureOptions::default()
         },
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let cancel = CancellationToken::new();
     let outer = parent();
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -999,7 +1006,7 @@ async fn returning_with_pending_calls_closes_without_dispatching_the_queue() {
 
     agent.set_journal(journal.clone());
 
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
         .await
@@ -1041,7 +1048,7 @@ async fn assert_shared_barrier(at: usize) {
     });
     agent.set_journal(journal.clone());
 
-    let (events, mut receiver) = EventEmitter::channel();
+    let (events, mut receiver) = bounded_channel();
     let cancel = CancellationToken::new();
     let parent = parent();
     let observe = async {
@@ -1094,7 +1101,7 @@ async fn cancellation_during_shared_intent_barrier_prevents_dispatch() {
     });
     agent.set_journal(journal.clone());
 
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let cancel = CancellationToken::new();
     let parent = parent();
     let stop = async {
@@ -1135,7 +1142,7 @@ async fn a_denied_read_has_no_intent_in_a_group() {
     );
     let journal = Arc::new(AuditJournal::default());
     agent.set_journal(journal.clone());
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
 
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1177,7 +1184,7 @@ async fn partial_intent_group_failure_starts_nothing() {
         ..AuditJournal::default()
     });
     agent.set_journal(journal.clone());
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
 
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1206,7 +1213,7 @@ async fn blocked_sibling_does_not_delay_reply() {
         Mode::Coding,
         vec![call("read_file", "hold"), call("read_file", "fast")],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
     let cancel = CancellationToken::new();
     let parent = parent();
     let release = async {
@@ -1256,7 +1263,7 @@ async fn partial_group_failure_does_not_publish() {
         });
         agent.set_journal(journal.clone());
 
-        let (events, mut receiver) = EventEmitter::channel();
+        let (events, mut receiver) = bounded_channel();
         let cancel = CancellationToken::new();
         let parent = parent();
         let release = async {
@@ -1316,7 +1323,7 @@ async fn journal_failures_never_release_results_or_start_later_actions() {
             ..AuditJournal::default()
         });
         agent.set_journal(journal.clone());
-        let (events, _) = EventEmitter::channel();
+        let (events, _) = bounded_channel();
         let result = agent
             .run_codemode(&parent(), &events, &CancellationToken::new())
             .await;
@@ -1355,7 +1362,7 @@ async fn a_mode_request_drains_running_calls_but_cancel_marks_them_indeterminate
         );
         let journal = Arc::new(AuditJournal::default());
         agent.set_journal(journal.clone());
-        let (events, _) = EventEmitter::channel();
+        let (events, _) = bounded_channel();
         let parent = parent();
         let cancel = CancellationToken::new();
         let trigger = async {
@@ -1400,7 +1407,7 @@ async fn the_wall_deadline_stops_admission_and_finalizes_the_audit() {
     );
     let journal = Arc::new(AuditJournal::default());
     agent.set_journal(journal.clone());
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
 
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1529,7 +1536,7 @@ async fn worker_failure_marks_dispatched_calls_indeterminate_and_queued_ones_not
 
     agent.set_journal(journal.clone());
 
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
 
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1601,7 +1608,7 @@ async fn plan_offers_trusted_mcp_targets_and_hides_untrusted_ones() {
             ),
         ],
     );
-    let (events, _) = EventEmitter::channel();
+    let (events, _) = bounded_channel();
 
     let result = agent
         .run_codemode(&parent(), &events, &CancellationToken::new())
@@ -1739,7 +1746,7 @@ async fn metrics_nested_outcomes() {
     install_metrics(&mut agent, journal.clone(), sink.clone());
     agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
 
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = crate::Conversation::new();
 
@@ -1822,7 +1829,7 @@ async fn metrics_nested_outcomes() {
         wrapper_step(vec![]),
         text_step(),
     ])));
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     agent
         .run(
             &mut crate::Conversation::new(),
@@ -1861,7 +1868,7 @@ async fn metrics_nested_outcomes() {
     });
     install_metrics(&mut agent, journal, sink.clone());
     agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     let result = agent
         .run(
             &mut crate::Conversation::new(),
@@ -1893,7 +1900,7 @@ async fn metrics_nested_outcomes() {
         wrapper_step(vec![]),
         text_step(),
     ])));
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     agent
         .run(
             &mut crate::Conversation::new(),
@@ -1938,7 +1945,7 @@ async fn metrics_nested_intent_during_cancelled_barrier_stays_dispatched() {
     agent.set_owning_session_id("session-metrics");
     agent.set_metrics_sink(Some(sink.clone()));
 
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     let cancel = CancellationToken::new();
     let parent = parent();
     let stop = async {
@@ -2019,7 +2026,7 @@ async fn metrics_nested_timing_excludes_worker_close_and_unstarted_calls() {
     });
     install_metrics(&mut agent, journal, sink.clone());
 
-    let (events, _seen) = EventEmitter::channel();
+    let (events, _seen) = bounded_channel();
     let cancel = CancellationToken::new();
     let parent = parent();
     let stop = async {

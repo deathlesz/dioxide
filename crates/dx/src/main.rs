@@ -60,6 +60,7 @@ mod project_fs;
 mod providers;
 mod recall;
 mod root;
+pub mod runtime;
 mod session;
 mod skills;
 mod spawner;
@@ -1095,9 +1096,11 @@ async fn headless_session(
     // A member the resumed session left interrupted says so before the turn
     // starts: nothing about its last turn is replayed.
     for label in crate::spawner::interrupted_members(&session.agents) {
-        emitter.send(dx_core::event::AgentEvent::Warning {
-            message: crate::spawner::interrupted_warning(&label),
-        });
+        emitter
+            .send(dx_core::event::AgentEvent::Warning {
+                message: crate::spawner::interrupted_warning(&label),
+            })
+            .await;
     }
 
     session.seed_catalog().await;
@@ -1597,13 +1600,15 @@ async fn pause_headless_children(
     let paused = state.pause_members().await;
 
     if paused > 0 {
-        events.send(dx_core::event::AgentEvent::Warning {
-            message: format!(
-                "paused {paused} child agent{} when the headless run ended; their worktrees \
+        events
+            .send(dx_core::event::AgentEvent::Warning {
+                message: format!(
+                    "paused {paused} child agent{} when the headless run ended; their worktrees \
                  were kept",
-                if paused == 1 { "" } else { "s" }
-            ),
-        });
+                    if paused == 1 { "" } else { "s" }
+                ),
+            })
+            .await;
     }
 }
 

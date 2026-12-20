@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use dx_core::board::Post;
 use dx_core::content::ImageInput;
 use dx_core::context::Projection;
+use dx_core::event::AgentEvent;
 use dx_core::journal::{
     AgentJournal, CompactionRecord, JournalError, ModelAttempt, ReasoningRecord, UsageRecord,
 };
@@ -1171,28 +1172,14 @@ impl SessionJournal {
             .await
     }
 
-    async fn append_usage(&self, record: UsageRecord) -> Result<(), SessionError> {
+    async fn append_usage(&self, record: UsageRecord) -> Result<Vec<AgentEvent>, SessionError> {
         self.append(JournalRecord::Usage {
             record: record.clone(),
         })
         .await?;
 
-        // Metered after the record is durable: a spend that the journal does not
-        // hold would be a budget nobody can audit.
-        let tap = self
-            .spend
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-
-        if let Some(tap) = tap {
-            tap.record_spend(
-                &dx_core::subagent::AgentId::root(),
-                record.usage.cost_usd.as_deref().and_then(Decimal::parse),
-            )
-            .await;
-        }
-
+        // The ledger projection is completed before budget accounting or any
+        // display publication can suspend this operation.
         if let Some(ledger) = &self.params.ledger
             && let Err(error) = ledger.append(&self.params.id, &record).await
         {
@@ -1202,7 +1189,26 @@ impl SessionJournal {
             );
         }
 
-        Ok(())
+        // Metered after the record is durable: a spend that the journal does not
+        // hold would be a budget nobody can audit. Budget enforcement completes
+        // here; the returned notifications are published by the caller's scope.
+        let tap = self
+            .spend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        let notifications = if let Some(tap) = tap {
+            tap.record_spend(
+                &dx_core::subagent::AgentId::root(),
+                record.usage.cost_usd.as_deref().and_then(Decimal::parse),
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        Ok(notifications)
     }
 }
 
@@ -1274,7 +1280,7 @@ impl AgentJournal for SessionJournal {
         .map_err(JournalError::from)
     }
 
-    async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError> {
+    async fn record_usage(&self, usage: &UsageRecord) -> Result<Vec<AgentEvent>, JournalError> {
         self.append_usage(usage.clone())
             .await
             .map_err(JournalError::from)

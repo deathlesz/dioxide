@@ -314,14 +314,28 @@ async fn run_side_question(
             usage,
         };
 
-        if let Some(journal) = &journal
-            && let Err(error) = journal.record_usage(&record).await
-        {
-            events.send(AgentEvent::Error {
-                message: format!("could not record side request usage: {error}"),
-            });
-        } else {
-            events.send(usage_event(&record));
+        let emitter = events.agent().scoped(cancel.clone());
+
+        match &journal {
+            Some(journal) => match journal.record_usage(&record).await {
+                Ok(notifications) => {
+                    for event in notifications {
+                        emitter.send(event).await;
+                    }
+
+                    emitter.send(usage_event(&record)).await;
+                }
+                Err(error) => {
+                    emitter
+                        .send(AgentEvent::Error {
+                            message: format!("could not record side request usage: {error}"),
+                        })
+                        .await;
+                }
+            },
+            None => {
+                emitter.send(usage_event(&record)).await;
+            }
         }
     }
 

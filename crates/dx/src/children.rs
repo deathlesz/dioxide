@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dx_core::agent::{Agent, AgentConfig, AgentModelProfile};
-use dx_core::event::{AgentEvent, EventEmitter};
+use dx_core::error::ProviderFailure;
+use dx_core::event::{AgentEvent, EventEmitter, EventSink};
 use dx_core::message::Conversation;
 use dx_core::policy::{Mode, Policy};
 use dx_core::provider::Provider;
@@ -27,11 +28,13 @@ use dx_core::subagent::{
     SpawnRequest, ToolSelection,
 };
 use dx_core::tool::{ToolContext, ToolRegistry};
+use tokio_util::sync::CancellationToken;
 
 use crate::child_journal::{ChildJournal, ChildResume};
 use crate::compaction::ModelCompactor;
 use crate::config::Settings;
 use crate::providers::Route;
+use crate::runtime::stream::Publisher;
 use crate::state::StatePaths;
 use crate::usage::UsageLedger;
 
@@ -68,6 +71,9 @@ pub struct ChildRuntime {
     pub registry: AgentRegistry,
     /// Shared with the driver so a finished child can wake an idle parent.
     pub events: EventEmitter,
+    /// The session's bounded publisher, when the actor owns one. Member events
+    /// are scoped to its stream; legacy runs without one nest on `events`.
+    pub publisher: Option<Publisher>,
     /// The driver's idle wake, shared with [`crate::spawner::SpawnerState`] so a
     /// report can start a turn on a sleeping parent.
     pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -472,6 +478,8 @@ impl ChildFactory for SessionChildFactory {
             supports_images: request.profile.supports_images,
             supports_reasoning: request.profile.supports_reasoning,
         };
+        let failure_route = route.map(Route::id);
+
         config.agent_id = request.id.as_str().to_owned();
         config.owning_session_id = request.session_id.clone();
         // One conversation per child invocation. The parent's id alone would
@@ -573,6 +581,7 @@ impl ChildFactory for SessionChildFactory {
             conversation: resume.conversation,
             journal,
             usage,
+            failure_route,
         })
     }
 }
@@ -610,6 +619,7 @@ pub async fn run_member(
     mut handle: MemberHandle,
 ) {
     let factory = SessionChildFactory::new(Arc::clone(&runtime), AgentId::root());
+    let child_events = NestedEmitter::new(&runtime, request.id.clone());
 
     let mut child = match factory.build(&request).await {
         Ok(child) => child,
@@ -625,11 +635,13 @@ pub async fn run_member(
                 elapsed_ms: 0,
             };
 
-            finish_turn(&runtime, &request, report, ChildStatus::Failed).await;
+            let events = exceptional_member_emitter(&runtime, &request.id, handle.lifetime.clone());
+            finish_turn(&runtime, &request, report, ChildStatus::Failed, &events).await;
 
             return;
         }
     };
+    let mut failure_route = child.failure_route;
 
     // The factory already resolved the route the member's profile pins, or the
     // parent's live route when it inherits, and built both the member's provider
@@ -655,13 +667,6 @@ pub async fn run_member(
     // only root-level trace of the child.
     let usage = std::sync::Arc::clone(&child.usage);
 
-    let child_events = NestedEmitter {
-        inner: runtime.events.clone(),
-        agent: request.id.clone(),
-        registry: runtime.registry.clone(),
-        steps: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-    };
-
     loop {
         let command = tokio::select! {
             // The lifetime ends when the member is removed or the registry is
@@ -682,6 +687,9 @@ pub async fn run_member(
                 cancel,
                 soft_stop,
             } => {
+                let turn_root = child_events.root_emitter(cancel.clone());
+                let turn_events = child_events.event_emitter(cancel.clone(), failure_route);
+
                 // A turn that starts after the budget is spent would outspend
                 // it before its first step boundary, so the member pauses here
                 // without making a request. It continues when someone raises the
@@ -700,12 +708,12 @@ pub async fn run_member(
                         elapsed_ms: 0,
                     };
 
-                    finish_turn(&runtime, &request, report, ChildStatus::Paused).await;
+                    finish_turn(&runtime, &request, report, ChildStatus::Paused, &turn_root).await;
 
                     continue;
                 }
 
-                record_state(&runtime, &request, ChildStatus::Working).await;
+                record_state(&runtime, &request, ChildStatus::Working, &turn_root).await;
 
                 // The turn's messages are recorded before they run, so a member
                 // that is restored continues from the turn it was given rather
@@ -748,15 +756,17 @@ pub async fn run_member(
                     // point the turn receives it, not only on a later journal
                     // rebuild. The notice stays a notice and the text keeps its
                     // delivery provenance.
-                    child_events.send(AgentEvent::UserMessage {
-                        text,
-                        source: match delivered {
-                            true => dx_core::event::UserMessageSource::Delivered,
-                            false => dx_core::event::UserMessageSource::Steered,
-                        },
-                        delivery_id,
-                        images: Vec::new(),
-                    });
+                    turn_events
+                        .send(AgentEvent::UserMessage {
+                            text,
+                            source: match delivered {
+                                true => dx_core::event::UserMessageSource::Delivered,
+                                false => dx_core::event::UserMessageSource::Steered,
+                            },
+                            delivery_id,
+                            images: Vec::new(),
+                        })
+                        .await;
                 }
 
                 // The turn now carries every post a board wake brought, so the
@@ -775,11 +785,7 @@ pub async fn run_member(
                 let started = std::time::Instant::now();
                 let outcome = child
                     .agent
-                    .run(
-                        &mut child.conversation,
-                        &child_events.event_emitter(),
-                        &cancel,
-                    )
+                    .run(&mut child.conversation, &turn_events, &cancel)
                     .await;
 
                 child.agent.set_soft_stop(None);
@@ -847,7 +853,7 @@ pub async fn run_member(
                 };
                 let failed = status == ChildStatus::Failed;
 
-                finish_turn(&runtime, &request, report, status).await;
+                finish_turn(&runtime, &request, report, status, &turn_root).await;
 
                 // A failed member cannot continue: its loop ends with the
                 // report it just made.
@@ -856,7 +862,14 @@ pub async fn run_member(
                 }
             }
             MemberCommand::SetProfile(profile) => {
-                apply_profile(&mut child.agent, &runtime, &request, &profile).await;
+                let root_events = child_events.root_emitter(handle.lifetime.clone());
+
+                if let Ok(route) =
+                    apply_profile(&mut child.agent, &runtime, &request, &profile, &root_events)
+                        .await
+                {
+                    failure_route = route;
+                }
             }
         }
     }
@@ -918,24 +931,27 @@ pub(crate) async fn finish_turn(
     request: &SpawnRequest,
     report: AgentReport,
     status: ChildStatus,
+    events: &EventEmitter,
 ) {
     tracing::info!(session = %request.session_id, agent = %request.id, ?status, steps = report.steps, elapsed_ms = report.elapsed_ms, "subagent turn finished");
-    runtime.events.send(AgentEvent::AgentFinished {
-        agent: report.agent.to_string(),
-        role: report.role.clone(),
-        status: report.status,
-        summary: report.summary.clone(),
-        steps: report.steps,
-        worktree: report
-            .worktree
-            .as_ref()
-            .map(|tree| tree.path.display().to_string()),
-        branch: report
-            .worktree
-            .as_ref()
-            .and_then(|tree| tree.branch.clone()),
-        elapsed_ms: u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX),
-    });
+    events
+        .send(AgentEvent::AgentFinished {
+            agent: report.agent.to_string(),
+            role: report.role.clone(),
+            status: report.status,
+            summary: report.summary.clone(),
+            steps: report.steps,
+            worktree: report
+                .worktree
+                .as_ref()
+                .map(|tree| tree.path.display().to_string()),
+            branch: report
+                .worktree
+                .as_ref()
+                .and_then(|tree| tree.branch.clone()),
+            elapsed_ms: u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX),
+        })
+        .await;
 
     // A member abandoned by a session switch must not write into the session
     // the user moved to, mark its task graph, or wake it. The order is the
@@ -968,14 +984,19 @@ pub(crate) async fn finish_turn(
 
     // The member's state is its own record: a resume reads the last one to
     // decide whether the member was interrupted.
-    record_state(runtime, request, status).await;
+    record_state(runtime, request, status, events).await;
 
     runtime.registry.end_turn(report, &AgentId::root());
     runtime.notify_idle();
 }
 
 /// Record and announce one state change of a member.
-async fn record_state(runtime: &ChildRuntime, request: &SpawnRequest, status: ChildStatus) {
+async fn record_state(
+    runtime: &ChildRuntime,
+    request: &SpawnRequest,
+    status: ChildStatus,
+    events: &EventEmitter,
+) {
     if request.session_id != runtime.session_id() {
         return;
     }
@@ -995,12 +1016,14 @@ async fn record_state(runtime: &ChildRuntime, request: &SpawnRequest, status: Ch
         );
     }
 
-    runtime.events.send(AgentEvent::MemberState {
-        agent: request.id.to_string(),
-        name: request.name.clone(),
-        status,
-        queued: false,
-    });
+    events
+        .send(AgentEvent::MemberState {
+            agent: request.id.to_string(),
+            name: request.name.clone(),
+            status,
+            queued: false,
+        })
+        .await;
 }
 
 /// Apply a model change to a member that is not mid-turn.
@@ -1014,15 +1037,18 @@ async fn apply_profile(
     runtime: &ChildRuntime,
     request: &SpawnRequest,
     profile: &ChildProfile,
-) {
+    events: &EventEmitter,
+) -> Result<Option<&'static str>, ()> {
     let (provider, route) = match runtime.provider_and_route(profile.route.as_deref()) {
         Ok(resolved) => resolved,
         Err(error) => {
-            runtime.events.send(AgentEvent::Warning {
-                message: format!("cannot change the model of {}: {error}", request.id),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: format!("cannot change the model of {}: {error}", request.id),
+                })
+                .await;
 
-            return;
+            return Err(());
         }
     };
 
@@ -1052,59 +1078,157 @@ async fn apply_profile(
     agent.set_compactor(child_compactor(&provider, &wire_session_id(request)));
 
     if let Some(message) = clamp {
-        runtime.events.send(AgentEvent::Warning { message });
+        events.send(AgentEvent::Warning { message }).await;
     }
+
+    Ok(route.map(Route::id))
 }
 
 /// Wraps a child's events so they arrive attributed to it.
 struct NestedEmitter {
+    /// The legacy session emitter used when no bounded publisher is attached.
     inner: EventEmitter,
+    /// The root session publisher over the bounded stream, when attached.
+    session_publisher: Option<Publisher>,
+    /// The member-scoped publisher over the session stream, when attached.
+    member_publisher: Option<Publisher>,
     agent: AgentId,
     registry: AgentRegistry,
     /// Steps seen so far, published to the registry as the child works.
     steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
+/// A member-scoped emitter for top-level member events such as state changes
+/// and completion, for callers outside [`run_member`].
+pub(crate) fn member_root_emitter(
+    runtime: &ChildRuntime,
+    agent: &AgentId,
+    cancel: CancellationToken,
+) -> EventEmitter {
+    NestedEmitter::new(runtime, agent.clone()).root_emitter(cancel)
+}
+
+/// The emitter for exceptional member settlement (startup refusal or panic
+/// recovery), scoped to the active turn when one exists so pausing the member
+/// releases a settlement blocked on stream capacity.
+pub(crate) fn exceptional_member_emitter(
+    runtime: &ChildRuntime,
+    agent: &AgentId,
+    lifetime: CancellationToken,
+) -> EventEmitter {
+    let cancel = runtime.registry.turn_cancel(agent).unwrap_or(lifetime);
+
+    member_root_emitter(runtime, agent, cancel)
+}
+
 impl NestedEmitter {
-    /// Publish one event attributed to this member outside its agent loop.
-    ///
-    /// The turn input is journaled by the runtime, not produced by the agent, so
-    /// a member view watching this member needs the same nested event the loop
-    /// would have published for a step-boundary delivery.
-    fn send(&self, event: AgentEvent) {
-        self.inner.send(AgentEvent::AgentEvent {
-            agent: self.agent.to_string(),
-            event: Box::new(event),
-        });
+    fn new(runtime: &ChildRuntime, agent: AgentId) -> Self {
+        let session_publisher = runtime.publisher.clone();
+        let member_publisher = session_publisher
+            .as_ref()
+            .map(|publisher| publisher.member_for(agent.as_str()));
+
+        Self {
+            inner: runtime.events.clone(),
+            session_publisher,
+            member_publisher,
+            agent,
+            registry: runtime.registry.clone(),
+            steps: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }
     }
 
-    fn event_emitter(&self) -> EventEmitter {
-        // The core emitter is a plain channel; nesting is done by the forwarder
-        // this returns, so `Agent` keeps its single `send` path.
-        let (emitter, mut receiver) = EventEmitter::channel();
-        let inner = self.inner.clone();
-        let agent = self.agent.clone();
-        let registry = self.registry.clone();
-        let steps = std::sync::Arc::clone(&self.steps);
+    /// The emitter for top-level member state and completion events in one
+    /// cancellation scope.
+    fn root_emitter(&self, cancel: CancellationToken) -> EventEmitter {
+        match &self.member_publisher {
+            Some(publisher) => EventEmitter::from_sink(Arc::new(publisher.clone()), cancel),
+            None => self.inner.scoped(cancel),
+        }
+    }
 
-        tokio::spawn(async move {
-            while let Some(sequenced) = receiver.recv().await {
-                // Each `ModelStarted` is one more step the child has taken, so
-                // `agent_status` shows real progress instead of a flat zero.
-                if matches!(sequenced.event, AgentEvent::ModelStarted { .. }) {
-                    let count = steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-
-                    registry.set_steps(&agent, count);
+    /// Build the member's nested emitter for one turn.
+    ///
+    /// Nesting happens inside the sink itself, so no intermediate unbounded
+    /// channel or forwarding task sits in front of the bounded stream. The
+    /// member-scoped publisher supplies the member origin; the resolved route
+    /// pairs classified provider failures with their error event. Session-wide
+    /// notifications bypass nesting through the root session sink.
+    fn event_emitter(
+        &self,
+        cancel: CancellationToken,
+        failure_route: Option<&'static str>,
+    ) -> EventEmitter {
+        let (inner, session): (Arc<dyn EventSink>, Arc<dyn EventSink>) =
+            match (&self.member_publisher, &self.session_publisher) {
+                (Some(member), Some(session)) => {
+                    (Arc::new(member.clone()), Arc::new(session.clone()))
                 }
+                _ => {
+                    let sink = self.inner.sink();
 
-                inner.send(AgentEvent::AgentEvent {
-                    agent: agent.to_string(),
-                    event: Box::new(sequenced.event),
-                });
-            }
+                    (Arc::clone(&sink), sink)
+                }
+            };
+        let sink = Arc::new(NestedSink {
+            inner,
+            session,
+            agent: self.agent.clone(),
+            registry: self.registry.clone(),
+            steps: std::sync::Arc::clone(&self.steps),
         });
+        let emitter = EventEmitter::from_sink(sink, cancel);
 
-        emitter
+        match failure_route {
+            Some(route) => emitter.with_failure_route(route),
+            None => emitter,
+        }
+    }
+}
+
+/// Sink adapter that attributes a member's events and counts its steps.
+struct NestedSink {
+    inner: Arc<dyn EventSink>,
+    /// The session sink for session-wide notifications that must not nest.
+    session: Arc<dyn EventSink>,
+    agent: AgentId,
+    registry: AgentRegistry,
+    steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[async_trait]
+impl EventSink for NestedSink {
+    async fn publish(
+        &self,
+        event: AgentEvent,
+        failure: Option<(&'static str, ProviderFailure)>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        // Each `ModelStarted` is one more step the child has taken, so
+        // `agent_status` shows real progress instead of a flat zero.
+        if matches!(&event, AgentEvent::ModelStarted { .. }) {
+            let count = self
+                .steps
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+
+            self.registry.set_steps(&self.agent, count);
+        }
+
+        self.inner
+            .publish(
+                AgentEvent::AgentEvent {
+                    agent: self.agent.to_string(),
+                    event: Box::new(event),
+                },
+                failure,
+                cancel,
+            )
+            .await
+    }
+
+    async fn publish_notification(&self, event: AgentEvent, cancel: &CancellationToken) -> bool {
+        self.session.publish(event, None, cancel).await
     }
 }
 
@@ -1275,6 +1399,7 @@ pub(crate) mod tests {
             ledger: None,
             registry,
             events,
+            publisher: None,
             wake,
             swarm,
         })
@@ -2138,7 +2263,14 @@ pub(crate) mod tests {
 
         chatgpt.route = Some("chatgpt".to_owned());
 
-        super::apply_profile(&mut child.agent, &runtime, &request, &chatgpt).await;
+        let _ = super::apply_profile(
+            &mut child.agent,
+            &runtime,
+            &request,
+            &chatgpt,
+            &runtime.events,
+        )
+        .await;
 
         assert_eq!(
             child.agent.config().model.compaction_threshold_percent,
@@ -2149,7 +2281,8 @@ pub(crate) mod tests {
 
         go.route = Some("opencode-go".to_owned());
 
-        super::apply_profile(&mut child.agent, &runtime, &request, &go).await;
+        let _ =
+            super::apply_profile(&mut child.agent, &runtime, &request, &go, &runtime.events).await;
 
         assert_eq!(
             child.agent.config().model.compaction_threshold_percent,
@@ -2160,7 +2293,14 @@ pub(crate) mod tests {
 
         other.model = "vendor/other".to_owned();
 
-        super::apply_profile(&mut child.agent, &runtime, &request, &other).await;
+        let _ = super::apply_profile(
+            &mut child.agent,
+            &runtime,
+            &request,
+            &other,
+            &runtime.events,
+        )
+        .await;
 
         assert_eq!(
             child.agent.config().model.compaction_threshold_percent,
@@ -2250,6 +2390,7 @@ mod shared_target_tests {
             ledger: None,
             registry,
             events,
+            publisher: None,
             wake,
             swarm,
         })
@@ -2319,6 +2460,7 @@ mod member_tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use dx_core::error::ProviderFailure;
     use dx_core::event::{AgentEvent, EventEmitter};
     use dx_core::journal::{AgentJournal, CompactionRecord};
     use dx_core::message::Message;
@@ -2334,10 +2476,15 @@ mod member_tests {
         Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
         ToolStatus,
     };
+    use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    use crate::runtime::stream::{EventKind, Origin, Publisher, SessionEvent, SessionTransition};
+
     use super::tests::{request, runtime_at, test_settings};
-    use super::{ChildJournal, ChildRuntime, RootView, SessionBinding, SessionChildFactory};
+    use super::{
+        ChildJournal, ChildRuntime, NestedEmitter, RootView, SessionBinding, SessionChildFactory,
+    };
 
     /// A provider that answers each request from a fixed script and records
     /// what it was asked, so a test can assert on the exact prompt a turn sent.
@@ -2366,6 +2513,21 @@ mod member_tests {
                 .unwrap_or_default();
 
             Box::pin(futures_util::stream::iter(step.into_iter().map(Ok)))
+        }
+    }
+
+    /// A provider whose stream stays pending, so a turn cancelled while its
+    /// publication is blocked cannot race an immediate scripted response.
+    struct PendingProvider;
+
+    #[async_trait]
+    impl Provider for PendingProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, dx_core::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::pending())
         }
     }
 
@@ -2517,6 +2679,7 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events,
+            publisher: None,
             wake,
             swarm,
         });
@@ -2526,6 +2689,131 @@ mod member_tests {
         }));
 
         (runtime, requests, emitted)
+    }
+
+    fn publisher_runtime(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        provider: Arc<dyn Provider>,
+        capacity: usize,
+    ) -> (Arc<ChildRuntime>, mpsc::Receiver<SessionEvent>) {
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let (events, _) = EventEmitter::channel();
+        let (publisher, received) = Publisher::open(capacity);
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: "session-1".to_owned(),
+            journal: None,
+        }));
+        let wake = Arc::new(std::sync::Mutex::new(None));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::clone(&wake),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+        let runtime = Arc::new(ChildRuntime {
+            provider,
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tool_registry),
+                system_coding: "coding rules".to_owned(),
+                system_plan: "plan rules".to_owned(),
+            })),
+            context: ToolContext::new("/work".into(), "/work".into()),
+            max_output_tokens: 8_192,
+            roles: Arc::new(std::collections::BTreeMap::new()),
+            settings: Arc::new(test_settings()),
+            paths: crate::state::StatePaths {
+                root: state.to_path_buf(),
+                sessions: state.join("sessions"),
+                usage: state.join("usage"),
+            },
+            binding,
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events,
+            publisher: Some(publisher),
+            wake,
+            swarm,
+        });
+        registry.set_launcher(Arc::new(RuntimeLauncher {
+            runtime: Arc::clone(&runtime),
+        }));
+
+        (runtime, received)
+    }
+
+    fn scripted_runtime_with_publisher(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        turns: Vec<Vec<ProviderEvent>>,
+        capacity: usize,
+    ) -> (Arc<ChildRuntime>, mpsc::Receiver<SessionEvent>) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(ScriptedProvider {
+            turns: std::sync::Mutex::new(turns.into()),
+            requests,
+        });
+
+        publisher_runtime(state, tool_registry, provider, capacity)
+    }
+
+    /// A publisher-backed runtime with routing attached, so a child build can
+    /// fail its route resolution before any model request is made.
+    fn routing_runtime_with_publisher(
+        state: &std::path::Path,
+        tool_registry: ToolRegistry,
+        capacity: usize,
+    ) -> (Arc<ChildRuntime>, mpsc::Receiver<SessionEvent>) {
+        let (base, received) = publisher_runtime(
+            state,
+            tool_registry,
+            Arc::new(ScriptedProvider {
+                turns: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            capacity,
+        );
+        let routing = Arc::new(
+            crate::providers::RoutingProvider::new(&test_settings())
+                .expect("the fixture credentials"),
+        );
+        let mut runtime = (*base).clone();
+
+        runtime.routing = Some((
+            routing,
+            Arc::new(std::sync::Mutex::new(crate::providers::Route::OpenRouter)),
+        ));
+        let runtime = Arc::new(runtime);
+        runtime.registry.set_launcher(Arc::new(RuntimeLauncher {
+            runtime: Arc::clone(&runtime),
+        }));
+
+        (runtime, received)
+    }
+
+    async fn wait_for_member_report(runtime: &Arc<ChildRuntime>, id: &AgentId) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if runtime.registry.report(id).is_some() {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the member settles its turn");
+    }
+
+    fn nested_event(event: &AgentEvent) -> &AgentEvent {
+        match event {
+            AgentEvent::AgentEvent { event, .. } => event.as_ref(),
+            other => other,
+        }
     }
 
     fn text_turn(text: &str) -> Vec<ProviderEvent> {
@@ -3553,7 +3841,8 @@ mod member_tests {
         profile.route = Some("opencode-go".to_owned());
         profile.model = "vendor/go-model".to_owned();
 
-        super::apply_profile(&mut agent, &runtime, &request, &profile).await;
+        let _ =
+            super::apply_profile(&mut agent, &runtime, &request, &profile, &runtime.events).await;
 
         // A turn's worth of new context the retention budget keeps, so the
         // switched member compacts again and the summarize request says which
@@ -3710,5 +3999,837 @@ mod member_tests {
             Some(1),
             "the latest record that covers present messages is restored"
         );
+    }
+    #[tokio::test]
+    async fn member_cancellation_at_initial_publication_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, received) = publisher_runtime(
+            dir.path(),
+            ToolRegistry::new(),
+            Arc::new(PendingProvider),
+            1,
+        );
+        let publisher = runtime
+            .publisher
+            .clone()
+            .expect("the test runtime has a bounded publisher");
+        let filler = CancellationToken::new();
+
+        assert!(
+            publisher
+                .publish_transition(
+                    SessionTransition::SessionChanged {
+                        session_id: "full".to_owned(),
+                    },
+                    &filler,
+                )
+                .await,
+            "the capacity-one stream is full"
+        );
+
+        let id = AgentId::new("a1");
+        let mut request = request(Isolation::Shared, None);
+
+        request.prompt = "work that starts while the stream is full".to_owned();
+        runtime
+            .registry
+            .register(request)
+            .expect("member registers");
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            received.len(),
+            1,
+            "the initial state publication is stalled"
+        );
+        assert_eq!(
+            runtime.registry.snapshots_of(std::slice::from_ref(&id))[0].status,
+            ChildStatus::Working
+        );
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        wait_for_member_report(&runtime, &id).await;
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(snapshot.status, ChildStatus::Paused);
+        assert_eq!(snapshot.turns, 1, "registry settlement completed");
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+
+        let _ = runtime.registry.remove(&[id]);
+    }
+
+    #[tokio::test]
+    async fn member_cancellation_at_final_publication_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) = scripted_runtime_with_publisher(
+            dir.path(),
+            ToolRegistry::new(),
+            vec![text_turn("done")],
+            1,
+        );
+        let id = AgentId::new("a1");
+        let mut request = request(Isolation::Shared, None);
+
+        request.prompt = "work that finishes while the stream is full".to_owned();
+        runtime
+            .registry
+            .register(request)
+            .expect("member registers");
+
+        // Read until the agent's own text completion; the following
+        // `TurnFinished` fills the capacity-one stream while `finish_turn`
+        // starts its final publication.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let record = received.recv().await.expect("the stream is open");
+                let EventKind::Agent {
+                    event,
+                    origin: Origin::Member { agent },
+                    ..
+                } = &record.kind
+                else {
+                    panic!("unexpected record kind: {:?}", record.kind);
+                };
+                assert_eq!(agent, "a1");
+
+                if matches!(nested_event(event), AgentEvent::TextCompleted { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the agent reaches its final model output");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if received.len() == 1 {
+                    break;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("TurnFinished fills the stream");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            runtime.registry.snapshots_of(std::slice::from_ref(&id))[0].turns,
+            0,
+            "the final publication is stalled before registry settlement"
+        );
+        assert_eq!(
+            received.len(),
+            1,
+            "the final publication cannot take capacity"
+        );
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        wait_for_member_report(&runtime, &id).await;
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(
+            snapshot.status,
+            ChildStatus::Sleeping,
+            "the completed turn's report settles the member"
+        );
+        assert_eq!(snapshot.turns, 1);
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+
+        let _ = runtime.registry.remove(&[id]);
+    }
+
+    struct ClassifiedFailureProvider;
+
+    #[async_trait]
+    impl Provider for ClassifiedFailureProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, dx_core::ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            Box::pin(futures_util::stream::once(async {
+                Err(dx_core::ProviderError::Classified(
+                    Box::new(dx_core::ProviderError::Other("quota spent".to_owned())),
+                    ProviderFailure::QuotaExhausted,
+                ))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn member_adapter_publishes_member_origin_and_pairs_classified_failures() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) = scripted_runtime_with_publisher(
+            dir.path(),
+            ToolRegistry::new(),
+            vec![text_turn("done")],
+            16,
+        );
+        let id = AgentId::new("a1");
+        let mut request = request(Isolation::Shared, None);
+
+        request.prompt = "finish through the real adapter".to_owned();
+        runtime
+            .registry
+            .register(request)
+            .expect("member registers");
+        wait_for_member_report(&runtime, &id).await;
+
+        let mut records = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(record) = received.recv().await {
+                records.push(record);
+                if records.iter().any(|record| {
+                    matches!(
+                        &record.kind,
+                        EventKind::Agent {
+                            event,
+                            origin: Origin::Member { .. },
+                            ..
+                        } if matches!(event.as_ref(), AgentEvent::MemberState { status: ChildStatus::Sleeping, .. })
+                    )
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the member publishes its completion");
+
+        assert!(
+            records.iter().all(|record| matches!(
+                &record.kind,
+                EventKind::Agent { origin: Origin::Member { agent }, .. } if agent == "a1"
+            )),
+            "{records:?}"
+        );
+        assert!(
+            records.iter().any(|record| matches!(
+                &record.kind,
+                EventKind::Agent { event, origin: Origin::Member { .. }, .. }
+                    if matches!(event.as_ref(), AgentEvent::AgentFinished { .. })
+            )),
+            "member completion carries member origin: {records:?}"
+        );
+        let _ = runtime.registry.remove(&[id]);
+
+        // The nested adapter also attaches the resolved route to a classified
+        // provider failure, keeping the metadata beside the member's error event.
+        let (runtime, mut received) = publisher_runtime(
+            dir.path(),
+            ToolRegistry::new(),
+            Arc::new(ClassifiedFailureProvider),
+            16,
+        );
+        let nested = NestedEmitter::new(&runtime, AgentId::new("a1"));
+        let cancel = CancellationToken::new();
+        let emitter = nested.event_emitter(cancel.clone(), Some("test-route"));
+        let agent = dx_core::Agent::new(
+            Arc::new(ClassifiedFailureProvider),
+            Arc::new(ToolRegistry::new()),
+            dx_core::Policy::new(Mode::Coding),
+            dx_core::AgentConfig::new("test/model", "test"),
+            ToolContext::new(dir.path().to_path_buf(), dir.path().to_path_buf()),
+        );
+        let mut conversation = dx_core::message::Conversation::new();
+        let outcome = agent.run(&mut conversation, &emitter, &cancel).await;
+        assert!(outcome.is_err(), "the classified failure reaches the turn");
+
+        let failure = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let record = received.recv().await.expect("the stream is open");
+
+                if let EventKind::Agent {
+                    event,
+                    origin: Origin::Member { agent },
+                    failure: Some(failure),
+                } = record.kind
+                {
+                    assert_eq!(agent, "a1");
+                    assert!(
+                        matches!(nested_event(&event), AgentEvent::Error { .. }),
+                        "failure metadata stays beside its error event: {event:?}"
+                    );
+
+                    return failure;
+                }
+            }
+        })
+        .await
+        .expect("the classified failure is published");
+
+        assert_eq!(failure.route(), "test-route");
+        assert_eq!(failure.category(), ProviderFailure::QuotaExhausted);
+    }
+
+    #[tokio::test]
+    async fn member_startup_refusal_cancellation_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, received) =
+            routing_runtime_with_publisher(dir.path(), ToolRegistry::new(), 1);
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &runtime.paths,
+                dir.path(),
+                Some("openrouter:vendor/model".to_owned()),
+                Mode::Coding,
+                dx_core::provider::ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .expect("journal"),
+        );
+
+        {
+            let mut binding = runtime
+                .binding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            binding.id = journal.id().to_string();
+            binding.journal = Some(Arc::clone(&journal));
+        }
+
+        let publisher = runtime
+            .publisher
+            .clone()
+            .expect("the test runtime has a bounded publisher");
+        let filler = CancellationToken::new();
+
+        assert!(
+            publisher
+                .publish_transition(
+                    SessionTransition::SessionChanged {
+                        session_id: "full".to_owned(),
+                    },
+                    &filler,
+                )
+                .await,
+            "the capacity-one stream is full"
+        );
+
+        let id = AgentId::new("a1");
+        let mut request = request(Isolation::Shared, None);
+
+        request.prompt = "start while the stream is full".to_owned();
+        request.session_id = journal.id().to_string();
+        request.profile.route = Some("not-a-billing-route".to_owned());
+        runtime
+            .registry
+            .register(request)
+            .expect("the member registers");
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            runtime.registry.snapshots_of(std::slice::from_ref(&id))[0].status,
+            ChildStatus::Working
+        );
+        assert_eq!(
+            received.len(),
+            1,
+            "the startup refusal's final publication is stalled"
+        );
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_member_report(&runtime, &id),
+        )
+        .await
+        .expect("pausing a refusing member settles it without draining the stream");
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(snapshot.status, ChildStatus::Failed);
+        assert_eq!(snapshot.turns, 1, "registry settlement completed");
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+
+        journal.sync().await.expect("journal sync");
+        let text = std::fs::read_to_string(runtime.paths.journal_path(journal.id().as_str()))
+            .expect("journal");
+        let kinds: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+            .filter_map(|line| line["kind"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            kinds.iter().any(|kind| kind == "agent_finished"),
+            "the refused turn is journaled: {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|kind| kind == "member_state"),
+            "the final member state is journaled: {kinds:?}"
+        );
+
+        let _ = runtime.registry.remove(&[id]);
+    }
+
+    #[tokio::test]
+    async fn queued_member_startup_refusal_cancellation_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, received) =
+            routing_runtime_with_publisher(dir.path(), ToolRegistry::new(), 1);
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &runtime.paths,
+                dir.path(),
+                Some("openrouter:vendor/model".to_owned()),
+                Mode::Coding,
+                dx_core::provider::ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .expect("journal"),
+        );
+
+        {
+            let mut binding = runtime
+                .binding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            binding.id = journal.id().to_string();
+            binding.journal = Some(Arc::clone(&journal));
+        }
+
+        let publisher = runtime
+            .publisher
+            .clone()
+            .expect("the test runtime has a bounded publisher");
+        let filler = CancellationToken::new();
+
+        assert!(
+            publisher
+                .publish_transition(
+                    SessionTransition::SessionChanged {
+                        session_id: "full".to_owned(),
+                    },
+                    &filler,
+                )
+                .await,
+            "the capacity-one stream is full"
+        );
+
+        // Occupy every concurrency slot with busier members whose own initial
+        // publication is stalled behind the full stream.
+        let mut occupied = Vec::new();
+
+        for index in 0..AgentLimits::default().max_concurrent {
+            let id = AgentId::new(format!("busy{index}"));
+            let mut request = request(Isolation::Shared, None);
+
+            request.id = id.clone();
+            request.prompt = "hold a slot".to_owned();
+            request.session_id = journal.id().to_string();
+            runtime
+                .registry
+                .register(request)
+                .expect("the busy member registers");
+            occupied.push(id);
+        }
+
+        assert_eq!(
+            runtime.registry.working(),
+            AgentLimits::default().max_concurrent,
+            "every concurrency slot is occupied"
+        );
+
+        let id = AgentId::new("queued");
+        let mut request = request(Isolation::Shared, None);
+
+        request.id = id.clone();
+        request.prompt = "refuse while queued".to_owned();
+        request.session_id = journal.id().to_string();
+        request.profile.route = Some("not-a-billing-route".to_owned());
+        runtime
+            .registry
+            .register(request)
+            .expect("the queued member registers");
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        let queued = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the queued member is in the roster");
+        assert_eq!(
+            queued.status,
+            ChildStatus::Sleeping,
+            "the member is waiting for a concurrency slot"
+        );
+        assert!(queued.queued, "the member owes a queued turn");
+        assert_eq!(
+            received.len(),
+            1,
+            "the queued refusal's final publication is stalled"
+        );
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_member_report(&runtime, &id),
+        )
+        .await
+        .expect("pausing a queued refusing member settles it without draining the stream");
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(snapshot.status, ChildStatus::Failed);
+        assert_eq!(snapshot.turns, 1, "registry settlement completed");
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+
+        journal.sync().await.expect("journal sync");
+        let text = std::fs::read_to_string(runtime.paths.journal_path(journal.id().as_str()))
+            .expect("journal");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["kind"] == "agent_finished" && line["agent"] == id.as_str()),
+            "the queued refusal is journaled: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line["kind"] == "member_state"
+                    && line["agent"] == id.as_str()
+                    && line["status"] == "failed"
+            }),
+            "the queued member's final state is journaled: {lines:?}"
+        );
+
+        occupied.push(id);
+        let _ = runtime.registry.remove(&occupied);
+    }
+
+    #[tokio::test]
+    async fn promoted_member_startup_refusal_cancellation_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, received) =
+            routing_runtime_with_publisher(dir.path(), ToolRegistry::new(), 1);
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &runtime.paths,
+                dir.path(),
+                Some("openrouter:vendor/model".to_owned()),
+                Mode::Coding,
+                dx_core::provider::ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .expect("journal"),
+        );
+
+        {
+            let mut binding = runtime
+                .binding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            binding.id = journal.id().to_string();
+            binding.journal = Some(Arc::clone(&journal));
+        }
+
+        let publisher = runtime
+            .publisher
+            .clone()
+            .expect("the test runtime has a bounded publisher");
+        let filler = CancellationToken::new();
+
+        assert!(
+            publisher
+                .publish_transition(
+                    SessionTransition::SessionChanged {
+                        session_id: "full".to_owned(),
+                    },
+                    &filler,
+                )
+                .await,
+            "the capacity-one stream is full"
+        );
+
+        let mut occupied = Vec::new();
+
+        for index in 0..AgentLimits::default().max_concurrent {
+            let id = AgentId::new(format!("busy{index}"));
+            let mut request = request(Isolation::Shared, None);
+
+            request.id = id.clone();
+            request.prompt = "hold a slot".to_owned();
+            request.session_id = journal.id().to_string();
+            runtime
+                .registry
+                .register(request)
+                .expect("the busy member registers");
+            occupied.push(id);
+        }
+
+        assert_eq!(
+            runtime.registry.working(),
+            AgentLimits::default().max_concurrent,
+            "every concurrency slot is occupied"
+        );
+
+        let id = AgentId::new("queued");
+        let mut request = request(Isolation::Shared, None);
+
+        request.id = id.clone();
+        request.prompt = "refuse while queued, then wait to be promoted".to_owned();
+        request.session_id = journal.id().to_string();
+        request.profile.route = Some("not-a-billing-route".to_owned());
+        runtime
+            .registry
+            .register(request)
+            .expect("the queued member registers");
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        let queued = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the queued member is in the roster");
+        assert_eq!(
+            queued.status,
+            ChildStatus::Sleeping,
+            "the refusing member waits for a concurrency slot"
+        );
+        assert!(queued.queued, "the member owes a queued turn");
+        assert_eq!(
+            received.len(),
+            1,
+            "the queued refusal's final publication is stalled"
+        );
+
+        // Freeing a slot promotes the queued member while its startup refusal
+        // is still blocked on the full stream.
+        let freed = occupied.remove(0);
+        runtime
+            .registry
+            .remove(std::slice::from_ref(&freed))
+            .expect("the occupying member is removed");
+
+        let promoted = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the promoted member is in the roster");
+        assert_eq!(
+            promoted.status,
+            ChildStatus::Working,
+            "the member was promoted before the pause"
+        );
+        assert!(!promoted.queued, "promotion started its queued turn");
+        assert_eq!(promoted.turns, 0, "the promoted turn has not settled");
+        assert!(
+            runtime.registry.report(&id).is_none(),
+            "the startup refusal is still blocked"
+        );
+        assert_eq!(
+            received.len(),
+            1,
+            "the promoted refusal's final publication is still stalled"
+        );
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_member_report(&runtime, &id),
+        )
+        .await
+        .expect("pausing a promoted refusing member settles it without draining the stream");
+
+        let snapshot = runtime
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(snapshot.status, ChildStatus::Failed);
+        assert_eq!(snapshot.turns, 1, "registry settlement completed");
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+
+        journal.sync().await.expect("journal sync");
+        let text = std::fs::read_to_string(runtime.paths.journal_path(journal.id().as_str()))
+            .expect("journal");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["kind"] == "agent_finished" && line["agent"] == id.as_str()),
+            "the promoted refusal is journaled: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line["kind"] == "member_state"
+                    && line["agent"] == id.as_str()
+                    && line["status"] == "failed"
+            }),
+            "the promoted member's final state is journaled: {lines:?}"
+        );
+
+        occupied.push(id);
+        let _ = runtime.registry.remove(&occupied);
+    }
+
+    #[tokio::test]
+    async fn member_spending_publishes_swarm_notifications_at_top_level() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let usage = dx_core::usage::Usage {
+            cost_usd: Some("2".to_owned()),
+            ..dx_core::usage::Usage::default()
+        };
+        let (runtime, mut received) = scripted_runtime_with_publisher(
+            dir.path(),
+            ToolRegistry::new(),
+            vec![vec![
+                ProviderEvent::Usage(usage),
+                ProviderEvent::TextDelta("done".to_owned()),
+                ProviderEvent::Finished(FinishReason::Stop),
+            ]],
+            32,
+        );
+        let swarm = runtime
+            .swarm
+            .start(
+                "spend through a member",
+                dx_core::usage::Decimal::parse("1").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        let id = AgentId::new("a1");
+        let mut request = request(Isolation::Shared, None);
+
+        request.prompt = "spend the swarm budget".to_owned();
+        request.swarm = Some(swarm.clone());
+        runtime
+            .registry
+            .register(request)
+            .expect("the member registers");
+        wait_for_member_report(&runtime, &id).await;
+
+        let mut records = Vec::new();
+        while let Ok(record) = received.try_recv() {
+            records.push(record);
+        }
+
+        let budget = records.iter().find_map(|record| match &record.kind {
+            EventKind::Agent {
+                event,
+                origin: Origin::Root,
+                failure: None,
+            } => match event.as_ref() {
+                AgentEvent::SwarmBudget {
+                    name,
+                    spent_usd,
+                    exhausted: true,
+                    ..
+                } if name == &swarm => Some(spent_usd.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(
+            budget.as_deref(),
+            Some("2"),
+            "the member's spend updates the swarm budget at top level: {records:?}"
+        );
+
+        let exhaustion_post = records.iter().find_map(|record| match &record.kind {
+            EventKind::Agent {
+                event,
+                origin: Origin::Root,
+                failure: None,
+            } => match event.as_ref() {
+                AgentEvent::BoardPosted {
+                    swarm: posted_swarm,
+                    from,
+                    text,
+                    ..
+                } if posted_swarm == &swarm
+                    && from == dx_core::board::DX
+                    && text.contains("budget of $1 exhausted") =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        assert!(
+            exhaustion_post.is_some(),
+            "the exhaustion post reaches the top-level board: {records:?}"
+        );
+        assert!(
+            !records.iter().any(|record| matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(
+                        event.as_ref(),
+                        AgentEvent::AgentEvent { event, .. }
+                            if matches!(
+                                event.as_ref(),
+                                AgentEvent::SwarmBudget { .. }
+                                    | AgentEvent::BoardPosted { .. }
+                                    | AgentEvent::Warning { .. }
+                            )
+                    )
+            )),
+            "swarm-wide accounting notifications must not be nested inside the member: {records:?}"
+        );
+
+        let _ = runtime.registry.remove(&[id]);
     }
 }

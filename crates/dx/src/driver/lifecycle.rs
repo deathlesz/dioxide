@@ -159,18 +159,20 @@ pub(super) async fn adopt(
 ) {
     let publication = install(runtime, session, adoption).await;
 
-    publish(runtime, session, publication, events);
+    publish(runtime, session, publication, events).await;
 }
 
 /// Warn about every member the session restored as interrupted.
 ///
 /// Called after the transcript is published, so the warning is not wiped by the
 /// restored history it belongs next to.
-pub(super) fn warn_interrupted_members(session: &Session, events: &Events) {
+pub(super) async fn warn_interrupted_members(session: &Session, events: &Events) {
     for label in crate::spawner::interrupted_members(&session.agents) {
-        events.send(dx_core::event::AgentEvent::Warning {
-            message: crate::spawner::interrupted_warning(&label),
-        });
+        events
+            .send(dx_core::event::AgentEvent::Warning {
+                message: crate::spawner::interrupted_warning(&label),
+            })
+            .await;
     }
 }
 
@@ -246,7 +248,7 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
 /// the session, its transcript, its recorded usage, its mode, model, and
 /// effort, its pending attachments and queue, and the snapshots stamped with
 /// the epoch opened above.
-pub(super) fn publish(
+pub(super) async fn publish(
     runtime: &mut Runtime,
     session: &Session,
     publication: Publication,
@@ -278,7 +280,7 @@ pub(super) fn publish(
     });
 
     for record in &usage {
-        events.send(usage_event(record));
+        events.send(usage_event(record)).await;
     }
 
     events.control(UiControl::ModeChanged {

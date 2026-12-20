@@ -651,3 +651,35 @@ fn the_public_schema_carries_no_frontend_control_tags() {
         );
     }
 }
+
+/// Failure metadata belongs beside the event, never inside the public schema.
+#[test]
+fn typed_failure_metadata_stays_beside_its_event_outside_the_schema() {
+    use dx_core::error::ProviderFailure;
+    use dx_core::event::BoundedEvent;
+
+    let event = AgentEvent::Error {
+        message: "quota exhausted".to_owned(),
+    };
+    let record = BoundedEvent {
+        seq: 7,
+        event: event.clone(),
+        failure: Some(("openrouter", ProviderFailure::QuotaExhausted)),
+    };
+
+    let encoded = serde_json::to_value(&record.event).expect("event serializes");
+
+    assert_eq!(
+        encoded,
+        json!({ "type": "error", "message": "quota exhausted" })
+    );
+    assert_eq!(
+        serde_json::from_value::<AgentEvent>(encoded).expect("event deserializes"),
+        event
+    );
+    assert_eq!(record.seq, 7);
+    assert_eq!(
+        record.failure,
+        Some(("openrouter", ProviderFailure::QuotaExhausted))
+    );
+}

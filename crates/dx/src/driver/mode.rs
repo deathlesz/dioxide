@@ -137,14 +137,14 @@ pub(super) async fn switch(session: &mut Session, mode: Mode, mcp: &mut McpRun, 
     }
 
     let replaces_hub = mcp.recipe.is_some() || !session.mcp.states().is_empty();
-    if blocked_for_session(session, mode, replaces_hub, events) {
+    if blocked_for_session(session, mode, replaces_hub, events).await {
         return;
     }
 
     if replaces_hub {
         mcp.retire(session, events).await;
     }
-    if mcp.report_retirement_failure(events) {
+    if mcp.report_retirement_failure(events).await {
         return;
     }
     if let Some(recipe) = mcp.recipe.clone() {
@@ -171,7 +171,7 @@ pub(super) async fn switch(session: &mut Session, mode: Mode, mcp: &mut McpRun, 
 ///
 /// A child that is merely sleeping or paused blocks nothing: it keeps the mode
 /// it was spawned in, whatever the parent switches to.
-pub(super) fn blocked_for_session(
+pub(super) async fn blocked_for_session(
     session: &Session,
     mode: Mode,
     replaces_hub: bool,
@@ -197,7 +197,7 @@ pub(super) fn blocked_for_session(
     } else {
         return false;
     };
-    events.send(AgentEvent::Warning { message });
+    events.send(AgentEvent::Warning { message }).await;
     true
 }
 

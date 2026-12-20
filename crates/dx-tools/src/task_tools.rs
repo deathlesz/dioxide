@@ -5,6 +5,7 @@
 //! reported, not enforced — the model decides what to do about it.
 
 use async_trait::async_trait;
+use dx_core::event::AgentEvent;
 use dx_core::task::{TaskError, TaskGraph, TaskId, TaskState};
 use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
 use serde::Deserialize;
@@ -77,6 +78,16 @@ impl SharedTasks {
     /// cannot be switched.
     pub fn sink(&self) -> &dyn TaskSink {
         self.sink.as_ref()
+    }
+
+    /// Publish changes the sink collected under the graph lock.
+    ///
+    /// The hooks only return owned publication data; awaiting capacity happens
+    /// here, outside the graph lock.
+    pub async fn publish(&self, events: Vec<AgentEvent>) {
+        if !events.is_empty() {
+            self.sink.publish(events).await;
+        }
     }
 }
 
@@ -179,24 +190,40 @@ pub fn pin_task_tools(
 }
 
 /// Where graph changes go: the journal and the event stream.
+///
+/// The synchronous hooks run under the graph lock, so they return owned
+/// publication data for the enclosing async operation to publish after the lock
+/// is released.
+#[async_trait]
 pub trait TaskSink: Send + Sync {
-    fn created(&self, title: &str, id: &TaskId, deps: &[TaskId]);
+    fn created(&self, title: &str, id: &TaskId, deps: &[TaskId]) -> Vec<AgentEvent>;
 
-    fn changed(&self, graph: &TaskGraph, id: &TaskId);
+    fn changed(&self, graph: &TaskGraph, id: &TaskId) -> Vec<AgentEvent>;
 
-    fn dependency_added(&self, id: &TaskId, dep: &TaskId);
+    fn dependency_added(&self, id: &TaskId, dep: &TaskId) -> Vec<AgentEvent>;
+
+    async fn publish(&self, events: Vec<AgentEvent>);
 }
 
 /// A sink for tests and for sessions that keep no journal.
 #[derive(Debug, Default)]
 pub struct NullTaskSink;
 
+#[async_trait]
 impl TaskSink for NullTaskSink {
-    fn created(&self, _title: &str, _id: &TaskId, _deps: &[TaskId]) {}
+    fn created(&self, _title: &str, _id: &TaskId, _deps: &[TaskId]) -> Vec<AgentEvent> {
+        Vec::new()
+    }
 
-    fn changed(&self, _graph: &TaskGraph, _id: &TaskId) {}
+    fn changed(&self, _graph: &TaskGraph, _id: &TaskId) -> Vec<AgentEvent> {
+        Vec::new()
+    }
 
-    fn dependency_added(&self, _id: &TaskId, _dep: &TaskId) {}
+    fn dependency_added(&self, _id: &TaskId, _dep: &TaskId) -> Vec<AgentEvent> {
+        Vec::new()
+    }
+
+    async fn publish(&self, _events: Vec<AgentEvent>) {}
 }
 
 /// Render the graph as the model sees it.
@@ -313,23 +340,25 @@ impl Tool for TaskCreateTool {
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let deps = args.deps.into_iter().map(TaskId::new).collect::<Vec<_>>();
 
-        let (id, rows) = {
+        let (id, rows, changes) = {
             let mut graph = self.access.lock()?;
             let id = graph
                 .create(args.title.trim(), deps.clone())
                 .map_err(|error| ToolError::Failed(error.to_string()))?;
 
             // Announce while the guard is held, passing it down: a sink that
-            // locked the graph again would deadlock.
+            // locked the graph again would deadlock. The hook returns owned
+            // publication data so no await happens under the lock.
             let sink = self.access.tasks.sink();
-
-            sink.created(args.title.trim(), &id, &deps);
-            sink.changed(&graph, &id);
+            let mut changes = sink.created(args.title.trim(), &id, &deps);
+            changes.extend(sink.changed(&graph, &id));
 
             // Render under the same guard, so the reply shows the graph the
             // change was made in even if a switch follows.
-            (id, render_rows(&graph))
+            (id, render_rows(&graph), changes)
         };
+
+        self.access.tasks.publish(changes).await;
 
         Ok(ToolOutput {
             content: format!("{id} created\n{rows}"),
@@ -409,9 +438,10 @@ impl Tool for TaskUpdateTool {
             .map(|dep| TaskId::new(dep.trim()))
             .collect::<Vec<_>>();
 
-        let rows = {
+        let (rows, changes) = {
             let mut graph = self.access.lock()?;
             let sink = self.access.tasks.sink();
+            let mut changes = Vec::new();
 
             // Validate the target and every dependency before anything else is
             // applied. A rejected dependency used to return after the state had
@@ -440,13 +470,15 @@ impl Tool for TaskUpdateTool {
                 graph
                     .add_dependency(&id, dep)
                     .map_err(|error| ToolError::Failed(error.to_string()))?;
-                sink.dependency_added(&id, dep);
+                changes.extend(sink.dependency_added(&id, dep));
             }
 
-            sink.changed(&graph, &id);
+            changes.extend(sink.changed(&graph, &id));
 
-            render_rows(&graph)
+            (render_rows(&graph), changes)
         };
+
+        self.access.tasks.publish(changes).await;
 
         Ok(ToolOutput {
             content: format!("{id} updated\n{rows}"),
@@ -544,6 +576,7 @@ impl Tool for TaskListTool {
 mod tests {
     use std::sync::Arc;
 
+    use dx_core::event::AgentEvent;
     use dx_core::task::{TaskGraph, TaskId};
     use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolStatus};
     use serde_json::json;
@@ -623,27 +656,33 @@ mod tests {
         dependencies: std::sync::Mutex<Vec<(TaskId, TaskId)>>,
     }
 
+    #[async_trait::async_trait]
     impl TaskSink for RecordingSink {
-        fn created(&self, title: &str, _id: &TaskId, deps: &[TaskId]) {
+        fn created(&self, title: &str, _id: &TaskId, deps: &[TaskId]) -> Vec<AgentEvent> {
             self.created
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push((title.to_owned(), deps.to_vec()));
+            Vec::new()
         }
 
-        fn changed(&self, _graph: &TaskGraph, id: &TaskId) {
+        fn changed(&self, _graph: &TaskGraph, id: &TaskId) -> Vec<AgentEvent> {
             self.changed
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(id.to_string());
+            Vec::new()
         }
 
-        fn dependency_added(&self, id: &TaskId, dep: &TaskId) {
+        fn dependency_added(&self, id: &TaskId, dep: &TaskId) -> Vec<AgentEvent> {
             self.dependencies
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push((id.clone(), dep.clone()));
+            Vec::new()
         }
+
+        async fn publish(&self, _events: Vec<AgentEvent>) {}
     }
 
     #[tokio::test]

@@ -1228,7 +1228,8 @@ struct ChildEntry {
     steering: Option<Steering>,
     /// Ends the member loop and every turn it started.
     lifetime: CancellationToken,
-    /// Cancels the turn in flight and nothing else.
+    /// Cancels the turn in flight, or the pending turn of a queued member, and
+    /// nothing else.
     turn_cancel: Option<CancellationToken>,
     /// Ends the turn in flight at its next step boundary, without interrupting
     /// the tool that is running now.
@@ -1570,6 +1571,7 @@ impl AgentRegistry {
 
             if !entry.queued {
                 entry.queued = true;
+                entry.turn_cancel = Some(entry.lifetime.child_token());
                 inner.wake_queue.push_back(id.clone());
             }
 
@@ -1584,7 +1586,15 @@ impl AgentRegistry {
             return TurnStart::Unreachable;
         };
 
-        let cancel = entry.lifetime.child_token();
+        // Promoting a queued turn keeps its pending token: exceptional
+        // settlement may already be scoped to it, and pausing the promoted
+        // member must cancel that same scope. A genuinely new turn, including
+        // a resumed member's, gets a fresh token.
+        let pending_cancel = match &entry.turn_cancel {
+            Some(cancel) if entry.queued && !cancel.is_cancelled() => Some(cancel.clone()),
+            _ => None,
+        };
+        let cancel = pending_cancel.unwrap_or_else(|| entry.lifetime.child_token());
         let soft_stop = CancellationToken::new();
         let (notice, text, delivered) = input.into_parts();
 
@@ -1637,12 +1647,14 @@ impl AgentRegistry {
     /// the earlier ones carry. A post an earlier notice had and the newest lacks
     /// is one the member read itself in the meantime, so keeping both would only
     /// repeat the same 8 KB post in one turn's input.
+    ///
+    /// The queued flag stays set until [`Self::start_turn`] starts the promoted
+    /// turn (or the caller drops an empty input), so promotion can reuse the
+    /// pending turn's cancellation scope.
     fn take_input(entry: &mut ChildEntry) -> Option<BufferedInput> {
         if entry.inbox.is_empty() {
             return None;
         }
-
-        entry.queued = false;
 
         let seen = entry.board_seen;
         let mut notice: Option<(u64, String)> = None;
@@ -2035,6 +2047,10 @@ impl AgentRegistry {
                 entry.finished = Some(Instant::now());
                 paused.push(entry.request.id.clone());
             } else if entry.queued {
+                if let Some(cancel) = &entry.turn_cancel {
+                    cancel.cancel();
+                }
+
                 entry.status = ChildStatus::Paused;
                 entry.queued = false;
                 entry.inbox.clear();
@@ -2048,6 +2064,22 @@ impl AgentRegistry {
         self.bump();
 
         paused
+    }
+
+    /// The cancellation scope of the turn in flight or queued turn for `id`, if
+    /// any.
+    ///
+    /// A queued member gets its token when it enters the queue, so a startup
+    /// refusal can observe `pause` before its first turn command arrives. The
+    /// token outlives a `pause` until the turn settles, so a settlement path can
+    /// still observe that the turn was cancelled while it waits on a blocked
+    /// publication. Cancelling a member's lifetime also cancels this child
+    /// token.
+    pub fn turn_cancel(&self, id: &AgentId) -> Option<CancellationToken> {
+        self.lock_inner()
+            .children
+            .get(id)
+            .and_then(|entry| entry.turn_cancel.clone())
     }
 
     /// End the turn in flight for each listed member at its next step boundary.
@@ -2614,6 +2646,9 @@ pub struct ChildAgent {
     pub journal: Arc<dyn AgentJournal>,
     /// Usage reported by the child's own requests, for its report.
     pub usage: Arc<Mutex<Usage>>,
+    /// Billing route label paired with classified provider failures from this
+    /// child, when the runtime resolved one.
+    pub failure_route: Option<&'static str>,
 }
 
 impl fmt::Debug for ChildAgent {
@@ -3261,6 +3296,71 @@ mod tests {
 
         assert!(launcher.next("a3").is_none(), "a3 is the only one left");
         assert_eq!(registry.working(), 1);
+    }
+
+    #[test]
+    fn promoting_a_queued_turn_keeps_its_pending_cancellation_scope() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let queued = AgentId::new("a2");
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+
+        let pending = registry
+            .turn_cancel(&queued)
+            .expect("the queued turn has a cancellation scope");
+        assert!(!pending.is_cancelled());
+
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        let (_, promoted) = launcher.turn("a2");
+
+        registry.pause(std::slice::from_ref(&queued));
+        assert!(
+            pending.is_cancelled(),
+            "pausing the promoted member cancels the queued turn's original scope"
+        );
+        assert!(promoted.is_cancelled());
+    }
+
+    #[test]
+    fn a_paused_queued_member_gets_a_fresh_scope_when_woken() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let queued = AgentId::new("a2");
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+
+        let pending = registry
+            .turn_cancel(&queued)
+            .expect("the queued turn has a cancellation scope");
+
+        assert_eq!(
+            registry.pause(std::slice::from_ref(&queued)),
+            vec![queued.clone()]
+        );
+        assert!(pending.is_cancelled());
+
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        assert_eq!(
+            registry.wake(&queued, "later".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+
+        let (input, fresh) = launcher.turn("a2");
+        assert_eq!(input, "later");
+        assert!(
+            !fresh.is_cancelled(),
+            "a new turn must not reuse a paused queued turn's cancelled scope"
+        );
+
+        registry.pause(std::slice::from_ref(&queued));
+        assert!(fresh.is_cancelled());
     }
 
     #[test]

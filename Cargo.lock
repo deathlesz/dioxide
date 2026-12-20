@@ -927,6 +927,7 @@ dependencies = [
  "dx-opencode",
  "dx-openrouter",
  "dx-sandbox",
+ "dx-session",
  "dx-tools",
  "dx-tui",
  "futures-util",
@@ -1101,6 +1102,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx-session"
+version = "0.1.0"
+
+[[package]]
 name = "dx-tools"
 version = "0.1.0"
 dependencies = [
@@ -1123,6 +1128,7 @@ dependencies = [
  "async-trait",
  "divan",
  "dx-core",
+ "dx-session",
  "image",
  "nix 0.32.0",
  "pulldown-cmark",

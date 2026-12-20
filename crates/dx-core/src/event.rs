@@ -1,7 +1,9 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::TurnFinishReason;
 use crate::content::ImageInput;
@@ -504,8 +506,34 @@ pub struct SequencedEvent {
 pub type ProviderFailureSender =
     mpsc::UnboundedSender<(u64, &'static str, crate::error::ProviderFailure)>;
 
-/// The queue one run's events are published to, and the counter that numbers
-/// them.
+/// Where a producer publishes one event.
+///
+/// Publication is awaitable so a bounded transport can make producers wait for
+/// capacity instead of dropping or blocking a runtime worker. `failure` is the
+/// provider failure paired with an error event; it travels beside the event and
+/// is never serialized into [`AgentEvent`]. Returning `false` means cancellation
+/// interrupted the wait or the receiver went away.
+#[async_trait]
+pub trait EventSink: Send + Sync {
+    async fn publish(
+        &self,
+        event: AgentEvent,
+        failure: Option<(&'static str, crate::error::ProviderFailure)>,
+        cancel: &CancellationToken,
+    ) -> bool;
+
+    /// Publish a session-wide notification without member event nesting.
+    ///
+    /// Accounting notifications such as swarm budget changes and exhaustion
+    /// board posts belong at the top of the session stream even when they are
+    /// raised by a member. A nested sink overrides this to bypass its wrapper.
+    async fn publish_notification(&self, event: AgentEvent, cancel: &CancellationToken) -> bool {
+        self.publish(event, None, cancel).await
+    }
+}
+
+/// The queue one legacy run's events are published to, and the counter that
+/// numbers them.
 ///
 /// Both live behind one lock so taking a position and enqueuing the message are
 /// a single step; taken separately, two producers could enqueue out of order and
@@ -516,113 +544,333 @@ struct Stream {
     next_seq: u64,
 }
 
-/// Producer side of the event stream.
+/// A legacy unbounded sink over [`Stream`].
 ///
-/// Cloning shares the stream's counter and queue, so a reporter handed to a
-/// running tool publishes into the same ordered sequence.
-///
-/// The queue is unbounded on purpose. Publishing is synchronous — a tool's
-/// progress callback and the agent loop both call [`EventEmitter::send`] without
-/// an await point — so a bounded queue could only make a producer block its
-/// runtime thread while a stalled consumer catches up, which is how a slow
-/// terminal deadlocks the run. It could not drop instead: these events are the
-/// public stream a headless reader consumes as JSONL and the one the dashboard
-/// renders from, so a lost event is a corrupt transcript, not dropped display
-/// detail. The consumers that can actually stall already bound themselves where
-/// the stall is observable — the headless writer thread reports a stalled or
-/// cancelled output queue — so the memory a paused run can hold stays bounded by
-/// what the run itself produced.
-#[derive(Debug, Clone)]
-pub struct EventEmitter {
+/// It exists so a caller holding an [`EventEmitter`] can still wrap its output
+/// without going through a relay channel. New application transports implement
+/// [`EventSink`] directly with bounded capacity.
+#[derive(Debug)]
+struct LegacySink {
     stream: Arc<Mutex<Stream>>,
-    provider_failures: Option<(ProviderFailureSender, &'static str)>,
 }
 
-impl EventEmitter {
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<SequencedEvent>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-
-        (
-            Self {
-                stream: Arc::new(Mutex::new(Stream {
-                    sender,
-                    next_seq: 1,
-                })),
-                provider_failures: None,
-            },
-            receiver,
-        )
-    }
-
-    /// A producer that panicked while publishing must not cost the rest of the
-    /// run its stream, so a poisoned lock is taken back rather than propagated.
-    fn stream(&self) -> MutexGuard<'_, Stream> {
-        self.stream
+#[async_trait]
+impl EventSink for LegacySink {
+    async fn publish(
+        &self,
+        event: AgentEvent,
+        _failure: Option<(&'static str, crate::error::ProviderFailure)>,
+        _cancel: &CancellationToken,
+    ) -> bool {
+        let mut stream = self
+            .stream
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Allocate the next position in this run's stream without publishing an
-    /// event.
-    ///
-    /// A publisher that carries a message on another channel can stamp it with
-    /// this number and let a merging consumer place it in stream order. The
-    /// position is reserved under the same lock a send takes, so an event
-    /// published before this call returns is numbered lower and one published
-    /// afterwards is numbered higher.
-    pub fn next_seq(&self) -> u64 {
-        let mut stream = self.stream();
-        let seq = stream.next_seq;
-        stream.next_seq += 1;
-
-        seq
-    }
-
-    /// Send an event. Returns `false` when the consumer has gone away.
-    pub fn send(&self, event: AgentEvent) -> bool {
-        let mut stream = self.stream();
+            .unwrap_or_else(|poison| poison.into_inner());
         let seq = stream.next_seq;
         stream.next_seq += 1;
 
         stream.sender.send(SequencedEvent { seq, event }).is_ok()
     }
+}
+
+/// One record delivered by [`BoundedEventSink`].
+///
+/// Failure metadata is kept beside its event for direct engine tests and is
+/// never part of the serialized [`AgentEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundedEvent {
+    pub seq: u64,
+    pub event: AgentEvent,
+    pub failure: Option<(&'static str, crate::error::ProviderFailure)>,
+}
+
+/// A bounded sink for direct engine tests.
+///
+/// Production sessions use the application publisher; this is the core-only
+/// equivalent that keeps capacity and sequence assignment together so tests can
+/// exercise real backpressure and cancellation without a frontend.
+#[derive(Debug)]
+pub struct BoundedEventSink {
+    sender: mpsc::Sender<BoundedEvent>,
+    next_seq: Mutex<u64>,
+}
+
+impl BoundedEventSink {
+    /// Create a bounded sink and its receiver.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is zero, like [`mpsc::channel`].
+    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<BoundedEvent>) {
+        let (sender, receiver) = mpsc::channel(capacity);
+
+        (
+            Arc::new(Self {
+                sender,
+                next_seq: Mutex::new(1),
+            }),
+            receiver,
+        )
+    }
+
+    /// Build an emitter scoped to `cancel` over this sink.
+    pub fn emitter(self: &Arc<Self>, cancel: CancellationToken) -> EventEmitter {
+        EventEmitter::from_sink(Arc::clone(self) as Arc<dyn EventSink>, cancel)
+    }
+}
+
+#[async_trait]
+impl EventSink for BoundedEventSink {
+    async fn publish(
+        &self,
+        event: AgentEvent,
+        failure: Option<(&'static str, crate::error::ProviderFailure)>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            permit = self.sender.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return false,
+            },
+        };
+
+        let mut next = self
+            .next_seq
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let seq = *next;
+        *next += 1;
+
+        permit.send(BoundedEvent {
+            seq,
+            event,
+            failure,
+        });
+        true
+    }
+}
+
+/// Producer side of the event stream.
+///
+/// Cloning shares the stream's counter and queue, so a reporter handed to a
+/// running tool publishes into the same ordered sequence.
+///
+/// The legacy [`EventEmitter::channel`] constructor is unbounded and remains
+/// only for unmigrated consumers; new publication uses [`EventEmitter::from_sink`]
+/// with an awaiting [`EventSink`]. No unbounded queue is placed in front of a
+/// bounded sink.
+#[derive(Clone)]
+pub struct EventEmitter {
+    backend: Backend,
+    cancel: CancellationToken,
+    failure_route: Option<&'static str>,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Sink(Arc<dyn EventSink>),
+    Legacy {
+        stream: Arc<Mutex<Stream>>,
+        provider_failures: Option<ProviderFailureSender>,
+    },
+}
+
+impl std::fmt::Debug for EventEmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventEmitter")
+            .field("sink", &self.is_scoped_sink())
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventEmitter {
+    /// Legacy unbounded channel constructor.
+    ///
+    /// Kept for consumers not yet migrated to the bounded publisher; its sender
+    /// is synchronous apart from the async method signature and it supports
+    /// [`EventEmitter::next_seq`] for a stamped side channel.
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<SequencedEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+
+        (
+            Self {
+                backend: Backend::Legacy {
+                    stream: Arc::new(Mutex::new(Stream {
+                        sender,
+                        next_seq: 1,
+                    })),
+                    provider_failures: None,
+                },
+                cancel: CancellationToken::new(),
+                failure_route: None,
+            },
+            receiver,
+        )
+    }
+
+    /// Build an emitter over a bounded or application sink, scoped to `cancel`.
+    pub fn from_sink(sink: Arc<dyn EventSink>, cancel: CancellationToken) -> Self {
+        Self {
+            backend: Backend::Sink(sink),
+            cancel,
+            failure_route: None,
+        }
+    }
+
+    /// A copy of this emitter with its own cancellation scope.
+    ///
+    /// The sink and failure route stay shared; cancellation interrupts a wait
+    /// for capacity in this scope without affecting another producer.
+    pub fn scoped(&self, cancel: CancellationToken) -> Self {
+        let mut emitter = self.clone();
+        emitter.cancel = cancel;
+        emitter
+    }
+
+    /// Attach the route named in provider-failure metadata for this scope.
+    pub fn with_failure_route(&self, route: &'static str) -> Self {
+        let mut emitter = self.clone();
+        emitter.failure_route = Some(route);
+        emitter
+    }
+
+    /// The sink this emitter publishes through.
+    ///
+    /// A legacy emitter yields a thin adapter over the same stream so wrapping
+    /// publication does not need an intermediate unbounded channel.
+    pub fn sink(&self) -> Arc<dyn EventSink> {
+        match &self.backend {
+            Backend::Sink(sink) => Arc::clone(sink),
+            Backend::Legacy { stream, .. } => Arc::new(LegacySink {
+                stream: Arc::clone(stream),
+            }),
+        }
+    }
+
+    /// Whether this emitter uses a scoped awaiting sink.
+    fn is_scoped_sink(&self) -> bool {
+        matches!(self.backend, Backend::Sink(_))
+    }
+
+    /// Allocate the next position in a legacy run's stream without publishing
+    /// an event.
+    ///
+    /// Only the legacy channel supports this; a bounded publisher assigns a
+    /// number together with the committed event so cancellation cannot strand
+    /// one.
+    pub fn next_seq(&self) -> u64 {
+        match &self.backend {
+            Backend::Legacy { stream, .. } => {
+                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
+                let seq = stream.next_seq;
+                stream.next_seq += 1;
+                seq
+            }
+            Backend::Sink(_) => {
+                panic!("next_seq is only available on the legacy event channel")
+            }
+        }
+    }
+
+    /// Send an event. Returns `false` when the consumer has gone away or
+    /// cancellation interrupted a blocked publication.
+    pub async fn send(&self, event: AgentEvent) -> bool {
+        match &self.backend {
+            Backend::Sink(sink) => sink.publish(event, None, &self.cancel).await,
+            Backend::Legacy { stream, .. } => {
+                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
+                let seq = stream.next_seq;
+                stream.next_seq += 1;
+
+                stream.sender.send(SequencedEvent { seq, event }).is_ok()
+            }
+        }
+    }
+
+    /// Send a session-wide notification, bypassing member event nesting.
+    ///
+    /// The emitter's cancellation scope still applies: a full stream cannot
+    /// hold a notification past cancellation. Member sinks publish this event
+    /// at the top of the session stream while their own events stay nested.
+    pub async fn send_notification(&self, event: AgentEvent) -> bool {
+        match &self.backend {
+            Backend::Sink(sink) => sink.publish_notification(event, &self.cancel).await,
+            Backend::Legacy { stream, .. } => {
+                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
+                let seq = stream.next_seq;
+                stream.next_seq += 1;
+
+                stream.sender.send(SequencedEvent { seq, event }).is_ok()
+            }
+        }
+    }
 
     /// A turn-local observer receives typed metadata before its matching error
     /// event. The event itself stays identical for headless and serialized readers.
+    ///
+    /// This side channel belongs to the legacy unbounded stream; a scoped sink
+    /// receives the same route metadata on the error publication itself.
     pub fn with_provider_failures(
         &self,
         sender: ProviderFailureSender,
         route: &'static str,
     ) -> Self {
         let mut emitter = self.clone();
-        emitter.provider_failures = Some((sender, route));
+        emitter.failure_route = Some(route);
+
+        if let Backend::Legacy {
+            provider_failures, ..
+        } = &mut emitter.backend
+        {
+            *provider_failures = Some(sender);
+        }
+
         emitter
     }
 
-    pub(crate) fn send_turn_error(&self, error: &crate::AgentError) {
-        // The failure travels on its own channel and is matched to the event by
-        // its number, so both are published under the one lock that numbers it.
-        let mut stream = self.stream();
-        let seq = stream.next_seq;
-        stream.next_seq += 1;
+    pub(crate) async fn send_turn_error(&self, error: &crate::AgentError) {
+        let category = match error {
+            crate::AgentError::Provider(error) => error.category(),
+            _ => None,
+        };
 
-        if let crate::AgentError::Provider(error) = error
-            && let Some(category) = error.category()
-            && let Some((sender, route)) = &self.provider_failures
-        {
-            let _ = sender.send((seq, route, category));
+        match &self.backend {
+            Backend::Sink(sink) => {
+                let failure = self.failure_route.zip(category);
+                let event = AgentEvent::Error {
+                    message: error.to_string(),
+                };
+
+                let _ = sink.publish(event, failure, &self.cancel).await;
+            }
+            Backend::Legacy {
+                stream,
+                provider_failures,
+            } => {
+                // The failure travels on its own channel and is matched to the
+                // event by its number, so both are published under the one lock
+                // that numbers it.
+                let mut stream = stream.lock().unwrap_or_else(|poison| poison.into_inner());
+                let seq = stream.next_seq;
+                stream.next_seq += 1;
+
+                if let (Some(category), Some(sender), Some(route)) =
+                    (category, provider_failures.as_ref(), self.failure_route)
+                {
+                    let _ = sender.send((seq, route, category));
+                }
+
+                let _ = stream.sender.send(SequencedEvent {
+                    seq,
+                    event: AgentEvent::Error {
+                        message: error.to_string(),
+                    },
+                });
+            }
         }
-
-        let _ = stream.sender.send(SequencedEvent {
-            seq,
-            event: AgentEvent::Error {
-                message: error.to_string(),
-            },
-        });
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.stream().sender.is_closed()
     }
 }
 
@@ -630,13 +878,23 @@ impl EventEmitter {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::task::Poll;
+
+    use futures_util::poll;
+
+    use crate::AgentError;
+    use crate::error::{ProviderError, ProviderFailure};
 
     const PRODUCERS: usize = 8;
     const PER_PRODUCER: usize = 250;
     const ROUNDS: usize = 20;
 
-    /// A consumer that trusts `seq` must see the positions in the order they
-    /// were handed out, even when several producers publish at once.
+    fn event(index: usize) -> AgentEvent {
+        AgentEvent::Warning {
+            message: format!("event-{index}"),
+        }
+    }
+
     #[test]
     fn concurrent_producers_deliver_events_in_sequence_order() {
         for round in 0..ROUNDS {
@@ -649,12 +907,16 @@ mod tests {
                     let barrier = Arc::clone(&barrier);
 
                     std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("test runtime");
+
                         barrier.wait();
 
                         for index in 0..PER_PRODUCER {
-                            emitter.send(AgentEvent::Warning {
+                            runtime.block_on(emitter.send(AgentEvent::Warning {
                                 message: format!("{producer}:{index}"),
-                            });
+                            }));
                         }
                     })
                 })
@@ -681,5 +943,158 @@ mod tests {
                 "round {round}: every event reached the consumer"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_publication_stalled_producer_resumes_in_order() {
+        let (sink, mut receiver) = BoundedEventSink::new(1);
+        let emitter = sink.emitter(CancellationToken::new());
+
+        assert!(emitter.send(event(1)).await, "first event takes the slot");
+
+        let mut second = Box::pin(emitter.send(event(2)));
+        assert!(matches!(poll!(second.as_mut()), Poll::Pending));
+
+        let first = receiver.recv().await.expect("first record");
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.event, event(1));
+
+        assert!(matches!(poll!(second.as_mut()), Poll::Ready(true)));
+
+        let second = receiver.recv().await.expect("second record");
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.event, event(2));
+
+        assert!(emitter.send(event(3)).await);
+        let third = receiver.recv().await.expect("third record");
+        assert_eq!(third.seq, 3);
+        assert_eq!(third.event, event(3));
+    }
+
+    #[tokio::test]
+    async fn bounded_publication_cancellation_interrupts_blocked_reserve_without_gap() {
+        let (sink, mut receiver) = BoundedEventSink::new(1);
+        let emitter = sink.emitter(CancellationToken::new());
+
+        assert!(emitter.send(event(1)).await);
+
+        let cancel = CancellationToken::new();
+        let mut blocked = Box::pin(sink.publish(
+            event(2),
+            Some(("route", ProviderFailure::QuotaExhausted)),
+            &cancel,
+        ));
+        assert!(matches!(poll!(blocked.as_mut()), Poll::Pending));
+
+        cancel.cancel();
+        assert!(matches!(poll!(blocked.as_mut()), Poll::Ready(false)));
+
+        let first = receiver.recv().await.expect("first record");
+        assert_eq!(first.seq, 1);
+
+        assert!(emitter.send(event(3)).await);
+        let second = receiver.recv().await.expect("second record");
+        assert_eq!(
+            second.seq, 2,
+            "cancelled reserve must not consume a sequence number"
+        );
+        assert_eq!(second.event, event(3));
+    }
+
+    #[tokio::test]
+    async fn bounded_publication_dropped_receiver_releases_all_senders() {
+        let (sink, receiver) = BoundedEventSink::new(1);
+        let first = sink.emitter(CancellationToken::new());
+        let second = sink.emitter(CancellationToken::new());
+
+        assert!(first.send(event(1)).await);
+
+        let cancel = CancellationToken::new();
+        let mut blocked = Box::pin(second.send(event(2)));
+        assert!(matches!(poll!(blocked.as_mut()), Poll::Pending));
+
+        drop(receiver);
+
+        assert!(matches!(poll!(blocked.as_mut()), Poll::Ready(false)));
+        assert!(!first.send(event(3)).await);
+        assert!(!second.send(event(4)).await);
+        assert!(!sink.publish(event(5), None, &cancel).await);
+    }
+
+    #[tokio::test]
+    async fn bounded_publication_concurrent_failure_and_tool_progress_retain_identities() {
+        let (sink, mut receiver) = BoundedEventSink::new(1);
+        let failures = sink
+            .emitter(CancellationToken::new())
+            .with_failure_route("test-route");
+        let progress = sink.emitter(CancellationToken::new());
+        let categories = [
+            ProviderFailure::QuotaExhausted,
+            ProviderFailure::CreditsExhausted,
+            ProviderFailure::PolicyBlocked,
+            ProviderFailure::ContextOverflow,
+        ];
+
+        let error_task = tokio::spawn(async move {
+            for index in 0..8_usize {
+                let error = AgentError::Provider(
+                    ProviderError::Other(format!("failure-{index}"))
+                        .classified(Some(categories[index % categories.len()])),
+                );
+
+                failures.send_turn_error(&error).await;
+            }
+        });
+        let progress_task = tokio::spawn(async move {
+            for index in 0..8_usize {
+                assert!(
+                    progress
+                        .send(AgentEvent::ToolProgress {
+                            call_id: "call-1".to_owned(),
+                            chunk: format!("chunk-{index}"),
+                            truncated: false,
+                        })
+                        .await
+                );
+            }
+        });
+
+        let mut seen_errors = 0;
+        let mut seen_progress = 0;
+        let mut expected_seq = 1;
+
+        for _ in 0..16 {
+            let record = receiver.recv().await.expect("record");
+            assert_eq!(record.seq, expected_seq);
+            expected_seq += 1;
+
+            match record.event {
+                AgentEvent::Error { message } => {
+                    let failure = record.failure.expect("failure metadata beside its error");
+                    assert_eq!(failure.0, "test-route");
+                    let index = message
+                        .strip_prefix("failure-")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .expect("failure identity");
+                    assert_eq!(failure.1, categories[index % categories.len()]);
+                    seen_errors += 1;
+                }
+                AgentEvent::ToolProgress { chunk, .. } => {
+                    assert!(
+                        record.failure.is_none(),
+                        "progress carries no failure metadata"
+                    );
+                    assert!(chunk.starts_with("chunk-"), "{chunk}");
+                    seen_progress += 1;
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+
+        error_task.await.expect("failure producer");
+        progress_task.await.expect("progress producer");
+        assert_eq!(seen_errors, 8);
+        assert_eq!(seen_progress, 8);
+        assert_eq!(expected_seq, 17);
     }
 }

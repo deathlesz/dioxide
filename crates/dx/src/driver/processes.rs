@@ -157,16 +157,19 @@ pub(super) async fn forward_progress(
         };
 
         match exit {
-            Ok(exit) => report_exit(
-                &processes,
-                &events,
-                &mut progress,
-                &mut pending,
-                &reported,
-                exit,
-            ),
+            Ok(exit) => {
+                report_exit(
+                    &processes,
+                    &events,
+                    &mut progress,
+                    &mut pending,
+                    &reported,
+                    exit,
+                )
+                .await
+            }
             Err(RecvError::Lagged(_)) => {
-                report_missed_exits(&processes, &events, &mut pending, &reported);
+                report_missed_exits(&processes, &events, &mut pending, &reported).await;
             }
             Err(RecvError::Closed) => break,
         }
@@ -177,7 +180,7 @@ pub(super) async fn forward_progress(
 
 /// Commit one exit on the display stream: the output that is still in flight
 /// first, then the terminal status that stops the card's spinner.
-pub(super) fn report_exit(
+pub(super) async fn report_exit(
     processes: &ManagedProcesses,
     events: &Events,
     progress: &mut broadcast::Receiver<ProcessChunk>,
@@ -209,11 +212,13 @@ pub(super) fn report_exit(
 
     flush_process(pending, events, &process_id);
 
-    events.send(AgentEvent::ProcessStatus {
-        process_id,
-        state: exit.snapshot.state,
-        exit_code: exit.snapshot.exit_code,
-    });
+    events
+        .send(AgentEvent::ProcessStatus {
+            process_id,
+            state: exit.snapshot.state,
+            exit_code: exit.snapshot.exit_code,
+        })
+        .await;
 }
 
 /// Take the chunks the frontend has not seen yet, so the card shows the last
@@ -245,7 +250,7 @@ fn drain_progress(
 /// A process from an earlier session is left out: its card belongs to a
 /// conversation that is gone. The reported set keeps the repeat out, since a
 /// repeated status is not free — the frontend parks it where nothing consumes it.
-pub(super) fn report_missed_exits(
+pub(super) async fn report_missed_exits(
     processes: &ManagedProcesses,
     events: &Events,
     pending: &mut BTreeMap<String, PendingProgress>,
@@ -263,11 +268,13 @@ pub(super) fn report_missed_exits(
 
         flush_process(pending, events, &snapshot.id);
 
-        events.send(AgentEvent::ProcessStatus {
-            process_id: snapshot.id,
-            state: snapshot.state,
-            exit_code: snapshot.exit_code,
-        });
+        events
+            .send(AgentEvent::ProcessStatus {
+                process_id: snapshot.id,
+                state: snapshot.state,
+                exit_code: snapshot.exit_code,
+            })
+            .await;
     }
 }
 
@@ -405,7 +412,7 @@ pub(super) fn emit(processes: &ManagedProcesses, panels: &Processes, events: &Ev
 }
 
 /// Answer the viewer with the bounded output of one process.
-pub(super) fn view(processes: &ManagedProcesses, id: String, events: &Events) {
+pub(super) async fn view(processes: &ManagedProcesses, id: String, events: &Events) {
     match processes.output(&id) {
         Ok((chunk, truncated, _total)) => {
             events.control(UiControl::ProcessOutput {
@@ -415,9 +422,11 @@ pub(super) fn view(processes: &ManagedProcesses, id: String, events: &Events) {
             });
         }
         Err(error) => {
-            events.send(AgentEvent::Warning {
-                message: error.to_string(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: error.to_string(),
+                })
+                .await;
         }
     }
 }
@@ -433,20 +442,24 @@ pub(super) async fn stop(
             // The forwarder sees this exit too; whichever of them announces it
             // first, the frontend hears it once.
             if panels.reported.insert(&snapshot.id) {
-                events.send(AgentEvent::ProcessStatus {
-                    process_id: snapshot.id,
-                    state: snapshot.state,
-                    exit_code: snapshot.exit_code,
-                });
+                events
+                    .send(AgentEvent::ProcessStatus {
+                        process_id: snapshot.id,
+                        state: snapshot.state,
+                        exit_code: snapshot.exit_code,
+                    })
+                    .await;
             }
 
             (Some(snapshot.state), snapshot.cleanup_error)
         }
         Err(error) => {
             let message = error.to_string();
-            events.send(AgentEvent::Warning {
-                message: message.clone(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: message.clone(),
+                })
+                .await;
             (None, Some(message))
         }
     };

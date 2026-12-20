@@ -27,18 +27,22 @@ pub(super) async fn command(
     events: &Events,
 ) {
     if let Some(pending) = discovery.pending() {
-        events.send(AgentEvent::Warning {
-            message: format!("cannot rewind: {}", pending.message()),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("cannot rewind: {}", pending.message()),
+            })
+            .await;
 
         return;
     }
 
     if !runtime.queue.is_empty() {
-        events.send(AgentEvent::Warning {
-            message: "cannot rewind while follow-up messages are queued; dequeue them first"
-                .to_owned(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: "cannot rewind while follow-up messages are queued; dequeue them first"
+                    .to_owned(),
+            })
+            .await;
 
         return;
     }
@@ -51,9 +55,11 @@ pub(super) async fn command(
         .collect::<Vec<_>>();
 
     let Some(&target_index) = targets.get(user_index) else {
-        events.send(AgentEvent::Warning {
-            message: format!("cannot rewind: no user message at index {user_index}"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("cannot rewind: no user message at index {user_index}"),
+            })
+            .await;
 
         return;
     };
@@ -77,9 +83,11 @@ pub(super) async fn command(
             )
             .await
     {
-        events.send(AgentEvent::Warning {
-            message: format!("cannot rewind: {error}"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("cannot rewind: {error}"),
+            })
+            .await;
 
         return;
     }

@@ -151,10 +151,12 @@ impl McpRun {
         let (mut errors, live_errors) = tokio::join!(self.retire_startup(), hub.stop_all());
         errors.extend(live_errors);
         self.retirement_failed |= !errors.is_empty();
-        session.install_mcp(dx_mcp::McpHub::new(), &errors, Some(events.agent()));
+        session
+            .install_mcp(dx_mcp::McpHub::new(), &errors, Some(events.agent()))
+            .await;
     }
 
-    pub(super) fn report_retirement_failure(&self, events: &Events) -> bool {
+    pub(super) async fn report_retirement_failure(&self, events: &Events) -> bool {
         if !self.retirement_failed {
             return false;
         }
@@ -162,9 +164,11 @@ impl McpRun {
         let _ = self.snapshot_tx.send(McpSnapshot::Ready {
             servers: self.rows_without_tools("failed", detail),
         });
-        events.send(AgentEvent::Warning {
-            message: detail.into(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: detail.into(),
+            })
+            .await;
         true
     }
 

@@ -273,6 +273,8 @@ impl ChildInputs<'_> {
             ledger: env.ledger.clone(),
             registry: agents.clone(),
             events: env.events.clone(),
+            // Wired to the session actor's bounded stream in the actor migration.
+            publisher: None,
             wake: Arc::clone(&wake),
             swarm: Arc::clone(&swarm),
         };
@@ -289,6 +291,7 @@ impl ChildInputs<'_> {
             wake_on_finish: settings.agents.wake_on_finish,
             wake,
             task_writer: task_records,
+            spawn_gates: Default::default(),
         });
 
         // The registry decides who runs and when; the launcher turns that into

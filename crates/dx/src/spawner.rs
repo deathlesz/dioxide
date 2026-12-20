@@ -48,6 +48,9 @@ pub struct SpawnerState {
     /// The runtime holds the same handle: a member loop wakes the parent itself.
     pub wake: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
     pub task_writer: tokio::sync::mpsc::UnboundedSender<TaskWrite>,
+    /// Per-spawn gates held by the member launcher until `AgentSpawned` has
+    /// been published, or the spawn future dropped its guard.
+    pub spawn_gates: std::sync::Mutex<std::collections::HashMap<AgentId, Arc<tokio::sync::Notify>>>,
 }
 
 impl SpawnerState {
@@ -57,6 +60,20 @@ impl SpawnerState {
             .catalog
             .write()
             .unwrap_or_else(|poison| poison.into_inner()) = models.to_vec();
+    }
+
+    fn put_spawn_gate(&self, id: &AgentId, gate: Arc<tokio::sync::Notify>) {
+        self.spawn_gates
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id.clone(), gate);
+    }
+
+    fn take_spawn_gate(&self, id: &AgentId) -> Option<Arc<tokio::sync::Notify>> {
+        self.spawn_gates
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(id)
     }
 
     pub async fn flush_task_writer(&self) -> Result<(), &'static str> {
@@ -193,12 +210,14 @@ impl SpawnerState {
                 );
             }
 
-            self.events.send(AgentEvent::MemberState {
-                agent: id.to_string(),
-                name: snapshot.and_then(|snapshot| snapshot.name),
-                status: ChildStatus::Paused,
-                queued: false,
-            });
+            self.events
+                .send(AgentEvent::MemberState {
+                    agent: id.to_string(),
+                    name: snapshot.and_then(|snapshot| snapshot.name),
+                    status: ChildStatus::Paused,
+                    queued: false,
+                })
+                .await;
         }
 
         recorded
@@ -392,9 +411,11 @@ impl SpawnerState {
                 );
             }
 
-            self.events.send(AgentEvent::MemberRemoved {
-                agent: id.to_string(),
-            });
+            self.events
+                .send(AgentEvent::MemberRemoved {
+                    agent: id.to_string(),
+                })
+                .await;
         }
 
         Ok(removed)
@@ -487,8 +508,14 @@ impl MemberLauncher for SpawnerLauncher {
         let runtime = Arc::new(state.runtime.clone());
         let reported = Arc::clone(&runtime);
         let unreported = request.clone();
+        let gate = state.take_spawn_gate(&request.id);
+        let lifetime = handle.lifetime.clone();
 
         tokio::spawn(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+
             let Err(error) = tokio::spawn(run_member(runtime, request, handle)).await else {
                 return;
             };
@@ -509,6 +536,9 @@ impl MemberLauncher for SpawnerLauncher {
                 ),
             };
 
+            let events =
+                crate::children::exceptional_member_emitter(&reported, &unreported.id, lifetime);
+
             crate::children::finish_turn(
                 &reported,
                 &unreported,
@@ -523,6 +553,7 @@ impl MemberLauncher for SpawnerLauncher {
                     elapsed_ms: 0,
                 },
                 status,
+                &events,
             )
             .await;
         });
@@ -838,7 +869,36 @@ impl AgentSpawner for SessionSpawner {
             );
         }
 
-        state.events.send(AgentEvent::AgentSpawned {
+        // The registry launches the loop and schedules the first turn, so the
+        // live member exists before display capacity can suspend this operation.
+        // Its loop waits on a gate until `AgentSpawned` is published or this
+        // future is dropped, preserving event order without leaving a journaled
+        // member absent from the registry.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        state.put_spawn_gate(&request.id, Arc::clone(&gate));
+
+        struct SpawnGateGuard {
+            state: Arc<SpawnerState>,
+            id: AgentId,
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for SpawnGateGuard {
+            fn drop(&mut self) {
+                self.state.take_spawn_gate(&self.id);
+                self.gate.notify_one();
+            }
+        }
+
+        let spawn_guard = SpawnGateGuard {
+            state: Arc::clone(&state),
+            id: request.id.clone(),
+            gate,
+        };
+
+        state.registry.register(request.clone())?;
+
+        let spawned = AgentEvent::AgentSpawned {
             agent: request.id.to_string(),
             role: request.role.clone(),
             isolation: request.isolation.as_str().to_owned(),
@@ -846,12 +906,10 @@ impl AgentSpawner for SessionSpawner {
                 .worktree
                 .as_ref()
                 .map(|tree| tree.path.display().to_string()),
-        });
+        };
 
-        // The registry launches the loop and schedules the first turn, so the
-        // slot is held and the turn is queued before the tool returns: no caller
-        // can observe a member that has not started.
-        state.registry.register(request.clone())?;
+        state.events.send(spawned).await;
+        drop(spawn_guard);
 
         // A member that joined a swarm owes the board its brief. It is posted
         // from the coordinator and marked read for the member, whose first turn
@@ -873,12 +931,15 @@ impl AgentSpawner for SessionSpawner {
             .pop()
             && snapshot.queued
         {
-            state.events.send(AgentEvent::MemberState {
-                agent: request.id.to_string(),
-                name: request.name.clone(),
-                status: ChildStatus::Sleeping,
-                queued: true,
-            });
+            state
+                .events
+                .send(AgentEvent::MemberState {
+                    agent: request.id.to_string(),
+                    name: request.name.clone(),
+                    status: ChildStatus::Sleeping,
+                    queued: true,
+                })
+                .await;
         }
 
         Ok(())
@@ -933,12 +994,15 @@ impl AgentSpawner for SessionSpawner {
                 );
             }
 
-            state.events.send(AgentEvent::MemberState {
-                agent: agent.to_string(),
-                name: snapshot.name,
-                status: ChildStatus::Sleeping,
-                queued: true,
-            });
+            state
+                .events
+                .send(AgentEvent::MemberState {
+                    agent: agent.to_string(),
+                    name: snapshot.name,
+                    status: ChildStatus::Sleeping,
+                    queued: true,
+                })
+                .await;
         }
 
         Ok(outcome)
@@ -989,11 +1053,14 @@ impl AgentSpawner for SessionSpawner {
             );
         }
 
-        state.events.send(AgentEvent::MemberModel {
-            agent: agent.to_string(),
-            model: profile.model.clone(),
-            reasoning_effort: Some(profile.reasoning_effort.label().to_owned()),
-        });
+        state
+            .events
+            .send(AgentEvent::MemberModel {
+                agent: agent.to_string(),
+                model: profile.model.clone(),
+                reasoning_effort: Some(profile.reasoning_effort.label().to_owned()),
+            })
+            .await;
 
         Ok(profile)
     }
@@ -1083,25 +1150,31 @@ impl std::fmt::Debug for JournalTaskSink {
     }
 }
 
+#[async_trait]
 impl TaskSink for JournalTaskSink {
-    fn created(&self, title: &str, id: &dx_core::task::TaskId, deps: &[dx_core::task::TaskId]) {
+    fn created(
+        &self,
+        title: &str,
+        id: &dx_core::task::TaskId,
+        deps: &[dx_core::task::TaskId],
+    ) -> Vec<AgentEvent> {
         self.record(TaskRecord::Created {
             id: Some(id.clone()),
             title: title.to_owned(),
             deps: deps.to_vec(),
         });
 
-        self.events.send(AgentEvent::TaskChanged {
+        vec![AgentEvent::TaskChanged {
             id: id.to_string(),
             title: title.to_owned(),
             state: dx_core::task::TaskState::Pending,
             blocked: false,
-        });
+        }]
     }
 
-    fn changed(&self, graph: &TaskGraph, id: &dx_core::task::TaskId) {
+    fn changed(&self, graph: &TaskGraph, id: &dx_core::task::TaskId) -> Vec<AgentEvent> {
         let Some(task) = graph.get(id).cloned() else {
-            return;
+            return Vec::new();
         };
 
         self.record(TaskRecord::Updated {
@@ -1109,19 +1182,31 @@ impl TaskSink for JournalTaskSink {
             state: task.state,
         });
 
-        self.events.send(AgentEvent::TaskChanged {
+        vec![AgentEvent::TaskChanged {
             id: task.id.to_string(),
             title: task.title.clone(),
             state: task.state,
             blocked: graph.blocked(&task.id),
-        });
+        }]
     }
 
-    fn dependency_added(&self, id: &dx_core::task::TaskId, dep: &dx_core::task::TaskId) {
+    fn dependency_added(
+        &self,
+        id: &dx_core::task::TaskId,
+        dep: &dx_core::task::TaskId,
+    ) -> Vec<AgentEvent> {
         self.record(TaskRecord::DependencyAdded {
             id: id.clone(),
             dep: dep.clone(),
         });
+
+        Vec::new()
+    }
+
+    async fn publish(&self, events: Vec<AgentEvent>) {
+        for event in events {
+            self.events.send(event).await;
+        }
     }
 }
 
@@ -1333,6 +1418,7 @@ mod tests {
             ledger: None,
             registry: registry.clone(),
             events: EventEmitter::channel().0,
+            publisher: None,
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
         };
@@ -1348,6 +1434,7 @@ mod tests {
             wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: task_records,
+            spawn_gates: Default::default(),
         });
 
         // The real launcher: a fixture that starts a member runs the same loop
@@ -2434,8 +2521,8 @@ mod member_tests {
 
     use async_trait::async_trait;
     use dx_core::ProviderError;
-    use dx_core::event::AgentEvent;
-    use dx_core::event::EventEmitter;
+    use dx_core::error::ProviderFailure;
+    use dx_core::event::{AgentEvent, EventEmitter, EventSink};
     use dx_core::policy::Mode;
     use dx_core::provider::{
         FinishReason, ModelInfo, Provider, ProviderEvent, ProviderRequest, ProviderStream,
@@ -2450,13 +2537,16 @@ mod member_tests {
         Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolRegistry, ToolSpec,
     };
     use dx_tools::agent_tools::AgentSpawner;
+    use tokio::sync::mpsc;
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio_util::sync::CancellationToken;
 
     use super::{
         SessionBinding, SessionSpawner, SpawnerLauncher, SpawnerState, discover_worktrees,
         spawn_task_writer,
     };
     use crate::children::{ChildRuntime, RootView};
+    use crate::runtime::stream::{EventKind, Publisher, SessionEvent, SessionTransition};
     use crate::state::StatePaths;
 
     /// A provider these tests never run: they drive the registry and the
@@ -2565,6 +2655,7 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
+            publisher: None,
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
         };
@@ -2584,9 +2675,108 @@ mod member_tests {
             wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
         });
 
         (state, launcher, received)
+    }
+
+    struct SpawnPublicationProbe {
+        inner: Publisher,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl EventSink for SpawnPublicationProbe {
+        async fn publish(
+            &self,
+            event: AgentEvent,
+            failure: Option<(&'static str, ProviderFailure)>,
+            cancel: &CancellationToken,
+        ) -> bool {
+            if matches!(event, AgentEvent::AgentSpawned { .. }) {
+                self.entered.notify_one();
+            }
+
+            self.inner.publish(event, failure, cancel).await
+        }
+    }
+
+    fn spawner_with_publisher(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+        entered: Arc<tokio::sync::Notify>,
+    ) -> (Arc<SpawnerState>, Publisher, mpsc::Receiver<SessionEvent>) {
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let (publisher, received) = Publisher::open(1);
+        let events = EventEmitter::from_sink(
+            Arc::new(SpawnPublicationProbe {
+                inner: publisher.clone(),
+                entered,
+            }),
+            CancellationToken::new(),
+        );
+        let binding = Arc::new(std::sync::Mutex::new(SessionBinding {
+            id: journal.id().to_string(),
+            journal: Some(Arc::clone(&journal)),
+        }));
+        let swarm = Arc::new(crate::swarm_hub::SwarmHub::new(
+            registry.clone(),
+            Arc::clone(&binding),
+            events.clone(),
+            Arc::new(std::sync::Mutex::new(None)),
+            false,
+            crate::config::SwarmSettings::default().budget,
+        ));
+        let runtime = ChildRuntime {
+            provider: Arc::new(NoProvider),
+            routing: None,
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(ToolRegistry::new()),
+                system_coding: "coding".to_owned(),
+                system_plan: "plan".to_owned(),
+            })),
+            context: ToolContext::new(dir.to_path_buf(), dir.to_path_buf()),
+            max_output_tokens: 1_024,
+            roles: Arc::new(std::collections::BTreeMap::new()),
+            settings: Arc::new(crate::children::tests::test_settings()),
+            paths: crate::state::StatePaths {
+                root: dir.to_path_buf(),
+                sessions: dir.join("sessions"),
+                usage: dir.join("usage"),
+            },
+            binding,
+            tasks: None,
+            ledger: None,
+            registry: registry.clone(),
+            events: events.clone(),
+            publisher: Some(publisher.clone()),
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            swarm: Arc::clone(&swarm),
+        };
+        let state = Arc::new(SpawnerState {
+            registry,
+            tasks: Arc::new(dx_tools::task_tools::SharedTasks::new(
+                dx_core::task::TaskGraph::new(),
+                journal.id().to_string(),
+                Arc::new(dx_tools::task_tools::NullTaskSink),
+            )),
+            runtime,
+            swarm,
+            worktrees: Arc::new(crate::worktrees::SessionWorktrees::unavailable()),
+            events,
+            roles: std::collections::BTreeMap::new(),
+            catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            wake_on_finish: false,
+            wake: Arc::new(std::sync::Mutex::new(None)),
+            task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
+        });
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        (state, publisher, received)
     }
 
     /// A finished-turn report for a test member.
@@ -2733,6 +2923,7 @@ mod member_tests {
                 system_plan: "plan".to_owned(),
             })),
             events: events.clone(),
+            publisher: None,
             ..state.runtime.clone()
         };
         let state = Arc::new(SpawnerState {
@@ -2747,6 +2938,7 @@ mod member_tests {
             wake_on_finish: false,
             wake: Arc::clone(&state.wake),
             task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
         });
 
         state
@@ -2754,6 +2946,119 @@ mod member_tests {
             .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
 
         (state, received)
+    }
+
+    /// A tool that fills the capacity-one member stream and then unwinds once
+    /// the test has paused its member, leaving settlement to a saturated stream.
+    struct SaturatedBoom {
+        publisher: Publisher,
+        filled: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        unwinding: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for SaturatedBoom {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "boom".to_owned(),
+                description: "panics after filling the stream".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            let cancel = CancellationToken::new();
+
+            assert!(
+                self.publisher
+                    .publish_transition(
+                        SessionTransition::SessionChanged {
+                            session_id: "filled".to_owned(),
+                        },
+                        &cancel,
+                    )
+                    .await,
+                "the capacity-one stream takes the filler"
+            );
+            self.filled.notify_one();
+            self.release.notified().await;
+            self.unwinding.notify_one();
+            panic!("the saturated member's tool panicked");
+        }
+    }
+
+    struct PanickingSpawner {
+        state: Arc<SpawnerState>,
+        filled: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        unwinding: Arc<tokio::sync::Notify>,
+        received: mpsc::Receiver<SessionEvent>,
+    }
+
+    /// The panicking spawner with a bounded publisher and a panicking tool that
+    /// lets the test pause the member before the task unwinds.
+    fn panicking_spawner_with_publisher(
+        dir: &std::path::Path,
+        journal: Arc<crate::session::SessionJournal>,
+    ) -> PanickingSpawner {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (base, publisher, received) = spawner_with_publisher(dir, journal, entered);
+        let filled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let unwinding = Arc::new(tokio::sync::Notify::new());
+        let mut tools = ToolRegistry::new();
+
+        tools.register(SaturatedBoom {
+            publisher: publisher.clone(),
+            filled: Arc::clone(&filled),
+            release: Arc::clone(&release),
+            unwinding: Arc::clone(&unwinding),
+        });
+
+        let runtime = ChildRuntime {
+            provider: Arc::new(BoomProvider),
+            root: Arc::new(std::sync::RwLock::new(RootView {
+                tools: Arc::new(tools),
+                system_coding: "coding".to_owned(),
+                system_plan: "plan".to_owned(),
+            })),
+            ..base.runtime.clone()
+        };
+        let state = Arc::new(SpawnerState {
+            registry: base.registry.clone(),
+            tasks: Arc::clone(&base.tasks),
+            runtime,
+            swarm: Arc::clone(&base.swarm),
+            worktrees: Arc::clone(&base.worktrees),
+            events: base.events.clone(),
+            roles: std::collections::BTreeMap::new(),
+            catalog: Arc::new(std::sync::RwLock::new(Vec::new())),
+            wake_on_finish: false,
+            wake: Arc::clone(&base.wake),
+            task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
+        });
+
+        state
+            .registry
+            .set_launcher(Arc::new(SpawnerLauncher::new(&state)));
+
+        PanickingSpawner {
+            state,
+            filled,
+            release,
+            unwinding,
+            received,
+        }
     }
 
     /// The `member_state` statuses a root journal holds, in order.
@@ -3375,6 +3680,7 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
+            publisher: None,
             wake,
             swarm: Arc::clone(&swarm),
         };
@@ -3394,6 +3700,7 @@ mod member_tests {
             wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
         });
 
         state
@@ -3664,6 +3971,7 @@ mod member_tests {
             ledger: None,
             registry: registry.clone(),
             events: events.clone(),
+            publisher: None,
             wake,
             swarm: Arc::clone(&swarm),
         };
@@ -3683,6 +3991,7 @@ mod member_tests {
             wake_on_finish: false,
             wake: Arc::new(std::sync::Mutex::new(None)),
             task_writer: spawn_task_writer(),
+            spawn_gates: Default::default(),
         });
 
         state
@@ -4382,5 +4691,197 @@ mod member_tests {
         let summary = state.swarm_summary(&state.swarm.view().expect("a swarm"));
 
         assert!(summary.contains("· 2 posts ·"), "{summary}");
+    }
+    #[tokio::test]
+    async fn saturated_spawn_cancellation_keeps_live_and_replayed_roster_equal() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (state, publisher, mut received) =
+            spawner_with_publisher(dir.path(), Arc::clone(&journal), Arc::clone(&entered));
+        let filler = CancellationToken::new();
+
+        assert!(
+            publisher
+                .publish_transition(
+                    SessionTransition::SessionChanged {
+                        session_id: "full".to_owned(),
+                    },
+                    &filler,
+                )
+                .await,
+            "the capacity-one stream is full"
+        );
+
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let starting = Arc::clone(&spawner);
+        let task = tokio::spawn(async move { starting.start(request("a1")).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the spawn reaches AgentSpawned publication");
+
+        task.abort();
+        let _ = task.await;
+
+        let id = AgentId::new("a1");
+        assert_eq!(
+            state.registry.snapshots_of(std::slice::from_ref(&id)).len(),
+            1,
+            "the live registry keeps the journaled member after cancellation"
+        );
+
+        // Let the member task released by the dropped publication finish its
+        // turn so live and replayed state can be compared.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let _ = received.try_recv();
+
+                if state.registry.report(&id).is_some()
+                    && state
+                        .registry
+                        .snapshots_of(std::slice::from_ref(&id))
+                        .first()
+                        .is_some_and(|snapshot| snapshot.status == ChildStatus::Failed)
+                {
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the released member settles");
+
+        let _ = received.try_recv();
+        journal.sync().await.expect("journal sync");
+
+        let live = state
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the live member");
+        let replayed =
+            crate::session::load_read_only(&paths, journal.id()).expect("the session replays");
+        assert_eq!(replayed.members.len(), 1, "{:?}", replayed.members);
+        assert_eq!(replayed.members[0].request.id, live.id);
+
+        let mut expected = request("a1");
+
+        expected.session_id = journal.id().to_string();
+        assert_eq!(replayed.members[0].request, expected);
+        assert_eq!(
+            replayed.members[0].status, live.status,
+            "replayed member status matches the live registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_member_cancellation_settles_without_draining() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (paths, journal) = pending_journal(dir.path());
+        let PanickingSpawner {
+            state,
+            filled,
+            release,
+            unwinding,
+            mut received,
+        } = panicking_spawner_with_publisher(dir.path(), Arc::clone(&journal));
+        let spawner = Arc::new(SessionSpawner::new(Arc::clone(&state)));
+        let mut request = request("a1");
+
+        request.tools =
+            Some(ToolSelection::parse(&["boom".to_owned()]).expect("the panicking tool"));
+        let starting = Arc::clone(&spawner);
+        let start_task = tokio::spawn(async move { starting.start(request).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = received.recv().await.expect("the stream is open");
+
+                if let EventKind::Agent { event, .. } = &record.kind
+                    && let AgentEvent::AgentEvent { event: inner, .. } = event.as_ref()
+                    && matches!(
+                        inner.as_ref(),
+                        AgentEvent::ToolCallStarted { tool, .. } if tool == "boom"
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the member reaches the panicking tool");
+
+        tokio::time::timeout(Duration::from_secs(5), filled.notified())
+            .await
+            .expect("the panicking tool fills the capacity-one stream");
+        tokio::time::timeout(Duration::from_secs(5), start_task)
+            .await
+            .expect("the start completes")
+            .expect("the start task finishes")
+            .expect("the member starts");
+
+        assert_eq!(
+            received.len(),
+            1,
+            "the capacity-one stream is full before the task unwinds"
+        );
+
+        let id = AgentId::new("a1");
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), unwinding.notified())
+            .await
+            .expect("the panicking tool unwinds");
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            state.registry.snapshots_of(std::slice::from_ref(&id))[0].status,
+            ChildStatus::Working,
+            "panic recovery is stalled before settlement"
+        );
+        assert!(
+            state.registry.report(&id).is_none(),
+            "the panicked turn has not settled while the stream is full"
+        );
+        state.registry.pause(std::slice::from_ref(&id));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if state.registry.report(&id).is_some() {
+                    return;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pausing a panicking member settles it without draining the stream");
+
+        let snapshot = state
+            .registry
+            .snapshots_of(std::slice::from_ref(&id))
+            .pop()
+            .expect("the member remains in the roster");
+        assert_eq!(snapshot.status, ChildStatus::Failed);
+        assert_eq!(snapshot.turns, 1, "registry settlement completed");
+        assert_eq!(
+            state.registry.working(),
+            0,
+            "the panicked member releases its slot"
+        );
+        assert_eq!(
+            received.len(),
+            1,
+            "the receiver was never drained to settle the member"
+        );
+        assert_eq!(
+            member_states(&paths, &journal),
+            vec!["working".to_owned(), "failed".to_owned()],
+            "the panic settlement is journaled"
+        );
     }
 }

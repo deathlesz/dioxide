@@ -808,19 +808,21 @@ mod tests {
         events.control(UiControl::SessionChanged {
             session_id: "ses_resumed".to_owned(),
         });
-        events.send(AgentEvent::UsageRecorded {
-            request_id: "request-1".to_owned(),
-            model: "openrouter/test".to_owned(),
-            agent: "root".to_owned(),
-            kind: UsageKind::Turn,
-            input_tokens: Some(10),
-            output_tokens: Some(2),
-            cost_usd: None,
-            generation_id: None,
-            cache_read_tokens: None,
-            cache_write_tokens: None,
-            reasoning_tokens: None,
-        });
+        events
+            .send(AgentEvent::UsageRecorded {
+                request_id: "request-1".to_owned(),
+                model: "openrouter/test".to_owned(),
+                agent: "root".to_owned(),
+                kind: UsageKind::Turn,
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                cost_usd: None,
+                generation_id: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            })
+            .await;
 
         let (_failures, _forwarder) = spawn_forwarder(
             event_rx, control_rx, bus_tx, None, None, agents_tx, tasks_tx,
@@ -859,12 +861,14 @@ mod tests {
         events.control(UiControl::HistoryRestored {
             entries: Vec::new(),
         });
-        events.send(AgentEvent::UserMessage {
-            text: "Approved plan".to_owned(),
-            source: dx_core::event::UserMessageSource::Submitted,
-            delivery_id: None,
-            images: Vec::new(),
-        });
+        events
+            .send(AgentEvent::UserMessage {
+                text: "Approved plan".to_owned(),
+                source: dx_core::event::UserMessageSource::Submitted,
+                delivery_id: None,
+                images: Vec::new(),
+            })
+            .await;
 
         let (_failures, _forwarder) = spawn_forwarder(
             event_rx, control_rx, bus_tx, None, None, agents_tx, tasks_tx,

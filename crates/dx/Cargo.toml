@@ -23,6 +23,7 @@ dx-http.workspace = true
 dx-opencode.workspace = true
 dx-tools.workspace = true
 dx-tui.workspace = true
+dx-session.workspace = true
 dx-sandbox.workspace = true
 dx-codemode-protocol.workspace = true
 dx-mcp.workspace = true

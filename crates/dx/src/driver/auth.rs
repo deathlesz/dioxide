@@ -94,15 +94,19 @@ pub(super) async fn save_api_key(
                 apply_credentials(session, runtime, catalog, route, Some(active), events).await;
             }
             Err(error) => {
-                events.send(AgentEvent::Error {
-                    message: error.to_string(),
-                });
+                events
+                    .send(AgentEvent::Error {
+                        message: error.to_string(),
+                    })
+                    .await;
             }
         },
         Err(error) => {
-            events.send(AgentEvent::Error {
-                message: error.to_string(),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: error.to_string(),
+                })
+                .await;
         }
     }
 }
@@ -139,9 +143,11 @@ pub(super) async fn chatgpt_login_command(
             true
         }
         Some(Err(error)) => {
-            events.send(AgentEvent::Warning {
-                message: error.to_string(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: error.to_string(),
+                })
+                .await;
 
             true
         }
@@ -161,9 +167,11 @@ pub(super) async fn logout_command(
             match crate::chatgpt_auth::logout(&crate::auth::path(&runtime.paths)).await {
                 Ok(()) => update_chatgpt(session, runtime, catalog, false, events).await,
                 Err(error) => {
-                    events.send(AgentEvent::Error {
-                        message: error.to_string(),
-                    });
+                    events
+                        .send(AgentEvent::Error {
+                            message: error.to_string(),
+                        })
+                        .await;
                 }
             }
         }
@@ -173,7 +181,7 @@ pub(super) async fn logout_command(
                 message: format!(
                     "unknown provider `{provider}`; use `openrouter`, `opencode-go`, or `chatgpt`"
                 ),
-            });
+            }).await;
         }
     }
 }
@@ -204,7 +212,7 @@ async fn chatgpt_login(
                 Some(TuiCommand::ChatGptCancel) => return Some(Err(Error::Cancelled)),
                 Some(TuiCommand::ChatGptOpenBrowser) => {
                     if chatgpt_auth::open_browser(&url).await.is_err() {
-                        events.send(AgentEvent::Warning { message: "could not launch the browser; open the sign-in link manually.".into() });
+                        events.send(AgentEvent::Warning { message: "could not launch the browser; open the sign-in link manually.".into() }).await;
                     }
                 }
                 Some(TuiCommand::ChatGptPaste(value)) => {
@@ -229,9 +237,11 @@ async fn update_chatgpt(
         return;
     };
     if let Err(error) = routing.set_chatgpt(&crate::auth::path(&runtime.paths), connected) {
-        events.send(AgentEvent::Error {
-            message: error.to_string(),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: error.to_string(),
+            })
+            .await;
         return;
     }
     session.has_credentials = routing.has_credentials();
@@ -255,13 +265,15 @@ async fn update_chatgpt(
     } else {
         catalog.publish_unauthenticated(session, &runtime.lifecycle);
     }
-    events.send(AgentEvent::Warning {
-        message: if connected {
-            crate::chatgpt_auth::CONNECTED.into()
-        } else {
-            crate::chatgpt_auth::SIGNED_OUT.into()
-        },
-    });
+    events
+        .send(AgentEvent::Warning {
+            message: if connected {
+                crate::chatgpt_auth::CONNECTED.into()
+            } else {
+                crate::chatgpt_auth::SIGNED_OUT.into()
+            },
+        })
+        .await;
 }
 
 /// Forget one provider's stored key; an environment key keeps it connected.
@@ -278,9 +290,11 @@ async fn logout(
     if let Err(error) =
         crate::auth::remove_async(&crate::auth::path(&runtime.paths), route.id()).await
     {
-        events.send(AgentEvent::Error {
-            message: error.to_string(),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: error.to_string(),
+            })
+            .await;
 
         return;
     }
@@ -290,9 +304,11 @@ async fn logout(
     apply_credentials(session, runtime, catalog, route, environment, events).await;
 
     if let Some((variable, _)) = crate::auth::environment_credential(route.id()) {
-        events.send(AgentEvent::Warning {
-            message: format!("{variable} is set, so the session stays connected"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("{variable} is set, so the session stays connected"),
+            })
+            .await;
     }
 }
 
@@ -313,9 +329,11 @@ async fn apply_credentials(
     runtime.warming.reset().await;
 
     if let Err(error) = session.set_credential(route, api_key.as_deref()) {
-        events.send(AgentEvent::Error {
-            message: format!("cannot switch credentials: {error}"),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("cannot switch credentials: {error}"),
+            })
+            .await;
 
         return;
     }

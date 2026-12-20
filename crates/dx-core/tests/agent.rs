@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dx_core::content::Content;
 use dx_core::error::{AgentError, ProviderError};
-use dx_core::event::{AgentEvent, EventEmitter, SequencedEvent};
+use dx_core::event::{AgentEvent, BoundedEvent, BoundedEventSink, EventEmitter};
 use dx_core::message::Conversation;
 use dx_core::notice::{Notice, ProcessNotice};
 use dx_core::policy::{Mode, Policy};
@@ -343,8 +343,8 @@ impl Tool for ProgressTool {
     }
 
     async fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        ctx.report_progress(b"first chunk");
-        ctx.report_progress(b"second chunk");
+        ctx.report_progress(b"first chunk").await;
+        ctx.report_progress(b"second chunk").await;
 
         Ok(ToolOutput::text("final output"))
     }
@@ -402,7 +402,7 @@ async fn a_model_specific_reasoning_profile_drives_the_request() {
         "done",
     )]));
     let requests = provider.requests();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let mut agent = Agent::new(
         provider,
         Arc::new(ToolRegistry::new()),
@@ -480,7 +480,7 @@ async fn builder_applies_initial_wiring_to_the_first_turn() {
     conversation.push_user_text("covered prompt");
     conversation.push_user_text("kept prompt");
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
 
     agent
         .run(&mut conversation, &emitter, &CancellationToken::new())
@@ -528,7 +528,7 @@ async fn builder_applies_initial_wiring_to_the_first_turn() {
     conversation.push_user_text("covered prompt");
     conversation.push_user_text("kept prompt");
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
 
     agent
         .run(&mut conversation, &emitter, &CancellationToken::new())
@@ -555,13 +555,19 @@ async fn builder_applies_initial_wiring_to_the_first_turn() {
 struct Harness {
     agent: Agent,
     conversation: Conversation,
-    events: mpsc::UnboundedReceiver<SequencedEvent>,
+    events: mpsc::Receiver<BoundedEvent>,
     emitter: EventEmitter,
     cancel: CancellationToken,
 }
 
+fn bounded_channel() -> (EventEmitter, mpsc::Receiver<BoundedEvent>) {
+    let (sink, receiver) = BoundedEventSink::new(256);
+
+    (sink.emitter(CancellationToken::new()), receiver)
+}
+
 fn harness(provider: ScriptedProvider, tools: Vec<Box<dyn Tool>>) -> Harness {
-    let (emitter, events) = EventEmitter::channel();
+    let (emitter, events) = bounded_channel();
 
     let mut registry = ToolRegistry::new();
 
@@ -696,7 +702,7 @@ async fn a_conditional_tool_joins_the_next_request_after_it_became_available() {
         ScriptedProvider::text_step("done"),
     ]);
     let requests = provider.requests();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let mut registry = ToolRegistry::new();
 
     registry.register(FlipTool {
@@ -745,7 +751,7 @@ async fn a_conditional_tool_joins_the_next_request_after_it_became_available() {
 async fn a_conditional_tool_without_configured_guidance_uses_its_description() {
     let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
     let requests = provider.requests();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let mut registry = ToolRegistry::new();
 
     registry.register(ToggledTool {
@@ -815,7 +821,7 @@ async fn a_call_to_an_unavailable_conditional_tool_is_denied_without_running_it(
 async fn a_static_tool_request_carries_no_conditional_section() {
     let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
     let requests = provider.requests();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let mut registry = ToolRegistry::new();
 
     registry.register(CountingTool::new(
@@ -1145,7 +1151,7 @@ async fn plan_mode_denies_mutation_without_dispatch_and_continues() {
         ))],
         Mode::Plan,
     );
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let outcome = agent
@@ -1240,7 +1246,7 @@ async fn plan_mode_denial(tool: Box<dyn Tool>) -> (ToolStatus, String) {
         ScriptedProvider::text_step("understood"),
     ]);
     let agent = agent_with(provider, vec![tool], Mode::Plan);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -1310,7 +1316,7 @@ async fn plan_mode_denies_an_argument_the_tool_refuses_without_running_or_record
     );
     agent.set_journal(journal.clone());
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -1522,7 +1528,7 @@ async fn max_steps_stops_a_runaway_loop() {
         .map(|index| ScriptedProvider::tool_step(vec![call(&format!("call-{index}"), "read_file")]))
         .collect::<Vec<_>>();
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let mut registry = ToolRegistry::new();
 
     registry.register(CountingTool::new(
@@ -1575,7 +1581,7 @@ async fn an_unbounded_turn_runs_past_the_old_default_step_limit() {
 
     steps.push(ScriptedProvider::text_step("done"));
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let mut registry = ToolRegistry::new();
 
     registry.register(CountingTool::new(
@@ -1838,7 +1844,7 @@ async fn steering_never_cancels_calls_and_is_delivered_before_the_next_model_ste
         )],
         dx_core::Mode::Coding,
     );
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let run = agent.run(&mut conversation, &emitter, &cancel);
@@ -1916,7 +1922,7 @@ async fn delivered_steering_emits_one_user_message_and_skips_empty_wake_ups() {
         )],
         dx_core::Mode::Coding,
     );
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let run = agent.run(&mut conversation, &emitter, &cancel);
@@ -1977,7 +1983,7 @@ async fn drained_steering_is_never_delivered() {
         vec!["recalled by the user".to_owned()]
     );
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -2018,7 +2024,7 @@ async fn tool_progress_is_forwarded_with_the_call_id_and_never_replaces_the_resu
         vec![Box::new(ProgressTool)],
         dx_core::Mode::Coding,
     );
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -2069,7 +2075,7 @@ async fn progress_stops_at_the_output_budget_and_announces_truncation() {
 
     context.max_output_bytes = 4;
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let mut conversation = Conversation::new();
     let mut registry = ToolRegistry::new();
 
@@ -2191,7 +2197,7 @@ async fn mode_change_stops_before_dispatching_unstarted_calls() {
         )],
         dx_core::Mode::Coding,
     );
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let run = agent.run(&mut conversation, &emitter, &cancel);
@@ -2230,7 +2236,7 @@ async fn a_switch_is_announced_once_in_the_next_request_only() {
 
     agent.switch_mode(dx_core::Mode::Plan);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -2264,7 +2270,7 @@ async fn startup_resume_and_the_opposite_switch_carry_the_right_notices() {
     ]);
     let requests = provider.requests();
     let mut agent = agent_with(provider, Vec::new(), dx_core::Mode::Coding);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -2317,7 +2323,7 @@ async fn switching_to_the_current_mode_stores_no_notice() {
 
     agent.switch_mode(dx_core::Mode::Plan);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 
@@ -2358,7 +2364,7 @@ async fn separate_compactions_use_distinct_request_prefixes() {
 
     let mut conversation = compactable_conversation(10);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -2412,7 +2418,7 @@ async fn compaction_commits_a_projection_only_after_success() {
 
     let mut conversation = compactable_conversation(10);
 
-    let (emitter, mut _events) = EventEmitter::channel();
+    let (emitter, mut _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -2472,7 +2478,7 @@ async fn compaction_failure_retains_the_original_context_and_stops() {
     let mut conversation = compactable_conversation(10);
 
     let before = conversation.clone();
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let error = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -2581,7 +2587,7 @@ async fn a_failed_compaction_still_journals_its_attempts_and_usage() {
     agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
 
     let mut conversation = compactable_conversation(10);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let error = agent
         .run(&mut conversation, &emitter, &CancellationToken::new())
         .await
@@ -2643,7 +2649,7 @@ async fn provider_usage_is_the_compaction_baseline() {
     }));
 
     let mut conversation = compactable_conversation(9);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -2690,7 +2696,7 @@ async fn a_split_turn_is_summarized_as_two_ordered_segments() {
         agent
     };
     let mut conversation = split_turn_conversation();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -2709,7 +2715,7 @@ async fn a_split_turn_is_summarized_as_two_ordered_segments() {
 
     let calls = seen.len();
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
         .await
@@ -2761,7 +2767,7 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
         agent
     };
     let mut conversation = compactable_conversation(10);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -2783,7 +2789,7 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
         prefix_len: Arc::new(AtomicUsize::new(0)),
     }));
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
         .await
@@ -2905,9 +2911,9 @@ impl dx_core::AgentJournal for FailingJournal {
     async fn record_usage(
         &self,
         usage: &dx_core::UsageRecord,
-    ) -> Result<(), dx_core::JournalError> {
+    ) -> Result<Vec<dx_core::event::AgentEvent>, dx_core::JournalError> {
         self.usage.lock().unwrap().push(usage.clone());
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn record_compaction(
@@ -2977,7 +2983,7 @@ async fn journal_failure_before_attempt_or_assistant_persistence_closes_the_turn
             }),
             Arc::clone(&calls),
         );
-        let (emitter, mut events) = EventEmitter::channel();
+        let (emitter, mut events) = bounded_channel();
         let mut conversation = Conversation::new();
         let error = agent
             .run(&mut conversation, &emitter, &CancellationToken::new())
@@ -3014,7 +3020,7 @@ async fn a_journal_failure_before_dispatch_never_executes_the_tool() {
         ..FailingJournal::default()
     });
     let agent = journalled_agent(journal, Arc::clone(&calls));
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let error = agent
@@ -3041,7 +3047,7 @@ async fn a_result_journal_failure_keeps_the_dispatch_intent_for_resume() {
         ..FailingJournal::default()
     });
     let agent = journalled_agent(Arc::clone(&journal), Arc::clone(&calls));
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let error = agent
@@ -3065,7 +3071,7 @@ async fn a_result_journal_failure_keeps_the_dispatch_intent_for_resume() {
 }
 
 fn assert_journal_turn_failure(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<dx_core::event::SequencedEvent>,
+    events: &mut mpsc::Receiver<BoundedEvent>,
     cause: &str,
 ) -> Vec<AgentEvent> {
     let observed: Vec<_> =
@@ -3120,7 +3126,7 @@ async fn a_result_journal_failure_answers_every_call_it_never_reached() {
 
     agent.set_journal(journal);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     let error = agent
@@ -3174,7 +3180,7 @@ async fn cancelled_compaction_ends_the_turn_as_cancelled_and_retains_the_context
 
         let mut conversation = compactable_conversation(12);
         let before = conversation.clone();
-        let (emitter, mut events) = EventEmitter::channel();
+        let (emitter, mut events) = bounded_channel();
         let cancel = CancellationToken::new();
         let error = agent
             .run(&mut conversation, &emitter, &cancel)
@@ -3243,7 +3249,7 @@ async fn a_window_with_nothing_to_compact_still_runs_the_turn() {
     // into a summarized prefix plus a retained suffix.
     conversation.push_user_text("hello ".repeat(400));
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3305,7 +3311,7 @@ async fn a_configured_compaction_threshold_starts_compaction_earlier() {
     // exists, but they stay under the reserve crossing at 40,000 - 16,384, so
     // only the configured percentage can start compaction here.
     let mut conversation = compactable_conversation(9);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut uncompacted = conversation.clone();
 
@@ -3371,7 +3377,7 @@ async fn an_early_compaction_threshold_with_nothing_to_compact_stays_silent() {
     // summarized prefix and a kept suffix.
     conversation.push_user_text("x".repeat(24_000));
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3542,7 +3548,7 @@ async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
         "the output budget must trigger: {estimated}"
     );
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3642,7 +3648,7 @@ async fn a_provider_context_overflow_forces_compaction_and_retries_to_success() 
         }),
     );
     let mut conversation = compactable_conversation(9);
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3711,7 +3717,7 @@ async fn a_context_overflow_after_a_tool_step_retries_without_replaying_the_tool
         }),
     );
     let mut conversation = compactable_conversation(9);
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3773,7 +3779,7 @@ async fn repeated_context_overflow_is_bounded_and_fails_clearly() {
     );
     let mut conversation = compactable_conversation(9);
     let before = conversation.clone();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let error = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3814,7 +3820,7 @@ async fn overflow_with_a_failing_compaction_retries_with_a_reduced_output_budget
     );
     let mut conversation = compactable_conversation(9);
     let original = conversation.clone();
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3869,7 +3875,7 @@ async fn overflow_with_a_failing_compaction_and_no_output_room_fails_clearly() {
     );
     let mut conversation = compactable_conversation(9);
     let before = conversation.clone();
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let error = agent
         .run(&mut conversation, &emitter, &CancellationToken::new())
         .await
@@ -3916,7 +3922,7 @@ async fn an_oversized_summary_is_capped_before_projection_and_journal() {
     };
     let limit = dx_core::compaction::summary_byte_limit(limits);
     let mut conversation = compactable_conversation(10);
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
@@ -3987,7 +3993,7 @@ async fn tool_results_and_errors_are_bounded_by_the_agent_output_limit() {
         context,
     );
     let mut conversation = Conversation::new();
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4170,7 +4176,7 @@ async fn a_running_turn_publishes_what_it_sent() {
     let mut conversation = Conversation::new();
     conversation.push_user_text("first prompt");
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4197,7 +4203,7 @@ async fn a_step_builds_one_projection_for_the_request_and_the_snapshot() {
     let mut conversation = Conversation::new();
     conversation.push_user_text("first prompt");
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4258,7 +4264,7 @@ async fn a_projection_summary_rides_the_system_prompt_not_the_messages() {
     conversation.push_user_text("covered prompt");
     conversation.push_user_text("kept prompt");
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4317,7 +4323,7 @@ async fn a_side_request_does_not_consume_a_pending_mode_change() {
     let side = agent.side_request(&conversation, "what does plan mode deny?");
     assert!(!side.system.contains("mode"), "{}", side.system);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4376,7 +4382,7 @@ async fn mode_prompts_follow_committed_policy_and_live_replacement() {
         "new plan base\nThe new plan rules.".to_owned(),
     );
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4644,7 +4650,7 @@ impl Provider for StallingProvider {
 
 #[tokio::test]
 async fn a_cancelled_response_never_commits_its_continuation() {
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let agent = Agent::new(
         Arc::new(StallingProvider {
@@ -4826,7 +4832,7 @@ async fn a_summary_never_receives_continuation_state() {
         continuation(),
     )]));
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
 
     agent
@@ -4895,8 +4901,8 @@ impl dx_core::journal::AgentJournal for GatedJournal {
     async fn record_usage(
         &self,
         _usage: &dx_core::journal::UsageRecord,
-    ) -> Result<(), dx_core::JournalError> {
-        Ok(())
+    ) -> Result<Vec<dx_core::event::AgentEvent>, dx_core::JournalError> {
+        Ok(Vec::new())
     }
 
     async fn record_compaction(
@@ -4924,7 +4930,7 @@ async fn a_turn_start_hides_the_previous_turns_snapshot_until_it_dispatches() {
     let journal = Arc::new(GatedJournal::default());
     agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
 
-    let (emitter, _events) = EventEmitter::channel();
+    let (emitter, _events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
     conversation.push_user_text("first prompt");
@@ -5065,8 +5071,9 @@ impl dx_core::AgentJournal for OrderJournal {
     async fn record_usage(
         &self,
         usage: &dx_core::journal::UsageRecord,
-    ) -> Result<(), dx_core::JournalError> {
-        self.push(format!("usage:{}", usage.request_id))
+    ) -> Result<Vec<dx_core::event::AgentEvent>, dx_core::JournalError> {
+        self.push(format!("usage:{}", usage.request_id))?;
+        Ok(Vec::new())
     }
 
     async fn record_compaction(
@@ -5438,7 +5445,7 @@ async fn observe_batch(scenario: &BatchScenario) -> BatchObservation {
 
     agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
 
-    let (emitter, mut events) = EventEmitter::channel();
+    let (emitter, mut events) = bounded_channel();
     let cancel = CancellationToken::new();
     let mut conversation = Conversation::new();
 

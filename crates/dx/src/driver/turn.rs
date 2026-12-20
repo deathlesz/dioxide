@@ -173,17 +173,19 @@ async fn defer_prompt(
     runtime.queue.add(prompt, &session.journal, events).await;
 
     if attachments.is_empty() {
-        events.send(AgentEvent::Warning { message });
+        events.send(AgentEvent::Warning { message }).await;
 
         return;
     }
 
     queue::restore_selected(runtime, attachments, events);
-    events.send(AgentEvent::Warning {
-        message: format!(
-            "{message}; the prompt was queued without its images, which are back in the draft"
-        ),
-    });
+    events
+        .send(AgentEvent::Warning {
+            message: format!(
+                "{message}; the prompt was queued without its images, which are back in the draft"
+            ),
+        })
+        .await;
 }
 
 /// `TuiCommand::Handoff`: run the briefing turn and seed the next session.
@@ -195,17 +197,22 @@ pub(super) async fn handoff(
     events: &Events,
 ) {
     if !session_has_model(session) {
-        events.send(AgentEvent::Warning {
-            message: "no model is selected: choose one with /model before handing off".to_owned(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: "no model is selected: choose one with /model before handing off"
+                    .to_owned(),
+            })
+            .await;
 
         return;
     }
 
     if let Some(pending) = discovery.pending() {
-        events.send(AgentEvent::Warning {
-            message: pending.message().to_owned(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: pending.message().to_owned(),
+            })
+            .await;
 
         return;
     }
@@ -252,9 +259,11 @@ pub(super) async fn activate_skill_command(
 
     if let Some(pending) = discovery.pending() {
         runtime.pending_skill_turn = true;
-        events.send(AgentEvent::Warning {
-            message: pending.message().to_owned(),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: pending.message().to_owned(),
+            })
+            .await;
 
         return;
     }
@@ -287,7 +296,7 @@ async fn activate_skill(
     let document = match session.skills.load(name) {
         Ok(document) => document,
         Err(message) => {
-            events.send(AgentEvent::Error { message });
+            events.send(AgentEvent::Error { message }).await;
 
             return false;
         }
@@ -300,16 +309,18 @@ async fn activate_skill(
     ) {
         Ok(formatted) => formatted,
         Err(message) => {
-            events.send(AgentEvent::Error { message });
+            events.send(AgentEvent::Error { message }).await;
 
             return false;
         }
     };
 
     if truncated {
-        events.send(AgentEvent::Warning {
-            message: format!("skill `{name}` was truncated to fit the output limit"),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!("skill `{name}` was truncated to fit the output limit"),
+            })
+            .await;
     }
 
     let message = Message::user_text(text.clone());
@@ -322,9 +333,11 @@ async fn activate_skill(
             })
             .await
     {
-        events.send(AgentEvent::Error {
-            message: format!("cannot record the skill message: {error}"),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("cannot record the skill message: {error}"),
+            })
+            .await;
 
         return false;
     }
@@ -394,7 +407,7 @@ async fn submit_prompt(
             // The composer already marked this submission as a turn. A select
             // that fails closed starts no turn, so the frontend must receive the
             // normal error that abandons that waiting state.
-            events.send(AgentEvent::Error { message });
+            events.send(AgentEvent::Error { message }).await;
 
             return false;
         }
@@ -431,9 +444,11 @@ async fn submit_prompt(
         };
 
         if let Err(error) = written {
-            events.send(AgentEvent::Error {
-                message: format!("the session journal stopped accepting input: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("the session journal stopped accepting input: {error}"),
+                })
+                .await;
             // Nothing was journaled, so the named images never left the draft:
             // restore their tokens before reporting the refusal.
             queue::restore_selected(runtime, attachment_ids, events);
@@ -454,12 +469,14 @@ async fn submit_prompt(
     // left the draft's pending images untouched above.
     runtime.attachments.consume(attachment_ids);
     session.conversation.push(message);
-    events.send(AgentEvent::UserMessage {
-        text,
-        source,
-        images,
-        delivery_id: None,
-    });
+    events
+        .send(AgentEvent::UserMessage {
+            text,
+            source,
+            images,
+            delivery_id: None,
+        })
+        .await;
 
     true
 }
@@ -484,10 +501,12 @@ pub(super) async fn execute_turn(
     events: &Events,
 ) -> Result<TurnOutcome, dx_core::AgentError> {
     if let Err(error) = session.record_turn_route().await {
-        if !runtime.report_journal_failure(session, events) {
-            events.send(AgentEvent::Error {
-                message: error.to_string(),
-            });
+        if !runtime.report_journal_failure(session, events).await {
+            events
+                .send(AgentEvent::Error {
+                    message: error.to_string(),
+                })
+                .await;
         }
         return Err(error);
     }
@@ -497,7 +516,7 @@ pub(super) async fn execute_turn(
         .and_then(|journal| journal.failure())
         .map(str::to_owned)
     {
-        runtime.report_journal_failure(session, events);
+        runtime.report_journal_failure(session, events).await;
         return Err(dx_core::AgentError::Journal(cause));
     }
 
@@ -519,10 +538,13 @@ pub(super) async fn execute_turn(
     let mut conversation = std::mem::take(&mut session.conversation);
 
     let outcome = {
-        let turn_events = events.agent().with_provider_failures(
-            runtime.frontend.provider_failures(),
-            session.selected_route().id(),
-        );
+        let turn_events = events
+            .agent()
+            .scoped(cancel.clone())
+            .with_provider_failures(
+                runtime.frontend.provider_failures(),
+                session.selected_route().id(),
+            );
         let run = session.agent.run(&mut conversation, &turn_events, &cancel);
 
         tokio::pin!(run);
@@ -609,7 +631,7 @@ async fn handle_while_running(
             // Esc stops the coordinator's own turn, not the swarm: the members
             // work in their own contexts, and Ctrl-C is the interrupt that
             // pauses them with it.
-            interrupt_turn(session, events);
+            interrupt_turn(session, events).await;
         }
         TuiCommand::CancelAll => {
             cancel.cancel();
@@ -627,9 +649,11 @@ async fn handle_while_running(
         | TuiCommand::ChatGptPaste(_)
         | TuiCommand::ChatGptCancel => {}
         TuiCommand::SaveApiKey { .. } | TuiCommand::ChatGptLogin | TuiCommand::Logout { .. } => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before logging in/out".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before logging in/out".to_owned(),
+                })
+                .await;
         }
         TuiCommand::SelectModel(model) => {
             super::invalidate_usage_limits(
@@ -637,12 +661,14 @@ async fn handle_while_running(
                 runtime,
                 crate::metrics::limits::MODEL_CHANGED_REASON,
             );
-            events.send(AgentEvent::Warning {
-                message: format!(
-                    "model `{}` will be applied at the next turn boundary",
-                    model.label()
-                ),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: format!(
+                        "model `{}` will be applied at the next turn boundary",
+                        model.label()
+                    ),
+                })
+                .await;
             runtime.boundary.model = Some(model);
         }
         TuiCommand::SetReasoningEffort(effort) => {
@@ -671,7 +697,7 @@ async fn handle_while_running(
                 events.send(AgentEvent::Warning {
                     message: "a prompt queued during a turn cannot carry images; the images are back in the draft"
                         .to_owned(),
-                });
+                }).await;
             }
 
             runtime.queue.add(prompt, journal, events).await;
@@ -681,29 +707,39 @@ async fn handle_while_running(
         }
         TuiCommand::NewSession { mode, seed } => {
             runtime.boundary.new_session = Some((mode, seed));
-            events.send(AgentEvent::Warning {
-                message: "the new session starts at the turn boundary".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "the new session starts at the turn boundary".to_owned(),
+                })
+                .await;
         }
         TuiCommand::ResumeSession(_) => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before switching sessions".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before switching sessions".to_owned(),
+                })
+                .await;
         }
         TuiCommand::Fork => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before forking".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before forking".to_owned(),
+                })
+                .await;
         }
         TuiCommand::Handoff => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before handing off".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before handing off".to_owned(),
+                })
+                .await;
         }
         TuiCommand::Rewind { .. } => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before rewinding".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before rewinding".to_owned(),
+                })
+                .await;
         }
         TuiCommand::Btw { id, question } => {
             // Use only the last request dispatched by this turn.
@@ -746,14 +782,16 @@ async fn handle_while_running(
         TuiCommand::InspectProcess { request, id } => {
             processes::publish_detail(processes, &runtime.processes, request, id);
         }
-        TuiCommand::ProcessView(id) => processes::view(processes, id, events),
+        TuiCommand::ProcessView(id) => processes::view(processes, id, events).await,
         TuiCommand::ProcessStop(id) => {
             processes::stop(processes, &runtime.processes, id, events).await;
         }
         TuiCommand::ActivateSkill { .. } => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before loading a skill".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before loading a skill".to_owned(),
+                })
+                .await;
         }
         // Finishing only pauses members and journals, so it is allowed while the
         // session's own turn runs. Starting a swarm submits the coordinator's own
@@ -764,9 +802,11 @@ async fn handle_while_running(
             super::swarm::finish(session, events).await;
         }
         TuiCommand::Swarm(_) => {
-            events.send(AgentEvent::Warning {
-                message: "finish the current turn before changing the swarm".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "finish the current turn before changing the swarm".to_owned(),
+                })
+                .await;
         }
         // A message to a member is delivered now: it never touches this turn's
         // conversation, and the member may be waiting for it.
@@ -827,18 +867,23 @@ pub(super) async fn handle_turn_end(
         mode::switch(session, mode, &mut discovery.mcp, events).await;
     }
 
-    let handoff = runtime.boundary.handoff.take().and_then(|boundary| {
+    let handoff = if let Some(boundary) = runtime.boundary.handoff.take() {
         let brief = handoff_seed(result, &session.conversation, boundary);
 
         if brief.is_none() {
-            events.send(AgentEvent::Warning {
-                message: "the handoff produced no brief; no new session was started by the handoff"
-                    .to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message:
+                        "the handoff produced no brief; no new session was started by the handoff"
+                            .to_owned(),
+                })
+                .await;
         }
 
         brief
-    });
+    } else {
+        None
+    };
 
     // Resolve both intents before replacing the conversation. An explicit
     // `/new` wins over a handoff brief, so only one session switch can happen.
@@ -870,7 +915,7 @@ pub(super) async fn handle_turn_end(
 ///
 /// Swarm members and plain children are counted apart: `/swarm finish` ends a
 /// swarm, and would be wrong advice for a child that is not on its board.
-pub(super) fn interrupt_turn(session: &Session, events: &Events) {
+pub(super) async fn interrupt_turn(session: &Session, events: &Events) {
     let Some(state) = &session.agents else {
         return;
     };
@@ -891,7 +936,7 @@ pub(super) fn interrupt_turn(session: &Session, events: &Events) {
         ),
     };
 
-    events.send(AgentEvent::Warning { message });
+    events.send(AgentEvent::Warning { message }).await;
 }
 
 /// Pause every member the session started, and say how many were paused.
@@ -914,12 +959,14 @@ pub(super) async fn pause_children(session: &Session, events: &Events) {
     if paused > 0 {
         state.swarm.note_user_pause();
 
-        events.send(AgentEvent::Warning {
-            message: format!(
-                "paused {paused} child agent{}; their worktrees were kept",
-                if paused == 1 { "" } else { "s" }
-            ),
-        });
+        events
+            .send(AgentEvent::Warning {
+                message: format!(
+                    "paused {paused} child agent{}; their worktrees were kept",
+                    if paused == 1 { "" } else { "s" }
+                ),
+            })
+            .await;
     }
 }
 
@@ -937,7 +984,7 @@ pub(super) async fn deliver_queued_notices(
     events: &Events,
     include_process: bool,
 ) -> Result<bool, ()> {
-    if runtime.report_journal_failure(session, events) {
+    if runtime.report_journal_failure(session, events).await {
         return Err(());
     }
 
@@ -959,9 +1006,11 @@ pub(super) async fn deliver_queued_notices(
                 )
                 .await
             {
-                events.send(AgentEvent::Error {
-                    message: format!("could not deliver an agent report: {error}"),
-                });
+                events
+                    .send(AgentEvent::Error {
+                        message: format!("could not deliver an agent report: {error}"),
+                    })
+                    .await;
 
                 return Err(());
             }
@@ -999,9 +1048,11 @@ pub(super) async fn deliver_queued_notices(
             )
             .await
         {
-            events.send(AgentEvent::Error {
-                message: format!("could not deliver a process notice: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("could not deliver a process notice: {error}"),
+                })
+                .await;
 
             return Err(());
         }

@@ -37,12 +37,15 @@ impl Events {
     }
 
     /// Publish one public event.
-    pub(super) fn send(&self, event: AgentEvent) {
-        self.agent.send(event);
+    pub(super) async fn send(&self, event: AgentEvent) {
+        self.agent.send(event).await;
     }
 
     /// Publish one frontend-only message, stamped with the stream position it
     /// has to keep relative to the agent events around it.
+    ///
+    /// Legacy control stamping for the unmigrated UI loop; the actor uses the
+    /// bounded session publisher for transitions instead.
     pub(super) fn control(&self, control: UiControl) {
         let seq = self.agent.next_seq();
 

@@ -104,9 +104,11 @@ impl Queue {
         if let Some(journal) = journal
             && let Err(error) = journal.queue_add(id.clone(), text.clone()).await
         {
-            events.send(AgentEvent::Error {
-                message: format!("could not record the queued follow-up: {error}"),
-            });
+            events
+                .send(AgentEvent::Error {
+                    message: format!("could not record the queued follow-up: {error}"),
+                })
+                .await;
 
             return;
         }
@@ -221,9 +223,11 @@ impl Attachments {
         events: &Events,
     ) {
         let Some(journal) = journal else {
-            events.send(AgentEvent::Warning {
-                message: "attachments require a saved session".to_owned(),
-            });
+            events
+                .send(AgentEvent::Warning {
+                    message: "attachments require a saved session".to_owned(),
+                })
+                .await;
 
             return;
         };
@@ -248,9 +252,11 @@ impl Attachments {
         match result {
             Ok(image) => {
                 if let Err(error) = journal.record_attachment(image.clone()).await {
-                    events.send(AgentEvent::Error {
-                        message: format!("could not record the attachment: {error}"),
-                    });
+                    events
+                        .send(AgentEvent::Error {
+                            message: format!("could not record the attachment: {error}"),
+                        })
+                        .await;
 
                     return;
                 }
@@ -265,7 +271,7 @@ impl Attachments {
                 self.pending.push(image);
             }
             Err(error) => {
-                events.send(AgentEvent::Warning { message: error });
+                events.send(AgentEvent::Warning { message: error }).await;
             }
         }
     }
@@ -299,15 +305,19 @@ impl Attachments {
             }
             Ok(Err(error)) => {
                 if !error.is_silent() {
-                    events.send(AgentEvent::Warning {
-                        message: error.to_string(),
-                    });
+                    events
+                        .send(AgentEvent::Warning {
+                            message: error.to_string(),
+                        })
+                        .await;
                 }
             }
             Err(error) => {
-                events.send(AgentEvent::Warning {
-                    message: format!("clipboard task failed: {error}"),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message: format!("clipboard task failed: {error}"),
+                    })
+                    .await;
             }
         }
     }
@@ -332,9 +342,11 @@ pub(super) async fn retract(session: &Session, runtime: &mut Runtime, events: &E
     if let Some(journal) = &session.journal
         && let Err(error) = journal.queue_retract().await
     {
-        events.send(AgentEvent::Error {
-            message: format!("could not retract pending input: {error}"),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("could not retract pending input: {error}"),
+            })
+            .await;
         return;
     }
 
@@ -404,9 +416,11 @@ pub(super) async fn remove(
     if let Some(journal) = journal
         && let Err(error) = journal.record_attachment_removed(id.to_owned()).await
     {
-        events.send(AgentEvent::Error {
-            message: format!("could not record the image removal: {error}"),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("could not record the image removal: {error}"),
+            })
+            .await;
         emit_attachment(events, &image);
 
         return;

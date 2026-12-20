@@ -82,7 +82,7 @@ impl CatalogRun {
         }));
     }
 
-    pub(super) fn finish(
+    pub(super) async fn finish(
         &mut self,
         session: &mut Session,
         result: Result<Catalog, String>,
@@ -94,11 +94,11 @@ impl CatalogRun {
         self.task = None;
         self.generation += 1;
 
-        publish_catalog(session, result, &self.snapshot_tx, lifecycle, events);
+        publish_catalog(session, result, &self.snapshot_tx, lifecycle, events).await;
         lifecycle.publish_context(session);
     }
 
-    pub(super) fn apply_ready(
+    pub(super) async fn apply_ready(
         &mut self,
         session: &mut Session,
         lifecycle: &Lifecycle,
@@ -108,13 +108,16 @@ impl CatalogRun {
             return;
         };
         match receiver.try_recv() {
-            Ok(result) => self.finish(session, result, lifecycle, events),
-            Err(oneshot::error::TryRecvError::Closed) => self.finish(
-                session,
-                Err("the model catalog task stopped unexpectedly".into()),
-                lifecycle,
-                events,
-            ),
+            Ok(result) => self.finish(session, result, lifecycle, events).await,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.finish(
+                    session,
+                    Err("the model catalog task stopped unexpectedly".into()),
+                    lifecycle,
+                    events,
+                )
+                .await
+            }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
     }
@@ -166,7 +169,7 @@ pub(super) async fn seed_catalog(
     });
 }
 
-fn publish_catalog(
+async fn publish_catalog(
     session: &mut Session,
     result: Result<Catalog, String>,
     catalog_tx: &watch::Sender<CatalogSnapshot>,
@@ -188,15 +191,17 @@ fn publish_catalog(
             // simply absent; the other provider's models still work.
             for warning in &catalog.warnings {
                 tracing::warn!(target: "dx::driver", "provider catalog unavailable");
-                events.send(AgentEvent::Warning {
-                    message: warning.clone(),
-                });
+                events
+                    .send(AgentEvent::Warning {
+                        message: warning.clone(),
+                    })
+                    .await;
             }
 
             match session.apply_catalog(Ok(catalog)) {
                 Ok(Some(message)) => {
                     tracing::warn!(target: "dx::driver", "model metadata warning");
-                    events.send(AgentEvent::Warning { message });
+                    events.send(AgentEvent::Warning { message }).await;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -208,7 +213,7 @@ fn publish_catalog(
                         message: format!(
                             "model metadata loaded, but its limits could not be applied: {error}"
                         ),
-                    });
+                    }).await;
                 }
             }
 
@@ -259,15 +264,17 @@ pub(super) async fn apply_model(
     lifecycle: &Lifecycle,
 ) {
     if let Err(error) = session.select_model_from_row(&model.id, model.provider.as_deref()) {
-        events.send(AgentEvent::Error {
-            message: format!("cannot select model `{}`: {error}", model.label()),
-        });
+        events
+            .send(AgentEvent::Error {
+                message: format!("cannot select model `{}`: {error}", model.label()),
+            })
+            .await;
 
         return;
     }
 
     if let Some(message) = session.take_selection_warning() {
-        events.send(AgentEvent::Warning { message });
+        events.send(AgentEvent::Warning { message }).await;
     }
 
     let selected = session.agent.model().to_owned();

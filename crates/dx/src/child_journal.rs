@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use dx_core::event::AgentEvent;
 use dx_core::journal::{
     AgentJournal, CompactionRecord, JournalError, ModelAttempt, ReasoningRecord, UsageRecord,
 };
@@ -556,7 +557,7 @@ impl AgentJournal for ChildJournal {
         .await
     }
 
-    async fn record_usage(&self, usage: &UsageRecord) -> Result<(), JournalError> {
+    async fn record_usage(&self, usage: &UsageRecord) -> Result<Vec<AgentEvent>, JournalError> {
         {
             let mut total = self
                 .usage
@@ -567,22 +568,6 @@ impl AgentJournal for ChildJournal {
         }
 
         self.record("usage", usage).await?;
-
-        // Metered for every member that belongs to a swarm; the hub ignores
-        // records from anyone else.
-        let tap = self
-            .spend
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-
-        if let Some(tap) = tap {
-            tap.record_spend(
-                &AgentId::new(self.agent.clone()),
-                usage.usage.cost_usd.as_deref().and_then(Decimal::parse),
-            )
-            .await;
-        }
 
         // The ledger is shared with the root session so per-agent cost is
         // attributed in one place. A ledger failure must not stop the child: the
@@ -606,7 +591,26 @@ impl AgentJournal for ChildJournal {
             }
         }
 
-        Ok(())
+        // Metered for every member that belongs to a swarm; the hub ignores
+        // records from anyone else. Enforcement completes before returning;
+        // returned notifications belong to the caller's cancellation scope.
+        let tap = self
+            .spend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+
+        let notifications = if let Some(tap) = tap {
+            tap.record_spend(
+                &AgentId::new(self.agent.clone()),
+                usage.usage.cost_usd.as_deref().and_then(Decimal::parse),
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        Ok(notifications)
     }
 
     async fn record_compaction(&self, projection: &CompactionRecord) -> Result<(), JournalError> {

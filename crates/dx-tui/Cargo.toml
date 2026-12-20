@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 dx-core.workspace = true
+dx-session.workspace = true
 async-trait.workspace = true
 ratatui.workspace = true
 ratatui-image.workspace = true

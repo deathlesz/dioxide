@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dx_core::board::{
-    self, ALL, Addressee, COORDINATOR, DX, Post, render_notice, resolve_mentions,
+    self, ALL, Addressee, COORDINATOR, DX, Mentioned, Post, render_notice, resolve_mentions,
 };
 use dx_core::event::{AgentEvent, EventEmitter};
 use dx_core::subagent::{
@@ -87,7 +87,9 @@ pub struct FinishedSwarm {
 /// nowhere else.
 #[async_trait]
 pub trait SpendTap: Send + Sync {
-    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>);
+    /// Account for a spend and return display events for the caller to publish
+    /// in its own cancellation scope.
+    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) -> Vec<AgentEvent>;
 }
 
 /// The spend tap a journal holds.
@@ -114,11 +116,22 @@ impl std::fmt::Debug for WeakSpendTap {
 
 #[async_trait]
 impl SpendTap for WeakSpendTap {
-    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) {
+    async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) -> Vec<AgentEvent> {
         if let Some(hub) = self.0.upgrade() {
-            hub.record_spend(agent, cost).await;
+            return hub.record_spend(agent, cost).await;
         }
+
+        Vec::new()
     }
+}
+
+/// The live delivery half of one board post, after its durable state is
+/// committed and before members or the coordinator are notified.
+struct PostDelivery {
+    swarm: String,
+    roster: Vec<Addressee>,
+    mentioned: Mentioned,
+    wake_members: bool,
 }
 
 /// One swarm and everything that belongs to it.
@@ -330,10 +343,12 @@ impl SwarmHub {
         })
         .await;
 
-        self.events.send(AgentEvent::SwarmStarted {
-            name: name.clone(),
-            budget_usd,
-        });
+        self.events
+            .send(AgentEvent::SwarmStarted {
+                name: name.clone(),
+                budget_usd,
+            })
+            .await;
         self.changed.notify_one();
 
         Ok(name)
@@ -633,7 +648,13 @@ impl SwarmHub {
     /// only while it is a member. An unknown cost counts as zero and is warned
     /// about once; exhaustion is announced once and soft-stops the members that
     /// are working.
-    pub async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) {
+    /// Account for a spend against the active swarm.
+    ///
+    /// The budget, the journal records, the exhaustion post, and any soft stop
+    /// all finish before this returns. Display events are returned for the
+    /// caller to publish in its own cancellation scope, so a full stream can
+    /// never hold accounting or enforcement back.
+    pub async fn record_spend(&self, agent: &AgentId, cost: Option<Decimal>) -> Vec<AgentEvent> {
         let counted = if agent.is_root() {
             let seen = self.root_seen.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -643,13 +664,13 @@ impl SwarmHub {
         };
 
         if !counted {
-            return;
+            return Vec::new();
         }
 
         let recorded = {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard.as_mut().filter(|swarm| swarm.is_active()) else {
-                return;
+                return Vec::new();
             };
 
             let before = swarm.spent();
@@ -679,10 +700,12 @@ impl SwarmHub {
             .await;
         }
 
+        let mut notifications = Vec::new();
+
         match outcome {
             SpendOutcome::Ok => {
                 if changed {
-                    self.events.send(AgentEvent::SwarmBudget {
+                    notifications.push(AgentEvent::SwarmBudget {
                         name,
                         budget_usd: budget.render(),
                         spent_usd: spent.render(),
@@ -691,17 +714,27 @@ impl SwarmHub {
                 }
             }
             SpendOutcome::UnknownCost => {
-                self.events.send(AgentEvent::Warning {
+                notifications.push(AgentEvent::Warning {
                     message: "swarm spend excludes requests with unknown cost".to_owned(),
                 });
             }
             SpendOutcome::Exhausted => {
-                self.events.send(AgentEvent::SwarmBudget {
+                notifications.push(AgentEvent::SwarmBudget {
                     name: name.clone(),
                     budget_usd: budget.render(),
                     spent_usd: spent.render(),
                     exhausted: true,
                 });
+
+                // Enforcement is part of accounting, not of display: the soft
+                // stop takes effect before anything waits for stream capacity.
+                let working: Vec<AgentId> = self
+                    .working_members()
+                    .into_iter()
+                    .map(|snapshot| snapshot.id)
+                    .collect();
+
+                self.registry.soft_stop(&working);
 
                 let text = format!(
                     "@all budget of ${} exhausted (${} spent); working members pause after their \
@@ -712,17 +745,13 @@ impl SwarmHub {
 
                 // Nobody is woken by this one: at exhaustion a wake would be the
                 // next turn's spend.
-                let _ = self.publish(DX, text, false, false).await;
-
-                let working: Vec<AgentId> = self
-                    .working_members()
-                    .into_iter()
-                    .map(|snapshot| snapshot.id)
-                    .collect();
-
-                self.registry.soft_stop(&working);
+                if let Ok((_, posted)) = self.publish_owned(DX, text, false, false).await {
+                    notifications.extend(posted);
+                }
             }
         }
+
+        notifications
     }
 
     /// Raise the budget, and tell the coordinator what is still paused.
@@ -757,13 +786,6 @@ impl SwarmHub {
         })
         .await;
 
-        self.events.send(AgentEvent::SwarmBudget {
-            name: name.clone(),
-            budget_usd: budget_usd.clone(),
-            spent_usd: spent.render(),
-            exhausted: false,
-        });
-
         let paused = self
             .paused_members()
             .into_iter()
@@ -787,22 +809,29 @@ impl SwarmHub {
         // note about the budget and not as one of its own posts. The paused
         // members it names are told nothing: they continue when someone
         // messages them.
-        self.publish_to(DX, vec![COORDINATOR.to_owned()], text, false, false)
+        let (_, posted) = self
+            .publish_to_owned(DX, vec![COORDINATOR.to_owned()], text, false, false)
             .await?;
+        let mut notifications = vec![AgentEvent::SwarmBudget {
+            name,
+            budget_usd,
+            spent_usd: spent.render(),
+            exhausted: false,
+        }];
+        notifications.extend(posted);
+        self.publish_notifications(notifications).await;
 
         Ok(())
     }
 
-    /// Mark the swarm done: it still accepts posts, and the watchdog stops.
-    pub async fn mark_done(&self) {
+    /// Mark the swarm done and journal the transition, returning its name.
+    async fn mark_done_transition(&self) -> Option<String> {
         let name = {
             let mut guard = self.lock_swarm();
-            let Some(swarm) = guard.as_mut() else {
-                return;
-            };
+            let swarm = guard.as_mut()?;
 
             if swarm.phase() != SwarmPhase::Live {
-                return;
+                return None;
             }
 
             swarm.mark_done();
@@ -811,7 +840,15 @@ impl SwarmHub {
 
         self.append(JournalRecord::SwarmDone { name: name.clone() })
             .await;
-        self.events.send(AgentEvent::SwarmDone { name });
+        Some(name)
+    }
+
+    /// Mark the swarm done: it still accepts posts, and the watchdog stops.
+    #[cfg(test)]
+    pub async fn mark_done(&self) {
+        if let Some(name) = self.mark_done_transition().await {
+            self.events.send(AgentEvent::SwarmDone { name }).await;
+        }
     }
 
     /// Finish the swarm, returning what `/swarm finish` reports.
@@ -839,11 +876,13 @@ impl SwarmHub {
         })
         .await;
 
-        self.events.send(AgentEvent::SwarmFinished {
-            name: name.clone(),
-            spent_usd: spent.render(),
-            integration_branch: self.integration().and_then(|worktree| worktree.branch),
-        });
+        self.events
+            .send(AgentEvent::SwarmFinished {
+                name: name.clone(),
+                spent_usd: spent.render(),
+                integration_branch: self.integration().and_then(|worktree| worktree.branch),
+            })
+            .await;
         self.changed.notify_one();
 
         Some(FinishedSwarm {
@@ -1195,6 +1234,19 @@ impl SwarmHub {
     /// addressed to the members it names quotes its own header on the next chase
     /// and delivers a coordinator-only instruction to them. A member's or the
     /// coordinator's own post is addressed by its text through [`Self::publish`].
+    async fn publish_owned(
+        &self,
+        from: &str,
+        text: String,
+        done: bool,
+        wake_members: bool,
+    ) -> Result<(dx_tools::board_tools::Posted, Vec<AgentEvent>), String> {
+        let to = board::mentions(&text);
+
+        self.publish_to_owned(from, to, text, done, wake_members)
+            .await
+    }
+
     async fn publish_to(
         &self,
         from: &str,
@@ -1203,6 +1255,54 @@ impl SwarmHub {
         done: bool,
         wake_members: bool,
     ) -> Result<dx_tools::board_tools::Posted, String> {
+        let (mut posted, notifications, context) =
+            self.post_owned(from, to, text, done, wake_members).await?;
+
+        self.publish_notifications(notifications).await;
+        self.deliver_post(&mut posted, context);
+
+        Ok(posted)
+    }
+
+    async fn publish_notifications(&self, notifications: Vec<AgentEvent>) {
+        for event in notifications {
+            self.events.send(event).await;
+        }
+    }
+
+    /// Number, journal, and deliver one post without awaiting display capacity.
+    ///
+    /// Every durable and live state change—including the `SwarmDone` transition
+    /// of a final post—finishes before the returned notifications are published
+    /// in their original order by the caller.
+    async fn publish_to_owned(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+        wake_members: bool,
+    ) -> Result<(dx_tools::board_tools::Posted, Vec<AgentEvent>), String> {
+        let (mut posted, notifications, context) =
+            self.post_owned(from, to, text, done, wake_members).await?;
+
+        self.deliver_post(&mut posted, context);
+
+        Ok((posted, notifications))
+    }
+
+    /// Mutate the board, journal the post and any `SwarmDone` transition, and
+    /// return the display events in their original order. Delivery to members
+    /// and the coordinator happens after those events are published by the
+    /// caller, or immediately for the notification-only callers.
+    async fn post_owned(
+        &self,
+        from: &str,
+        to: Vec<String>,
+        text: String,
+        done: bool,
+        wake_members: bool,
+    ) -> Result<(dx_tools::board_tools::Posted, Vec<AgentEvent>, PostDelivery), String> {
         // The roster is read before the board lock: the registry lock is never
         // taken while the swarm lock is held.
         let roster = self.roster();
@@ -1239,7 +1339,7 @@ impl SwarmHub {
         })
         .await;
 
-        self.events.send(AgentEvent::BoardPosted {
+        let mut notifications = vec![AgentEvent::BoardPosted {
             swarm: swarm.clone(),
             id: post.id,
             at_ms: post.at_ms,
@@ -1247,13 +1347,39 @@ impl SwarmHub {
             to: post.to.clone(),
             text: post.text.clone(),
             done: post.done,
-        });
+        }];
 
-        if done {
-            self.mark_done().await;
+        if done && let Some(name) = self.mark_done_transition().await {
+            notifications.push(AgentEvent::SwarmDone { name });
         }
 
-        let mut errors = Vec::new();
+        let context = PostDelivery {
+            swarm,
+            roster,
+            mentioned,
+            wake_members,
+        };
+
+        Ok((
+            dx_tools::board_tools::Posted {
+                post,
+                errors: Vec::new(),
+                unmatched: Vec::new(),
+            },
+            notifications,
+            context,
+        ))
+    }
+
+    fn deliver_post(&self, posted: &mut dx_tools::board_tools::Posted, context: PostDelivery) {
+        let PostDelivery {
+            swarm,
+            roster,
+            mentioned,
+            wake_members,
+        } = context;
+
+        posted.unmatched = mentioned.unmatched.clone();
 
         if wake_members {
             for member in &roster {
@@ -1273,7 +1399,7 @@ impl SwarmHub {
                     // starts, one that waits for a slot, or one behind the turn
                     // already running — so the swarm moved again.
                     Ok(_) => self.note_swarm_moved(),
-                    Err(error) => errors.push(error),
+                    Err(error) => posted.errors.push(error),
                 }
             }
         }
@@ -1290,7 +1416,7 @@ impl SwarmHub {
                 let fresh = notices.is_none();
 
                 if fresh {
-                    *notices = Some(swarm.clone());
+                    *notices = Some(swarm);
                 }
 
                 fresh
@@ -1305,12 +1431,6 @@ impl SwarmHub {
         // the event this published above.
 
         self.changed.notify_one();
-
-        Ok(dx_tools::board_tools::Posted {
-            post,
-            errors,
-            unmatched: mentioned.unmatched,
-        })
     }
 
     /// Wake the driver's idle loop, if it attached one.
@@ -1739,8 +1859,11 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    use dx_core::swarm::SwarmPhase;
+
     use super::{COORDINATOR, DX, SwarmHub, derive_swarm_name};
     use crate::children::SessionBinding;
+    use crate::runtime::stream::Publisher;
     use dx_core::board::USER;
 
     fn dollars(value: &str) -> dx_core::usage::Decimal {
@@ -2051,6 +2174,14 @@ mod tests {
             self.hub
                 .view()
                 .and_then(|view| dx_core::usage::Decimal::parse(&view.spent_usd))
+        }
+
+        /// Account for a spend and publish the display events in the fixture's
+        /// stream, as an application producer does.
+        async fn spend(&self, agent: &AgentId, cost: Option<dx_core::usage::Decimal>) {
+            for event in self.hub.record_spend(agent, cost).await {
+                self.hub.events.send(event).await;
+            }
         }
 
         fn inputs(&self) -> Vec<(String, String)> {
@@ -2535,10 +2666,7 @@ mod tests {
         fixture.start().await;
 
         for _ in 0..3 {
-            fixture
-                .hub
-                .record_spend(&AgentId::root(), Some(dollars("0")))
-                .await;
+            fixture.spend(&AgentId::root(), Some(dollars("0"))).await;
         }
 
         assert_eq!(
@@ -2555,10 +2683,7 @@ mod tests {
             "an unchanged spend is not announced"
         );
 
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1.20")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1.20"))).await;
 
         assert_eq!(
             fixture.journaled("swarm_spend"),
@@ -2935,10 +3060,7 @@ mod tests {
         let mut fixture = Fixture::running();
 
         // Before `/swarm`, the root's requests are not the swarm's spend.
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("4")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("4"))).await;
         assert_eq!(fixture.spent(), None);
 
         let swarm = fixture.start().await;
@@ -2946,25 +3068,16 @@ mod tests {
         fixture.register("a2", None, None);
         fixture.quiet().await;
 
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1.50")))
-            .await;
-        fixture
-            .hub
-            .record_spend(&AgentId::new("a1"), Some(dollars("1")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1.50"))).await;
+        fixture.spend(&AgentId::new("a1"), Some(dollars("1"))).await;
         // A plain child is not part of the swarm.
-        fixture
-            .hub
-            .record_spend(&AgentId::new("a2"), Some(dollars("3")))
-            .await;
+        fixture.spend(&AgentId::new("a2"), Some(dollars("3"))).await;
 
         assert_eq!(fixture.spent(), Some(dollars("2.50")));
 
         // An unknown cost counts as zero and is warned about once.
-        fixture.hub.record_spend(&AgentId::root(), None).await;
-        fixture.hub.record_spend(&AgentId::root(), None).await;
+        fixture.spend(&AgentId::root(), None).await;
+        fixture.spend(&AgentId::root(), None).await;
 
         let warnings = fixture
             .events()
@@ -2991,10 +3104,7 @@ mod tests {
 
         fixture.held(2).await;
 
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1.20")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1.20"))).await;
 
         let exhausted: Vec<_> = fixture
             .posts()
@@ -3064,10 +3174,7 @@ mod tests {
         );
 
         // Spending past the new budget reports exhaustion again, once.
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("2")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("2"))).await;
 
         let exhausted = fixture
             .posts()
@@ -3149,10 +3256,7 @@ mod tests {
         let swarm = fixture.start().await;
         fixture.register("a1", Some("worker-1"), Some(&swarm));
         fixture.quiet().await;
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1.20")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1.20"))).await;
 
         let finished = fixture.hub.finish().await.expect("finished");
 
@@ -3252,10 +3356,7 @@ mod tests {
 
         let swarm = fixture.start().await;
 
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("3")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("3"))).await;
 
         let error = fixture
             .hub
@@ -3414,10 +3515,7 @@ mod tests {
         tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
 
         // The coordinator spends the whole budget on its own turns.
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("5")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("5"))).await;
         assert!(fixture.hub.is_exhausted());
 
         assert!(
@@ -3495,10 +3593,7 @@ mod tests {
             .post(COORDINATOR, "@all the brief".to_owned(), false)
             .await
             .expect("posted");
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1"))).await;
 
         let restored = fixture.hub.lock_swarm().clone();
         let fresh = Fixture::running();
@@ -3618,10 +3713,7 @@ mod tests {
             .expect("posted");
         fixture.quiet().await;
 
-        fixture
-            .hub
-            .record_spend(&AgentId::root(), Some(dollars("1")))
-            .await;
+        fixture.spend(&AgentId::root(), Some(dollars("1"))).await;
         fixture
             .hub
             .raise_budget(dollars("6"))
@@ -3856,5 +3948,96 @@ mod tests {
             fixture.hub.watchdog_step().await,
             "the chase comes back once the coordinator is idle"
         );
+    }
+    /// Cancelling a final post while display capacity is full must not leave the
+    /// journaled `BoardPost` without its matching `SwarmDone` transition.
+    #[tokio::test]
+    async fn saturated_final_post_cancellation_keeps_live_and_replayed_swarms_equal() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let paths = crate::state::StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
+        };
+        let journal = Arc::new(
+            crate::session::SessionJournal::pending(
+                &paths,
+                dir.path(),
+                Some("openrouter:vendor/model".to_owned()),
+                Mode::Coding,
+                ReasoningEffort::Default,
+                None,
+                None,
+            )
+            .expect("journal"),
+        );
+        let registry = AgentRegistry::new(AgentLimits::default());
+        let binding = Arc::new(Mutex::new(SessionBinding {
+            id: journal.id().to_string(),
+            journal: Some(Arc::clone(&journal)),
+        }));
+        let (publisher, receiver) = Publisher::open(1);
+        let session_cancel = CancellationToken::new();
+        let events = EventEmitter::from_sink(Arc::new(publisher), session_cancel);
+        let hub = Arc::new(SwarmHub::new(
+            registry,
+            binding,
+            events,
+            Arc::new(Mutex::new(None)),
+            false,
+            dollars("5"),
+        ));
+
+        let _ = hub
+            .start("finish under backpressure", dollars("5"))
+            .await
+            .expect("the swarm starts");
+        assert_eq!(receiver.len(), 1, "the capacity-one stream is full");
+
+        let posting = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            posting
+                .post(COORDINATOR, "@all the work is done".to_owned(), true)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(paths.journal_path(journal.id().as_str()))
+                    .unwrap_or_default();
+
+                if text.contains("\"kind\":\"swarm_done\"")
+                    || text.contains("\"kind\": \"swarm_done\"")
+                {
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the final transition is journaled before publication");
+
+        task.abort();
+        let _ = task.await;
+        journal.sync().await.expect("journal sync");
+        assert_eq!(receiver.len(), 1, "publication never got consumer progress");
+
+        let live = hub.view().expect("the live swarm");
+        assert_eq!(live.phase, SwarmPhase::Done, "live state is done");
+        assert!(
+            live.posts.last().is_some_and(|post| post.done),
+            "the final post is live"
+        );
+
+        let replayed =
+            crate::session::load_read_only(&paths, journal.id()).expect("the journal replays");
+        let replayed = replayed.swarm.expect("the replayed swarm");
+        assert_eq!(
+            replayed.phase(),
+            SwarmPhase::Done,
+            "replay reaches the same done transition"
+        );
+        assert_eq!(replayed.board().posts(), live.posts);
     }
 }
