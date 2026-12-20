@@ -1315,14 +1315,7 @@ impl Agent {
         conversation: &mut Conversation,
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
-        let text = notice.render();
-        let message = Message::user_text(text);
-
-        self.journal
-            .record_message(&message)
-            .await
-            .map_err(|error| AgentError::Journal(error.0))?;
-        conversation.push(message);
+        self.record_notice(&notice, conversation).await?;
 
         match notice {
             Notice::Agent(notice) => {
@@ -1343,6 +1336,25 @@ impl Agent {
             // queued notice only puts it in front of the model.
             Notice::Board { .. } => {}
         }
+
+        Ok(())
+    }
+
+    /// Commit a notice without publishing it. A session actor uses this
+    /// boundary to acknowledge admission before announcing committed notices.
+    pub async fn record_notice(
+        &self,
+        notice: &Notice,
+        conversation: &mut Conversation,
+    ) -> Result<(), AgentError> {
+        let text = notice.render();
+        let message = Message::user_text(text);
+
+        self.journal
+            .record_message(&message)
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
+        conversation.push(message);
 
         Ok(())
     }

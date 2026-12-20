@@ -9,7 +9,7 @@ use dx_core::agent::{Agent, AgentConfig, AgentModelProfile, SystemPrompts};
 use dx_core::context::{Projection, resolve_output_budget};
 use dx_core::message::Conversation;
 use dx_core::policy::{Mode, Policy};
-use dx_core::provider::{ModelInfo, Provider};
+use dx_core::provider::{ModelInfo, Provider, ReasoningEffort, ReasoningProfile};
 
 use dx_core::SpawnContext;
 use dx_core::question::QuestionRouter;
@@ -185,28 +185,27 @@ impl Session {
             }
         }
 
-        let settings = &self.prompt_inputs.settings;
-        let mut tools = (*self.base_tools).clone();
-
-        hub.register_into(&mut tools);
-        // An `mcp__` name in `tools.disabled` is resolved against the live
-        // registry now that the servers have settled. A name that matches
-        // nothing is a warning: a server may legitimately be down for this run.
-        for name in &settings.tool_disabled {
-            if dx_mcp::is_mcp_name(name) && tools.get(name).is_none() {
-                let message =
-                    format!("`tools.disabled` names `{name}`, which no running MCP server offers");
-
-                tracing::warn!(target: "dx::mcp", "disabled MCP tool unavailable");
-
-                if let Some(events) = events {
-                    events
-                        .send(dx_core::event::AgentEvent::Warning { message })
-                        .await;
-                }
+        for message in self.replace_mcp(hub) {
+            if let Some(events) = events {
+                events
+                    .send(dx_core::event::AgentEvent::Warning { message })
+                    .await;
             }
         }
+    }
 
+    /// Install immediately, but format disabled-tool warnings only as the
+    /// consumer advances. Capture names, never live connections, across cutovers.
+    pub(crate) fn replace_mcp(
+        &mut self,
+        hub: dx_mcp::McpHub,
+    ) -> impl Iterator<Item = String> + use<> {
+        let inputs = Arc::clone(&self.prompt_inputs);
+        let settings = &inputs.settings;
+        let mut tools = (*self.base_tools).clone();
+        hub.register_into(&mut tools);
+        let offered: std::collections::HashSet<String> =
+            hub.tool_names().into_iter().map(str::to_owned).collect();
         withhold_tools(&mut tools, settings);
 
         let instructions = &self.prompt_inputs.instructions;
@@ -226,6 +225,21 @@ impl Session {
         }
 
         self.mcp = hub;
+
+        let mut previous = None;
+        std::iter::from_fn(move || {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let disabled = &inputs.settings.tool_disabled;
+            let start = previous.as_ref().map_or(Unbounded, Excluded);
+            let name = disabled
+                .range::<String, _>((start, Unbounded))
+                .find(|name| dx_mcp::is_mcp_name(name) && !offered.contains(*name))?;
+            previous = Some(name.clone());
+            tracing::warn!(target: "dx::mcp", "disabled MCP tool unavailable");
+            Some(format!(
+                "`tools.disabled` names `{name}`, which no running MCP server offers"
+            ))
+        })
     }
 
     /// Swap the provider credentials at a turn boundary.
@@ -287,7 +301,10 @@ impl Session {
         self.publish_catalog();
 
         let model = self.agent.model().to_owned();
-        self.select_resolved(&model, self.selected_route())
+        let route = self.selected_route();
+        let selection = self.preview_model_selection(&model, route)?;
+
+        Ok(self.install_model_selection(selection))
     }
 
     /// Hand the current catalog to the child spawner, so a pin resolves against
@@ -367,7 +384,9 @@ impl Session {
     /// Switch models using only the exact metadata for the selected pin.
     pub fn select_model(&mut self, model: &str) -> Result<Option<String>, String> {
         let pin = ModelPin::parse(model)?;
-        self.select_resolved(&pin.model, pin.route)
+        let selection = self.preview_model_selection(&pin.model, pin.route)?;
+
+        Ok(self.install_model_selection(selection))
     }
 
     pub fn select_model_from_row(
@@ -375,16 +394,44 @@ impl Session {
         model: &str,
         provider: Option<&str>,
     ) -> Result<(), String> {
-        let warning = match provider {
-            Some(provider) => {
-                let pin = ModelPin::from_pair(provider, model)?;
-                self.select_resolved(&pin.model, pin.route)?
-            }
-            None => self.select_model(model)?,
+        let Some(provider) = provider else {
+            self.select_model(model)?;
+
+            return Ok(());
         };
-        self.selection_warning = warning;
+
+        let pin = ModelPin::from_pair(provider, model)?;
+        let selection = self.preview_model_selection(&pin.model, pin.route)?;
+        self.selection_warning = self.install_model_selection(selection);
 
         Ok(())
+    }
+
+    /// Validate and resolve an exact pin without touching live state.
+    pub(crate) fn preview_model_pin(&self, pin: &ModelPin) -> Result<ModelSelection, String> {
+        self.preview_model_selection(&pin.model, pin.route)
+    }
+
+    /// Install a selection that was validated before any durable write.
+    ///
+    /// Returns the capability or metadata warning the legacy selection path
+    /// reports, without failing: every fallible decision happened in preview.
+    pub(crate) fn install_model_selection(&mut self, selection: ModelSelection) -> Option<String> {
+        *self
+            .route_cell
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = selection.route;
+
+        let capability_warning = self.agent.set_model_profile(selection.profile);
+        let clamp_warning = self
+            .agent
+            .set_reasoning_profile(selection.reasoning_profile);
+        self.agent.set_reasoning_effort(selection.effective_effort);
+
+        let warning = selection.warning.or(capability_warning).or(clamp_warning);
+        self.selection_warning = warning.clone();
+
+        warning
     }
 
     /// The warning the last [`Self::select_model_from_row`] produced.
@@ -392,8 +439,11 @@ impl Session {
         self.selection_warning.take()
     }
 
-    /// The shared body of every model switch.
-    fn select_resolved(&mut self, requested: &str, route: Route) -> Result<Option<String>, String> {
+    fn preview_model_selection(
+        &self,
+        requested: &str,
+        route: Route,
+    ) -> Result<ModelSelection, String> {
         let pin = ModelPin {
             route,
             model: requested.to_owned(),
@@ -408,14 +458,6 @@ impl Session {
         let resolved = pin.resolve(&self.model_catalog, limits)?;
         let selected_model = resolved.model;
         let context_limit = resolved.context_limit;
-
-        *self
-            .route_cell
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = route;
-        // The percentage is resolved for the model now in use, so a switch to a
-        // model with no entry returns to the global value instead of keeping the
-        // one it left.
         let profile = AgentModelProfile {
             model: selected_model.clone(),
             context_limit: Some(context_limit),
@@ -426,29 +468,63 @@ impl Session {
             supports_images: resolved.supports_images,
             supports_reasoning: resolved.supports_reasoning,
         };
-        let capability_warning = self.agent.set_model_profile(profile);
 
-        let mut warning = capability_warning;
-        let clamp_warning = self.agent.set_reasoning_profile(resolved.reasoning_profile);
+        let previous_effort = self.agent.reasoning_effort();
+        let mut effective_effort = previous_effort;
+        let mut warning = None;
 
-        if warning.is_none() {
-            warning = clamp_warning;
+        if resolved.supports_reasoning == Some(false)
+            && effective_effort != ReasoningEffort::Default
+        {
+            effective_effort = ReasoningEffort::Default;
+            warning = Some(format!(
+                "model `{selected_model}` does not advertise reasoning; reasoning effort was \
+                 reset to default"
+            ));
         }
 
-        if warning.is_some() {
-            return Ok(warning);
+        let clamped = resolved.reasoning_profile.clamp(effective_effort);
+        if clamped != effective_effort {
+            let clamp_warning = Some(format!(
+                "model `{selected_model}` does not offer reasoning level `{}`; using `{}`",
+                effective_effort.label(),
+                clamped.label()
+            ));
+
+            if warning.is_none() {
+                warning = clamp_warning;
+            }
+
+            effective_effort = clamped;
         }
 
-        if catalog_missing && self.catalog == CatalogState::Loaded {
-            return Ok(Some(format!(
+        if warning.is_none() && catalog_missing && self.catalog == CatalogState::Loaded {
+            warning = Some(format!(
                 "model `{requested}` was not found in the model catalog; using a \
                  {context_limit}-token context window. Set [agent] context_limit or use /model \
                  <route:model-id> to change it"
-            )));
+            ));
         }
 
-        Ok(None)
+        Ok(ModelSelection {
+            model: selected_model,
+            route,
+            profile,
+            reasoning_profile: resolved.reasoning_profile,
+            effective_effort,
+            warning,
+        })
     }
+}
+
+/// A fully resolved, validated model switch that has not touched live state.
+pub(crate) struct ModelSelection {
+    pub(crate) model: String,
+    route: Route,
+    profile: AgentModelProfile,
+    reasoning_profile: ReasoningProfile,
+    pub(crate) effective_effort: ReasoningEffort,
+    warning: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -472,6 +548,8 @@ pub struct AgentEnv {
     pub paths: crate::state::StatePaths,
     pub ledger: Option<Arc<crate::usage::UsageLedger>>,
     pub events: dx_core::event::EventEmitter,
+    /// The session actor's bounded publisher, when this session runs under one.
+    pub publisher: Option<crate::runtime::stream::Publisher>,
     /// Task records from a resumed session, ready for `TaskGraph::restore`.
     pub tasks: Vec<dx_core::task::TaskRecord>,
     /// The member roster a resumed session left behind. Nothing in it runs
@@ -522,6 +600,14 @@ pub async fn build(
 /// can run `/login`; no request is made until then.
 pub async fn build_interactive(inputs: SessionInputs<'_>) -> Result<Session, BuildError> {
     build_with(inputs, true, None).await
+}
+
+/// Build for the runtime actor, which settles MCP startup off the actor loop.
+pub(crate) async fn build_for_runtime(
+    inputs: SessionInputs<'_>,
+    skills: Option<Arc<SkillCatalog>>,
+) -> Result<Session, BuildError> {
+    build_with(inputs, true, skills).await
 }
 
 /// Build a session from the inputs and the MCP startup timing the entry picked.
@@ -1030,7 +1116,10 @@ async fn add_pinned_metadata(
 /// unavailable server must not take the agent with it, and the model simply
 /// does not see that server's tools. Registration and prompt rebuilding happen
 /// in [`Session::install_mcp`], which the deferred and inline paths share.
-async fn start_mcp(settings: &Settings, context: &ToolContext) -> (dx_mcp::McpHub, Vec<String>) {
+pub(crate) async fn start_mcp(
+    settings: &Settings,
+    context: &ToolContext,
+) -> (dx_mcp::McpHub, Vec<String>) {
     if settings.mcp_servers.is_empty() {
         return (dx_mcp::McpHub::new(), Vec::new());
     }
@@ -1435,6 +1524,7 @@ pub(crate) mod tests {
                 paths,
                 ledger: None,
                 events,
+                publisher: None,
                 tasks: Vec::new(),
                 members: Vec::new(),
                 swarm: None,

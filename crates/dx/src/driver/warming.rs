@@ -44,7 +44,7 @@ pub(super) struct ActiveWarming {
 }
 
 /// Driver-owned warming scheduler and in-flight task handle.
-pub(super) struct Warming {
+pub(crate) struct Warming {
     settings: WarmingSettings,
     namespace: SessionId,
     seq: u64,
@@ -58,7 +58,7 @@ pub(super) struct Warming {
 }
 
 impl Warming {
-    pub(super) fn new(settings: WarmingSettings) -> Self {
+    pub(crate) fn new(settings: WarmingSettings) -> Self {
         Self {
             settings,
             namespace: crate::session::new_session_id(),
@@ -76,7 +76,7 @@ impl Warming {
 
     /// Record the start of a normal (non-warming) model turn or compaction,
     /// resetting both the active warming window and the miss breaker.
-    pub(super) fn record_normal_activity(&mut self, started_at: Instant) {
+    pub(crate) fn record_normal_activity(&mut self, started_at: Instant) {
         self.window_start = Some(started_at);
         self.last_request_at = Some(started_at);
         self.halted_on_miss = false;
@@ -180,7 +180,7 @@ impl Warming {
 
     /// Cancel and await any in-flight warming request without clearing the
     /// session's warming window.
-    pub(super) async fn stop_active(&mut self) {
+    pub(crate) async fn stop_active(&mut self) {
         if let Some(active) = self.active.take() {
             active.cancel.cancel();
 
@@ -191,7 +191,7 @@ impl Warming {
     }
 
     /// Cancel any in-flight warming request and clear all session timers.
-    pub(super) async fn reset(&mut self) {
+    pub(crate) async fn reset(&mut self) {
         self.stop_active().await;
         self.window_start = None;
         self.last_request_at = None;

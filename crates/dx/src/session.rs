@@ -433,6 +433,30 @@ pub enum SessionError {
     #[error("cannot access session storage: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("session is busy: {0}")]
+    Busy(String),
+
+    #[error("session is locked: {0}")]
+    Locked(String),
+
+    #[error("session storage error: {0}")]
+    Storage(String),
+
+    #[error("session is closed")]
+    Closed,
+
+    #[error(transparent)]
+    Provider(#[from] dx_core::ProviderError),
+
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
+
+    #[error("turn failed: {0}")]
+    Agent(dx_core::AgentError),
+
     #[error("invalid session id `{0}`")]
     InvalidId(String),
 
@@ -477,6 +501,16 @@ impl From<SessionError> for JournalError {
     }
 }
 
+impl From<dx_core::AgentError> for SessionError {
+    fn from(error: dx_core::AgentError) -> Self {
+        match error {
+            dx_core::AgentError::Provider(error) => Self::Provider(error),
+            dx_core::AgentError::Journal(message) => Self::Storage(message),
+            other => Self::Agent(other),
+        }
+    }
+}
+
 /// What a journal needs to know before it touches the disk.
 ///
 /// Frozen at construction so a lazily created journal can materialize from any
@@ -516,6 +550,8 @@ struct JournalWriter {
     barriers: AtomicU64,
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_next_write_containing: Mutex<Option<String>>,
     /// Held by a test that needs to observe what the caller does before its
     /// record lands on disk.
     #[cfg(test)]
@@ -578,6 +614,8 @@ impl JournalWriter {
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_next_write_containing: Mutex::new(None),
+            #[cfg(test)]
             hold_next_write: Mutex::new(None),
         }
     }
@@ -586,6 +624,23 @@ impl JournalWriter {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    #[cfg(test)]
+    fn fail_matching_write(&self, line: &[u8]) -> bool {
+        let mut guard = self
+            .fail_next_write_containing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let matched = guard
+            .as_ref()
+            .is_some_and(|needle| String::from_utf8_lossy(line).contains(needle.as_str()));
+
+        if matched {
+            *guard = None;
+        }
+
+        matched
     }
 
     fn write(
@@ -735,6 +790,86 @@ pub(crate) fn root_session_ids(paths: &StatePaths) -> Result<Vec<SessionId>, Str
     Ok(ids)
 }
 
+/// A journal opened under its writer lock before any accepted repair.
+///
+/// Clearing the writer lock is not enough: a caller deciding whether a session
+/// may be resumed must inspect the accepted prefix without changing the file's
+/// bytes. Calling [`Self::accept`] applies the pending tail repair, tightens the
+/// journal's permissions, and returns the live writer.
+pub struct JournalCandidate {
+    paths: StatePaths,
+    id: SessionId,
+    ledger: Arc<UsageLedger>,
+    file: File,
+    _lock: nix::fcntl::Flock<File>,
+    repair: load::TrailingRepair,
+    journal_path: PathBuf,
+    loaded: LoadedSession,
+}
+
+impl std::fmt::Debug for JournalCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournalCandidate")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl JournalCandidate {
+    /// The validated prefix a resume policy inspects before accepting it.
+    pub fn loaded(&self) -> &LoadedSession {
+        &self.loaded
+    }
+
+    /// Apply the pending tail repair and install the writer.
+    pub async fn accept(self) -> Result<(SessionJournal, LoadedSession), SessionError> {
+        tokio::task::spawn_blocking(move || self.accept_blocking())
+            .await
+            .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+    }
+
+    fn accept_blocking(mut self) -> Result<(SessionJournal, LoadedSession), SessionError> {
+        load::apply_trailing_repair(&mut self.file, self.repair)?;
+        ensure_private_file(&self.journal_path)?;
+
+        let Self {
+            paths,
+            id,
+            ledger,
+            file,
+            _lock,
+            repair: _,
+            journal_path: _,
+            loaded,
+        } = self;
+        let journal = SessionJournal {
+            params: Arc::new(JournalParams {
+                id: id.clone(),
+                paths: paths.clone(),
+                project_root: loaded.header.project_root.clone(),
+                model: loaded.model.clone(),
+                mode: loaded.mode,
+                reasoning_effort: loaded.reasoning_effort,
+                provider: loaded.provider.clone(),
+                ledger: Some(ledger),
+            }),
+            writer: Arc::new(JournalWriter::new(WriterState::Healthy(OpenJournal {
+                file,
+                _lock,
+                // Accepting synced and repaired the tail before returning.
+                unsynced: false,
+            }))),
+            spend: Mutex::new(None),
+            metrics: Arc::new(crate::metrics::SessionMetricsSink::at(
+                paths.metrics_path(id.as_str()),
+                id.as_str(),
+            )),
+        };
+
+        Ok((journal, loaded))
+    }
+}
+
 /// The single writer for one session journal.
 ///
 /// The identifier exists from the moment the journal is requested; the journal
@@ -829,18 +964,34 @@ impl SessionJournal {
         project_root: &Path,
         ledger: Arc<UsageLedger>,
     ) -> Result<(Self, LoadedSession), SessionError> {
-        let (paths, id, project_root) = (paths.clone(), id.clone(), project_root.to_owned());
-        tokio::task::spawn_blocking(move || Self::open_blocking(&paths, &id, &project_root, ledger))
-            .await
-            .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+        let candidate = Self::open_candidate(paths, id, project_root, ledger).await?;
+        candidate.accept().await
     }
 
-    fn open_blocking(
+    /// Acquire the writer lock and inspect a session without repairing its tail.
+    ///
+    /// The candidate keeps the lock held until it is accepted or dropped, so a
+    /// resume policy can validate the loaded prefix before any journal mutation.
+    pub async fn open_candidate(
         paths: &StatePaths,
         id: &SessionId,
         project_root: &Path,
         ledger: Arc<UsageLedger>,
-    ) -> Result<(Self, LoadedSession), SessionError> {
+    ) -> Result<JournalCandidate, SessionError> {
+        let (paths, id, project_root) = (paths.clone(), id.clone(), project_root.to_owned());
+        tokio::task::spawn_blocking(move || {
+            Self::open_candidate_blocking(&paths, &id, &project_root, ledger)
+        })
+        .await
+        .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
+    }
+
+    fn open_candidate_blocking(
+        paths: &StatePaths,
+        id: &SessionId,
+        project_root: &Path,
+        ledger: Arc<UsageLedger>,
+    ) -> Result<JournalCandidate, SessionError> {
         let dir = paths.session_dir(id.as_str());
         let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -867,33 +1018,18 @@ impl SessionJournal {
                     error.into()
                 }
             })?;
-        let loaded = load::repair_trailing(&mut file, &path, project_root)?;
-        ensure_private_file(&path)?;
-        let journal = Self {
-            params: Arc::new(JournalParams {
-                id: id.clone(),
-                paths: paths.clone(),
-                project_root: loaded.header.project_root.clone(),
-                model: loaded.model.clone(),
-                mode: loaded.mode,
-                reasoning_effort: loaded.reasoning_effort,
-                provider: loaded.provider.clone(),
-                ledger: Some(ledger),
-            }),
-            writer: Arc::new(JournalWriter::new(WriterState::Healthy(OpenJournal {
-                file,
-                _lock: lock,
-                // Resume repaired and synced the tail before returning.
-                unsynced: false,
-            }))),
-            spend: Mutex::new(None),
-            metrics: Arc::new(crate::metrics::SessionMetricsSink::at(
-                paths.metrics_path(id.as_str()),
-                id.as_str(),
-            )),
-        };
+        let (loaded, repair) = load::inspect_trailing(&mut file, &path, project_root)?;
 
-        Ok((journal, loaded))
+        Ok(JournalCandidate {
+            paths: paths.clone(),
+            id: id.clone(),
+            ledger,
+            file,
+            _lock: lock,
+            repair,
+            journal_path: path,
+            loaded,
+        })
     }
 
     /// Install the swarm spend meter this journal feeds.
@@ -941,6 +1077,16 @@ impl SessionJournal {
     #[cfg(test)]
     pub(crate) fn fail_next_write_for_test(&self) {
         self.writer.fail_next_write.store(true, Ordering::Relaxed);
+    }
+
+    /// Fail the next record write whose rendered bytes contain `needle`.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write_containing_for_test(&self, needle: impl Into<String>) {
+        *self
+            .writer
+            .fail_next_write_containing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(needle.into());
     }
 
     /// Hold the next record write until the returned handle is released.
@@ -1070,6 +1216,11 @@ impl SessionJournal {
             }
 
             writer.write(&params, rendered.as_deref(), |file, line| {
+                #[cfg(test)]
+                if writer.fail_matching_write(line) {
+                    return Err(std::io::Error::other("injected journal write failure"));
+                }
+
                 #[cfg(test)]
                 if writer.fail_next_write.swap(false, Ordering::Relaxed) {
                     return Err(std::io::Error::other("injected journal write failure"));
@@ -3275,7 +3426,8 @@ mod extra_tests {
         bytes.extend(&line[..line.len() - 1]);
         std::fs::write(&path, &bytes).unwrap();
         let mut file = super::open_private_append(&path).unwrap();
-        let torn = super::load::repair_trailing(&mut file, &path, &project).unwrap();
+        let (torn, repair) = super::load::inspect_trailing(&mut file, &path, &project).unwrap();
+        super::load::apply_trailing_repair(&mut file, repair).unwrap();
         assert!(torn.conversation.messages().is_empty());
         assert_eq!(torn.queued[0].text, "follow up");
 

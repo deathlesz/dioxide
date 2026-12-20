@@ -273,8 +273,7 @@ impl ChildInputs<'_> {
             ledger: env.ledger.clone(),
             registry: agents.clone(),
             events: env.events.clone(),
-            // Wired to the session actor's bounded stream in the actor migration.
-            publisher: None,
+            publisher: env.publisher.clone(),
             wake: Arc::clone(&wake),
             swarm: Arc::clone(&swarm),
         };

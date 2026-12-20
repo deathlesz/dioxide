@@ -121,7 +121,7 @@ pub(crate) fn startup_target(
 }
 
 /// The swarm whose mode lock is in force, if one is active.
-pub(super) fn active_swarm(session: &Session) -> Option<String> {
+pub(crate) fn active_swarm(session: &Session) -> Option<String> {
     session
         .agents
         .as_ref()
@@ -136,7 +136,7 @@ pub(super) async fn switch(session: &mut Session, mode: Mode, mcp: &mut McpRun, 
         return;
     }
 
-    let replaces_hub = mcp.recipe.is_some() || !session.mcp.states().is_empty();
+    let replaces_hub = super::mcp::replaces_hub(mcp.recipe.as_ref(), session);
     if blocked_for_session(session, mode, replaces_hub, events).await {
         return;
     }
@@ -171,37 +171,46 @@ pub(super) async fn switch(session: &mut Session, mode: Mode, mcp: &mut McpRun, 
 ///
 /// A child that is merely sleeping or paused blocks nothing: it keeps the mode
 /// it was spawned in, whatever the parent switches to.
-pub(super) async fn blocked_for_session(
-    session: &Session,
-    mode: Mode,
-    replaces_hub: bool,
-    events: &Events,
-) -> bool {
+pub(crate) fn switch_refusal(session: &Session, mode: Mode, replaces_hub: bool) -> Option<String> {
     if session.mode == mode {
-        return false;
+        return None;
     }
 
-    let message = if let Some(swarm) = active_swarm(session) {
-        lock_message(&swarm)
+    if let Some(swarm) = active_swarm(session) {
+        Some(lock_message(&swarm))
     } else if mode == Mode::Plan && running_processes(&session.processes) {
-        "stop the managed coding process(es), then retry entering plan mode".to_owned()
+        Some("stop the managed coding process(es), then retry entering plan mode".to_owned())
     } else if replaces_hub
         && session
             .agents
             .as_ref()
             .is_some_and(|state| state.registry.working() != 0)
     {
-        "wait for the working child agents to end their turns (or pause them), then retry \
-         switching modes: the switch replaces the MCP servers they share"
-            .to_owned()
+        Some(
+            "wait for the working child agents to end their turns (or pause them), then retry \
+             switching modes: the switch replaces the MCP servers they share"
+                .to_owned(),
+        )
     } else {
-        return false;
-    };
-    events.send(AgentEvent::Warning { message }).await;
-    true
+        None
+    }
 }
 
-fn running_processes(processes: &ManagedProcesses) -> bool {
+pub(super) async fn blocked_for_session(
+    session: &Session,
+    mode: Mode,
+    replaces_hub: bool,
+    events: &Events,
+) -> bool {
+    if let Some(message) = switch_refusal(session, mode, replaces_hub) {
+        events.send(AgentEvent::Warning { message }).await;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn running_processes(processes: &ManagedProcesses) -> bool {
     processes
         .list()
         .iter()

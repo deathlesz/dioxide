@@ -688,7 +688,7 @@ pub(super) fn skill_name(text: &str) -> Option<&str> {
 ///
 /// The spawner state is created before the driver exists, so the wake is
 /// attached here rather than passed in at construction.
-pub(super) fn attach_idle_wake(
+pub(crate) fn attach_idle_wake(
     state: &Arc<crate::spawner::SpawnerState>,
     wake: Arc<tokio::sync::Notify>,
 ) {

@@ -20,7 +20,7 @@ use super::events::Events;
 use super::lifecycle::{self, Adoption};
 use super::{Discovery, Runtime, mode};
 use crate::compose::Session;
-use crate::session::{SessionError, SessionId, SessionJournal};
+use crate::session::{LoadedSession, SessionError, SessionId, SessionJournal};
 use crate::state::StatePaths;
 
 /// `TuiCommand::NewSession`: start a fresh journal, keeping the current model.
@@ -55,6 +55,47 @@ pub(super) async fn fork_command(
     events: &Events,
 ) {
     fork_session(session, runtime, discovery, events).await;
+}
+
+/// Why a resume candidate cannot be adopted, preserving the legacy warning/error split.
+pub(crate) enum ResumePolicyError {
+    Model(String),
+    Mode(String),
+}
+
+/// The model, reasoning mode, and lock check a resumed journal must pass.
+pub(crate) struct ResumePolicy {
+    pub pin: crate::model_select::ModelPin,
+    pub mode: Mode,
+}
+
+/// Validate a loaded journal against the session that would adopt it.
+///
+/// The actor and the legacy driver both use this one policy check, so a lock,
+/// plan ceiling, or saved-pin refusal cannot drift between them.
+pub(crate) fn resume_policy(
+    session: &Session,
+    loaded: &LoadedSession,
+) -> Result<ResumePolicy, ResumePolicyError> {
+    let id = loaded.header.id.as_str();
+    let pin =
+        crate::model_select::ModelPin::saved(loaded.provider.as_deref(), loaded.model.as_deref())
+            .map_err(|error| {
+            ResumePolicyError::Model(format!("cannot resume session {id}: {error}"))
+        })?;
+    let mode = mode::resume_target(
+        loaded.mode,
+        loaded.swarm.as_ref(),
+        &loaded.members,
+        session.mode,
+    )
+    .map_err(ResumePolicyError::Mode)?;
+
+    if let Some(message) = mode::switch_refusal(session, mode, false) {
+        return Err(ResumePolicyError::Mode(message));
+    }
+
+    Ok(ResumePolicy { pin, mode })
 }
 
 /// Why the active session cannot be forked right now, if it cannot.
@@ -556,37 +597,19 @@ async fn resume_session(
     .await
     {
         Ok((journal, loaded)) => {
-            let pin = match crate::model_select::ModelPin::saved(
-                loaded.provider.as_deref(),
-                loaded.model.as_deref(),
-            ) {
-                Ok(pin) => pin,
-                Err(error) => {
-                    events
-                        .send(AgentEvent::Error {
-                            message: format!("cannot resume session {id}: {error}"),
-                        })
-                        .await;
-                    return;
-                }
-            };
             // Resume may tighten the mode, but cannot bypass the Plan boundary
             // or a live swarm recorded in the journal it is opening.
-            let mode = match mode::resume_target(
-                loaded.mode,
-                loaded.swarm.as_ref(),
-                &loaded.members,
-                session.mode,
-            ) {
-                Ok(mode) => mode,
-                Err(message) => {
+            let ResumePolicy { pin, mode } = match resume_policy(session, &loaded) {
+                Ok(policy) => policy,
+                Err(ResumePolicyError::Model(message)) => {
+                    events.send(AgentEvent::Error { message }).await;
+                    return;
+                }
+                Err(ResumePolicyError::Mode(message)) => {
                     events.send(AgentEvent::Warning { message }).await;
                     return;
                 }
             };
-            if mode::blocked_for_session(session, mode, false, events).await {
-                return;
-            }
 
             // The resumed session starts without the old session's MCP tools.
             discovery.mcp.stop_for_session_switch(session, events).await;

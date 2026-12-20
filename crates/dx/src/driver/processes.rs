@@ -68,10 +68,6 @@ impl Processes {
         !self.notices.is_empty()
     }
 
-    pub(super) fn take_notices(&mut self) -> Vec<ProcessNotice> {
-        std::mem::take(&mut self.notices)
-    }
-
     pub(super) fn clear_notices(&mut self) {
         self.notices.clear();
     }

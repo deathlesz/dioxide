@@ -30,9 +30,10 @@ mod events;
 mod frontend;
 mod handoff;
 mod lifecycle;
-mod mcp;
+pub(crate) mod mcp;
 pub(crate) mod mode;
 mod model;
+pub(crate) mod notices;
 mod processes;
 mod queue;
 mod rewind;
@@ -41,23 +42,28 @@ mod swarm;
 mod turn;
 mod warming;
 
+pub(crate) use lifecycle::{Adoption, bind as bind_session, session_has_model};
+pub(crate) use queue::{Attachments, Queue};
+pub(crate) use session::{ResumePolicyError, resume_policy};
 /// Handing the coordinator its unread posts, shared with a headless swarm run.
 pub(crate) use swarm::deliver_board_notices;
 /// `/swarm`'s start, shared with a headless run so both frontends open a swarm
 /// with the same hub call, the same name, and the same instructions.
 pub(crate) use swarm::open_swarm;
+pub(crate) use turn::commit_prompt_message;
+pub(crate) use turn::{TurnContext, journal_failure, prepare_turn};
+pub(crate) use warming::Warming;
 
 use auth::Auth;
 use btw::SideQuestions;
-use events::Events;
+pub(crate) use events::Events;
 use frontend::Frontend;
+pub(crate) use frontend::attach_idle_wake;
 use lifecycle::Lifecycle;
 use mcp::McpRun;
 use model::CatalogRun;
 use processes::Processes;
-use queue::{Attachments, Queue};
 use turn::Boundary;
-use warming::Warming;
 
 pub struct DriverInit {
     /// The one event stream this session writes to. The spawner shares it, so
@@ -202,22 +208,17 @@ fn request_usage_snapshot(
 
 impl Runtime {
     async fn report_journal_failure(&mut self, session: &Session, events: &Events) -> bool {
-        let Some(cause) = session
-            .journal
-            .as_ref()
-            .and_then(|journal| journal.failure())
+        let Some(failure) =
+            journal_failure(session, &mut self.queue, &mut self.reported_journal_failure)
         else {
-            self.reported_journal_failure = false;
             return false;
         };
 
-        if !self.reported_journal_failure {
-            self.reported_journal_failure = true;
-            self.queue.pause();
+        if failure.newly_paused {
             self.queue.emit(events);
             events
                 .send(AgentEvent::Error {
-                    message: format!("Session writes are blocked: {cause}"),
+                    message: format!("Session writes are blocked: {}", failure.cause),
                 })
                 .await;
         }
@@ -1325,6 +1326,7 @@ mod tests {
                 paths: paths.clone(),
                 ledger: Some(Arc::clone(&ledger)),
                 events: emitter.clone(),
+                publisher: None,
                 tasks: vec![],
                 members: Vec::new(),
                 swarm: None,
@@ -2084,6 +2086,7 @@ mod tests {
                 },
                 ledger: None,
                 events: dx_core::EventEmitter::channel().0,
+                publisher: None,
                 tasks: Vec::new(),
                 members: Vec::new(),
                 swarm: None,
@@ -3720,6 +3723,7 @@ mod tests {
                 paths,
                 ledger: Some(Arc::clone(&ledger)),
                 events: emitter.clone(),
+                publisher: None,
                 tasks: Vec::new(),
                 members: Vec::new(),
                 swarm: None,
@@ -4931,6 +4935,7 @@ mod tests {
                 paths: paths.clone(),
                 ledger: Some(Arc::clone(&ledger)),
                 events: emitter.clone(),
+                publisher: None,
                 tasks: vec![],
                 members: Vec::new(),
                 swarm: None,
@@ -5224,6 +5229,7 @@ mod tests {
                 paths: paths.clone(),
                 ledger: Some(std::sync::Arc::clone(ledger)),
                 events: emitter.clone(),
+                publisher: None,
                 tasks: vec![],
                 members: Vec::new(),
                 swarm: None,

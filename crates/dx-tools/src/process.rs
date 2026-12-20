@@ -220,11 +220,14 @@ pub struct ProcessManager {
     supervisors: Mutex<Vec<SupervisorSlot>>,
     exits: broadcast::Sender<ProcessExit>,
     progress: broadcast::Sender<ProcessChunk>,
+    changes: watch::Sender<u64>,
     shutting_down: Arc<AtomicBool>,
 }
 
 impl ProcessManager {
     pub fn new(max_output_bytes: usize) -> Self {
+        let (changes, _) = watch::channel(0);
+
         Self {
             max_output_bytes,
             next_id: AtomicU64::new(0),
@@ -233,6 +236,7 @@ impl ProcessManager {
             supervisors: Mutex::new(Vec::new()),
             exits: broadcast::channel(64).0,
             progress: broadcast::channel(1024).0,
+            changes,
             shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -265,6 +269,14 @@ impl ProcessManager {
     /// subscriber may lag; `output()` remains the authoritative snapshot.
     pub fn subscribe_progress(&self) -> broadcast::Receiver<ProcessChunk> {
         self.progress.subscribe()
+    }
+
+    /// Subscribe to background-process lifecycle changes without polling.
+    ///
+    /// Bumped when a process becomes visible and when its final state lands, so
+    /// a watcher can recompute its snapshot without issuing an unrelated command.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     pub fn capacity(&self) -> usize {
@@ -434,6 +446,7 @@ impl ProcessManager {
         let cancel = managed.cancel.clone();
         let waiter = Arc::clone(&managed);
         let exits = self.exits.clone();
+        let changes = self.changes.clone();
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let handle = tokio::spawn(async move {
             let outcome = supervisor.run(&cancel).await;
@@ -457,6 +470,7 @@ impl ProcessManager {
             drop(state);
 
             let _ = waiter.done.send(true);
+            changes.send_modify(|version| *version += 1);
 
             // Shutdown is not news to an agent that is going away with it.
             if !shutdown_flag.load(Ordering::Acquire) {
@@ -469,6 +483,7 @@ impl ProcessManager {
 
         self.track_supervisor(managed.cancel.clone(), handle);
         self.lock_processes().insert(id.clone(), managed);
+        self.changes.send_modify(|version| *version += 1);
 
         Ok(id)
     }

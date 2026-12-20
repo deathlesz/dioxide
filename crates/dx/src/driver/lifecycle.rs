@@ -115,27 +115,38 @@ impl Lifecycle {
 }
 
 /// The state a transition installs, resolved by the caller.
-pub(super) struct Adoption {
-    pub id: String,
-    pub journal: Arc<SessionJournal>,
-    pub projection: Option<dx_core::context::Projection>,
-    pub conversation: dx_core::message::Conversation,
-    pub nested_audit: Vec<dx_core::codemode::AuditCall>,
-    pub reasoning_history: Vec<dx_core::event::HistoryReasoning>,
-    pub tasks: Vec<dx_core::task::TaskRecord>,
-    pub queued: Vec<QueuedInput>,
-    pub queue_paused: bool,
-    pub attachments: Vec<ImageInput>,
+pub(crate) struct Adoption {
+    pub(crate) id: String,
+    pub(crate) journal: Arc<SessionJournal>,
+    pub(crate) projection: Option<dx_core::context::Projection>,
+    pub(crate) conversation: dx_core::message::Conversation,
+    pub(crate) nested_audit: Vec<dx_core::codemode::AuditCall>,
+    pub(crate) reasoning_history: Vec<dx_core::event::HistoryReasoning>,
+    pub(crate) tasks: Vec<dx_core::task::TaskRecord>,
+    pub(crate) queued: Vec<QueuedInput>,
+    pub(crate) queue_paused: bool,
+    pub(crate) attachments: Vec<ImageInput>,
     /// Usage the restored journal already recorded.
-    pub usage: Vec<UsageRecord>,
+    pub(crate) usage: Vec<UsageRecord>,
     /// The roster the session left behind. Nothing in it is running: a restored
     /// member continues only when something wakes it.
-    pub members: Vec<RestoredMember>,
+    pub(crate) members: Vec<RestoredMember>,
     /// The swarm the session left behind, rebuilt from its journal.
-    pub swarm: Option<dx_core::swarm::Swarm>,
+    pub(crate) swarm: Option<dx_core::swarm::Swarm>,
     /// Republish the restored model's reasoning levels. `/new` keeps the model
     /// and its profile, so only a restore asks for this.
-    pub reasoning: bool,
+    pub(crate) reasoning: bool,
+}
+
+/// The neutral part of an adoption: session data for the caller to publish.
+pub(crate) struct BoundSession {
+    pub(crate) id: String,
+    pub(crate) queued: Vec<QueuedInput>,
+    pub(crate) queue_paused: bool,
+    pub(crate) attachments: Vec<ImageInput>,
+    pub(crate) usage: Vec<UsageRecord>,
+    pub(crate) reasoning: bool,
+    pub(crate) paused: crate::spawner::PausedMembers,
 }
 
 /// What the frontend must show for the session a transition has installed.
@@ -157,7 +168,7 @@ pub(super) async fn adopt(
     adoption: Adoption,
     events: &Events,
 ) {
-    let publication = install(runtime, session, adoption).await;
+    let publication = install(runtime, session, adoption, events).await;
 
     publish(runtime, session, publication, events).await;
 }
@@ -182,7 +193,40 @@ pub(super) async fn warn_interrupted_members(session: &Session, events: &Events)
 /// the previous session must not mark the new one's task ids. The queue, the
 /// pending images, and the process notices belong to the session that was
 /// open, so they are replaced rather than merged.
-async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoption) -> Publication {
+async fn install(
+    runtime: &mut Runtime,
+    session: &mut Session,
+    adoption: Adoption,
+    events: &Events,
+) -> Publication {
+    let bound = bind(session, adoption).await;
+
+    for event in bound.paused.events() {
+        events.send(event).await;
+    }
+    runtime.queue.reset(bound.queued, bound.queue_paused);
+    runtime.attachments.clear();
+    runtime.processes.clear_notices();
+    runtime.reported_journal_failure = false;
+
+    Publication {
+        id: bound.id,
+        transcript: history_entries_with_audit(
+            &session.conversation,
+            session.nested_audit.clone(),
+            &session.reasoning_history,
+        ),
+        usage: bound.usage,
+        attachments: bound.attachments,
+        reasoning: bound.reasoning,
+    }
+}
+
+/// Rebind every session-scoped handle and return the data the caller publishes.
+///
+/// The session actor and the legacy driver both call this one installation so a
+/// switch cannot leave one handle pointing at the previous journal.
+pub(crate) async fn bind(session: &mut Session, adoption: Adoption) -> BoundSession {
     let Adoption {
         id,
         journal,
@@ -210,11 +254,13 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     session
         .agent
         .set_request_namespace(format!("{id}-{}", uuid::Uuid::new_v4()));
-    if let Some(state) = &session.agents {
+    let paused = if let Some(state) = &session.agents {
         state
-            .rebind(Some(Arc::clone(&journal)), &tasks, members, swarm)
-            .await;
-    }
+            .rebind_collecting(Some(Arc::clone(&journal)), &tasks, members, swarm)
+            .await
+    } else {
+        Default::default()
+    };
 
     session.conversation = conversation;
     session.nested_audit = nested_audit;
@@ -224,21 +270,14 @@ async fn install(runtime: &mut Runtime, session: &mut Session, adoption: Adoptio
     // session every later record belongs to.
     session.set_current_session(Some(id.clone()));
 
-    runtime.queue.reset(queued, queue_paused);
-    runtime.attachments.clear();
-    runtime.processes.clear_notices();
-    runtime.reported_journal_failure = false;
-
-    Publication {
+    BoundSession {
         id,
-        transcript: history_entries_with_audit(
-            &session.conversation,
-            session.nested_audit.clone(),
-            &session.reasoning_history,
-        ),
-        usage,
+        queued,
+        queue_paused,
         attachments,
+        usage,
         reasoning,
+        paused,
     }
 }
 
@@ -336,7 +375,7 @@ pub(super) async fn commit_mode(session: &mut Session, mode: Mode, events: &Even
 ///
 /// The TUI may start without one so `/model` and `/login` remain reachable;
 /// prompts are held in the queue until a model is applied.
-pub(super) fn session_has_model(session: &Session) -> bool {
+pub(crate) fn session_has_model(session: &Session) -> bool {
     !session.agent.model().trim().is_empty()
 }
 

@@ -153,6 +153,21 @@ pub(crate) async fn deliver_board_notices(
     session: &mut Session,
     events: &EventEmitter,
 ) -> Result<usize, ()> {
+    match record_board_notices(session).await {
+        Ok(delivered) => Ok(delivered),
+        Err(error) => {
+            events
+                .send(AgentEvent::Error {
+                    message: format!("could not deliver a board post: {error}"),
+                })
+                .await;
+
+            Err(())
+        }
+    }
+}
+
+pub(super) async fn record_board_notices(session: &mut Session) -> Result<usize, String> {
     let Some(state) = &session.agents else {
         return Ok(0);
     };
@@ -165,22 +180,10 @@ pub(crate) async fn deliver_board_notices(
     let mut delivery = SessionDelivery {
         agent: &session.agent,
         conversation: &mut session.conversation,
-        events,
         swarm: std::sync::Arc::clone(&state.swarm),
     };
 
-    match deliver_in_order(board, &mut delivery).await {
-        Ok(delivered) => Ok(delivered),
-        Err(error) => {
-            events
-                .send(AgentEvent::Error {
-                    message: format!("could not deliver a board post: {error}"),
-                })
-                .await;
-
-            Err(())
-        }
-    }
+    deliver_in_order(board, &mut delivery).await
 }
 
 /// Delivering one board notice, and the read cursor that goes with it.
@@ -198,7 +201,6 @@ trait BoardDelivery: Send {
 struct SessionDelivery<'a> {
     agent: &'a dx_core::agent::Agent,
     conversation: &'a mut dx_core::message::Conversation,
-    events: &'a EventEmitter,
     swarm: std::sync::Arc<crate::swarm_hub::SwarmHub>,
 }
 
@@ -206,13 +208,12 @@ struct SessionDelivery<'a> {
 impl BoardDelivery for SessionDelivery<'_> {
     async fn deliver(&mut self, notice: BoardNotice) -> Result<(), String> {
         self.agent
-            .deliver_notice(
-                Notice::Board {
+            .record_notice(
+                &Notice::Board {
                     swarm: notice.swarm,
                     text: notice.text,
                 },
                 self.conversation,
-                self.events,
             )
             .await
             .map_err(|error| error.to_string())?;

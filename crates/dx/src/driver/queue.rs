@@ -21,7 +21,7 @@ use crate::session::{QueuedInput, SessionJournal};
 use crate::state::StatePaths;
 
 /// Follow-ups waiting for the turn boundary, oldest first.
-pub(super) struct Queue {
+pub(crate) struct Queue {
     items: VecDeque<QueuedInput>,
     /// Set when the session cannot safely start another turn, so the queue is
     /// held instead of consumed.
@@ -29,7 +29,7 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn new(items: Vec<QueuedInput>, paused: bool) -> Self {
+    pub(crate) fn new(items: Vec<QueuedInput>, paused: bool) -> Self {
         Self {
             items: items.into(),
             paused,
@@ -37,7 +37,7 @@ impl Queue {
     }
 
     /// What the queue panel shows.
-    pub(super) fn texts(&self) -> Vec<String> {
+    pub(crate) fn texts(&self) -> Vec<String> {
         self.items.iter().map(|item| item.text.clone()).collect()
     }
 
@@ -49,7 +49,7 @@ impl Queue {
     }
 
     /// The next item a turn may start with, unless the queue is held.
-    pub(super) fn next(&self) -> Option<QueuedInput> {
+    pub(crate) fn next(&self) -> Option<QueuedInput> {
         if self.paused {
             return None;
         }
@@ -57,37 +57,57 @@ impl Queue {
         self.items.front().cloned()
     }
 
-    pub(super) fn push_back(&mut self, item: QueuedInput) {
+    /// The first queued item matching a predicate, without changing order.
+    pub(crate) fn first_matching(
+        &self,
+        mut predicate: impl FnMut(&QueuedInput) -> bool,
+    ) -> Option<QueuedInput> {
+        self.items.iter().find(|item| predicate(item)).cloned()
+    }
+
+    /// Remove one queued item by durable identity after its commit succeeds.
+    pub(crate) fn remove(&mut self, id: &str) -> Option<QueuedInput> {
+        let index = self.items.iter().position(|item| item.id == id)?;
+
+        self.items.remove(index)
+    }
+
+    pub(crate) fn push_back(&mut self, item: QueuedInput) {
         self.items.push_back(item);
     }
 
-    pub(super) fn push_front(&mut self, item: QueuedInput) {
-        self.items.push_front(item);
+    /// Record a durably committed follow-up without another journal write.
+    pub(crate) fn commit_add(&mut self, item: QueuedInput) {
+        self.items.push_back(item);
     }
 
-    pub(super) fn pop_front(&mut self) {
+    pub(crate) fn pop_front(&mut self) {
         self.items.pop_front();
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
-    pub(super) fn reset(&mut self, items: Vec<QueuedInput>, paused: bool) {
+    pub(crate) fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub(crate) fn reset(&mut self, items: Vec<QueuedInput>, paused: bool) {
         self.items = items.into();
         self.paused = paused;
     }
 
-    pub(super) fn pause(&mut self) {
+    pub(crate) fn pause(&mut self) {
         self.paused = true;
     }
 
-    pub(super) fn unpause(&mut self) {
+    pub(crate) fn unpause(&mut self) {
         self.paused = false;
     }
 
     /// Take every queued follow-up out for a retraction.
-    pub(super) fn drain_texts(&mut self) -> Vec<String> {
+    pub(crate) fn drain_texts(&mut self) -> Vec<String> {
         self.paused = false;
 
         self.items.drain(..).map(|item| item.text).collect()
@@ -123,25 +143,30 @@ impl Queue {
 /// The draft names them by stable identity, never by display position: a
 /// submission selects exactly the images it names, queued and background turns
 /// select none, and an identity the driver no longer holds fails closed.
-pub(super) struct Attachments {
+pub(crate) struct Attachments {
     pending: Vec<ImageInput>,
     max_encoded_bytes: usize,
 }
 
 impl Attachments {
-    pub(super) fn new(max_encoded_bytes: usize) -> Self {
+    pub(crate) fn new(max_encoded_bytes: usize) -> Self {
         Self {
             pending: Vec::new(),
             max_encoded_bytes,
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.pending.clear();
     }
 
-    pub(super) fn max_encoded_bytes(&self) -> usize {
+    pub(crate) fn max_encoded_bytes(&self) -> usize {
         self.max_encoded_bytes
+    }
+
+    /// Replace restored pending images without emitting legacy controls.
+    pub(crate) fn replace_pending(&mut self, images: Vec<ImageInput>) {
+        self.pending = images;
     }
 
     /// Stable identity of a pending image: its stored path.
@@ -155,7 +180,7 @@ impl Attachments {
     /// refuses the whole submission instead of silently substituting whatever
     /// is pending now. The images are forgotten only after the submission's
     /// journal record is accepted, so a failed write keeps them pending.
-    pub(super) fn select(&self, ids: &[String]) -> Result<Vec<ImageInput>, String> {
+    pub(crate) fn select(&self, ids: &[String]) -> Result<Vec<ImageInput>, String> {
         let mut positions = Vec::with_capacity(ids.len());
 
         for id in ids {
@@ -182,7 +207,7 @@ impl Attachments {
     }
 
     /// Forget images a successful submission named.
-    pub(super) fn consume(&mut self, ids: &[String]) {
+    pub(crate) fn consume(&mut self, ids: &[String]) {
         self.pending
             .retain(|image| !ids.iter().any(|id| Self::id(image) == *id));
     }
@@ -213,7 +238,7 @@ impl Attachments {
     }
 
     /// Store one attachment in the session's image directory.
-    async fn attach(
+    pub(super) async fn attach(
         &mut self,
         paths: &StatePaths,
         path: Option<String>,

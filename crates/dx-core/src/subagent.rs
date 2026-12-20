@@ -980,6 +980,14 @@ impl NoticeQueue {
             .unwrap_or_else(|poison| poison.into_inner())
             .is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .notices
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
 }
 
 /// One member, as a frontend or a sibling tool sees it.
@@ -1293,6 +1301,14 @@ impl AgentRegistry {
 
     pub fn limits(&self) -> AgentLimits {
         self.limits
+    }
+
+    /// Subscribe to registry state transitions without polling.
+    ///
+    /// The current version is considered seen; the receiver changes on every
+    /// later membership, status, or turn transition.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.version_tx.subscribe()
     }
 
     /// Install the runtime that runs member loops.

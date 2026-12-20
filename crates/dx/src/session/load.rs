@@ -117,11 +117,24 @@ pub(super) fn load_from_path(
 /// A final record that is complete JSON but does not match this build's schema
 /// or version is not treated as a torn write: the strict load below reports it
 /// instead of silently discarding a complete record.
-pub(super) fn repair_trailing(
+/// What accepting one journal's loaded prefix has to do to its tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailingRepair {
+    Clean,
+    Truncate(u64),
+    Terminate,
+}
+
+/// Load a journal without changing its bytes.
+///
+/// Resume policy is checked against this result while the writer lock is held,
+/// before a rejected candidate could have its tail repaired or permissions
+/// changed.
+pub(super) fn inspect_trailing(
     file: &mut File,
     path: &Path,
     root: &Path,
-) -> Result<LoadedSession, SessionError> {
+) -> Result<(LoadedSession, TrailingRepair), SessionError> {
     let bytes = read_journal_bounded(file.try_clone()?, path)?;
     let mut accepted = bytes.len();
 
@@ -140,14 +153,29 @@ pub(super) fn repair_trailing(
     }
 
     let loaded = load_from_bytes(&bytes[..accepted], Some(root))?;
-    if accepted < bytes.len() {
-        file.set_len(accepted as u64)?;
+    let repair = if accepted < bytes.len() {
+        TrailingRepair::Truncate(accepted as u64)
     } else if bytes.last() != Some(&b'\n') {
-        file.write_all(b"\n")?;
+        TrailingRepair::Terminate
+    } else {
+        TrailingRepair::Clean
+    };
+
+    Ok((loaded, repair))
+}
+
+pub(super) fn apply_trailing_repair(
+    file: &mut File,
+    repair: TrailingRepair,
+) -> Result<(), SessionError> {
+    match repair {
+        TrailingRepair::Clean => {}
+        TrailingRepair::Truncate(length) => file.set_len(length)?,
+        TrailingRepair::Terminate => file.write_all(b"\n")?,
     }
     file.sync_data()?;
 
-    Ok(loaded)
+    Ok(())
 }
 
 /// What repair must do to a child journal's trailing record before appending.

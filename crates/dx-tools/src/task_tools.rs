@@ -24,6 +24,7 @@ use serde_json::json;
 pub struct SharedTasks {
     state: std::sync::Mutex<Scoped>,
     sink: std::sync::Arc<dyn TaskSink>,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 struct Scoped {
@@ -43,13 +44,21 @@ impl SharedTasks {
         scope: impl Into<String>,
         sink: std::sync::Arc<dyn TaskSink>,
     ) -> Self {
+        let (changes, _) = tokio::sync::watch::channel(0);
+
         Self {
             state: std::sync::Mutex::new(Scoped {
                 graph,
                 scope: scope.into(),
             }),
             sink,
+            changes,
         }
+    }
+
+    /// Subscribe to graph mutations without polling.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// The graph of whichever scope is current.
@@ -59,6 +68,7 @@ impl SharedTasks {
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()),
+            changes: &self.changes,
         }
     }
 
@@ -85,6 +95,8 @@ impl SharedTasks {
     /// The hooks only return owned publication data; awaiting capacity happens
     /// here, outside the graph lock.
     pub async fn publish(&self, events: Vec<AgentEvent>) {
+        self.changes.send_modify(|version| *version += 1);
+
         if !events.is_empty() {
             self.sink.publish(events).await;
         }
@@ -94,6 +106,7 @@ impl SharedTasks {
 /// Exclusive access to the graph and the scope it belongs to.
 pub struct TaskGuard<'a> {
     inner: std::sync::MutexGuard<'a, Scoped>,
+    changes: &'a tokio::sync::watch::Sender<u64>,
 }
 
 impl TaskGuard<'_> {
@@ -111,6 +124,7 @@ impl TaskGuard<'_> {
     pub fn switch(&mut self, scope: impl Into<String>, graph: TaskGraph) {
         self.inner.scope = scope.into();
         self.inner.graph = graph;
+        self.changes.send_modify(|version| *version += 1);
     }
 }
 

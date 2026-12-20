@@ -53,6 +53,24 @@ pub struct SpawnerState {
     pub spawn_gates: std::sync::Mutex<std::collections::HashMap<AgentId, Arc<tokio::sync::Notify>>>,
 }
 
+/// The old registry is discarded during rebind. Keep only the identities
+/// needed to announce the committed pauses in their original epoch.
+#[derive(Default)]
+pub(crate) struct PausedMembers(Vec<(AgentId, Option<String>)>);
+
+impl PausedMembers {
+    pub(crate) fn events(self) -> impl Iterator<Item = AgentEvent> {
+        self.0
+            .into_iter()
+            .map(|(id, name)| AgentEvent::MemberState {
+                agent: id.to_string(),
+                name,
+                status: ChildStatus::Paused,
+                queued: false,
+            })
+    }
+}
+
 impl SpawnerState {
     /// Publish the catalog the parent is using now.
     pub fn set_catalog(&self, models: &[ModelInfo]) {
@@ -96,6 +114,7 @@ impl SpawnerState {
     /// paused first, which journals the interruption into the journal it belongs
     /// to, and only then are the members forgotten. The roster of the session
     /// switched to is restored without a live loop, so no turn is ever replayed.
+    #[cfg(test)]
     pub async fn rebind(
         &self,
         journal: Option<Arc<SessionJournal>>,
@@ -103,6 +122,24 @@ impl SpawnerState {
         members: Vec<RestoredMember>,
         swarm: Option<dx_core::swarm::Swarm>,
     ) {
+        let paused = self
+            .rebind_collecting(journal, records, members, swarm)
+            .await;
+
+        for event in paused.events() {
+            self.events.send(event).await;
+        }
+    }
+
+    /// Rebind like [`Self::rebind`], returning the member-pause announcements
+    /// for the caller to publish after acknowledgment.
+    pub async fn rebind_collecting(
+        &self,
+        journal: Option<Arc<SessionJournal>>,
+        records: &[TaskRecord],
+        members: Vec<RestoredMember>,
+        swarm: Option<dx_core::swarm::Swarm>,
+    ) -> PausedMembers {
         let id = journal
             .as_ref()
             .map(|journal| journal.id().to_string())
@@ -111,7 +148,7 @@ impl SpawnerState {
         // The previous session's members must not outlive the switch: their
         // state changes and reports would be journaled into the new session.
         let previous_journal = self.runtime.journal();
-        self.pause_members().await;
+        let paused = self.pause_members_collecting().await;
         if let Some(journal) = previous_journal
             && let Err(error) = journal.sync().await
         {
@@ -151,6 +188,8 @@ impl SpawnerState {
         if let Some(journal) = &spend_journal {
             journal.set_spend_tap(crate::swarm_hub::WeakSpendTap::tap(&self.swarm));
         }
+
+        paused
     }
 
     /// Pause every member, and record the interruption in the journal it
@@ -162,25 +201,20 @@ impl SpawnerState {
     /// reported while the pause was being recorded is left as its report says.
     /// Returns how many interruptions were recorded.
     pub async fn pause_members(&self) -> usize {
-        let paused = self.registry.pause_all();
-
-        self.record_pauses(paused).await
+        let paused = self.pause_members_collecting().await;
+        let recorded = paused.0.len();
+        for event in paused.events() {
+            self.events.send(event).await;
+        }
+        recorded
     }
 
-    /// Journal and announce the interruptions [`AgentRegistry::pause`] made.
-    ///
-    /// Returns how many transitions were recorded: a member whose turn reported
-    /// while the pause was being recorded is left as its own report says.
-    async fn record_pauses(&self, paused: Vec<AgentId>) -> usize {
-        if paused.is_empty() {
-            return 0;
-        }
-
+    /// Journal each confirmed interruption before returning its identity.
+    async fn pause_members_collecting(&self) -> PausedMembers {
         let journal = self.runtime.journal();
-        let mut recorded = 0;
-
-        for id in &paused {
-            let snapshot = self.registry.snapshots_of(std::slice::from_ref(id)).pop();
+        let mut recorded = PausedMembers::default();
+        for id in self.registry.pause_all() {
+            let snapshot = self.registry.snapshots_of(std::slice::from_ref(&id)).pop();
 
             // The turn may have ended between the pause and this record — the
             // runtime reports a turn that finished just before the cancel — and
@@ -192,8 +226,6 @@ impl SpawnerState {
             {
                 continue;
             }
-
-            recorded += 1;
 
             if let Some(journal) = &journal
                 && let Err(_error) = journal
@@ -210,16 +242,10 @@ impl SpawnerState {
                 );
             }
 
-            self.events
-                .send(AgentEvent::MemberState {
-                    agent: id.to_string(),
-                    name: snapshot.and_then(|snapshot| snapshot.name),
-                    status: ChildStatus::Paused,
-                    queued: false,
-                })
-                .await;
+            recorded
+                .0
+                .push((id, snapshot.and_then(|snapshot| snapshot.name)));
         }
-
         recorded
     }
 

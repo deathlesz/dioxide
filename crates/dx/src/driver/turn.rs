@@ -6,9 +6,9 @@
 //! turn never leaves the queue, the mode, or a pending session switch unclear.
 
 use dx_core::agent::{TurnFinish, TurnOutcome};
-use dx_core::event::AgentEvent;
-use dx_core::message::Message;
-use dx_core::notice::Notice;
+use dx_core::content::ImageInput;
+use dx_core::event::{AgentEvent, UserMessageSource};
+use dx_core::message::{Conversation, Message};
 use dx_core::policy::Mode;
 use dx_tools::ManagedProcesses;
 use dx_tui::bridge::{ModelRow, TuiCommand, UiControl};
@@ -18,10 +18,294 @@ use tokio_util::sync::CancellationToken;
 use super::events::Events;
 use super::handoff::{HANDOFF_INSTRUCTION, handoff_seed};
 use super::lifecycle::session_has_model;
+use super::queue::Queue;
 use super::session::new_session;
+use super::warming::Warming;
 use super::{Discovery, Runtime, btw, mode, model, processes, queue};
 use crate::compose::Session;
 use crate::session::SessionJournal;
+
+/// One started turn's shared bookkeeping, before its run future is polled.
+pub(crate) struct PreparedTurn {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) journal: Option<std::sync::Arc<SessionJournal>>,
+    pub(crate) processes: std::sync::Arc<ManagedProcesses>,
+    conversation: Conversation,
+    turn_started: tokio::time::Instant,
+}
+
+/// The runtime services a shared turn reads and updates.
+pub(crate) struct TurnContext<'a> {
+    pub queue: &'a mut Queue,
+    pub warming: &'a mut Warming,
+    pub reported_journal_failure: &'a mut bool,
+}
+
+/// A blocked journal observed by shared turn code.
+///
+/// Publication belongs to the adapter: the legacy driver emits its stamped
+/// control and error event, while the session actor publishes its bounded
+/// transition and event. This helper only mutates shared state.
+pub(crate) struct JournalFailure {
+    pub cause: String,
+    pub newly_paused: bool,
+}
+
+/// Report a blocked journal once, pausing the queue.
+pub(crate) fn journal_failure(
+    session: &Session,
+    queue: &mut Queue,
+    reported: &mut bool,
+) -> Option<JournalFailure> {
+    let Some(cause) = session
+        .journal
+        .as_ref()
+        .and_then(|journal| journal.failure())
+        .map(str::to_owned)
+    else {
+        *reported = false;
+        return None;
+    };
+
+    let newly_paused = if !*reported {
+        *reported = true;
+        queue.pause();
+        true
+    } else {
+        false
+    };
+
+    Some(JournalFailure {
+        cause,
+        newly_paused,
+    })
+}
+
+/// Queue identities created by a turn's durable settlement.
+pub(crate) struct SettledTurn {
+    pub(crate) late_queued_ids: Vec<String>,
+}
+
+impl PreparedTurn {
+    /// Move the turn's conversation out so the run future can borrow it while
+    /// the rest of the prepared state remains directly accessible.
+    pub(crate) fn take_conversation(&mut self) -> Conversation {
+        std::mem::take(&mut self.conversation)
+    }
+
+    pub(crate) fn restore_conversation(&mut self, conversation: Conversation) {
+        self.conversation = conversation;
+    }
+
+    pub(super) fn turn_events(
+        &self,
+        session: &Session,
+        events: &Events,
+        provider_failures: dx_core::event::ProviderFailureSender,
+    ) -> dx_core::event::EventEmitter {
+        events
+            .agent()
+            .scoped(self.cancel.clone())
+            .with_provider_failures(provider_failures, session.selected_route().id())
+    }
+
+    /// Restore the conversation and durably settle the turn boundary.
+    ///
+    /// Late steering that arrived after the last agent boundary is appended
+    /// behind work already scheduled during the turn, matching execution and
+    /// reserved identity order. Every queue addition and pause write is durable
+    /// before the caller reports settlement; a failed write leaves the queue
+    /// paused and returns the error for adapter publication.
+    pub(crate) async fn settle(
+        self,
+        session: &mut Session,
+        queue: &mut Queue,
+        warming: &mut Warming,
+        outcome: &Result<TurnOutcome, dx_core::AgentError>,
+    ) -> Result<SettledTurn, crate::session::SessionError> {
+        session.conversation = self.conversation;
+
+        if outcome.is_ok() {
+            warming.record_normal_activity(self.turn_started);
+        }
+
+        if let Some(agents) = &session.agents {
+            agents.swarm.set_root_turn(false);
+        }
+
+        let late_steering = session.agent.take_pending_steering();
+        let mut late_queued_ids = Vec::new();
+
+        for text in late_steering.into_iter().filter(|text| !text.is_empty()) {
+            let id = uuid::Uuid::new_v4().to_string();
+
+            if let Some(journal) = &session.journal
+                && let Err(error) = journal.queue_add(id.clone(), text.clone()).await
+            {
+                queue.pause();
+
+                return Err(error);
+            }
+
+            queue.commit_add(crate::session::QueuedInput {
+                id: id.clone(),
+                text,
+            });
+            late_queued_ids.push(id);
+        }
+
+        match outcome {
+            Ok(turn) if matches!(turn.finish, TurnFinish::Stop | TurnFinish::Length) => {
+                if queue.is_empty() {
+                    queue.unpause();
+                }
+            }
+            Ok(_) | Err(_) => {
+                if !queue.is_empty() {
+                    queue.pause();
+
+                    if let Some(journal) = &session.journal
+                        && let Err(error) = journal.queue_paused(true).await
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        Ok(SettledTurn { late_queued_ids })
+    }
+}
+
+/// One event from the shared turn select: completion or a live command.
+enum TurnStep<C> {
+    Finished(Result<TurnOutcome, dx_core::AgentError>),
+    Command(Option<C>),
+}
+
+/// Poll the agent run and the live command channel with completion priority.
+///
+/// A finished run wins over a command that arrived at the same instant.
+/// Otherwise a prompt sent exactly at the turn boundary can be swallowed as
+/// steering for the turn that just ended, and the next turn never begins (so
+/// per-turn limits never reset).
+async fn select_turn_step<F, Fut, C>(run: &mut std::pin::Pin<&mut F>, command: Fut) -> TurnStep<C>
+where
+    F: std::future::Future<Output = Result<TurnOutcome, dx_core::AgentError>>,
+    Fut: std::future::Future<Output = Option<C>>,
+{
+    tokio::select! {
+        biased;
+        result = run.as_mut() => TurnStep::Finished(result),
+        command = command => TurnStep::Command(command),
+    }
+}
+
+/// Journal one prompt message and put it in the live conversation.
+///
+/// Both the driver's submission path and the session actor use this one commit,
+/// so a queued prompt replaces its queue entry in a single durable record and a
+/// normal prompt is appended exactly once.
+pub(crate) async fn commit_prompt_message(
+    session: &mut Session,
+    text: &str,
+    images: Vec<ImageInput>,
+    queue_id: Option<String>,
+    source: UserMessageSource,
+) -> Result<Message, crate::session::SessionError> {
+    let mut message = Message::user_with_images(Some(text.to_owned()), images);
+    if source == UserMessageSource::Swarm {
+        message = message.with_source(dx_core::message::MessageSource::Swarm);
+    }
+    let queued = queue_id.is_some();
+
+    if let Some(journal) = &session.journal {
+        let record = crate::session::JournalRecord::Message {
+            queue_id,
+            message: message.clone(),
+        };
+        if queued {
+            journal.append_durable(record).await?;
+        } else {
+            journal.append(record).await?;
+        }
+    }
+
+    session.conversation.push(message.clone());
+
+    Ok(message)
+}
+
+/// Why a turn could not start, plus the one notification its adapter may need.
+pub(crate) struct PrepareError {
+    pub(crate) error: dx_core::AgentError,
+    pub(crate) event: Option<String>,
+    pub(crate) queue_changed: bool,
+}
+
+/// Start the shared turn bookkeeping after route and journal preflight.
+pub(crate) async fn prepare_turn(
+    session: &mut Session,
+    host: &mut TurnContext<'_>,
+    cancel: CancellationToken,
+) -> Result<PreparedTurn, PrepareError> {
+    if let Err(error) = session.record_turn_route().await {
+        let failure = journal_failure(session, host.queue, host.reported_journal_failure);
+        let (event, queue_changed) = match failure {
+            Some(failure) if failure.newly_paused => (
+                Some(format!("Session writes are blocked: {}", failure.cause)),
+                true,
+            ),
+            Some(_) => (None, false),
+            None => (Some(error.to_string()), false),
+        };
+
+        return Err(PrepareError {
+            error,
+            event,
+            queue_changed,
+        });
+    }
+    if let Some(cause) = session
+        .journal
+        .as_ref()
+        .and_then(|journal| journal.failure())
+        .map(str::to_owned)
+    {
+        let failure = journal_failure(session, host.queue, host.reported_journal_failure);
+        let queue_changed = failure.as_ref().is_some_and(|failure| failure.newly_paused);
+
+        return Err(PrepareError {
+            error: dx_core::AgentError::Journal(cause.clone()),
+            event: queue_changed.then(|| format!("Session writes are blocked: {cause}")),
+            queue_changed,
+        });
+    }
+
+    // Every turn gets a fresh spawn budget: user turns and idle wake turns
+    // alike, because the limit is per turn, not per session. The swarm's
+    // watchdog also has to know the coordinator is busy: a swarm whose members
+    // are quiet is not stuck while this turn is thinking.
+    if let Some(agents) = &session.agents {
+        agents.registry.begin_turn();
+        agents.swarm.set_root_turn(true);
+    }
+
+    host.warming.stop_active().await;
+
+    let turn_started = tokio::time::Instant::now();
+    let journal = session.journal.clone();
+    let processes = std::sync::Arc::clone(&session.processes);
+    let conversation = std::mem::take(&mut session.conversation);
+
+    Ok(PreparedTurn {
+        cancel,
+        journal,
+        processes,
+        conversation,
+        turn_started,
+    })
+}
 
 /// What the driver asked for during a turn and applies at its boundary.
 #[derive(Default)]
@@ -323,15 +607,14 @@ async fn activate_skill(
             .await;
     }
 
-    let message = Message::user_text(text.clone());
-
-    if let Some(journal) = &session.journal
-        && let Err(error) = journal
-            .append(crate::session::JournalRecord::Message {
-                queue_id: None,
-                message: message.clone(),
-            })
-            .await
+    if let Err(error) = commit_prompt_message(
+        session,
+        &text,
+        Vec::new(),
+        None,
+        UserMessageSource::Submitted,
+    )
+    .await
     {
         events
             .send(AgentEvent::Error {
@@ -341,8 +624,6 @@ async fn activate_skill(
 
         return false;
     }
-
-    session.conversation.push(message);
 
     events.control(UiControl::SkillLoaded {
         name: name.to_owned(),
@@ -426,41 +707,27 @@ async fn submit_prompt(
         return false;
     }
 
-    let mut message = Message::user_with_images(Some(text.clone()), images.clone());
-    if source == dx_core::event::UserMessageSource::Swarm {
-        message = message.with_source(dx_core::message::MessageSource::Swarm);
-    }
     let queued = queue_id.is_some();
 
-    if let Some(journal) = &session.journal {
-        let record = crate::session::JournalRecord::Message {
-            queue_id,
-            message: message.clone(),
-        };
-        let written = if queued {
-            journal.append_durable(record).await
-        } else {
-            journal.append(record).await
-        };
+    if let Err(error) =
+        commit_prompt_message(session, &text, images.clone(), queue_id, source).await
+    {
+        events
+            .send(AgentEvent::Error {
+                message: format!("the session journal stopped accepting input: {error}"),
+            })
+            .await;
+        // Nothing was journaled, so the named images never left the draft:
+        // restore their tokens before reporting the refusal.
+        queue::restore_selected(runtime, attachment_ids, events);
 
-        if let Err(error) = written {
-            events
-                .send(AgentEvent::Error {
-                    message: format!("the session journal stopped accepting input: {error}"),
-                })
-                .await;
-            // Nothing was journaled, so the named images never left the draft:
-            // restore their tokens before reporting the refusal.
-            queue::restore_selected(runtime, attachment_ids, events);
-
-            return false;
-        }
+        return false;
     }
 
     let source = if queued {
         runtime.queue.pop_front();
         runtime.queue.emit(events);
-        dx_core::event::UserMessageSource::Queued
+        UserMessageSource::Queued
     } else {
         source
     };
@@ -468,7 +735,6 @@ async fn submit_prompt(
     // Only the accepted submission forgets its images: a refused journal write
     // left the draft's pending images untouched above.
     runtime.attachments.consume(attachment_ids);
-    session.conversation.push(message);
     events
         .send(AgentEvent::UserMessage {
             text,
@@ -500,106 +766,67 @@ pub(super) async fn execute_turn(
     command_rx: &mut mpsc::UnboundedReceiver<TuiCommand>,
     events: &Events,
 ) -> Result<TurnOutcome, dx_core::AgentError> {
-    if let Err(error) = session.record_turn_route().await {
-        if !runtime.report_journal_failure(session, events).await {
-            events
-                .send(AgentEvent::Error {
-                    message: error.to_string(),
-                })
-                .await;
+    let mut prepared = {
+        let mut host = TurnContext {
+            queue: &mut runtime.queue,
+            warming: &mut runtime.warming,
+            reported_journal_failure: &mut runtime.reported_journal_failure,
+        };
+
+        match prepare_turn(session, &mut host, CancellationToken::new()).await {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                if let Some(message) = failure.event {
+                    events.send(AgentEvent::Error { message }).await;
+                }
+
+                return Err(failure.error);
+            }
         }
-        return Err(error);
-    }
-    if let Some(cause) = session
-        .journal
-        .as_ref()
-        .and_then(|journal| journal.failure())
-        .map(str::to_owned)
-    {
-        runtime.report_journal_failure(session, events).await;
-        return Err(dx_core::AgentError::Journal(cause));
-    }
-
-    // Every turn gets a fresh spawn budget: user turns and idle wake turns
-    // alike, because the limit is per turn, not per session. The swarm's
-    // watchdog also has to know the coordinator is busy: a swarm whose members
-    // are quiet is not stuck while this turn is thinking.
-    if let Some(agents) = &session.agents {
-        agents.registry.begin_turn();
-        agents.swarm.set_root_turn(true);
-    }
-
-    runtime.warming.stop_active().await;
-
-    let turn_started = tokio::time::Instant::now();
-    let cancel = CancellationToken::new();
-    let journal = session.journal.clone();
-    let processes = std::sync::Arc::clone(&session.processes);
-    let mut conversation = std::mem::take(&mut session.conversation);
-
+    };
+    let mut conversation = prepared.take_conversation();
+    let cancel = prepared.cancel.clone();
     let outcome = {
-        let turn_events = events
-            .agent()
-            .scoped(cancel.clone())
-            .with_provider_failures(
-                runtime.frontend.provider_failures(),
-                session.selected_route().id(),
-            );
+        let turn_events =
+            prepared.turn_events(session, events, runtime.frontend.provider_failures());
         let run = session.agent.run(&mut conversation, &turn_events, &cancel);
 
         tokio::pin!(run);
 
         loop {
-            tokio::select! {
-                // A finished run wins over a command that arrived at the same
-                // instant. Otherwise a prompt sent exactly at the turn boundary
-                // can be swallowed as steering for the turn that just ended, and
-                // the next turn never begins (so per-turn limits never reset).
-                biased;
-                result = &mut run => break result,
-                command = command_rx.recv() => {
-                    let Some(command) = command else {
-                        cancel.cancel();
-                        break Err(dx_core::AgentError::Cancelled);
-                    };
-
+            match select_turn_step(&mut run, command_rx.recv()).await {
+                TurnStep::Finished(result) => break result,
+                TurnStep::Command(Some(command)) => {
                     handle_while_running(
                         command,
                         session,
                         runtime,
-                        &processes,
-                        &journal,
+                        &prepared.processes,
+                        &prepared.journal,
                         &cancel,
                         events,
                     )
                     .await;
                 }
+                TurnStep::Command(None) => {
+                    cancel.cancel();
+                    break Err(dx_core::AgentError::Cancelled);
+                }
             }
         }
     };
+    prepared.restore_conversation(conversation);
 
-    session.conversation = conversation;
-
-    if outcome.is_ok() {
-        runtime.warming.record_normal_activity(turn_started);
-    }
-
-    if let Some(agents) = &session.agents {
-        agents.swarm.set_root_turn(false);
-    }
-
-    let late_steering = session.agent.take_pending_steering();
-
-    for text in late_steering
-        .into_iter()
-        .rev()
-        .filter(|text| !text.is_empty())
+    if let Err(error) = prepared
+        .settle(session, &mut runtime.queue, &mut runtime.warming, &outcome)
+        .await
+        && !runtime.report_journal_failure(session, events).await
     {
-        let id = uuid::Uuid::new_v4().to_string();
-
-        runtime
-            .queue
-            .push_front(crate::session::QueuedInput { id, text });
+        events
+            .send(AgentEvent::Error {
+                message: format!("cannot settle the turn: {error}"),
+            })
+            .await;
     }
 
     if !runtime.queue.is_empty() {
@@ -830,23 +1057,6 @@ pub(super) async fn handle_turn_end(
     events: &Events,
     result: &Result<TurnOutcome, dx_core::AgentError>,
 ) {
-    match result {
-        Ok(turn) if matches!(turn.finish, TurnFinish::Stop | TurnFinish::Length) => {
-            if runtime.queue.is_empty() {
-                runtime.queue.unpause();
-            }
-        }
-        Ok(_) | Err(_) => {
-            if !runtime.queue.is_empty() {
-                runtime.queue.pause();
-
-                if let Some(journal) = &session.journal {
-                    let _ = journal.queue_paused(true).await;
-                }
-            }
-        }
-    }
-
     // A model or mode chosen during the turn applies at this boundary, where
     // the next request will pick it up.
     if let Some(model) = runtime.boundary.model.take() {
@@ -988,79 +1198,20 @@ pub(super) async fn deliver_queued_notices(
         return Err(());
     }
 
-    let mut delivered = false;
-
-    if let Some(state) = session.agents.clone() {
-        let notices = state
-            .registry
-            .notices_for(&dx_core::AgentId::root())
-            .drain();
-
-        for notice in notices {
-            if let Err(error) = session
-                .agent
-                .deliver_notice(
-                    Notice::Agent(Box::new(notice)),
-                    &mut session.conversation,
-                    events.agent(),
-                )
-                .await
-            {
-                events
-                    .send(AgentEvent::Error {
-                        message: format!("could not deliver an agent report: {error}"),
-                    })
-                    .await;
-
-                return Err(());
-            }
-
-            delivered = true;
-        }
-
-        // Board posts that mention the coordinator arrive the same way. A
-        // shared helper delivers them for this loop and for a headless run.
-        match super::swarm::deliver_board_notices(session, events.agent()).await {
-            Ok(0) => {}
-            Ok(_) => delivered = true,
-            Err(()) => return Err(()),
-        }
+    let delivery = super::notices::deliver_pending(
+        session,
+        &mut runtime.processes.notices,
+        super::notices::NoticeScope {
+            agents: true,
+            process: include_process,
+        },
+    )
+    .await;
+    let result = delivery.result();
+    for event in delivery.events() {
+        events.agent().send(event).await;
     }
-
-    if !include_process {
-        return Ok(delivered);
-    }
-
-    for notice in runtime.processes.take_notices() {
-        // The model already read this exit through `process_wait`, so announcing
-        // it again would say the same thing twice. Delivery is the check point,
-        // not queueing, because the exit can be claimed after it is queued.
-        if session.processes.notice_claimed(&notice.process_id) {
-            continue;
-        }
-
-        if let Err(error) = session
-            .agent
-            .deliver_notice(
-                Notice::Process(notice),
-                &mut session.conversation,
-                events.agent(),
-            )
-            .await
-        {
-            events
-                .send(AgentEvent::Error {
-                    message: format!("could not deliver a process notice: {error}"),
-                })
-                .await;
-
-            return Err(());
-        }
-
-        delivered = true;
-    }
-
-    Ok(delivered)
+    result
 }
 
 /// Deliver queued child reports and run a turn so the model can act on them.
@@ -1096,4 +1247,35 @@ pub(super) async fn deliver_pending_notices(
     run(session, runtime, discovery, command_rx, events).await;
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use dx_core::agent::{TurnFinish, TurnOutcome};
+
+    use super::{TurnStep, select_turn_step};
+
+    #[tokio::test]
+    async fn completion_wins_when_run_and_command_are_both_ready() {
+        let run = async {
+            Ok(TurnOutcome {
+                steps: 1,
+                finish: TurnFinish::Stop,
+            })
+        };
+        tokio::pin!(run);
+        let command = std::future::ready(Some("simultaneous".to_owned()));
+
+        let step = select_turn_step(&mut run, command).await;
+
+        match step {
+            TurnStep::Finished(Ok(outcome)) => {
+                assert_eq!(outcome.finish, TurnFinish::Stop);
+            }
+            TurnStep::Finished(other) => panic!("unexpected finish: {other:?}"),
+            TurnStep::Command(command) => {
+                panic!("command must not win over a ready completion: {command:?}")
+            }
+        }
+    }
 }

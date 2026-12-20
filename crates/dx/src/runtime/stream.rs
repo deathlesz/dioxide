@@ -4,11 +4,13 @@
 //! committed under the same short lock, so cancellation can never strand a
 //! number and controls cannot overtake the agent events around them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use dx_core::error::ProviderFailure;
 use dx_core::event::{AgentEvent, EventEmitter, EventSink};
+use dx_core::policy::Mode;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +64,23 @@ impl ProviderFailureMetadata {
 /// Display-only terminal messages and request replies stay outside this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTransition {
-    SessionChanged { session_id: String },
+    SessionChanged {
+        session_id: String,
+    },
+    ModeChanged {
+        mode: Mode,
+    },
+    ModelChanged {
+        model: String,
+        supports_reasoning: Option<bool>,
+    },
+    ReasoningEffortChanged {
+        effort: dx_core::provider::ReasoningEffort,
+    },
+    QueueUpdated {
+        items: Vec<String>,
+        paused: bool,
+    },
 }
 
 /// What one ordered record carries.
@@ -90,14 +108,36 @@ struct Stream {
     next_seq: Mutex<u64>,
 }
 
+/// Where a publisher's immutable epoch comes from.
+///
+/// The base publisher shares one epoch cell with its clones so a successful
+/// session switch can advance the epoch for background session emitters too;
+/// publishers created by `scoped`, `turn`, or `member` carry a fixed epoch.
+#[derive(Clone)]
+enum EpochSource {
+    Fixed(u64),
+    Shared(Arc<AtomicU64>),
+}
+
+impl EpochSource {
+    fn get(&self) -> u64 {
+        match self {
+            Self::Fixed(epoch) => *epoch,
+            Self::Shared(epoch) => epoch.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// The bounded publisher behind one scope of a session stream.
 ///
 /// Cloning shares the sender and sequence lock while the epoch, optional turn
-/// ID, and origin remain immutable metadata for that emitter.
+/// ID, and origin remain immutable metadata for that emitter. The base
+/// publisher shares an epoch cell so a session switch advances every inherited
+/// background metadata together.
 #[derive(Clone)]
 pub struct Publisher {
     stream: Arc<Stream>,
-    epoch: u64,
+    epoch: EpochSource,
     turn: Option<TurnId>,
     origin: Origin,
 }
@@ -105,7 +145,7 @@ pub struct Publisher {
 impl std::fmt::Debug for Publisher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Publisher")
-            .field("epoch", &self.epoch)
+            .field("epoch", &self.epoch.get())
             .field("turn", &self.turn)
             .field("origin", &self.origin)
             .finish_non_exhaustive()
@@ -127,7 +167,7 @@ impl Publisher {
                     sender,
                     next_seq: Mutex::new(1),
                 }),
-                epoch: 1,
+                epoch: EpochSource::Shared(Arc::new(AtomicU64::new(1))),
                 turn: None,
                 origin: Origin::Root,
             },
@@ -140,11 +180,27 @@ impl Publisher {
         Self::open(STREAM_CAPACITY)
     }
 
+    /// The epoch this publisher stamps on its records.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
+    }
+
+    /// Advance the shared epoch once after a successful session switch.
+    ///
+    /// A fixed publisher is unaffected; the base session publisher is shared
+    /// and returns the new epoch.
+    pub fn advance_epoch(&self) -> u64 {
+        match &self.epoch {
+            EpochSource::Fixed(epoch) => *epoch,
+            EpochSource::Shared(epoch) => epoch.fetch_add(1, Ordering::SeqCst) + 1,
+        }
+    }
+
     /// A publisher over the same stream with immutable scope metadata.
     pub fn scoped(&self, epoch: u64, turn: Option<TurnId>, origin: Origin) -> Self {
         Self {
             stream: Arc::clone(&self.stream),
-            epoch,
+            epoch: EpochSource::Fixed(epoch),
             turn,
             origin,
         }
@@ -166,9 +222,11 @@ impl Publisher {
         )
     }
 
-    /// A publisher for one member's output at this publisher's epoch.
+    /// A publisher for one member's output at this publisher's current epoch.
     pub fn member_for(&self, agent: impl Into<String>) -> Self {
-        self.member(self.epoch, agent)
+        let epoch = self.epoch.get();
+
+        self.member(epoch, agent)
     }
 
     /// Build an emitter scoped to `cancel` over this publisher.
@@ -184,6 +242,19 @@ impl Publisher {
     ) -> bool {
         self.send_record(EventKind::Transition(transition), cancel)
             .await
+    }
+
+    /// Publish an actor-prepared agent event in this publisher's scope.
+    pub async fn publish_agent(&self, event: AgentEvent, cancel: &CancellationToken) -> bool {
+        self.send_record(
+            EventKind::Agent {
+                event: Box::new(event),
+                origin: self.origin.clone(),
+                failure: None,
+            },
+            cancel,
+        )
+        .await
     }
 
     async fn send_record(&self, kind: EventKind, cancel: &CancellationToken) -> bool {
@@ -206,7 +277,7 @@ impl Publisher {
 
         permit.send(SessionEvent {
             seq,
-            epoch: self.epoch,
+            epoch: self.epoch.get(),
             turn: self.turn,
             kind,
         });

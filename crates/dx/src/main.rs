@@ -490,10 +490,10 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
 
 /// Where each provider's active credential came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct AuthSources {
-    pub(crate) openrouter: auth::AuthSource,
-    pub(crate) opencode_go: auth::AuthSource,
-    pub(crate) chatgpt: auth::AuthSource,
+pub struct AuthSources {
+    pub openrouter: auth::AuthSource,
+    pub opencode_go: auth::AuthSource,
+    pub chatgpt: auth::AuthSource,
 }
 
 impl AuthSources {
@@ -529,6 +529,10 @@ fn recall(paths: &StatePaths) -> Arc<dyn dx_tools::recall::SessionRecall> {
     ))
 }
 
+/// CLI adapter over the runtime's shared opening path.
+///
+/// Only parsing the resume argument, constructing explicit options, and
+/// mapping typed errors back to exit codes stay here.
 async fn prepare_journal(
     settings: &mut Settings,
     cli: &Cli,
@@ -537,109 +541,40 @@ async fn prepare_journal(
     explicit_model: bool,
     lazy: bool,
 ) -> Result<(Arc<SessionJournal>, Option<LoadedSession>), i32> {
-    if let Some(raw) = &cli.resume {
-        let id = SessionId::parse(raw).map_err(|error| {
+    let target = match &cli.resume {
+        Some(raw) => runtime::OpenTarget::Resume(SessionId::parse(raw).map_err(|error| {
             eprintln!("dx: {error}");
             exit::USAGE
-        })?;
-
-        let (journal, loaded) = SessionJournal::open(paths, &id, &settings.root.path, ledger)
-            .await
-            .map_err(|error| {
-                eprintln!("dx: cannot resume session {id}: {error}");
-                exit::FAILURE
-            })?;
-
-        let pin =
-            model_select::ModelPin::saved(loaded.provider.as_deref(), loaded.model.as_deref())
-                .map_err(|error| {
-                    eprintln!("dx: cannot resume session {id}: {error}");
-                    exit::FAILURE
-                })?;
-
-        if !explicit_model {
-            settings.model = Some(pin.to_string());
-        }
-
-        // An explicit `--mode` already won during resolution. Otherwise the
-        // journaled mode is a ceiling: it may restore a stricter plan mode but
-        // may not widen one configured for this invocation through the
-        // environment or a configuration file.
-        if cli.mode.is_none() {
-            settings.mode = settings.mode.most_restrictive(loaded.mode);
-        }
-
-        // A live swarm recorded in this journal locks the mode. Resume may keep
-        // a stricter restored mode, never widen one; refusing the widening case
-        // is what stops a startup from putting a plan root over coding members.
-        match crate::driver::mode::startup_target(
-            loaded.mode,
-            loaded.swarm.as_ref(),
-            &loaded.members,
-            settings.mode,
-        ) {
-            Ok(mode) => {
-                if mode != settings.mode {
-                    let swarm = loaded
-                        .swarm
-                        .as_ref()
-                        .map(dx_core::swarm::Swarm::name)
-                        .unwrap_or("the session");
-
-                    eprintln!(
-                        "dx: warning: {}; keeping {} mode for session {id}",
-                        crate::driver::mode::lock_message(swarm),
-                        mode.label()
-                    );
-                }
-
-                settings.mode = mode;
-            }
-            Err(message) => {
-                eprintln!("dx: {message}");
-
-                return Err(exit::FAILURE);
-            }
-        }
-
-        settings.reasoning_effort = loaded.reasoning_effort;
-
-        Ok((Arc::new(journal), Some(loaded)))
-    } else if lazy {
-        // The terminal interface writes nothing until the user does something,
-        // so an unused session leaves no directory behind.
-        let journal = SessionJournal::pending(
-            paths,
-            &settings.root.path,
-            settings.model.clone(),
-            settings.mode,
-            settings.reasoning_effort,
-            None,
-            Some(ledger),
-        )
-        .map_err(|error| {
-            eprintln!("dx: cannot allocate a session: {error}");
-            exit::FAILURE
-        })?;
-
-        Ok((Arc::new(journal), None))
-    } else {
-        let journal = SessionJournal::create(
-            paths,
-            &settings.root.path,
-            settings.model.clone(),
-            settings.mode,
-            settings.reasoning_effort,
-            ledger,
-        )
+        })?),
+        None => runtime::OpenTarget::New { lazy },
+    };
+    let mut options = runtime::OpenOptions {
+        settings: settings.clone(),
+        paths: paths.clone(),
+        target,
+        explicit_model,
+        explicit_mode: cli.mode.is_some(),
+        capabilities: runtime::Capabilities::default(),
+        services: runtime::Services {
+            auth_sources: AuthSources::default(),
+            ledger: Arc::clone(&ledger),
+            catalog: None,
+            instructions: crate::instructions::Instructions::default(),
+        },
+    };
+    let prepared = runtime::open::prepare_journal(&mut options)
         .await
         .map_err(|error| {
-            eprintln!("dx: cannot create a session: {error}");
+            eprintln!("dx: {error}");
             exit::FAILURE
         })?;
 
-        Ok((Arc::new(journal), None))
+    *settings = options.settings;
+    for warning in &prepared.warnings {
+        eprintln!("dx: warning: {warning}");
     }
+
+    Ok((prepared.journal, prepared.loaded))
 }
 
 async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
@@ -712,6 +647,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         paths: paths.clone(),
         ledger: Some(Arc::clone(&ledger)),
         events: emitter.clone(),
+        publisher: None,
         tasks: loaded
             .as_ref()
             .map(|loaded| loaded.tasks.clone())
@@ -1044,13 +980,9 @@ async fn headless_session(
 
     let mode = settings.mode;
     let recall = recall(paths);
-    let (conversation, projection, queue_paused) = match &loaded {
-        Some(loaded) => (
-            loaded.conversation.clone(),
-            loaded.projection.clone(),
-            loaded.queue_paused,
-        ),
-        None => (dx_core::message::Conversation::new(), None, false),
+    let (conversation, projection) = match &loaded {
+        Some(loaded) => (loaded.conversation.clone(), loaded.projection.clone()),
+        None => (dx_core::message::Conversation::new(), None),
     };
 
     // The headless run shares one event stream with its children, so a spawned
@@ -1060,6 +992,7 @@ async fn headless_session(
         paths: paths.clone(),
         ledger: Some(Arc::clone(&ledger)),
         events: emitter.clone(),
+        publisher: None,
         tasks: loaded
             .as_ref()
             .map(|loaded| loaded.tasks.clone())
@@ -1119,18 +1052,6 @@ async fn headless_session(
         eprintln!("dx: {error}");
 
         return Err(exit::FAILURE);
-    }
-
-    if queue_paused
-        && loaded
-            .as_ref()
-            .is_some_and(|loaded| !loaded.queued.is_empty())
-    {
-        eprintln!(
-            "dx: warning: {} queued follow-up(s) were restored paused; use the terminal interface \
-             to resume or discard them",
-            loaded.as_ref().map_or(0, |loaded| loaded.queued.len())
-        );
     }
 
     Ok(HeadlessRun {
@@ -1193,45 +1114,40 @@ async fn record_headless_prompt(
     }
 
     for message in std::mem::take(&mut run.skill_messages) {
-        if let Err(error) = run
-            .journal
-            .append(crate::session::JournalRecord::Message {
-                queue_id: None,
-                message: message.clone(),
-            })
-            .await
+        let text = message.text().to_owned();
+        if let Err(error) = crate::driver::commit_prompt_message(
+            &mut run.session,
+            &text,
+            Vec::new(),
+            None,
+            dx_core::event::UserMessageSource::Submitted,
+        )
+        .await
         {
             eprintln!("dx: cannot record the skill message: {error}");
 
             return Err(exit::FAILURE);
         }
-
-        run.session.conversation.push(message);
     }
 
     let from_swarm = swarm_prompt.is_some();
-    let mut message = match swarm_prompt {
-        Some(prompt) => Message::user_with_images(Some(prompt), images),
-        None => Message::user_with_images(Some(std::mem::take(&mut run.prompt)), images),
+    let text = match swarm_prompt {
+        Some(prompt) => prompt,
+        None => std::mem::take(&mut run.prompt),
     };
-    if from_swarm {
-        message = message.with_source(dx_core::message::MessageSource::Swarm);
-    }
+    let source = if from_swarm {
+        dx_core::event::UserMessageSource::Swarm
+    } else {
+        dx_core::event::UserMessageSource::Submitted
+    };
 
-    if let Err(error) = run
-        .journal
-        .append(crate::session::JournalRecord::Message {
-            queue_id: None,
-            message: message.clone(),
-        })
-        .await
+    if let Err(error) =
+        crate::driver::commit_prompt_message(&mut run.session, &text, images, None, source).await
     {
         eprintln!("dx: cannot record the prompt: {error}");
 
         return Err(exit::FAILURE);
     }
-
-    run.session.conversation.push(message);
 
     Ok(())
 }
