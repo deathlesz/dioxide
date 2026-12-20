@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dx_core::agent::{TurnFinish, TurnOutcome};
@@ -10,14 +11,16 @@ use dx_core::event::AgentEvent;
 use dx_core::message::Role;
 use dx_core::policy::Mode;
 use dx_openai::test_support::{FakeServer, Reply, RequestRecord, sse_frame};
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
-use super::handle::{Prompt, SessionEvents, TurnTicket, open};
+use super::handle::{Prompt, SessionEvents, SessionHandle, TurnTicket, open};
 use super::open::{
     Capabilities, IdleWake, OpenOptions, OpenTarget, ResumeRestrictions, Services, SessionError,
 };
 use super::stream::{EventKind, SessionEvent, SessionTransition};
+use super::subscriptions::{AgentsSnapshot, Versioned};
 use crate::config::{ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings};
 use crate::instructions::Instructions;
 use crate::root::{RootInfo, RootSource};
@@ -38,8 +41,13 @@ struct TestServer {
 
 impl TestServer {
     async fn start(replies: Vec<Reply>) -> Self {
+        Self::start_with_models(replies, &["vendor/model-a"]).await
+    }
+
+    async fn start_with_models(replies: Vec<Reply>, models: &[&str]) -> Self {
         let mut scripted = Vec::with_capacity(replies.len() + 1);
-        scripted.push(Reply::json(r#"{"data":[{"id":"vendor/model-a"}]}"#));
+        let data: Vec<Value> = models.iter().map(|id| json!({ "id": id })).collect();
+        scripted.push(Reply::json(json!({ "data": data }).to_string()));
         scripted.extend(replies);
 
         Self {
@@ -3154,10 +3162,18 @@ async fn controller_drop_fails_accepted_queued_ticket() {
     let _ = first.finish().await;
 }
 
-// One transition fills the stream; 27 more and the queue update leave
-// four free slots, one short of the queued turn's reservation.
+// One transition fills the stream; the rest of the effective normal budget
+// minus four stays pending, leaving exactly four free slots: enough for a
+// four-slot direct admission mutation, one short of the five-slot reservation.
 async fn fill_before_queue(handle: &super::handle::SessionHandle) {
-    for mode in [Mode::Plan, Mode::Coding].into_iter().cycle().take(28) {
+    let effective_normal_slots =
+        super::actor::PUBLICATION_CAPACITY - super::actor::PAUSE_PUBLICATION_RESERVE;
+    let transitions_to_leave_four = effective_normal_slots - 4;
+    for mode in [Mode::Plan, Mode::Coding]
+        .into_iter()
+        .cycle()
+        .take(transitions_to_leave_four)
+    {
         handle.set_mode(mode).await.expect("mode transition");
     }
     handle.queue("queued first".into()).await.expect("queue");
@@ -4617,4 +4633,4758 @@ async fn discovery_pending_rejects_overlapping_attachment_claims() {
     assert!(body.contains("first image"));
     assert!(!body.contains("second image"));
     drop(handle);
+}
+
+struct BlockingQuestionRouter {
+    entered: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl dx_core::question::QuestionRouter for BlockingQuestionRouter {
+    async fn ask(
+        &self,
+        _request: dx_core::question::QuestionRequest,
+    ) -> dx_core::question::QuestionOutcome {
+        let _dropped = DropFlag(Arc::clone(&self.dropped));
+        self.entered.notify_one();
+        std::future::pending::<dx_core::question::QuestionOutcome>().await
+    }
+}
+
+struct BusySession {
+    fixture: Fixture,
+    _server: TestServer,
+    handle: Option<SessionHandle>,
+    events: Option<SessionEvents>,
+    session_id: SessionId,
+    pid: u32,
+    question_ticket: Option<TurnTicket>,
+    question_dropped: Arc<AtomicBool>,
+    member_gate: Arc<Notify>,
+    watch_agents: watch::Receiver<Versioned<AgentsSnapshot>>,
+}
+
+fn process_exists(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill command");
+        status.success()
+    }
+}
+
+async fn busy_session(capacity: usize) -> BusySession {
+    let fixture = Fixture::new();
+    let pidfile = fixture.temp.path().join("managed.pid");
+    let member_gate = Arc::new(Notify::new());
+    let question_entered = Arc::new(Notify::new());
+    let question_dropped = Arc::new(AtomicBool::new(false));
+    let router = Arc::new(BlockingQuestionRouter {
+        entered: Arc::clone(&question_entered),
+        dropped: Arc::clone(&question_dropped),
+    });
+    let question_args = json!({
+        "questions": [{
+            "header": "Choice",
+            "question": "Which option?",
+            "options": [{ "label": "one" }, { "label": "two" }]
+        }]
+    });
+    let process_command = format!("echo $$ > '{}'; exec sleep 300", pidfile.display());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("child reply").with_gate(Arc::clone(&member_gate)),
+        tool_reply(
+            "call-bash",
+            "bash",
+            &json!({ "command": process_command, "background": true }),
+        ),
+        tool_reply("call-ask", "ask_user_question", &question_args),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_capabilities(
+        &settings,
+        OpenTarget::New { lazy: true },
+        Capabilities {
+            questions: Some(router),
+            idle_wake: IdleWake::CallerDriven,
+            resume: ResumeRestrictions::default(),
+        },
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, capacity)
+        .await
+        .expect("open succeeds");
+    let session_id = SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+    let mut watch_agents = handle.watch_agents();
+    let mut watch_processes = handle.watch_processes();
+
+    let spawned = handle
+        .submit(Prompt::new("spawn member"))
+        .await
+        .expect("spawn prompt admitted");
+    let mut received = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(spawned, &mut events, &mut received),
+    )
+    .await
+    .expect("spawn turn settles")
+    .expect("spawn turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("member provider request is in flight");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member is working");
+
+    let started = handle
+        .submit(Prompt::new("start process"))
+        .await
+        .expect("process prompt admitted");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(started, &mut events, &mut received),
+    )
+    .await
+    .expect("process turn settles")
+    .expect("process turn completes");
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("managed process writes its pid");
+    assert!(
+        process_exists(pid),
+        "managed process is running before teardown"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_processes
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .processes
+                    .iter()
+                    .any(|process| process.state == dx_core::event::ProcessState::Running)
+            })
+            .await
+            .expect("process watcher stays open")
+    })
+    .await
+    .expect("running process is published");
+
+    let question_ticket = handle
+        .submit(Prompt::new("ask question"))
+        .await
+        .expect("question prompt admitted");
+    let entered = question_entered.notified();
+    tokio::pin!(entered);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut entered => break,
+                record = events.recv() => {
+                    record.expect("event stream stays open while the question starts");
+                }
+            }
+        }
+    })
+    .await
+    .expect("question router is entered");
+
+    BusySession {
+        fixture,
+        _server: server,
+        handle: Some(handle),
+        events: Some(events),
+        session_id,
+        pid,
+        question_ticket: Some(question_ticket),
+        question_dropped,
+        member_gate,
+        watch_agents,
+    }
+}
+
+fn assert_cancelled_ticket(result: Result<TurnOutcome, SessionError>) {
+    let error = result.expect_err("a cancelled question turn must not report an outcome");
+    assert!(
+        matches!(error, SessionError::Agent(dx_core::AgentError::Cancelled)),
+        "pending question turn settles cancelled: {error:?}"
+    );
+}
+
+async fn wait_watch_closed(receiver: &mut watch::Receiver<Versioned<AgentsSnapshot>>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the watch channel closes when teardown drops its senders");
+}
+
+async fn drain_events_until_closed(mut events: SessionEvents) -> Vec<SessionEvent> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut drained = Vec::new();
+        while let Some(record) = events.recv().await {
+            drained.push(record);
+        }
+        drained
+    })
+    .await
+    .expect("the event stream closes once teardown finishes")
+}
+
+async fn assert_released_and_paused(run: &mut BusySession) {
+    assert!(
+        run.question_dropped.load(Ordering::SeqCst),
+        "the pending question future is dropped, not answered"
+    );
+    assert!(
+        !process_exists(run.pid),
+        "the managed process must be gone after teardown"
+    );
+    let (reopened, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &run.fixture.paths,
+            &run.session_id,
+            &run.fixture.project,
+            Arc::clone(&run.fixture.ledger),
+        ),
+    )
+    .await
+    .expect("reopening the journal must not wait for teardown")
+    .expect("the journal lock is released after teardown");
+
+    let member = loaded
+        .members
+        .first()
+        .expect("the working member was journaled");
+    assert_eq!(
+        member.status,
+        dx_core::subagent::ChildStatus::Paused,
+        "restored members are paused"
+    );
+    let result = loaded
+        .conversation
+        .messages()
+        .iter()
+        .flat_map(|message| message.results())
+        .find(|result| result.call_id.as_str() == "call-ask")
+        .expect("the cancelled question tool call is settled in the journal");
+    assert_eq!(
+        result.status,
+        dx_core::tool::ToolStatus::Indeterminate,
+        "a cancelled question resolves without a fabricated answer"
+    );
+    drop(reopened);
+    drop(loaded);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownTrigger {
+    ExplicitTwice,
+    ControllerDrop,
+    ControllerDropSaturated,
+    ReceiverDrop,
+    ClosedCommandChannel,
+    PendingQuestion,
+    SaturatedOutput,
+}
+
+#[tokio::test]
+async fn shutdown_matrix() {
+    for trigger in [
+        ShutdownTrigger::ExplicitTwice,
+        ShutdownTrigger::ControllerDrop,
+        ShutdownTrigger::ControllerDropSaturated,
+        ShutdownTrigger::ReceiverDrop,
+        ShutdownTrigger::ClosedCommandChannel,
+        ShutdownTrigger::PendingQuestion,
+        ShutdownTrigger::SaturatedOutput,
+    ] {
+        let capacity = if matches!(
+            trigger,
+            ShutdownTrigger::SaturatedOutput | ShutdownTrigger::ControllerDropSaturated
+        ) {
+            4
+        } else {
+            16
+        };
+        let mut run = busy_session(capacity).await;
+        if trigger == ShutdownTrigger::ControllerDropSaturated {
+            let filled = fill_publication_outbox(run.handle.as_ref().expect("controller")).await;
+            assert!(
+                filled > 0,
+                "the busy fixture fills the publication outbox before controller drop"
+            );
+        }
+
+        match trigger {
+            ShutdownTrigger::ExplicitTwice => {
+                let handle = run.handle.as_ref().expect("controller");
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("first explicit shutdown returns")
+                    .expect("first explicit shutdown succeeds");
+                assert!(
+                    matches!(
+                        handle.submit(Prompt::new("after shutdown")).await,
+                        Err(SessionError::Closed)
+                    ),
+                    "an explicitly shut down session rejects further requests"
+                );
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("second explicit shutdown returns")
+                    .expect("second explicit shutdown observes the same success");
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles on shutdown"),
+                );
+                wait_watch_closed(&mut run.watch_agents).await;
+            }
+            ShutdownTrigger::ControllerDrop | ShutdownTrigger::ControllerDropSaturated => {
+                drop(run.handle.take());
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles on controller drop"),
+                );
+                wait_watch_closed(&mut run.watch_agents).await;
+            }
+            ShutdownTrigger::ReceiverDrop => {
+                drop(run.events.take());
+                // Receiver loss must initiate cleanup on its own; do not call
+                // shutdown until the watch channel and owner are already gone.
+                wait_watch_closed(&mut run.watch_agents).await;
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles after receiver drop"),
+                );
+                assert_released_and_paused(&mut run).await;
+                let handle = run.handle.as_ref().expect("controller");
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("shutdown joins completed cleanup after receiver drop")
+                    .expect("shutdown succeeds after receiver drop");
+            }
+            ShutdownTrigger::ClosedCommandChannel => {
+                run.handle
+                    .as_mut()
+                    .expect("controller")
+                    .close_command_channel_for_test();
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles on a closed command channel"),
+                );
+                wait_watch_closed(&mut run.watch_agents).await;
+                let handle = run.handle.as_ref().expect("controller");
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("shutdown returns after channel close")
+                    .expect("shutdown joins the completed cleanup after channel close");
+            }
+            ShutdownTrigger::PendingQuestion => {
+                let handle = run.handle.as_ref().expect("controller");
+                tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+                    .await
+                    .expect("cancel returns while a question is pending")
+                    .expect("cancel succeeds");
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles without reads"),
+                );
+                assert!(
+                    run.question_dropped.load(Ordering::SeqCst),
+                    "cancelling drops the pending question without an answer"
+                );
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("shutdown returns after cancel")
+                    .expect("shutdown succeeds after cancel");
+                wait_watch_closed(&mut run.watch_agents).await;
+            }
+            ShutdownTrigger::SaturatedOutput => {
+                let filled =
+                    fill_publication_outbox(run.handle.as_ref().expect("controller")).await;
+                assert!(
+                    filled > 0,
+                    "the blocked stream fills the publication outbox"
+                );
+                let handle = run.handle.as_ref().expect("controller");
+                tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+                    .await
+                    .expect("cancel_all returns while output is saturated")
+                    .expect("cancel_all settles pauses while output is saturated");
+                tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+                    .await
+                    .expect("shutdown returns while output is saturated")
+                    .expect("shutdown succeeds while output is saturated");
+                let ticket = run.question_ticket.take().expect("question ticket");
+                assert_cancelled_ticket(
+                    tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                        .await
+                        .expect("question ticket settles under saturated output"),
+                );
+                wait_watch_closed(&mut run.watch_agents).await;
+            }
+        }
+
+        assert_released_and_paused(&mut run).await;
+
+        if let Some(events) = run.events.take() {
+            let drained = drain_events_until_closed(events).await;
+            assert!(
+                !drained.iter().any(|record| matches!(
+                    &record.kind,
+                    EventKind::Agent { event, .. }
+                        if matches!(event.as_ref(), AgentEvent::UserMessage { text, .. } if text.contains("fabricated"))
+                )),
+                "teardown does not fabricate a question answer"
+            );
+        }
+        run.member_gate.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn cancel_reuses_session() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("stale reply").with_gate(Arc::clone(&gate)),
+        text_reply("fresh reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 1)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let first = handle
+        .submit(Prompt::new("first prompt"))
+        .await
+        .expect("first prompt admitted");
+    let first_id = first.id();
+    let requests = server.wait_for_requests(1);
+    tokio::pin!(requests);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                record = events.recv() => {
+                    record.expect("event stream stays open while the provider request starts");
+                }
+                () = &mut requests => break,
+            }
+        }
+    })
+    .await
+    .expect("first provider request in flight with the one-slot stream empty");
+
+    // Fill the one-slot stream without reading. The first active queue
+    // admission moves into the stream; the second leaves its transition
+    // pending in the outbox, so the stream is full when cancellation runs.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        handle.queue("stream filler-1".to_owned()),
+    )
+    .await
+    .expect("first active queue admission acknowledged")
+    .expect("first active queue admission succeeds");
+    // The second admission can only be handled after the biased publication
+    // arm has moved the first filler into the one-slot stream; its own
+    // transition remains pending in the actor's outbox.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        handle.queue("stream filler-2".to_owned()),
+    )
+    .await
+    .expect("second active queue admission acknowledged")
+    .expect("second active queue admission succeeds");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+        .await
+        .expect("cancel returns without reading events")
+        .expect("cancel succeeds");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), first.finish())
+            .await
+            .expect("first ticket settles independently of reads"),
+    );
+
+    gate.notify_one();
+
+    // The stale reply must never surface. Drain the old filler and the old
+    // turn's settlement record, which is tagged with the cancelled TurnId.
+    let mut stale = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let is_old = record.turn == Some(first_id);
+            stale.push(record);
+            if is_old {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("draining old events frees capacity for the old turn's settlement record");
+    assert!(
+        matches!(
+            stale.first().map(|record| &record.kind),
+            Some(EventKind::Transition(SessionTransition::QueueUpdated {
+                items,
+                paused: false,
+            })) if items == &vec!["stream filler-1".to_owned()]
+        ),
+        "the filler transition occupied the full stream: {stale:?}"
+    );
+    assert!(
+        stale.iter().any(|record| record.turn == Some(first_id)),
+        "the drained records include the old turn's tagged settlement: {stale:?}"
+    );
+    assert!(
+        stale
+            .iter()
+            .all(|record| record.turn.is_none() || record.turn == Some(first_id)),
+        "every old record belongs to the old turn: {stale:?}"
+    );
+
+    let second = handle
+        .submit(Prompt::new("second prompt"))
+        .await
+        .expect("second prompt admitted after cancellation");
+    let second_id = second.id();
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(second, &mut events, &mut received),
+    )
+    .await
+    .expect("second turn settles")
+    .expect("second turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "the second prompt reaches the provider");
+    let second_body = body_text(&requests[1].body);
+    assert!(
+        !second_body.contains("stale reply"),
+        "the stale reply from the cancelled turn is never delivered: {second_body}"
+    );
+    assert!(
+        received.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text.contains("fresh reply"))
+        )),
+        "the second turn receives the fresh reply"
+    );
+    assert!(
+        !received.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text.contains("stale reply"))
+        )),
+        "the stale reply is never delivered"
+    );
+    assert!(
+        received
+            .iter()
+            .all(|record| record.turn.is_none() || record.turn == Some(second_id)),
+        "subsequent events belong to the second turn: {received:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns")
+        .expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn shutdown_reports_persistence_failure_with_output_closed() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, events) = super::actor::open_with_capacity(options, 1)
+        .await
+        .expect("open succeeds");
+
+    handle
+        .fail_next_journal_write()
+        .await
+        .expect("failure injected");
+    let rejected = handle
+        .queue("will fail".to_owned())
+        .await
+        .expect_err("the sealed journal rejects the queue record");
+    assert!(
+        matches!(rejected, SessionError::Storage(_) | SessionError::Failed(_)),
+        "unexpected queue error: {rejected:?}"
+    );
+
+    // Losing the receiver closes the event stream before teardown, yet the
+    // persistence failure must still surface from the shared terminal result.
+    drop(events);
+    let error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns with output closed")
+        .expect_err("shutdown reports the sealed journal");
+    assert!(
+        matches!(error, SessionError::Failed(_) | SessionError::Storage(_)),
+        "unexpected shutdown error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("injected journal write failure"),
+        "shutdown preserves the persistence cause: {error}"
+    );
+
+    let repeated = tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("repeated shutdown returns")
+        .expect_err("repeated shutdown observes the same failure");
+    assert_eq!(error.to_string(), repeated.to_string());
+}
+
+#[tokio::test]
+async fn cancel_is_idle_safe_and_does_not_cancel_a_later_turn() {
+    let server = TestServer::start(vec![text_reply("fresh reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel())
+        .await
+        .expect("idle cancel returns")
+        .expect("idle cancel succeeds");
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("idle cancel_all returns")
+        .expect("idle cancel_all succeeds");
+
+    let ticket = handle
+        .submit(Prompt::new("after idle cancel"))
+        .await
+        .expect("a later turn is admitted");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(ticket, &mut events, &mut received),
+    )
+    .await
+    .expect("later turn settles")
+    .expect("an older idle cancel does not cancel the later turn");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert!(received.iter().any(|record| matches!(
+        &record.kind,
+        EventKind::Agent { event, .. }
+            if matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text.contains("fresh reply"))
+    )));
+
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns")
+        .expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn cancel_all_pauses_working_member_under_saturated_output() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "work" }] }),
+        ),
+        text_reply("child reply").with_gate(Arc::clone(&gate)),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let session_id = SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+    let mut agents = handle.watch_agents();
+
+    let spawned = handle
+        .submit(Prompt::new("spawn member"))
+        .await
+        .expect("spawn prompt admitted");
+    let mut received = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(spawned, &mut events, &mut received),
+    )
+    .await
+    .expect("spawn turn settles")
+    .expect("spawn turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("member provider request is in flight");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member is working");
+
+    // The session is idle while its member works. Fill the stream and
+    // publication outbox without reading.
+    let filled = fill_publication_outbox(&handle).await;
+    assert!(
+        filled > 0,
+        "the blocked stream fills the publication outbox while idle"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("idle cancel_all returns under saturated output")
+        .expect("cancel_all acknowledges member pause settlement");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("the paused member is published without draining the event stream");
+
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns")
+        .expect("shutdown succeeds");
+
+    let (reopened, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &session_id,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("journal reopen does not block")
+    .expect("journal reopens after teardown");
+    assert_eq!(
+        loaded
+            .members
+            .first()
+            .expect("the member was journaled")
+            .status,
+        dx_core::subagent::ChildStatus::Paused
+    );
+    drop(reopened);
+    drop(loaded);
+    drop(events);
+}
+
+struct MemberSession {
+    fixture: Fixture,
+    server: TestServer,
+    handle: Option<SessionHandle>,
+    events: Option<SessionEvents>,
+    session_id: SessionId,
+    gate: Arc<Notify>,
+    watch_agents: watch::Receiver<Versioned<AgentsSnapshot>>,
+}
+
+async fn member_session(
+    capacity: usize,
+    wake_on_finish: bool,
+    idle_wake: IdleWake,
+    extra_replies: Vec<Reply>,
+) -> MemberSession {
+    let gate = Arc::new(Notify::new());
+    let mut replies = vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("child reply").with_gate(Arc::clone(&gate)),
+    ];
+    replies.extend(extra_replies);
+    let server = TestServer::start(replies).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = wake_on_finish;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(&settings, OpenTarget::New { lazy: true }, idle_wake);
+    let (handle, mut events) = super::actor::open_with_capacity(options, capacity)
+        .await
+        .expect("open succeeds");
+    let session_id = SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+    let mut watch_agents = handle.watch_agents();
+
+    let spawned = handle
+        .submit(Prompt::new("spawn member"))
+        .await
+        .expect("spawn prompt admitted");
+    let mut received = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(spawned, &mut events, &mut received),
+    )
+    .await
+    .expect("spawn turn settles")
+    .expect("spawn turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("member provider request is in flight");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member is working");
+
+    MemberSession {
+        fixture,
+        server,
+        handle: Some(handle),
+        events: Some(events),
+        session_id,
+        gate,
+        watch_agents,
+    }
+}
+
+async fn wait_for_discovery_settled(handle: &SessionHandle) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = handle
+                .observe_diagnostics()
+                .await
+                .expect("idle observation succeeds while discovery settles");
+            if !state.discovery_pending {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("model discovery settles");
+}
+
+async fn wait_for_pending_report(handle: &SessionHandle) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !handle
+                .root_notices
+                .as_ref()
+                .expect("agents enabled")
+                .is_empty()
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("member report reaches the notice queue");
+}
+
+#[tokio::test]
+async fn cancel_immediately_after_direct_admission_prevents_provider_entry() {
+    let server = TestServer::start(vec![text_reply("fresh reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let (parked, release) = handle
+        .arm_admission_park_for_test()
+        .await
+        .expect("admission park armed");
+    let ticket = handle
+        .submit(Prompt::new("admitted prompt"))
+        .await
+        .expect("direct admission acknowledged");
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("actor parks after admission")
+        .expect("park signal");
+    handle.cancel().await.expect("cancel succeeds");
+    release.send(()).expect("release park");
+
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("admitted turn settles without provider entry"),
+    );
+    assert!(
+        server.requests().is_empty(),
+        "cancelling immediately after direct admission must not enter the provider"
+    );
+
+    let second = handle
+        .submit(Prompt::new("fresh prompt"))
+        .await
+        .expect("a later prompt is admitted");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(second, &mut events, &mut received),
+    )
+    .await
+    .expect("fresh turn settles")
+    .expect("fresh turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the fresh prompt reaches the provider"
+    );
+    assert!(body_text(&requests[0].body).contains("fresh prompt"));
+    assert!(received.iter().any(|record| matches!(
+        &record.kind,
+        EventKind::Agent { event, .. }
+            if matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text.contains("fresh reply"))
+    )));
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn cancel_immediately_after_idle_steer_prevents_provider_entry() {
+    let server = TestServer::start(vec![text_reply("fresh reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let (parked, release) = handle
+        .arm_admission_park_for_test()
+        .await
+        .expect("admission park armed");
+    handle
+        .steer("admitted steer".into())
+        .await
+        .expect("idle steer acknowledged");
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("actor parks after steer admission")
+        .expect("park signal");
+    handle.cancel().await.expect("cancel succeeds");
+    release.send(()).expect("release park");
+
+    // The cancelled steer turn must settle before the next explicit prompt is
+    // admitted; with caller-driven wake that admission is the actor barrier.
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle.submit(Prompt::new("fresh prompt")),
+    )
+    .await
+    .expect("submit does not wait for the cancelled steer")
+    .expect("fresh prompt admitted after cancelled steer");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(second, &mut events, &mut received),
+    )
+    .await
+    .expect("fresh turn settles")
+    .expect("fresh turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the cancelled steer does not reach the provider"
+    );
+    assert!(body_text(&requests[0].body).contains("fresh prompt"));
+    assert!(received.iter().any(|record| matches!(
+        &record.kind,
+        EventKind::Agent { event, .. }
+            if matches!(event.as_ref(), AgentEvent::TextDelta { text, .. } if text.contains("fresh reply"))
+    )));
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn cancel_during_publication_barrier_never_enters_provider() {
+    let server = TestServer::start(vec![text_reply("fresh reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 1)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    for index in 0..5 {
+        handle
+            .queue(format!("fill-{index}"))
+            .await
+            .expect("queued filler admitted");
+    }
+    // One transition fills the one-slot stream; the rest stay pending in the
+    // outbox, so the turn must stop at its publication barrier.
+    let ticket = handle
+        .submit(Prompt::new("barrier prompt"))
+        .await
+        .expect("barrier prompt admitted");
+    handle.cancel().await.expect("cancel succeeds");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("barrier turn settles"),
+    );
+    assert!(
+        server.requests().is_empty(),
+        "cancellation during the publication barrier must not enter the provider"
+    );
+
+    let second = handle
+        .submit(Prompt::new("fresh prompt"))
+        .await
+        .expect("a later prompt is admitted");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(second, &mut events, &mut received),
+    )
+    .await
+    .expect("fresh turn settles")
+    .expect("fresh turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(body_text(&requests[0].body).contains("fresh prompt"));
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn cancel_all_suppresses_automatic_wake_and_retains_report_for_explicit_prompt() {
+    let mut run = member_session(
+        8,
+        true,
+        IdleWake::Automatic,
+        vec![text_reply("explicit reply")],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns")
+        .expect("cancel_all succeeds");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("paused member is observed");
+    tokio::time::timeout(Duration::from_secs(5), handle.wake_observed())
+        .await
+        .expect("member finish wake reaches the idle actor");
+
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle observation succeeds after cancellation");
+    assert!(
+        state.cancelled_by_user,
+        "cancel_all latches user cancellation"
+    );
+    assert!(
+        state.has_pending_notice,
+        "the cancelled member report is retained"
+    );
+    assert!(
+        state.wake_pending,
+        "the wake stays pending for explicit input"
+    );
+    assert_eq!(
+        run.server.requests().len(),
+        2,
+        "cancelled member reports must not start a paid automatic turn"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt admitted");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(
+            explicit,
+            run.events.as_mut().expect("events"),
+            &mut received,
+        ),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "exactly one explicit turn reaches the provider"
+    );
+    let last = body_text(&requests[2].body);
+    assert_eq!(
+        last.matches("interrupted mid-turn").count(),
+        1,
+        "the retained report is delivered exactly once: {last}"
+    );
+    let delivered_notices = received
+        .iter()
+        .filter(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::AgentNoticeDelivered { agent } if agent == "a1")
+        ))
+        .count();
+    assert_eq!(delivered_notices, 1, "one retained report, delivered once");
+
+    run.gate.notify_one();
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn pause_settles_ahead_of_continuous_normal_command_traffic() {
+    use futures_util::StreamExt;
+
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    let filled = fill_publication_outbox(handle).await;
+    assert!(filled > 0, "the outbox is saturated before traffic begins");
+
+    {
+        let flood = async {
+            futures_util::stream::iter(0..usize::MAX)
+                .for_each_concurrent(Some(64), |index| async move {
+                    let _ = handle.queue(format!("flood-{index}")).await;
+                })
+                .await;
+        };
+        tokio::pin!(flood);
+        assert!(futures_util::poll!(flood.as_mut()).is_pending());
+        assert!(
+            handle.commands_full_for_test(),
+            "normal channel must be full before cancellation"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                result = handle.cancel_all() => result,
+                () = &mut flood => unreachable!("the endless traffic stream does not finish"),
+            }
+        })
+        .await
+        .expect("pause settlement is not starved by a continuously populated command channel")
+        .expect("member pause settles under traffic pressure");
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("the working member is paused despite normal command pressure");
+
+    let handle = run.handle.take().expect("controller");
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns under saturated output")
+        .expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn pause_generation_arriving_during_previous_settlement_is_not_lost() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut first = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "first cancel_all waits for its pause write"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("first pause write reaches the hold");
+
+    let mut second = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "a new generation stays pending while the actor awaits the first write"
+    );
+    hold.release();
+
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first cancel_all returns")
+        .expect("first pause settles");
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second cancel_all returns")
+        .expect("newer generation is captured and settled after the first");
+
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("session remains usable after coalesced settlement");
+    assert!(state.cancelled_by_user);
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "pause settlement does not start an extra provider request"
+    );
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn failed_pause_is_reported_to_all_cancel_all_callers_and_shutdown() {
+    let run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("failure injected");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut first = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "first cancel_all waits for pause settlement"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("pause write reaches the hold");
+    let mut second = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "second cancel_all waits for its own pause generation"
+    );
+    hold.release();
+
+    let first_result = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first cancel_all returns");
+    let second_result = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second cancel_all returns");
+    for result in [first_result, second_result] {
+        let error = result.expect_err("failed pause write must reach every covered caller");
+        assert!(
+            error.to_string().contains("injected journal write failure"),
+            "pause failure cause is preserved: {error}"
+        );
+    }
+
+    let shutdown_error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns after failed pause")
+        .expect_err("shutdown reports the failed pause persistence");
+    assert!(
+        shutdown_error
+            .to_string()
+            .contains("injected journal write failure"),
+        "shutdown preserves the persistence cause: {shutdown_error}"
+    );
+
+    let mut watch_agents = run.watch_agents.clone();
+    wait_watch_closed(&mut watch_agents).await;
+    let (reopened, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &run.fixture.paths,
+            &run.session_id,
+            &run.fixture.project,
+            Arc::clone(&run.fixture.ledger),
+        ),
+    )
+    .await
+    .expect("journal reopen returns")
+    .expect("teardown still releases the journal lock after a failed pause write");
+    assert_eq!(
+        loaded.members.first().map(|member| member.status),
+        Some(dx_core::subagent::ChildStatus::Paused),
+        "the interrupted member restores paused"
+    );
+    drop(reopened);
+    drop(loaded);
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn pause_request_during_failed_shutdown_observes_terminal_failure() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("failure injected");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut shutdown = Box::pin(handle.shutdown());
+    assert!(
+        matches!(
+            futures_util::poll!(shutdown.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "shutdown waits for its held pause write"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("cleanup pause write reaches the hold");
+    let mut pause = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(pause.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "cancel_all waits while cleanup holds the failed pause write"
+    );
+    hold.release();
+
+    let shutdown_result = tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("shutdown returns");
+    let pause_result = tokio::time::timeout(Duration::from_secs(5), pause)
+        .await
+        .expect("cancel_all returns");
+    let shutdown_error = shutdown_result.expect_err("shutdown reports the failed pause write");
+    let pause_error = pause_result.expect_err("cancel_all observes failed terminal teardown");
+    for error in [&shutdown_error, &pause_error] {
+        assert!(
+            error.to_string().contains("injected journal write failure"),
+            "failure cause is preserved: {error}"
+        );
+    }
+
+    let reopened = SessionJournal::open(
+        &run.fixture.paths,
+        &run.session_id,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await;
+    assert!(
+        reopened.is_ok(),
+        "cleanup releases the journal lock even when terminal teardown fails: {reopened:?}"
+    );
+    drop(reopened);
+    wait_watch_closed(&mut run.watch_agents).await;
+    run.gate.notify_one();
+    handle
+        .shutdown()
+        .await
+        .expect_err("terminal failure remains shared");
+}
+
+#[tokio::test]
+async fn pause_settled_during_failed_teardown_observes_terminal_failure() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .stop_task_writer_for_test()
+        .await
+        .expect("task writer stopped");
+
+    // Issue both requests before yielding to the actor: the pause generation
+    // is requested, then teardown wins before normal settle_pause runs, so
+    // cleanup itself covers that generation while the later task-writer flush
+    // is the only failure.
+    let mut cancel = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(cancel.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "cancel_all waits for settlement"
+    );
+    let mut shutdown = Box::pin(handle.shutdown());
+    assert!(
+        matches!(
+            futures_util::poll!(shutdown.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "shutdown waits for teardown"
+    );
+
+    let (cancel_result, shutdown_result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(cancel, shutdown)
+    })
+    .await
+    .expect("failed teardown completes");
+    let cancel_error = cancel_result.expect_err("pause waiter observes failed teardown");
+    let shutdown_error = shutdown_result.expect_err("shutdown reports task-writer failure");
+    for error in [&cancel_error, &shutdown_error] {
+        assert!(
+            error.to_string().contains("task writer"),
+            "task-writer failure reaches both observers: {error}"
+        );
+    }
+
+    wait_watch_closed(&mut run.watch_agents).await;
+    let reopened = SessionJournal::open(
+        &run.fixture.paths,
+        &run.session_id,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await;
+    assert!(
+        reopened.is_ok(),
+        "journal lock is released despite failed teardown: {reopened:?}"
+    );
+    drop(reopened);
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn interrupted_shutdown_observer_does_not_disturb_concurrent_terminal_result() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("failure injected");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut interrupted = Box::pin(handle.shutdown());
+    assert!(
+        matches!(
+            futures_util::poll!(interrupted.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "first observer waits for the held cleanup write"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("cleanup pause write reaches the hold");
+
+    let mut first = Box::pin(handle.shutdown());
+    let mut second = Box::pin(handle.shutdown());
+    assert!(
+        matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Pending
+        ) && matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "concurrent observers all wait for settlement"
+    );
+
+    // Dropping one observer future must not cancel or consume the shared
+    // terminal result observed by the others.
+    drop(interrupted);
+    hold.release();
+
+    let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("concurrent observers return after cleanup");
+    let first_error = first_result.expect_err("failed cleanup reaches first observer");
+    let second_error = second_result.expect_err("failed cleanup reaches second observer");
+    let repeated = handle
+        .shutdown()
+        .await
+        .expect_err("repeated observer receives the same terminal failure");
+    for error in [&first_error, &second_error, &repeated] {
+        assert!(
+            error.to_string().contains("injected journal write failure"),
+            "terminal failure cause is preserved: {error}"
+        );
+    }
+    assert_eq!(
+        first_error.to_string(),
+        second_error.to_string(),
+        "concurrent observers share the one terminal error"
+    );
+    assert_eq!(first_error.to_string(), repeated.to_string());
+
+    wait_watch_closed(&mut run.watch_agents).await;
+    let reopened = SessionJournal::open(
+        &run.fixture.paths,
+        &run.session_id,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await;
+    assert!(
+        reopened.is_ok(),
+        "journal lock is released regardless of a dropped observer: {reopened:?}"
+    );
+    drop(reopened);
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn stopped_task_writer_failure_is_reported_while_cleanup_completes() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let session_id = SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+    let mut watch_agents = handle.watch_agents();
+    handle
+        .queue("persist queue".into())
+        .await
+        .expect("queue persisted to materialize the journal");
+    handle
+        .stop_task_writer_for_test()
+        .await
+        .expect("task writer stop sent");
+
+    let error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns after task writer stops")
+        .expect_err("shutdown reports the stopped task writer");
+    assert!(
+        error.to_string().contains("task writer"),
+        "task-writer barrier failure is propagated: {error}"
+    );
+    wait_watch_closed(&mut watch_agents).await;
+    let (reopened, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &session_id,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("journal reopen returns")
+    .expect("journal lock is released despite the task-writer failure");
+    assert_eq!(
+        loaded.queued.len(),
+        1,
+        "the persisted queue record remains readable"
+    );
+    drop(reopened);
+    drop(loaded);
+    drop(events);
+}
+
+#[tokio::test]
+async fn held_member_addition_write_delays_terminal_completion_and_preserves_late_result() {
+    for late_failure in [false, true] {
+        let server = TestServer::start(vec![tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        )])
+        .await;
+        let fixture = Fixture::new();
+        let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+        settings.max_steps = Some(1);
+        settings.agents.wake_on_finish = false;
+        settings.notify_on_exit = false;
+        let options = fixture.options_with_wake(
+            &settings,
+            OpenTarget::New { lazy: true },
+            IdleWake::CallerDriven,
+        );
+        let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+            .await
+            .expect("open succeeds");
+        let session_id =
+            SessionId::parse(&initial_session_id(&mut events).await).expect("session id");
+        let mut barrier_observer = handle
+            .watch_pending_write_barrier_for_test()
+            .await
+            .expect("pending-write barrier observer");
+
+        if late_failure {
+            handle
+                .fail_journal_write_containing_for_test("member_added")
+                .await
+                .expect("late failure injected");
+        }
+        let hold = HeldWrite::new(&handle, "member_added").await;
+        let ticket = handle
+            .submit(Prompt::new("spawn a held member"))
+            .await
+            .expect("prompt admitted");
+        hold.entered().await;
+
+        let shutdown = handle.shutdown();
+        tokio::pin!(shutdown);
+        assert!(
+            matches!(
+                futures_util::poll!(shutdown.as_mut()),
+                std::task::Poll::Pending
+            ),
+            "shutdown is pending while the write is held"
+        );
+        let barrier = barrier_observer.wait_for(|entered| *entered >= 1);
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            reached = &mut barrier => {
+                reached.expect("barrier observer stays open");
+            }
+            result = &mut shutdown => {
+                hold.release();
+                panic!(
+                    "terminal completion must wait for the pending-write barrier \
+                     (late_failure={late_failure}): {result:?}"
+                );
+            }
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                hold.release();
+                panic!(
+                    "terminal completion waited without reaching the pending-write barrier \
+                     (late_failure={late_failure})"
+                );
+            }
+        }
+        assert!(
+            matches!(
+                futures_util::poll!(shutdown.as_mut()),
+                std::task::Poll::Pending
+            ),
+            "terminal completion remains pending while the write is still held"
+        );
+
+        hold.release();
+        let result = tokio::time::timeout(Duration::from_secs(10), shutdown)
+            .await
+            .expect("shutdown returns after releasing the write");
+        if late_failure {
+            let error = result.expect_err("late failed write is reported by shutdown");
+            assert!(
+                error.to_string().contains("injected journal write failure"),
+                "late failure cause preserved: {error}"
+            );
+        } else {
+            result.expect("shutdown completes after the late write succeeds");
+        }
+        assert_cancelled_ticket(
+            tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                .await
+                .expect("interrupted spawn ticket settles"),
+        );
+
+        let (reopened, loaded) = tokio::time::timeout(
+            Duration::from_secs(5),
+            SessionJournal::open(
+                &fixture.paths,
+                &session_id,
+                &fixture.project,
+                Arc::clone(&fixture.ledger),
+            ),
+        )
+        .await
+        .expect("journal reopen returns immediately after terminal completion")
+        .expect("journal lock is released before terminal completion is observed");
+        if late_failure {
+            assert!(
+                loaded.members.is_empty(),
+                "the failed late member record is not persisted"
+            );
+        } else {
+            assert_eq!(
+                loaded
+                    .members
+                    .first()
+                    .map(|member| member.request.id.as_str()),
+                Some("a1"),
+                "the late member-added record is durable before completion"
+            );
+        }
+        drop(reopened);
+        drop(loaded);
+    }
+}
+
+#[tokio::test]
+async fn blocked_member_send_is_interrupted_by_cancel_all_under_saturated_output() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    let filled = fill_publication_outbox(handle).await;
+    assert!(filled > 0, "the stream and outbox fill without reading");
+
+    run.gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if handle.member_send_blocked_for_test() > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the member task is blocked waiting for stream capacity");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns under saturated output with a blocked member send")
+        .expect("cancel_all settles the member pause");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if handle.member_send_blocked_for_test() == 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the blocked member publication is interrupted without draining output");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("the interrupted member reaches paused state");
+
+    let handle = run.handle.take().expect("controller");
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns under saturated output")
+        .expect("shutdown succeeds");
+    let (reopened, loaded) = SessionJournal::open(
+        &run.fixture.paths,
+        &run.session_id,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await
+    .expect("journal reopens after teardown");
+    assert!(
+        loaded
+            .members
+            .first()
+            .is_some_and(|member| member.status != dx_core::subagent::ChildStatus::Working),
+        "the interrupted member never restores as working: {:?}",
+        loaded.members.first().map(|member| member.status)
+    );
+    drop(reopened);
+    drop(loaded);
+}
+
+async fn active_swarm_session_with_sleeping_member(fixture: &Fixture) -> SessionId {
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("swarm journal");
+    let id = journal.id().clone();
+    let mut member = restored_member_request("a1");
+    member.name = Some("worker-1".to_owned());
+    member.swarm = Some("audit".to_owned());
+    member.session_id = id.as_str().to_owned();
+    journal
+        .append(JournalRecord::SwarmStarted {
+            name: "audit".to_owned(),
+            task: "audit the parser".to_owned(),
+            budget_usd: "5".to_owned(),
+            at_ms: 1_000,
+        })
+        .await
+        .expect("swarm record");
+    journal
+        .append(JournalRecord::MemberAdded {
+            request: Box::new(member),
+        })
+        .await
+        .expect("member record");
+    journal.sync().await.expect("journal sync");
+    drop(journal);
+    id
+}
+
+#[tokio::test]
+async fn cancel_all_holds_swarm_watchdog_and_explicit_member_wake_rearms_it() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("member reply").with_gate(Arc::clone(&gate)),
+        tool_reply(
+            "call-steer",
+            "agent_steer",
+            &json!({ "agent": "worker-1", "message": "continue the audit" }),
+        ),
+        text_reply("a1 done"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let session_id = active_swarm_session_with_sleeping_member(&fixture).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::Resume(session_id.clone()),
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("active swarm session opens");
+    let _ = initial_session_id(&mut events).await;
+    let mut watch_agents = handle.watch_agents();
+
+    let spawned = handle
+        .submit(Prompt::new("spawn a worker"))
+        .await
+        .expect("spawn prompt admitted");
+    let mut received = Vec::new();
+    let _ = collect_turn(spawned, &mut events, &mut received)
+        .await
+        .expect("spawn turn completes");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
+        .await
+        .expect("new swarm member reaches the provider");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        watch_agents
+            .wait_for(|snapshot| {
+                snapshot.value.agents.iter().any(|agent| {
+                    agent.id == "a2" && agent.status == dx_core::subagent::ChildStatus::Working
+                })
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("a2 is working");
+
+    handle
+        .cancel_all()
+        .await
+        .expect("idle cancel_all pauses the working swarm member");
+    wait_for_pending_report(&handle).await;
+    let paused = handle
+        .observe_diagnostics()
+        .await
+        .expect("observe after cancel_all");
+    assert_eq!(
+        paused.swarm_user_paused,
+        Some(true),
+        "cancel_all records the user pause on the swarm hub before reports wake it"
+    );
+    assert!(paused.cancelled_by_user);
+    assert!(paused.has_pending_notice);
+
+    let explicit = handle
+        .submit(Prompt::new("steer the sleeping worker"))
+        .await
+        .expect("explicit prompt admitted");
+    let _ = collect_turn(explicit, &mut events, &mut received)
+        .await
+        .expect("explicit prompt completes");
+    let rearmed = handle
+        .observe_diagnostics()
+        .await
+        .expect("observe after explicit member wake");
+    assert_eq!(
+        rearmed.swarm_user_paused,
+        Some(false),
+        "steering a member clears the user-pause hold"
+    );
+    assert!(!rearmed.cancelled_by_user);
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(4))
+        .await
+        .expect("rearmed worker reaches the provider");
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "spawn, gated member, explicit turn and rearmed worker requests only: {requests:?}"
+    );
+    assert!(body_text(&requests[2].body).contains("interrupted mid-turn"));
+
+    gate.notify_one();
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+async fn create_candidate_journal(fixture: &Fixture) -> SessionId {
+    create_candidate_journal_with(fixture, MODEL, Mode::Coding).await
+}
+
+async fn create_candidate_journal_with(fixture: &Fixture, model: &str, mode: Mode) -> SessionId {
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(model.to_owned()),
+        mode,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("candidate journal");
+    let id = journal.id().clone();
+    journal.sync().await.expect("candidate header materialized");
+    drop(journal);
+    id
+}
+
+async fn fill_pending_publications_for_test(handle: &SessionHandle) -> usize {
+    let mut accepted = 0;
+    for index in 0..128 {
+        match handle
+            .inject_pressure_publication_for_test(format!("pressure-{index}"))
+            .await
+        {
+            Ok(()) => accepted += 1,
+            Err(SessionError::Busy(_)) => return accepted,
+            Err(error) => panic!("unexpected pressure injection error: {error}"),
+        }
+    }
+    panic!("publication pressure never filled");
+}
+
+#[tokio::test]
+async fn cancel_all_racing_automatic_admission_prevents_provider_and_explicit_rearms_once() {
+    let mut run = member_session(
+        32,
+        true,
+        IdleWake::Automatic,
+        vec![text_reply("explicit reply")],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+    let (parked, release) = handle
+        .arm_automatic_admission_park_for_test()
+        .await
+        .expect("automatic admission park armed");
+
+    run.gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("member wake reaches the automatic admission boundary")
+        .expect("automatic admission park signal");
+
+    let mut cancel = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(cancel.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "cancel_all waits for pause settlement while automatic admission is parked"
+    );
+    release.send(()).expect("release automatic admission");
+    tokio::time::timeout(Duration::from_secs(5), cancel)
+        .await
+        .expect("cancel_all returns after automatic admission is released")
+        .expect("cancel_all succeeds");
+
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle observation succeeds after cancelled automatic admission");
+    assert!(
+        state.cancelled_by_user,
+        "cancel_all keeps the automatic turn suppressed"
+    );
+    assert_eq!(
+        run.server.requests().len(),
+        2,
+        "cancelled automatic admission must not send a provider request"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt is admitted after rearming");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(
+            explicit,
+            run.events.as_mut().expect("events"),
+            &mut received,
+        ),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "exactly one explicit provider request follows the cancelled automatic admission"
+    );
+    let last = body_text(&requests[2].body);
+    assert_eq!(
+        last.matches("child reply").count(),
+        1,
+        "the delivered member report is present exactly once: {last}"
+    );
+    let delivered_notices = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(
+                        event.as_ref(),
+                        AgentEvent::AgentNoticeDelivered { agent } if agent == "a1"
+                    )
+            )
+        })
+        .count();
+    assert_eq!(
+        delivered_notices, 1,
+        "the notice delivery event is published exactly once"
+    );
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn parked_cancel_all_does_not_cancel_a_later_explicit_turn() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("fresh reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 32)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let first = handle
+        .submit(Prompt::new("first prompt"))
+        .await
+        .expect("first prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("first provider request starts");
+
+    let (parked, release) = handle.arm_cancel_all_signal_park_for_test();
+    let mut cancel = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(cancel.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "cancel_all parks after cancelling the original root"
+    );
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("cancel_all reaches its signal park")
+        .expect("park signal");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), first.finish())
+            .await
+            .expect("first root settles cancelled"),
+    );
+    gate.notify_one();
+
+    let hold = handle
+        .hold_journal_write_containing_for_test("fresh prompt")
+        .await
+        .expect("fresh prompt commit held");
+    let mut fresh_submit = Box::pin(handle.submit(Prompt::new("fresh prompt")));
+    assert!(
+        matches!(
+            futures_util::poll!(fresh_submit.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "fresh submission waits on its held commit"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("fresh prompt commit reaches the hold");
+
+    release.send(()).expect("resume original cancel_all");
+    let cancel_finished = match futures_util::poll!(cancel.as_mut()) {
+        std::task::Poll::Ready(result) => {
+            result.expect("original cancel_all completes");
+            true
+        }
+        std::task::Poll::Pending => false,
+    };
+    hold.release();
+
+    let fresh = tokio::time::timeout(Duration::from_secs(5), fresh_submit)
+        .await
+        .expect("fresh submission returns after its commit is released")
+        .expect("fresh submission admitted");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), fresh.finish())
+        .await
+        .expect("fresh turn settles")
+        .expect("later explicit turn must not inherit the older cancellation");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    if !cancel_finished {
+        tokio::time::timeout(Duration::from_secs(5), cancel)
+            .await
+            .expect("original cancel_all returns")
+            .expect("original cancel_all completes");
+    }
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the original cancelled request and the fresh explicit request only"
+    );
+    assert!(body_text(&requests[1].body).contains("fresh prompt"));
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn failed_pause_observer_survives_resume_with_independent_replacement() {
+    let mut run = member_session(
+        32,
+        false,
+        IdleWake::CallerDriven,
+        vec![text_reply("replacement reply")],
+    )
+    .await;
+    let replacement = create_candidate_journal(&run.fixture).await;
+    let handle = run.handle.as_ref().expect("controller");
+
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("failure injected");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut failed_cancel = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(failed_cancel.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "cancel_all waits for the held pause write"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("pause write reaches the hold");
+    hold.release();
+    let state = tokio::time::timeout(Duration::from_secs(5), handle.observe_diagnostics())
+        .await
+        .expect("actor completes the failed pause write")
+        .expect("idle observation succeeds after failed pause");
+    assert!(state.cancelled_by_user);
+
+    tokio::time::timeout(Duration::from_secs(5), handle.resume(replacement.clone()))
+        .await
+        .expect("resume returns")
+        .expect("resume succeeds onto an independent replacement journal");
+
+    let error = tokio::time::timeout(Duration::from_secs(5), failed_cancel)
+        .await
+        .expect("delayed failed observer still resolves")
+        .expect_err("the old failed pause must remain failed after resume");
+    assert!(
+        error.to_string().contains("injected journal write failure"),
+        "original pause failure preserved: {error}"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("replacement prompt"))
+        .await
+        .expect("replacement journal accepts an explicit prompt");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(
+            explicit,
+            run.events.as_mut().expect("events"),
+            &mut received,
+        ),
+    )
+    .await
+    .expect("replacement turn settles")
+    .expect("replacement turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = run.server.requests();
+    assert!(
+        requests
+            .last()
+            .is_some_and(|request| body_text(&request.body).contains("replacement prompt")),
+        "replacement journal runs its own provider turn"
+    );
+
+    run.gate.notify_one();
+    let handle = run.handle.take().expect("controller");
+    tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("replacement shutdown returns")
+        .expect("replacement shutdown succeeds independently of the old sealed journal");
+
+    let reopened_old = SessionJournal::open(
+        &run.fixture.paths,
+        &run.session_id,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await
+    .expect("old journal lock is released after replacement shutdown");
+    let reopened_new = SessionJournal::open(
+        &run.fixture.paths,
+        &replacement,
+        &run.fixture.project,
+        Arc::clone(&run.fixture.ledger),
+    )
+    .await
+    .expect("replacement journal is usable and released after shutdown");
+    drop(reopened_old);
+    drop(reopened_new);
+}
+
+#[tokio::test]
+async fn abandoned_pause_before_failure_survives_replacement() {
+    abandoned_pause_failure(false).await;
+}
+
+#[tokio::test]
+async fn abandoned_pause_after_completion_survives_replacement() {
+    abandoned_pause_failure(true).await;
+}
+
+async fn abandoned_pause_failure(drop_after_completion: bool) {
+    let run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let replacement = create_candidate_journal(&run.fixture).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("inject failure");
+    let hold = HeldWrite::new(handle, "member_state").await;
+    let mut observer = Box::pin(handle.cancel_all());
+    assert!(futures_util::poll!(observer.as_mut()).is_pending());
+    hold.entered().await;
+    if drop_after_completion {
+        hold.release();
+        handle
+            .observe_diagnostics()
+            .await
+            .expect("actor completed pause settlement");
+        drop(observer);
+    } else {
+        drop(observer);
+        hold.release();
+    }
+    tokio::time::timeout(Duration::from_secs(10), handle.resume(replacement))
+        .await
+        .expect("resume settles")
+        .expect("independent replacement accepted");
+    let error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("cleanup settles without reads")
+        .expect_err("unobserved pause failure must reach shutdown");
+    assert!(
+        matches!(&error, SessionError::Failed(cause) if cause.contains("injected journal write failure")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn pause_request_after_failure_waits_for_its_own_settlement() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    handle
+        .fail_journal_write_containing_for_test("member_state")
+        .await
+        .expect("failure injected");
+    let hold = handle
+        .hold_journal_write_containing_for_test("member_state")
+        .await
+        .expect("write held");
+
+    let mut first = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(first.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "first cancel_all waits for its failing write"
+    );
+    tokio::time::timeout(Duration::from_secs(5), hold.entered())
+        .await
+        .expect("failed write reaches the hold");
+    hold.release();
+    let first_error = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first cancel_all returns")
+        .expect_err("first pause write fails");
+    assert!(
+        first_error
+            .to_string()
+            .contains("injected journal write failure")
+    );
+
+    let mut second = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(second.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "a later pause request must wait for its own actor settlement, not inherit an immediate old failure"
+    );
+    let second_error = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second cancel_all returns after actor settlement")
+        .expect_err("the still-sealed journal fails this pause settlement too");
+    assert!(
+        second_error
+            .to_string()
+            .contains("injected journal write failure"),
+        "failure cause preserved: {second_error}"
+    );
+
+    let shutdown_error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("shutdown returns")
+        .expect_err("failed persistence remains a shutdown failure");
+    assert!(
+        shutdown_error
+            .to_string()
+            .contains("injected journal write failure")
+    );
+    wait_watch_closed(&mut run.watch_agents).await;
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn rejected_commands_do_not_rearm_automatic_wake() {
+    let mut run = member_session(
+        8,
+        true,
+        IdleWake::Automatic,
+        vec![text_reply("explicit reply")],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns")
+        .expect("cancel_all succeeds");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member paused");
+    tokio::time::timeout(Duration::from_secs(5), handle.wake_observed())
+        .await
+        .expect("cancelled member report reaches the idle actor");
+
+    let first = handle.observe_diagnostics().await.expect("diagnostics");
+    assert!(first.cancelled_by_user && first.wake_pending && first.has_pending_notice);
+    assert_eq!(run.server.requests().len(), 2);
+
+    let filled = fill_pending_publications_for_test(handle).await;
+    assert!(filled > 0, "pressure records fill the publication budget");
+
+    assert!(matches!(
+        handle.submit(Prompt::new("   ")).await,
+        Err(SessionError::InvalidInput(_))
+    ));
+    assert!(
+        handle
+            .observe_diagnostics()
+            .await
+            .expect("diagnostics after invalid submit")
+            .cancelled_by_user,
+        "rejected empty prompt must not rearm automatic wake"
+    );
+
+    let missing = SessionId::parse("missing-replacement").expect("valid missing id");
+    assert!(handle.resume(missing).await.is_err());
+    assert!(
+        handle
+            .observe_diagnostics()
+            .await
+            .expect("diagnostics after failed resume")
+            .cancelled_by_user,
+        "failed resume must not rearm automatic wake"
+    );
+
+    let pressured = handle.submit(Prompt::new("pressured prompt")).await;
+    assert!(
+        matches!(pressured, Err(SessionError::Busy(_))),
+        "the saturated publication budget rejects the pressured prompt: {pressured:?}"
+    );
+    assert!(
+        handle
+            .observe_diagnostics()
+            .await
+            .expect("diagnostics after pressured rejection")
+            .cancelled_by_user,
+        "pressured rejection must not rearm automatic wake"
+    );
+
+    let mut warnings_seen = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while warnings_seen < filled {
+            let record = run
+                .events
+                .as_mut()
+                .expect("events")
+                .recv()
+                .await
+                .expect("stream open");
+            if let EventKind::Agent { event, .. } = record.kind
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::Warning { message } if message.starts_with("pressure-")
+                )
+            {
+                warnings_seen += 1;
+            }
+        }
+    })
+    .await
+    .expect("pressure records drain without reads blocking");
+
+    let drained = handle
+        .observe_diagnostics()
+        .await
+        .expect("diagnostics after draining the pressure");
+    assert!(
+        drained.cancelled_by_user,
+        "rejected commands preserve suppression after pressure drains"
+    );
+    assert!(drained.wake_pending, "retained wake stays pending");
+    assert_eq!(
+        run.server.requests().len(),
+        2,
+        "draining the pressure must not start a paid automatic turn"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt admitted");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(
+            explicit,
+            run.events.as_mut().expect("events"),
+            &mut received,
+        ),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "exactly one explicit turn runs after suppression is properly rearmed"
+    );
+    let last = body_text(&requests[2].body);
+    assert_eq!(
+        last.matches("interrupted mid-turn").count(),
+        1,
+        "retained cancelled-member report is delivered exactly once: {last}"
+    );
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn successful_mode_change_rearms_cancelled_automatic_wake() {
+    let mut run = member_session(
+        32,
+        true,
+        IdleWake::Automatic,
+        vec![text_reply("auto after mode")],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns")
+        .expect("cancel_all succeeds");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member paused");
+    tokio::time::timeout(Duration::from_secs(5), handle.wake_observed())
+        .await
+        .expect("cancelled member report reaches the idle actor");
+    let suppressed = handle.observe_diagnostics().await.expect("diagnostics");
+    assert!(suppressed.cancelled_by_user);
+    assert!(suppressed.wake_pending);
+    assert_eq!(run.server.requests().len(), 2);
+
+    handle
+        .set_mode(Mode::Plan)
+        .await
+        .expect("successful mode change re-arms automatic wake");
+    tokio::time::timeout(Duration::from_secs(10), run.server.wait_for_requests(3))
+        .await
+        .expect("re-armed automatic wake reaches the provider");
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "one automatic notice turn follows the mode change"
+    );
+    let last = body_text(&requests[2].body);
+    assert_eq!(
+        last.matches("interrupted mid-turn").count(),
+        1,
+        "retained report is delivered once with the automatic turn: {last}"
+    );
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_preempts_continuous_pause_requests_under_blocked_output() {
+    let mut run = member_session(
+        8,
+        false,
+        IdleWake::CallerDriven,
+        vec![text_reply("root reply")],
+    )
+    .await;
+    let handle = run.handle.take().expect("controller");
+
+    for index in 0..10 {
+        handle
+            .queue(format!("blocked-{index}"))
+            .await
+            .expect("queued filler admitted");
+    }
+
+    let pause_hold = HeldWrite::new(&handle, "member_state").await;
+    let (admission_parked, admission_release) = handle
+        .arm_admission_park_for_test()
+        .await
+        .expect("admission park armed");
+
+    let admission = Box::pin(handle.submit(Prompt::new("active barrier prompt")));
+    let ticket = tokio::time::timeout(Duration::from_secs(5), admission)
+        .await
+        .expect("root admission returns")
+        .expect("root prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), admission_parked)
+        .await
+        .expect("root admission reaches the park")
+        .expect("admission park signal");
+
+    // Publish a pause request while the root turn is admitted and parked. The
+    // actor enters its active publication barrier with this pause pending and
+    // blocks settling it on the held member write.
+    {
+        let request = Box::pin(handle.cancel_all());
+        let _ = request.now_or_never();
+    }
+    admission_release.send(()).expect("release admission park");
+    tokio::time::timeout(Duration::from_secs(5), pause_hold.entered())
+        .await
+        .expect("active barrier loop reaches the pause write");
+
+    let shutdown = handle.shutdown();
+    tokio::pin!(shutdown);
+    assert!(
+        matches!(
+            futures_util::poll!(shutdown.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "shutdown is pending while the actor is blocked in pause settlement"
+    );
+    // Model the worst-case interleaving of a producer that keeps pause
+    // readiness true across every loop iteration without scheduler timing or
+    // spinning threads. Restore the lifetime-priority check to observe the
+    // deadlock avoided here.
+    handle.force_pause_pending_for_test(true);
+    pause_hold.release();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), shutdown).await;
+    handle.force_pause_pending_for_test(false);
+    result
+        .expect("shutdown must preempt continuous pause requests in the publication barrier")
+        .expect("shutdown succeeds");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("active ticket settles"),
+    );
+    run.gate.notify_one();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_preempts_continuous_pause_requests_while_agent_runs() {
+    let root_gate = Arc::new(Notify::new());
+    let mut run = member_session(
+        8,
+        false,
+        IdleWake::CallerDriven,
+        vec![text_reply("root reply").with_gate(Arc::clone(&root_gate))],
+    )
+    .await;
+    let handle = run.handle.take().expect("controller");
+    let root = handle
+        .submit(Prompt::new("active running prompt"))
+        .await
+        .expect("active root prompt admitted");
+    tokio::time::timeout(Duration::from_secs(10), run.server.wait_for_requests(3))
+        .await
+        .expect("root provider request is in flight");
+
+    let pause_hold = HeldWrite::new(&handle, "member_state").await;
+    let mut cancel = Box::pin(handle.cancel_all());
+    assert!(
+        matches!(
+            futures_util::poll!(cancel.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "pause request waits for its own settlement"
+    );
+    tokio::time::timeout(Duration::from_secs(5), pause_hold.entered())
+        .await
+        .expect("running agent loop reaches the pause write");
+
+    let shutdown = handle.shutdown();
+    tokio::pin!(shutdown);
+    assert!(
+        matches!(
+            futures_util::poll!(shutdown.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "shutdown is pending while the running turn's pause settlement is held"
+    );
+    // Keep pause readiness true across the next loop iteration after the held
+    // write releases. Without the lifetime-priority check before the pause
+    // fast path, the already-running loop spins without observing shutdown.
+    handle.force_pause_pending_for_test(true);
+    pause_hold.release();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), shutdown).await;
+    handle.force_pause_pending_for_test(false);
+    result
+        .expect("shutdown must preempt continuous pause requests while the agent runs")
+        .expect("shutdown succeeds");
+    tokio::time::timeout(Duration::from_secs(5), cancel.as_mut())
+        .await
+        .expect("pause settlement completes")
+        .expect("member pause succeeded");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), root.finish())
+            .await
+            .expect("active root settles"),
+    );
+    run.gate.notify_one();
+    root_gate.notify_one();
+}
+
+#[tokio::test]
+async fn retired_journal_held_member_write_barriers_replacement_shutdown() {
+    for late_failure in [false, true] {
+        let server = TestServer::start(vec![tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        )])
+        .await;
+        let fixture = Fixture::new();
+        let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+        settings.max_steps = Some(1);
+        settings.agents.wake_on_finish = false;
+        settings.notify_on_exit = false;
+        let options = fixture.options_with_wake(
+            &settings,
+            OpenTarget::New { lazy: true },
+            IdleWake::CallerDriven,
+        );
+        let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+            .await
+            .expect("open succeeds");
+        let old_session =
+            SessionId::parse(&initial_session_id(&mut events).await).expect("old session id");
+        let replacement = create_candidate_journal(&fixture).await;
+
+        if late_failure {
+            handle
+                .fail_journal_write_containing_for_test("member_added")
+                .await
+                .expect("late failure injected");
+        }
+        let hold = HeldWrite::new(&handle, "member_added").await;
+        let mut barrier_observer = handle
+            .watch_pending_write_barrier_for_test()
+            .await
+            .expect("pending-write barrier observer");
+
+        let ticket = handle
+            .submit(Prompt::new("spawn a held member"))
+            .await
+            .expect("prompt admitted");
+        hold.entered().await;
+        handle.cancel().await.expect("root cancellation sent");
+        assert_cancelled_ticket(
+            tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+                .await
+                .expect("cancelled root settles"),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), handle.resume(replacement.clone()))
+            .await
+            .expect("resume returns while the old write is still held")
+            .expect("replacement session resumes while the old write is still held");
+
+        let shutdown = handle.shutdown();
+        tokio::pin!(shutdown);
+        assert!(
+            matches!(
+                futures_util::poll!(shutdown.as_mut()),
+                std::task::Poll::Pending
+            ),
+            "replacement shutdown is pending while the retired journal write is held"
+        );
+        let barrier = barrier_observer.wait_for(|entered| *entered >= 1);
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            reached = &mut barrier => {
+                reached.expect("barrier observer stays open");
+            }
+            result = &mut shutdown => {
+                hold.release();
+                panic!(
+                    "replacement shutdown completed without reaching the retired journal barrier \
+                     (late_failure={late_failure}): {result:?}"
+                );
+            }
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                hold.release();
+                panic!(
+                    "replacement shutdown waited without reaching the retired journal barrier \
+                     (late_failure={late_failure})"
+                );
+            }
+        }
+        assert!(
+            matches!(
+                futures_util::poll!(shutdown.as_mut()),
+                std::task::Poll::Pending
+            ),
+            "shutdown remains pending after the barrier is reached while the write is held"
+        );
+        hold.release();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), shutdown)
+            .await
+            .expect("replacement shutdown returns after release");
+        if late_failure {
+            let error = result.expect_err("late retired-journal failure is reported");
+            assert!(
+                error.to_string().contains("injected journal write failure"),
+                "late failure cause preserved: {error}"
+            );
+        } else {
+            result.expect("replacement shutdown succeeds after the late write lands");
+        }
+
+        let (reopened_old, old_loaded) = tokio::time::timeout(
+            Duration::from_secs(5),
+            SessionJournal::open(
+                &fixture.paths,
+                &old_session,
+                &fixture.project,
+                Arc::clone(&fixture.ledger),
+            ),
+        )
+        .await
+        .expect("old journal reopen returns immediately after shutdown")
+        .expect("old journal lock released before terminal completion");
+        let reopened_new = tokio::time::timeout(
+            Duration::from_secs(5),
+            SessionJournal::open(
+                &fixture.paths,
+                &replacement,
+                &fixture.project,
+                Arc::clone(&fixture.ledger),
+            ),
+        )
+        .await
+        .expect("replacement journal reopen returns immediately after shutdown")
+        .expect("replacement journal lock released before terminal completion");
+        if late_failure {
+            assert!(
+                old_loaded.members.is_empty(),
+                "failed late member record is not persisted"
+            );
+        } else {
+            assert_eq!(
+                old_loaded
+                    .members
+                    .first()
+                    .map(|member| member.request.id.as_str()),
+                Some("a1"),
+                "successful late member-added record is durable before terminal completion"
+            );
+        }
+        drop(reopened_old);
+        drop(reopened_new);
+        drop(old_loaded);
+    }
+}
+
+#[tokio::test]
+async fn root_cancel_suppresses_automatic_wake_from_an_independently_finishing_member() {
+    let root_gate = Arc::new(Notify::new());
+    let mut run = member_session(
+        32,
+        true,
+        IdleWake::Automatic,
+        vec![
+            text_reply("root reply").with_gate(Arc::clone(&root_gate)),
+            text_reply("explicit reply"),
+        ],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+
+    let active = handle
+        .submit(Prompt::new("active root prompt"))
+        .await
+        .expect("active root prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), run.server.wait_for_requests(3))
+        .await
+        .expect("active root provider request starts");
+    handle.cancel().await.expect("root cancellation sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), active.finish())
+            .await
+            .expect("active root settles cancelled"),
+    );
+    root_gate.notify_one();
+
+    run.gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle.wake_observed())
+        .await
+        .expect("independently finishing member reaches the idle actor");
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle diagnostics after root cancel");
+    assert!(
+        state.cancelled_by_user,
+        "root-only cancel latches suppression for the later member report"
+    );
+    assert!(state.has_pending_notice, "member report stays retained");
+    assert_eq!(
+        run.server.requests().len(),
+        3,
+        "the member report must not start a paid automatic turn"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt re-arms the session");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(
+            explicit,
+            run.events.as_mut().expect("events"),
+            &mut received,
+        ),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = run.server.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "exactly one explicit provider turn follows"
+    );
+    let last = body_text(&requests[3].body);
+    assert_eq!(
+        last.matches("child reply").count(),
+        1,
+        "the independently finished member report is delivered once: {last}"
+    );
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn process_exit_wake_is_suppressed_by_cancel_and_rearms_on_explicit_prompt() {
+    let fixture = Fixture::new();
+    let pidfile = fixture.temp.path().join("exit-test.pid");
+    let gate = Arc::new(Notify::new());
+    let command = format!("echo $$ > '{}'; exec sleep 300", pidfile.display());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-bash",
+            "bash",
+            &json!({ "command": command, "background": true }),
+        ),
+        text_reply("active reply").with_gate(Arc::clone(&gate)),
+        text_reply("explicit reply"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = true;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::Automatic,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let started = handle
+        .submit(Prompt::new("start managed process"))
+        .await
+        .expect("process prompt admitted");
+    let mut received = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(started, &mut events, &mut received),
+    )
+    .await
+    .expect("process turn settles")
+    .expect("process turn completes");
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("managed process writes its pid");
+    assert!(process_exists(pid), "managed process is running");
+
+    let active = handle
+        .submit(Prompt::new("active root"))
+        .await
+        .expect("active prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("active prompt provider request starts");
+    handle.cancel().await.expect("root cancel sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), active.finish())
+            .await
+            .expect("active prompt settles cancelled"),
+    );
+    gate.notify_one();
+
+    let status = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status()
+        .expect("kill command");
+    assert!(status.success(), "managed process signalled to exit");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = record.kind
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::ProcessStatus { state, .. }
+                        if *state != dx_core::event::ProcessState::Running
+                )
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("process exit status reaches the stream");
+
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle diagnostics after process exit");
+    assert!(state.cancelled_by_user);
+    assert!(
+        !state.wake_pending,
+        "process exit during cancellation must not schedule an automatic turn"
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "start turn and cancelled active request only; no exit-wake request"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt re-arms the session");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(explicit, &mut events, &mut received),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "only the explicit prompt reaches the provider"
+    );
+    let delivered = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::ProcessNoticeDelivered { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        delivered, 1,
+        "the retained process exit notice is delivered exactly once on explicit rearm"
+    );
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+struct HeldWrite {
+    hold: Arc<crate::session::WriteHold>,
+}
+
+impl HeldWrite {
+    async fn new(handle: &SessionHandle, needle: &str) -> Self {
+        let hold = handle
+            .hold_journal_write_containing_for_test(needle)
+            .await
+            .expect("journal write hold");
+        Self { hold }
+    }
+
+    async fn entered(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.hold.entered())
+            .await
+            .expect("held journal write reaches its hold");
+    }
+
+    fn release(&self) {
+        self.hold.release();
+    }
+}
+
+impl Drop for HeldWrite {
+    fn drop(&mut self) {
+        self.hold.release();
+    }
+}
+
+#[tokio::test]
+async fn resume_returns_to_the_immediately_previous_materialized_session() {
+    let server =
+        TestServer::start(vec![text_reply("seed reply"), text_reply("returned reply")]).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let owner_id = initial_session_id(&mut events).await;
+    let owner = SessionId::parse(&owner_id).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+
+    let seed = handle
+        .submit(Prompt::new("seed prompt"))
+        .await
+        .expect("seed prompt admitted");
+    let mut received = Vec::new();
+    let outcome = collect_turn(seed, &mut events, &mut received)
+        .await
+        .expect("seed turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert!(!fixture.journal_bytes(&owner).is_empty());
+
+    let replacement = create_candidate_journal(&fixture).await;
+    handle
+        .resume(replacement)
+        .await
+        .expect("first switch to the replacement succeeds");
+    handle
+        .resume(owner.clone())
+        .await
+        .expect("returning directly to the immediate predecessor succeeds");
+
+    let ticket = handle
+        .submit(Prompt::new("returned prompt"))
+        .await
+        .expect("returned session accepts prompts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("returned turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "seed and returned turn only");
+    let last = body_text(&requests[1].body);
+    assert_eq!(count_content(&requests[1].body, "seed prompt"), 1);
+    assert_eq!(count_content(&requests[1].body, "returned prompt"), 1);
+    assert!(last.contains("seed prompt") && last.contains("returned prompt"));
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn quiescent_retired_journal_releases_lock_while_replacement_is_active() {
+    let server = TestServer::start(vec![
+        text_reply("seed reply"),
+        text_reply("replacement reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let owner = SessionId::parse(&initial_session_id(&mut events).await).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+    let seed = handle
+        .submit(Prompt::new("seed prompt"))
+        .await
+        .expect("seed prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(seed, &mut events, &mut received)
+        .await
+        .expect("seed turn completes");
+
+    let replacement = create_candidate_journal(&fixture).await;
+    handle
+        .resume(replacement.clone())
+        .await
+        .expect("replacement resumes");
+    let (reopened, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &owner,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("quiescent writer lock is already released")
+    .expect("retired journal opens while replacement remains active");
+    assert!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .any(|message| message.text() == "seed prompt"),
+        "retired journal remains intact"
+    );
+    let mut context_watch = handle.watch_context();
+    let active_context = tokio::time::timeout(
+        Duration::from_secs(5),
+        context_watch.wait_for(|snapshot| {
+            snapshot.value.session_id.as_deref() == Some(replacement.to_string().as_str())
+        }),
+    )
+    .await
+    .expect("context snapshot refreshes for an active replacement")
+    .expect("context watch stays open")
+    .clone();
+    assert_eq!(
+        active_context.value.session_id.as_deref(),
+        Some(replacement.to_string().as_str()),
+        "the replacement session is still active"
+    );
+    let ticket = handle
+        .submit(Prompt::new("replacement prompt"))
+        .await
+        .expect("replacement still accepts prompts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("replacement turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(count_content(&requests[1].body, "replacement prompt"), 1);
+    assert_eq!(count_content(&requests[1].body, "seed prompt"), 0);
+    drop(reopened);
+    drop(loaded);
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn held_retired_journal_finishes_before_returning_to_its_session() {
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("returned reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+        .await
+        .expect("open succeeds");
+    let owner = SessionId::parse(&initial_session_id(&mut events).await).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+    let hold = HeldWrite::new(&handle, "member_added").await;
+    let mut barrier_observer = handle
+        .watch_pending_write_barrier_for_test()
+        .await
+        .expect("barrier observer");
+
+    let ticket = handle
+        .submit(Prompt::new("spawn a held member"))
+        .await
+        .expect("prompt admitted");
+    hold.entered().await;
+    handle.cancel().await.expect("root cancellation sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("cancelled root settles"),
+    );
+
+    let replacement = create_candidate_journal(&fixture).await;
+    handle
+        .resume(replacement)
+        .await
+        .expect("replacement resumes while the old write is held");
+
+    let returning = handle.resume(owner.clone());
+    tokio::pin!(returning);
+    assert!(
+        matches!(
+            futures_util::poll!(returning.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "returning to the predecessor waits for its retired journal at the held write"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        barrier_observer.wait_for(|entered| *entered >= 1),
+    )
+    .await
+    .expect("the retired journal reaches its pending-write barrier")
+    .expect("barrier observer stays open");
+    assert!(
+        matches!(
+            futures_util::poll!(returning.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "the lock remains held while the retired write is held"
+    );
+    hold.release();
+    tokio::time::timeout(Duration::from_secs(10), returning)
+        .await
+        .expect("returning resume completes after release")
+        .expect("returning to A succeeds once its retired barrier finishes");
+
+    let ticket = handle
+        .submit(Prompt::new("after returning"))
+        .await
+        .expect("returned session accepts prompts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("returned turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(count_content(&requests[1].body, "after returning"), 1);
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn unobserved_late_failure_before_retirement_snapshot_is_not_erased() {
+    let server = TestServer::start(vec![tool_reply(
+        "call-spawn",
+        "spawn_agents",
+        &json!({ "agents": [{ "prompt": "member task" }] }),
+    )])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+        .await
+        .expect("open succeeds");
+    let old_id = SessionId::parse(&initial_session_id(&mut events).await).expect("old id");
+    wait_for_discovery_settled(&handle).await;
+    handle
+        .fail_journal_write_containing_for_test("member_added")
+        .await
+        .expect("failure injected");
+    let hold = HeldWrite::new(&handle, "member_added").await;
+
+    let ticket = handle
+        .submit(Prompt::new("spawn a failed held member"))
+        .await
+        .expect("prompt admitted");
+    hold.entered().await;
+    handle.cancel().await.expect("root cancellation sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("cancelled root settles"),
+    );
+    hold.release();
+    drop(hold);
+    handle
+        .wait_for_journal_idle_for_test()
+        .await
+        .expect("held append job finishes before retirement snapshot");
+
+    let replacement = create_candidate_journal(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(5), handle.resume(replacement.clone()))
+        .await
+        .expect("replacement resume returns")
+        .expect("replacement session resumes");
+    let error = tokio::time::timeout(Duration::from_secs(10), handle.shutdown())
+        .await
+        .expect("replacement shutdown returns")
+        .expect_err("the unobserved retired journal failure must not be erased");
+    assert!(
+        error.to_string().contains("injected journal write failure"),
+        "original cause preserved: {error}"
+    );
+    let (reopened_old, loaded_old) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &old_id,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("old journal lock released")
+    .expect("old journal reopens");
+    assert!(
+        loaded_old.members.is_empty(),
+        "the failed member-added record is not durable"
+    );
+    let reopened_new = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &replacement,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("replacement journal lock released")
+    .expect("replacement journal reopens");
+    drop(reopened_old);
+    drop(loaded_old);
+    drop(reopened_new);
+}
+
+#[tokio::test]
+async fn reported_retirement_failure_rejects_once_then_recovery_resumes() {
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-spawn",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "member task" }] }),
+        ),
+        text_reply("C reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut barrier_observer = handle
+        .watch_pending_write_barrier_for_test()
+        .await
+        .expect("barrier observer");
+    handle
+        .fail_journal_write_containing_for_test("member_added")
+        .await
+        .expect("failure injected");
+    let hold = HeldWrite::new(&handle, "member_added").await;
+
+    let ticket = handle
+        .submit(Prompt::new("spawn a held member"))
+        .await
+        .expect("prompt admitted");
+    hold.entered().await;
+    handle.cancel().await.expect("root cancellation sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+            .await
+            .expect("cancelled root settles"),
+    );
+    let middle = create_candidate_journal(&fixture).await;
+    handle
+        .resume(middle)
+        .await
+        .expect("middle session resumes while write is held");
+    let third = create_candidate_journal(&fixture).await;
+
+    let state_before_failed_attempt = handle
+        .observe_state()
+        .await
+        .expect("middle state before failed retirement resume");
+    let first_attempt = handle.resume(third.clone());
+    tokio::pin!(first_attempt);
+    assert!(
+        matches!(
+            futures_util::poll!(first_attempt.as_mut()),
+            std::task::Poll::Pending
+        ),
+        "the next resume waits for the retired journal barrier"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        barrier_observer.wait_for(|entered| *entered >= 1),
+    )
+    .await
+    .expect("retired barrier is reached")
+    .expect("barrier observer stays open");
+    hold.release();
+    drop(hold);
+    let error = tokio::time::timeout(Duration::from_secs(10), first_attempt)
+        .await
+        .expect("failed retirement resume returns")
+        .expect_err("new retirement failure rejects the current resume");
+    assert!(
+        error.to_string().contains("injected journal write failure"),
+        "retirement cause preserved: {error}"
+    );
+    assert_eq!(
+        handle
+            .observe_state()
+            .await
+            .expect("middle state after failed retirement resume"),
+        state_before_failed_attempt,
+        "a rejected retirement resume leaves the active session unchanged"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), handle.resume(third.clone()))
+        .await
+        .expect("retry resume returns")
+        .expect("after reporting the failure once, a healthy replacement resumes");
+    let mut context = handle.watch_context();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        context.wait_for(|snapshot| {
+            snapshot.value.session_id.as_deref() == Some(third.to_string().as_str())
+        }),
+    )
+    .await
+    .expect("retry activates the requested session")
+    .expect("context watcher stays open");
+
+    let ticket = handle
+        .submit(Prompt::new("prompt in recovered session"))
+        .await
+        .expect("recovered session accepts prompts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("recovered turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        count_content(&requests[1].body, "prompt in recovered session"),
+        1
+    );
+    let terminal = handle
+        .shutdown()
+        .await
+        .expect_err("the promised terminal error remains observable");
+    assert!(
+        terminal
+            .to_string()
+            .contains("injected journal write failure"),
+        "terminal cause preserved: {terminal}"
+    );
+}
+
+#[tokio::test]
+async fn watchdog_join_failure_rejects_resume_without_applying_candidate_policy() {
+    let server = TestServer::start_with_models(
+        vec![text_reply("seed reply"), text_reply("owner reply")],
+        &["vendor/model-a", "vendor/model-b"],
+    )
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_capabilities(
+        &settings,
+        OpenTarget::New { lazy: true },
+        Capabilities {
+            questions: None,
+            idle_wake: IdleWake::CallerDriven,
+            resume: ResumeRestrictions {
+                refuse_active_swarm: false,
+                refuse_pending_input: true,
+            },
+        },
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let owner = SessionId::parse(&initial_session_id(&mut events).await).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+    let seed = handle
+        .submit(Prompt::new("seed owner"))
+        .await
+        .expect("seed prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(seed, &mut events, &mut received)
+        .await
+        .expect("seed turn completes");
+
+    let state_before = handle.observe_state().await.expect("state before");
+    let agents_watch = handle.watch_agents();
+    let queue_watch = handle.watch_queue();
+    let tasks_watch = handle.watch_tasks();
+    let processes_watch = handle.watch_processes();
+    let mut context_watch = handle.watch_context();
+    let context_before = tokio::time::timeout(
+        Duration::from_secs(5),
+        context_watch.wait_for(|snapshot| {
+            snapshot.value.session_id.as_deref() == Some(owner.to_string().as_str())
+        }),
+    )
+    .await
+    .expect("context snapshot settles for the owner")
+    .expect("context watch stays open")
+    .clone();
+    let agents_before = agents_watch.borrow().clone();
+    let queue_before = queue_watch.borrow().clone();
+    let tasks_before = tasks_watch.borrow().clone();
+    let processes_before = processes_watch.borrow().clone();
+    let owner_bytes_before = fixture.journal_bytes(&owner);
+
+    let candidate =
+        create_candidate_journal_with(&fixture, "openrouter:vendor/model-b", Mode::Plan).await;
+    let candidate_bytes_before = fixture.journal_bytes(&candidate);
+    let restricted = create_candidate_journal(&fixture).await;
+    {
+        let journal = SessionJournal::open(
+            &fixture.paths,
+            &restricted,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        )
+        .await
+        .expect("restricted candidate")
+        .0;
+        journal
+            .append_durable(JournalRecord::QueueAdded {
+                id: "queued-restricted".to_owned(),
+                text: "pending".to_owned(),
+            })
+            .await
+            .expect("queue record");
+        journal.sync().await.expect("restricted journal sync");
+    }
+    let restricted_bytes = fixture.journal_bytes(&restricted);
+
+    handle
+        .fail_next_watchdog_stop_for_test()
+        .await
+        .expect("watchdog failure armed");
+    let error = handle
+        .resume(candidate.clone())
+        .await
+        .expect_err("failing watchdog join rejects resume");
+    assert!(
+        error.to_string().contains("watchdog"),
+        "watchdog error preserved: {error}"
+    );
+
+    let state_after = handle.observe_state().await.expect("state after");
+    assert_eq!(
+        state_after, state_before,
+        "mode/model/effort remain the owner's"
+    );
+    assert_eq!(
+        *context_watch.borrow(),
+        context_before,
+        "context watch unchanged"
+    );
+    assert_eq!(
+        *agents_watch.borrow(),
+        agents_before,
+        "agents watch unchanged"
+    );
+    assert_eq!(*queue_watch.borrow(), queue_before, "queue watch unchanged");
+    assert_eq!(*tasks_watch.borrow(), tasks_before, "tasks watch unchanged");
+    assert_eq!(
+        *processes_watch.borrow(),
+        processes_before,
+        "processes watch unchanged"
+    );
+    assert_eq!(
+        fixture.journal_bytes(&owner),
+        owner_bytes_before,
+        "owner journal bytes unchanged"
+    );
+    assert_eq!(
+        fixture.journal_bytes(&candidate),
+        candidate_bytes_before,
+        "candidate journal bytes unchanged"
+    );
+    let restricted_error = handle
+        .resume(restricted.clone())
+        .await
+        .expect_err("resume restrictions still apply to the owner");
+    assert!(
+        restricted_error
+            .to_string()
+            .contains("pending queued input"),
+        "restrictions preserved: {restricted_error}"
+    );
+    assert_eq!(
+        fixture.journal_bytes(&restricted),
+        restricted_bytes,
+        "refused restricted candidate untouched"
+    );
+
+    let ticket = handle
+        .submit(Prompt::new("owner still works"))
+        .await
+        .expect("owner still accepts prompts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("owner turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(count_content(&requests[1].body, "owner still works"), 1);
+    let observed = handle.observe_state().await.expect("observed owner");
+    assert_eq!(observed.model, state_before.model);
+    assert_eq!(observed.session_mode, Mode::Coding);
+    assert_eq!(observed.policy_mode, Mode::Coding);
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn stopped_task_writer_rejects_resume_before_mutation_and_fails_terminal() {
+    let server = TestServer::start(vec![text_reply("seed reply"), text_reply("owner reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let owner = SessionId::parse(&initial_session_id(&mut events).await).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+    let seed = handle
+        .submit(Prompt::new("seed owner"))
+        .await
+        .expect("seed prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(seed, &mut events, &mut received)
+        .await
+        .expect("seed turn completes");
+    let state_before = handle.observe_state().await.expect("state before");
+    let owner_bytes_before = fixture.journal_bytes(&owner);
+    let candidate = create_candidate_journal(&fixture).await;
+    let candidate_bytes_before = fixture.journal_bytes(&candidate);
+
+    handle
+        .stop_task_writer_for_test()
+        .await
+        .expect("task writer stopped");
+    let error = handle
+        .resume(candidate.clone())
+        .await
+        .expect_err("task writer barrier failure must reject the resume");
+    assert!(
+        error.to_string().contains("task writer"),
+        "task writer barrier error preserved: {error}"
+    );
+    assert_eq!(
+        handle.observe_state().await.expect("state after"),
+        state_before,
+        "failed resume leaves policy unchanged"
+    );
+    assert_eq!(
+        fixture.journal_bytes(&owner),
+        owner_bytes_before,
+        "owner journal unchanged"
+    );
+    assert_eq!(
+        fixture.journal_bytes(&candidate),
+        candidate_bytes_before,
+        "candidate journal unchanged"
+    );
+    let terminal = handle
+        .shutdown()
+        .await
+        .expect_err("cleanup reports the same stopped writer");
+    assert!(
+        terminal.to_string().contains("task writer"),
+        "cleanup error preserved: {terminal}"
+    );
+}
+
+#[tokio::test]
+async fn task_writer_death_between_resume_barriers_closes_owner() {
+    let mut run = member_session(
+        8,
+        false,
+        IdleWake::CallerDriven,
+        vec![
+            tool_reply("create", "task_create", &json!({"title":"owner task"})),
+            tool_reply(
+                "unexpected",
+                "task_create",
+                &json!({"title":"unexpected task"}),
+            ),
+        ],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+    let mut tasks = handle.watch_tasks();
+    let seed = handle
+        .submit(Prompt::new("create owner task"))
+        .await
+        .expect("seed admitted");
+    collect_turn(seed, run.events.as_mut().expect("events"), &mut Vec::new())
+        .await
+        .expect("seed completed");
+    let graph = tokio::time::timeout(
+        Duration::from_secs(5),
+        tasks.wait_for(|s| !s.value.tasks.is_empty()),
+    )
+    .await
+    .expect("task visible")
+    .expect("watch open")
+    .clone();
+    let requests = run.server.requests().len();
+    let candidate = create_candidate_journal_with(&run.fixture, MODEL, Mode::Plan).await;
+    run.fixture.append_torn_tail(&candidate);
+    let before = run.fixture.journal_bytes(&candidate);
+    let writer = handle.task_writer_for_test().await.expect("writer");
+    let hold = HeldWrite::new(handle, "member_state").await;
+    // The old member pause cannot start until preflight acknowledges. Hold
+    // it until the writer has actually dropped its receiver.
+    let (resume, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(handle.resume(candidate.clone()), async {
+            hold.entered().await;
+            writer
+                .send(crate::spawner::TaskWrite::Stop)
+                .expect("stop after preflight");
+            writer.closed().await;
+            hold.release();
+        })
+    })
+    .await
+    .expect("replacement settles");
+    assert!(
+        matches!(&resume, Err(SessionError::Failed(cause)) if cause == "the task writer stopped"),
+        "{resume:?}"
+    );
+    assert!(
+        matches!(
+            handle.submit(Prompt::new("must not create a task")).await,
+            Err(SessionError::Closed)
+        ),
+        "abandoned owner accepted work"
+    );
+    let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(handle.shutdown(), handle.shutdown())
+    })
+    .await
+    .expect("cleanup settles without reading output");
+    for result in [first, second] {
+        assert!(
+            matches!(&result, Err(SessionError::Failed(cause)) if cause == "the task writer stopped"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(run.server.requests().len(), requests);
+    assert_eq!(tasks.borrow().value, graph.value);
+    assert_eq!(run.fixture.journal_bytes(&candidate), before);
+    for id in [&run.session_id, &candidate] {
+        SessionJournal::open(
+            &run.fixture.paths,
+            id,
+            &run.fixture.project,
+            Arc::clone(&run.fixture.ledger),
+        )
+        .await
+        .expect("journal lock released");
+    }
+}
+
+#[tokio::test]
+async fn pause_announcement_pressured_boundary_survives_release_order_and_epoch() {
+    let mut run = member_session(8, false, IdleWake::CallerDriven, Vec::new()).await;
+    let handle = run.handle.as_ref().expect("controller");
+    let old_epoch = handle.watch_context().borrow().epoch;
+    let filled = fill_publication_outbox(handle).await;
+    assert!(filled > 0, "stream and outbox fill without reading");
+    let events = run.events.as_mut().expect("events");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns under saturated output")
+        .expect("cancel_all settles the member pause");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        run.watch_agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.status == dx_core::subagent::ChildStatus::Paused)
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("member paused under saturated output");
+
+    let mut paused_sequence = Vec::new();
+    let mut warning_seen = false;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while paused_sequence.is_empty() {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::MemberState { agent, status, .. }
+                        if agent == "a1" && *status == dx_core::subagent::ChildStatus::Paused
+                )
+            {
+                assert_eq!(record.epoch, old_epoch);
+                paused_sequence.push((record.seq, record.epoch));
+            }
+        }
+    })
+    .await
+    .expect("pressured pause announcement is emitted after capacity frees");
+
+    loop {
+        match handle
+            .inject_pressure_publication_for_test("after-pause ordinary")
+            .await
+        {
+            Ok(()) => break,
+            Err(SessionError::Busy(_)) => {
+                let record = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("event stream progresses")
+                    .expect("event stream stays open");
+                if let EventKind::Agent { event, .. } = &record.kind
+                    && matches!(
+                        event.as_ref(),
+                        AgentEvent::MemberState { agent, status, .. }
+                            if agent == "a1" && *status == dx_core::subagent::ChildStatus::Paused
+                    )
+                {
+                    assert_eq!(record.epoch, old_epoch);
+                    paused_sequence.push((record.seq, record.epoch));
+                }
+            }
+            Err(error) => panic!("unexpected injection error: {error}"),
+        }
+    }
+
+    let replacement = create_candidate_journal(&run.fixture).await;
+    let mut warning_sequence = None;
+    let mut resumed_sequence = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match handle.resume(replacement.clone()).await {
+                Ok(()) => break,
+                Err(SessionError::Busy(_)) => {
+                    let record = events.recv().await.expect("event stream stays open");
+                    if let EventKind::Agent { event, .. } = &record.kind
+                        && matches!(
+                            event.as_ref(),
+                            AgentEvent::MemberState { agent, status, .. }
+                                if agent == "a1"
+                                    && *status == dx_core::subagent::ChildStatus::Paused
+                        )
+                    {
+                        assert_eq!(record.epoch, old_epoch);
+                        paused_sequence.push((record.seq, record.epoch));
+                    } else if let EventKind::Agent { event, .. } = &record.kind
+                        && matches!(
+                            event.as_ref(),
+                            AgentEvent::Warning { message }
+                                if message == "after-pause ordinary"
+                        )
+                    {
+                        warning_sequence = Some(record.seq);
+                        assert_eq!(record.epoch, old_epoch);
+                        warning_seen = true;
+                    }
+                }
+                Err(error) => panic!("unexpected resume error while draining: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("resume completes while capacity drains");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while resumed_sequence.is_none() {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind {
+                if matches!(
+                    event.as_ref(),
+                    AgentEvent::MemberState { agent, status, .. }
+                        if agent == "a1" && *status == dx_core::subagent::ChildStatus::Paused
+                ) {
+                    paused_sequence.push((record.seq, record.epoch));
+                } else if matches!(
+                    event.as_ref(),
+                    AgentEvent::Warning { message } if message == "after-pause ordinary"
+                ) {
+                    assert_eq!(record.epoch, old_epoch);
+                    warning_seen = true;
+                    warning_sequence = Some(record.seq);
+                }
+            } else if matches!(
+                &record.kind,
+                EventKind::Transition(SessionTransition::SessionChanged { session_id })
+                    if session_id == &replacement.to_string()
+            ) {
+                assert!(record.epoch > old_epoch, "resume opens the next epoch");
+                resumed_sequence = Some(record.seq);
+                assert_eq!(record.epoch, old_epoch + 1);
+            }
+        }
+    })
+    .await
+    .expect("replacement transitions drain under blocked output");
+
+    assert_eq!(
+        paused_sequence.len(),
+        1,
+        "member pause announcement is delivered exactly once: {paused_sequence:?}"
+    );
+    assert!(warning_seen, "intervening ordinary record delivered");
+    let (pause_seq, pause_epoch) = paused_sequence[0];
+    assert_eq!(
+        pause_epoch, old_epoch,
+        "pause announcement stays in the old epoch"
+    );
+    let warning_seq = warning_sequence.expect("ordinary warning sequence");
+    let new_epoch_seq = resumed_sequence.expect("new epoch transition sequence");
+    assert!(
+        pause_seq < warning_seq && warning_seq < new_epoch_seq,
+        "pause precedes the intervening ordinary record and later epoch: {pause_seq} < {warning_seq} < {new_epoch_seq}"
+    );
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn member_wake_is_refused_while_pause_announcement_is_pending() {
+    let mut run = member_session(
+        8,
+        false,
+        IdleWake::CallerDriven,
+        vec![text_reply("after gate reply")],
+    )
+    .await;
+    let handle = run.handle.as_ref().expect("controller");
+    let filled = fill_publication_outbox(handle).await;
+    assert!(filled > 0);
+    tokio::time::timeout(Duration::from_secs(5), handle.cancel_all())
+        .await
+        .expect("cancel_all returns")
+        .expect("member pause settled");
+    let refused = handle
+        .steer_member_for_test("a1", "wake while pause announcement pending")
+        .await;
+    assert!(
+        matches!(refused, Err(SessionError::Busy(ref message)) if message.contains("pause announcement")),
+        "real member wake source must be refused while its pause announcement is pending: {refused:?}"
+    );
+
+    let events = run.events.as_mut().expect("events");
+    let mut paused = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while paused == 0 {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::MemberState { agent, status, .. }
+                        if agent == "a1" && *status == dx_core::subagent::ChildStatus::Paused
+                )
+            {
+                paused += 1;
+            }
+        }
+    })
+    .await
+    .expect("pause announcement reaches the reader");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match handle
+                .steer_member_for_test("a1", "wake after pause announcement")
+                .await
+            {
+                Ok(()) => break,
+                Err(SessionError::Busy(message)) if message.contains("pause announcement") => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("member wake after publication failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("gate clears once the pause announcement is published");
+    tokio::time::timeout(Duration::from_secs(10), run.server.wait_for_requests(3))
+        .await
+        .expect("woken member reaches the provider after the gate clears");
+
+    let handle = run.handle.take().expect("controller");
+    handle.shutdown().await.expect("shutdown succeeds");
+    run.gate.notify_one();
+}
+
+#[tokio::test]
+async fn repeated_alternating_resumes_release_locks_and_preserve_history() {
+    let server = TestServer::start(vec![
+        text_reply("A first"),
+        text_reply("B first"),
+        text_reply("A second"),
+        text_reply("B second"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let owner = SessionId::parse(&initial_session_id(&mut events).await).expect("owner id");
+    wait_for_discovery_settled(&handle).await;
+    let mut context = handle.watch_context();
+
+    let seed = handle
+        .submit(Prompt::new("A one"))
+        .await
+        .expect("A seed admitted");
+    let mut received = Vec::new();
+    collect_turn(seed, &mut events, &mut received)
+        .await
+        .expect("A seed completes");
+    let mut last_epoch = context.borrow().epoch;
+
+    let other = create_candidate_journal(&fixture).await;
+    let switches = [
+        (other.clone(), "B one"),
+        (owner.clone(), "A two"),
+        (other.clone(), "B two"),
+    ];
+    for (target, prompt) in &switches {
+        handle
+            .resume(target.clone())
+            .await
+            .expect("alternating resume succeeds");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            context.wait_for(|snapshot| {
+                snapshot.value.session_id.as_deref() == Some(target.to_string().as_str())
+                    && snapshot.epoch > last_epoch
+            }),
+        )
+        .await
+        .expect("context tracks the active session")
+        .expect("context watcher stays open");
+        last_epoch = context.borrow().epoch;
+        assert!(
+            matches!(
+                SessionJournal::open(
+                    &fixture.paths,
+                    target,
+                    &fixture.project,
+                    Arc::clone(&fixture.ledger)
+                )
+                .await,
+                Err(SessionError::InUse(_))
+            ),
+            "active journal must retain its exclusive lock"
+        );
+        if target == &owner {
+            let (journal, loaded) = tokio::time::timeout(
+                Duration::from_secs(5),
+                SessionJournal::open(
+                    &fixture.paths,
+                    &other,
+                    &fixture.project,
+                    Arc::clone(&fixture.ledger),
+                ),
+            )
+            .await
+            .expect("quiescent B lock released while A is active")
+            .expect("quiescent B opens while A is active");
+            let texts = loaded
+                .conversation
+                .messages()
+                .iter()
+                .map(|message| message.text().to_owned())
+                .collect::<Vec<_>>();
+            assert!(texts.iter().any(|text| text == "B one"), "{texts:?}");
+            drop(journal);
+            drop(loaded);
+        }
+        let ticket = handle
+            .submit(Prompt::new((*prompt).to_owned()))
+            .await
+            .expect("alternating prompt admitted");
+        let mut received = Vec::new();
+        collect_turn(ticket, &mut events, &mut received)
+            .await
+            .expect("alternating turn completes");
+    }
+
+    let (journal, loaded) = tokio::time::timeout(
+        Duration::from_secs(5),
+        SessionJournal::open(
+            &fixture.paths,
+            &owner,
+            &fixture.project,
+            Arc::clone(&fixture.ledger),
+        ),
+    )
+    .await
+    .expect("quiescent A lock released while final B is active")
+    .expect("quiescent A opens while B is active");
+    let texts = loaded
+        .conversation
+        .messages()
+        .iter()
+        .map(|message| message.text().to_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        texts.iter().any(|text| text == "A one") && texts.iter().any(|text| text == "A two"),
+        "A retains both of its prompts: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "B one" || text == "B two"),
+        "A never receives B prompts: {texts:?}"
+    );
+    drop(journal);
+    drop(loaded);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    let last_a = body_text(&requests[2].body);
+    assert!(last_a.contains("A one") && last_a.contains("A two") && !last_a.contains("B one"));
+    let last_b = body_text(&requests[3].body);
+    assert!(last_b.contains("B one") && last_b.contains("B two") && !last_b.contains("A two"));
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn process_exit_during_running_turn_sets_wake_and_respects_cancellation() {
+    let fixture = Fixture::new();
+    let pidfile = fixture.temp.path().join("exit-running.pid");
+    let gate = Arc::new(Notify::new());
+    let command = format!("echo $$ > '{}'; exec sleep 300", pidfile.display());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-bash",
+            "bash",
+            &json!({ "command": command, "background": true }),
+        ),
+        text_reply("active reply").with_gate(Arc::clone(&gate)),
+        text_reply("explicit reply"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = true;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::Automatic,
+    );
+    let (handle, mut events) = super::actor::open_with_capacity(options, 16)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let started = handle
+        .submit(Prompt::new("start managed process"))
+        .await
+        .expect("process prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(started, &mut events, &mut received)
+        .await
+        .expect("process turn completes");
+    let pid = wait_for_pid(&pidfile).await;
+
+    let active = handle
+        .submit(Prompt::new("active running root"))
+        .await
+        .expect("active root admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("active root reaches the provider");
+    assert!(
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .expect("kill")
+            .success()
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::ProcessStatus { state, .. }
+                        if *state != dx_core::event::ProcessState::Running
+                )
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("running active loop publishes process exit status");
+
+    handle.cancel().await.expect("root cancel sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), active.finish())
+            .await
+            .expect("active root settles cancelled"),
+    );
+    gate.notify_one();
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle diagnostics");
+    assert!(state.cancelled_by_user);
+    assert!(
+        state.wake_pending,
+        "process exit during the running turn queued a pending wake"
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "cancellation suppression prevents a paid automatic exit wake"
+    );
+
+    let explicit = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("explicit prompt re-arms");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(explicit, &mut events, &mut received),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert_eq!(server.requests().len(), 3);
+    let delivered = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::ProcessNoticeDelivered { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        delivered, 1,
+        "retained process notice delivered exactly once"
+    );
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn process_exit_during_publication_barrier_sets_wake_and_respects_cancellation() {
+    let fixture = Fixture::new();
+    let pidfile = fixture.temp.path().join("exit-barrier.pid");
+    let gate = Arc::new(Notify::new());
+    let command = format!("echo $$ > '{}'; exec sleep 300", pidfile.display());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-bash",
+            "bash",
+            &json!({ "command": command, "background": true }),
+        ),
+        text_reply("active reply").with_gate(Arc::clone(&gate)),
+        text_reply("explicit reply"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = true;
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::Automatic,
+    );
+    let (mut handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let started = handle
+        .submit(Prompt::new("start managed process"))
+        .await
+        .expect("process prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(started, &mut events, &mut received)
+        .await
+        .expect("process turn completes");
+    let pid = wait_for_pid(&pidfile).await;
+    for index in 0..12 {
+        handle
+            .inject_pressure_publication_for_test(format!("filler-{index}"))
+            .await
+            .expect("filler queued while output fills");
+    }
+
+    let (parked, release) = handle
+        .arm_admission_park_for_test()
+        .await
+        .expect("admission park armed");
+    let active = handle
+        .submit(Prompt::new("active barrier root"))
+        .await
+        .expect("active root admitted");
+    tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("root admission reaches the park")
+        .expect("park signal");
+    assert!(
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .expect("kill")
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), handle.process_exits.recv())
+        .await
+        .expect("exit broadcast before admission is released")
+        .expect("managed process exits");
+    release.send(()).expect("admission park released");
+    let busy = tokio::time::timeout(Duration::from_secs(5), handle.observe_state())
+        .await
+        .expect("barrier observes the exit before normal command completion")
+        .expect_err("active barrier rejects state observation");
+    assert!(
+        matches!(busy, SessionError::Busy(_)),
+        "unexpected barrier observation: {busy}"
+    );
+
+    let mut saw_active_message = false;
+    let mut saw_process_status = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !saw_process_status {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind {
+                match event.as_ref() {
+                    AgentEvent::UserMessage { text, .. } if text == "active barrier root" => {
+                        saw_active_message = true;
+                    }
+                    AgentEvent::ProcessStatus { state, .. }
+                        if *state != dx_core::event::ProcessState::Running =>
+                    {
+                        saw_process_status = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("barrier publishes process exit after the queued turn records");
+    assert!(
+        saw_active_message,
+        "queued turn records precede the barrier process exit"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("barrier releases the active turn to the provider");
+
+    handle.cancel().await.expect("root cancel sent");
+    assert_cancelled_ticket(
+        tokio::time::timeout(Duration::from_secs(5), active.finish())
+            .await
+            .expect("active root settles cancelled"),
+    );
+    gate.notify_one();
+    let state = handle
+        .observe_diagnostics()
+        .await
+        .expect("idle diagnostics");
+    assert!(state.cancelled_by_user);
+    assert!(
+        state.wake_pending,
+        "process exit during the barrier queued a pending wake"
+    );
+    assert_eq!(server.requests().len(), 2, "no automatic exit wake follows");
+
+    let explicit = handle
+        .submit(Prompt::new("explicit barrier prompt"))
+        .await
+        .expect("explicit prompt re-arms");
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_turn(explicit, &mut events, &mut received),
+    )
+    .await
+    .expect("explicit turn settles")
+    .expect("explicit turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert_eq!(server.requests().len(), 3);
+    let delivered = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::ProcessNoticeDelivered { .. })
+            )
+        })
+        .count();
+    assert_eq!(delivered, 1, "process exit notice delivered exactly once");
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+async fn wait_for_pid(pidfile: &Path) -> u32 {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pidfile)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("managed process writes its pid")
 }

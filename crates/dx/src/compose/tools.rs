@@ -108,6 +108,9 @@ pub(super) struct ChildTools {
     pub(super) agents: Option<Arc<crate::spawner::SpawnerState>>,
     pub(super) tasks: Option<Arc<dx_tools::task_tools::SharedTasks>>,
     pub(super) child_view: Option<Arc<RwLock<RootView>>>,
+    /// Owned by the composed session so teardown can stop and join it before
+    /// releasing the journal and announcing completion.
+    pub(super) watchdog: Option<crate::swarm_hub::WatchdogTask>,
 }
 
 impl ChildTools {
@@ -117,6 +120,7 @@ impl ChildTools {
             agents: None,
             tasks: None,
             child_view: None,
+            watchdog: None,
         }
     }
 }
@@ -302,8 +306,9 @@ impl ChildInputs<'_> {
         let spawner = Arc::new(crate::spawner::SessionSpawner::new(Arc::clone(&state)));
 
         // The watchdog is code, not a model: it wakes on member transitions and
-        // board posts, and does nothing while the swarm is busy.
-        let _watchdog = crate::swarm_hub::spawn_watchdog(&swarm);
+        // board posts, and does nothing while the swarm is busy. The session
+        // owns its handle so teardown stops and joins it.
+        let watchdog = Some(crate::swarm_hub::spawn_watchdog(&swarm));
 
         // Beside the task tools. These cannot precede the RootView snapshot:
         // their spawner owns the state built from it. A child never receives
@@ -336,6 +341,7 @@ impl ChildInputs<'_> {
             agents: Some(state),
             tasks: Some(tasks),
             child_view: Some(child_view),
+            watchdog,
         }
     }
 }

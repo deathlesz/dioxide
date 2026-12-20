@@ -1270,6 +1270,30 @@ impl SwarmHub {
         }
     }
 
+    /// Publish notifications in order unless asked to stop first. Returns false
+    /// when stop won the race; the caller must not deliver the post.
+    async fn publish_notifications_until(
+        &self,
+        notifications: Vec<AgentEvent>,
+        stop: &CancellationToken,
+    ) -> bool {
+        for event in notifications {
+            if stop.is_cancelled() {
+                return false;
+            }
+
+            // A closed display receiver does not cancel the durable post or
+            // its notice delivery; only the owner's stop signal does.
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return false,
+                _ = self.events.send(event) => {}
+            }
+        }
+
+        !stop.is_cancelled()
+    }
+
     /// Number, journal, and deliver one post without awaiting display capacity.
     ///
     /// Every durable and live state change—including the `SwarmDone` transition
@@ -1502,7 +1526,18 @@ impl SwarmHub {
     /// blocked in `agent_wait` is over for this purpose — it waits for a report
     /// or a post, and the chase's own post is one. A swarm the user paused is
     /// never chased, however long it stays quiet.
+    #[cfg(test)]
     pub(crate) async fn watchdog_step(&self) -> bool {
+        self.watchdog_step_until(&CancellationToken::new()).await
+    }
+
+    /// One owner watchdog iteration that stops before delivering a post once
+    /// its task is asked to stop.
+    async fn watchdog_step_until(&self, stop: &CancellationToken) -> bool {
+        if stop.is_cancelled() {
+            return false;
+        }
+
         let roster = self.roster();
 
         if roster.is_empty() || self.user_paused() {
@@ -1534,9 +1569,21 @@ impl SwarmHub {
         // The chase is the coordinator's, whatever members its text names: they
         // are quoted so the coordinator knows what to ask them for, not addressed
         // to be woken or handed a coordinator-only instruction.
-        self.publish_to(DX, vec![COORDINATOR.to_owned()], text, false, false)
+        let (mut posted, notifications, context) = match self
+            .post_owned(DX, vec![COORDINATOR.to_owned()], text, false, false)
             .await
-            .is_ok()
+        {
+            Ok(posted) => posted,
+            Err(_) => return false,
+        };
+
+        let delivered = self.publish_notifications_until(notifications, stop).await;
+        if delivered && !stop.is_cancelled() {
+            self.deliver_post(&mut posted, context);
+            true
+        } else {
+            false
+        }
     }
 
     async fn append(&self, record: JournalRecord) {
@@ -1785,24 +1832,79 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Run the swarm watchdog until the hub is dropped.
+/// Handle to the one swarm watchdog task so its owner can stop and join it.
+pub struct WatchdogTask {
+    stop: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    fail_next_stop: bool,
+}
+
+impl WatchdogTask {
+    /// Cancel the task's stop token and await its exit.
+    pub(crate) async fn stop(mut self) -> Result<(), tokio::task::JoinError> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+
+        #[cfg(test)]
+        if self.fail_next_stop {
+            handle.abort();
+        }
+        self.stop.cancel();
+
+        handle.await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_stop_for_test(&mut self) {
+        self.fail_next_stop = true;
+    }
+
+    /// Await the task without cancelling it; used by tests to observe that
+    /// dropping the hub itself stops the watchdog.
+    #[cfg(test)]
+    pub async fn wait(mut self) -> Result<(), tokio::task::JoinError> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+
+        handle.await
+    }
+}
+
+impl Drop for WatchdogTask {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Run the swarm watchdog until its stop token or the hub's shutdown token is
+/// cancelled.
 ///
 /// It waits on the registry for members to go quiet and on the hub's signal for a
 /// post, so a quiet swarm costs nothing. A quiet swarm is chased only after it has
 /// been quiet for [`dx_core::swarm::QUIET_GRACE`], so the timer is a third reason
 /// to wake: every wake re-evaluates, and the watchdog itself decides whether the
 /// quiet period is old enough to chase. The task never holds the hub across a
-/// wait: it upgrades a `Weak` for one step and drops it again, so a session that
-/// is closed releases its journal instead of staying alive behind the watchdog.
-/// A dropped hub cancels the shutdown token, which ends the task.
-pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
+/// wait for registry changes: it upgrades a `Weak` for one step and drops it again,
+/// so a session that is closed releases its journal instead of staying alive
+/// behind the watchdog. Its owner stops and joins the task during teardown; a
+/// dropped hub also cancels the shutdown token, which ends the task.
+pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> WatchdogTask {
     let weak = Arc::downgrade(hub);
     let registry = hub.registry.clone();
     let changed = Arc::clone(&hub.changed);
     let shutdown = hub.shutdown.clone();
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         loop {
+            if task_stop.is_cancelled() || shutdown.is_cancelled() {
+                return;
+            }
+
             let (ids, quiet) = {
                 let Some(hub) = weak.upgrade() else {
                     return;
@@ -1813,7 +1915,7 @@ pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
                 if !ids.is_empty() {
                     // Every wake asks again: this arms the quiet period, keeps it
                     // running, or posts the chase once it is old enough.
-                    hub.watchdog_step().await;
+                    hub.watchdog_step_until(&task_stop).await;
                 }
 
                 let quiet = hub.members_quiet();
@@ -1823,25 +1925,38 @@ pub fn spawn_watchdog(hub: &Arc<SwarmHub>) -> tokio::task::JoinHandle<()> {
 
             if ids.is_empty() {
                 tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = changed.notified() => {}
+                    biased;
+                    () = task_stop.cancelled() => return,
+                    () = shutdown.cancelled() => return,
+                    () = changed.notified() => {}
                 }
             } else if quiet {
                 // The grace period is the boundary a quiet swarm is chased at,
                 // so the timer is a third reason to look again.
                 tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = changed.notified() => {}
-                    _ = tokio::time::sleep(dx_core::swarm::QUIET_GRACE) => {}
+                    biased;
+                    () = task_stop.cancelled() => return,
+                    () = shutdown.cancelled() => return,
+                    () = changed.notified() => {}
+                    () = tokio::time::sleep(dx_core::swarm::QUIET_GRACE) => {}
                 }
             } else {
                 tokio::select! {
-                    _ = shutdown.cancelled() => return,
+                    biased;
+                    () = task_stop.cancelled() => return,
+                    () = shutdown.cancelled() => return,
                     _ = registry.wait_for_change(&ids, None) => {}
                 }
             }
         }
-    })
+    });
+
+    WatchdogTask {
+        stop,
+        handle: Some(handle),
+        #[cfg(test)]
+        fail_next_stop: false,
+    }
 }
 
 #[cfg(test)]
@@ -3854,6 +3969,80 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stopping_the_watchdog_joins_a_held_board_post_without_delivering_it() {
+        let mut fixture = Fixture::running_with_journal();
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        let member = request("a1", Some("worker-1"), Some(&swarm));
+        fixture.hub.member_joined(&member).await.expect("joined");
+        while fixture.events.try_recv().is_ok() {}
+
+        let journal = fixture
+            .journal
+            .as_ref()
+            .map(|(_, journal)| Arc::clone(journal))
+            .expect("journal");
+        let hold = journal.hold_next_write_containing_for_test("board_post");
+        let watchdog = super::spawn_watchdog(&fixture.hub);
+
+        // Let the task enter its quiet-period wait, then move the paused clock
+        // to the chase boundary. With no timer left, the runtime parks waiting
+        // for the held blocking write's notification.
+        tokio::task::yield_now().await;
+        tokio::time::advance(dx_core::swarm::QUIET_GRACE).await;
+        hold.entered().await;
+
+        let mut stopping = Box::pin(watchdog.stop());
+        assert!(
+            matches!(
+                futures_util::poll!(stopping.as_mut()),
+                std::task::Poll::Pending
+            ),
+            "stop awaits the in-flight durable append rather than detaching it"
+        );
+        hold.release();
+        stopping
+            .await
+            .expect("the task stops after the append settles");
+
+        assert!(
+            fixture.events.try_recv().is_err(),
+            "stop cancelled display publication before delivering the held post"
+        );
+        assert_eq!(fixture.hub.pending_notices(), 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_owned_watchdog_task_joins_it_while_the_hub_remains_usable() {
+        let fixture = Fixture::running();
+        let swarm = fixture.start().await;
+        fixture.register("a1", Some("worker-1"), Some(&swarm));
+        fixture.quiet().await;
+
+        let watchdog = super::spawn_watchdog(&fixture.hub);
+        tokio::time::timeout(Duration::from_secs(2), watchdog.stop())
+            .await
+            .expect("the watchdog task stops promptly")
+            .expect("the task did not panic");
+
+        assert_eq!(
+            fixture.hub.roster().len(),
+            1,
+            "stopping the watchdog leaves the live hub and roster intact"
+        );
+        assert!(
+            fixture
+                .hub
+                .post("worker-1", "still accepted".to_owned(), false)
+                .await
+                .is_ok(),
+            "the hub remains usable after its watchdog is joined"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_watchdog_task_fires_once_when_quiet_and_ends_with_the_hub() {
         let fixture = Fixture::running();
 
@@ -3905,7 +4094,7 @@ mod tests {
 
         drop(fixture);
 
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        tokio::time::timeout(Duration::from_secs(2), handle.wait())
             .await
             .expect("the watchdog ends when the hub is dropped")
             .expect("the task did not panic");

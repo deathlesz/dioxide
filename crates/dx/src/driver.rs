@@ -42,7 +42,7 @@ mod swarm;
 mod turn;
 mod warming;
 
-pub(crate) use lifecycle::{Adoption, bind as bind_session, session_has_model};
+pub(crate) use lifecycle::{Adoption, bind_prepared as bind_prepared_session, session_has_model};
 pub(crate) use queue::{Attachments, Queue};
 pub(crate) use session::{ResumePolicyError, resume_policy};
 /// Handing the coordinator its unread posts, shared with a headless swarm run.

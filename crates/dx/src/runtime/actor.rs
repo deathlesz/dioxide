@@ -18,6 +18,7 @@ use super::open::{
     IdleWake, OpenOptions, ResumeRestrictions, SessionError, compose_session, map_session_error,
     prepare_journal,
 };
+use super::shutdown::{SessionShutdown, TerminalFailure, TerminalResult};
 use super::stream::{Origin, Publisher, STREAM_CAPACITY, SessionTransition, TurnId};
 use super::subscriptions::{
     AgentSnapshot, AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot,
@@ -27,11 +28,11 @@ use crate::compose::Session;
 use crate::driver::mode;
 use crate::driver::notices::{NoticeScope, deliver_pending};
 use crate::driver::{
-    Adoption, Attachments, Queue, ResumePolicyError, TurnContext, Warming, bind_session,
+    Adoption, Attachments, Queue, ResumePolicyError, TurnContext, Warming, bind_prepared_session,
     commit_prompt_message, journal_failure, prepare_turn, resume_policy, session_has_model,
 };
 use crate::model_select::ModelPin;
-use crate::session::{QueuedInput, SessionId, SessionJournal};
+use crate::session::{PauseFailureReceipt, QueuedInput, SessionId, SessionJournal};
 use crate::skills::SkillCatalog;
 use crate::state::StatePaths;
 use crate::usage::UsageLedger;
@@ -45,6 +46,11 @@ const COMMAND_CAPACITY: usize = 32;
 /// before mutating; once the budget is exhausted, admissions fail with a
 /// retryable error instead of growing an unbounded outbox.
 pub(super) const PUBLICATION_CAPACITY: usize = 32;
+
+/// One physical outbox slot stays outside normal admission thresholds so a
+/// coalesced cancel-all member pause can always be queued while output is
+/// saturated.
+pub(super) const PAUSE_PUBLICATION_RESERVE: usize = 1;
 
 /// Slots kept back at the start of every turn for its announcement and its
 /// settlement records, so an active turn can always publish its outcome even
@@ -62,6 +68,16 @@ pub(crate) struct ObservedSessionState {
     pub supports_reasoning: Option<bool>,
     pub context_limit: Option<u64>,
     pub max_output_tokens: Option<u32>,
+    pub has_pending_notice: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedDiagnostics {
+    pub cancelled_by_user: bool,
+    pub wake_pending: bool,
+    pub swarm_user_paused: Option<bool>,
+    pub discovery_pending: bool,
     pub has_pending_notice: bool,
 }
 
@@ -99,12 +115,61 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<ObservedSessionState, SessionError>>,
     },
     #[cfg(test)]
+    ObserveDiagnostics {
+        reply: oneshot::Sender<Result<ObservedDiagnostics, SessionError>>,
+    },
+    #[cfg(test)]
     AbortCatalogTask {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     #[cfg(test)]
     FailJournalWriteContaining {
         text: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    ArmAdmissionPark {
+        parked: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    ArmAutomaticAdmissionPark {
+        parked: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    HoldJournalWriteContaining {
+        text: String,
+        reply: oneshot::Sender<Result<Arc<crate::session::WriteHold>, SessionError>>,
+    },
+    #[cfg(test)]
+    TaskWriterForTest {
+        reply:
+            oneshot::Sender<Result<mpsc::UnboundedSender<crate::spawner::TaskWrite>, SessionError>>,
+    },
+    #[cfg(test)]
+    WatchPendingWriteBarrier {
+        reply: oneshot::Sender<Result<watch::Receiver<u64>, SessionError>>,
+    },
+    #[cfg(test)]
+    InjectPressurePublication {
+        marker: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    WaitForJournalIdle {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    SteerMemberForTest {
+        agent: String,
+        text: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    #[cfg(test)]
+    FailNextWatchdogStop {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
 }
@@ -141,6 +206,10 @@ enum PendingPublication {
     Agent {
         publisher: Publisher,
         event: Box<AgentEvent>,
+    },
+    Pause {
+        publisher: Publisher,
+        events: Arc<[AgentEvent]>,
     },
 }
 
@@ -188,6 +257,14 @@ impl PendingPublication {
                 transition,
             } => publisher.publish_transition(transition, &cancel).await,
             Self::Agent { publisher, event } => publisher.publish_agent(*event, &cancel).await,
+            Self::Pause { publisher, events } => {
+                for event in events.iter() {
+                    if !publisher.publish_agent(event.clone(), &cancel).await {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 }
@@ -200,6 +277,9 @@ type PublicationFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 struct Publications {
     items: VecDeque<PendingPublication>,
     flushing: Option<PublicationFuture>,
+    /// True while the publication future in `flushing` is a pause cursor, so
+    /// completing it can release the registry's work-admission gate.
+    flushing_pause: bool,
     turn_reserved: usize,
 }
 
@@ -208,6 +288,7 @@ impl Publications {
         Self {
             items: VecDeque::new(),
             flushing: None,
+            flushing_pause: false,
             turn_reserved: 0,
         }
     }
@@ -216,10 +297,12 @@ impl Publications {
         self.items.is_empty() && self.flushing.is_none()
     }
 
+    fn used(&self) -> usize {
+        self.items.len() + usize::from(self.flushing.is_some()) + self.turn_reserved
+    }
+
     fn available(&self) -> usize {
-        PUBLICATION_CAPACITY.saturating_sub(
-            self.items.len() + usize::from(self.flushing.is_some()) + self.turn_reserved,
-        )
+        PUBLICATION_CAPACITY.saturating_sub(self.used() + PAUSE_PUBLICATION_RESERVE)
     }
 
     fn has_space(&self, slots: usize) -> bool {
@@ -259,6 +342,23 @@ impl Publications {
         self.items.push_back(publication);
     }
 
+    /// Queue one coalesced pause publication in the physical slot kept outside
+    /// normal admission thresholds. The settled event list is immutable once
+    /// queued: a later pause is a separate cursor behind any intervening records.
+    ///
+    /// Accounts for outstanding turn reservations as well as the pending front.
+    fn push_pause(&mut self, publisher: Publisher, epoch: u64, events: Vec<AgentEvent>) -> bool {
+        if self.used() >= PUBLICATION_CAPACITY {
+            return false;
+        }
+
+        self.items.push_back(PendingPublication::Pause {
+            publisher: publisher.scoped(epoch, None, Origin::Root),
+            events: Arc::from(events),
+        });
+        true
+    }
+
     fn push_failure(&mut self, publication: PendingPublication) {
         if self.turn_reserved > 0 {
             self.push_turn(publication);
@@ -270,6 +370,7 @@ impl Publications {
     fn clear(&mut self) {
         self.items.clear();
         self.flushing = None;
+        self.flushing_pause = false;
         self.turn_reserved = 0;
     }
 
@@ -278,6 +379,7 @@ impl Publications {
             let Some(front) = self.items.pop_front() else {
                 return std::future::pending().await;
             };
+            self.flushing_pause = matches!(&front, PendingPublication::Pause { .. });
             self.flushing = Some(Box::pin(async move { front.publish(cancel).await }));
         }
 
@@ -287,8 +389,13 @@ impl Publications {
         }
     }
 
-    fn complete_front(&mut self) {
+    /// Complete the front publication and report whether it was a pause
+    /// announcement whose work-admission gate can now be released.
+    fn complete_front(&mut self) -> bool {
+        let was_pause = self.flushing_pause;
+        self.flushing_pause = false;
         self.flushing = None;
+        was_pause
     }
 
     /// The retained front future resumes this cursor at the exact event
@@ -334,6 +441,8 @@ struct ActorState {
     publisher: Publisher,
     pending_publications: Publications,
     session_cancel: CancellationToken,
+    shutdown: Arc<SessionShutdown>,
+    pause_rx: watch::Receiver<u64>,
     session_id: String,
     idle_wake: IdleWake,
     wake_on_finish: bool,
@@ -349,8 +458,50 @@ struct ActorState {
     watches: Arc<WatchHub>,
     next_turn: u64,
     pending_queued: HashMap<String, PendingTurn>,
+    #[cfg(test)]
+    admission_park: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    #[cfg(test)]
+    automatic_admission_park: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    retired: Option<RetiredJournal>,
+    terminal_failure: Option<TerminalFailure>,
     wake: Option<Arc<Notify>>,
     command_rx: mpsc::Receiver<ActorCommand>,
+}
+
+/// Only a dispatched write whose caller was cancelled can outlive a switch.
+/// Keep at most one finalizer, joined before the next open or terminal result.
+enum RetiredJournal {
+    Pending(tokio::task::JoinHandle<Result<(), RetirementFailure>>),
+    Failed(RetirementFailure),
+}
+
+struct RetirementFailure {
+    error: TerminalFailure,
+    receipt: Option<PauseFailureReceipt>,
+}
+
+async fn finalize_journal(
+    journal: Arc<SessionJournal>,
+    reported_by_turn: bool,
+) -> Result<(), RetirementFailure> {
+    dx_core::metrics::flush_sink(Some(journal.metrics_sink())).await;
+    journal.wait_for_pending_writes().await;
+    let Err(error) = journal.sync().await else {
+        return Ok(());
+    };
+    let receipt = match &error {
+        SessionError::Failed(cause) if journal.failure() == Some(cause.as_str()) => {
+            if reported_by_turn {
+                return Ok(());
+            }
+            Some(journal.pause_failure_receipt())
+        }
+        _ => None,
+    };
+    Err(RetirementFailure {
+        error: TerminalFailure::from_error(error),
+        receipt,
+    })
 }
 
 enum IdleEvent {
@@ -358,6 +509,7 @@ enum IdleEvent {
     Publication(bool),
     ProcessExit(Result<ProcessExit, broadcast::error::RecvError>),
     Watch,
+    Pause,
     Wake,
     Discovery,
     Shutdown,
@@ -523,6 +675,82 @@ async fn queue_add_journal(
         })
     } else {
         Ok(())
+    }
+}
+
+/// Settle one coalesced cancel-all pause request: pause and journal members,
+/// append their announcements as an immutable cursor, then complete the
+/// claimed batch once with the operation's own result. Publication waits on
+/// stream capacity independently.
+async fn settle_pause_if_requested(
+    session: &Session,
+    pending_publications: &mut Publications,
+    publisher: &Publisher,
+    shutdown: &SessionShutdown,
+) {
+    let Some(batch) = shutdown.take_pending_pause() else {
+        return;
+    };
+
+    let result = settle_members_for_user_pause(session, pending_publications, publisher).await;
+    let receipt = match (&result, &session.journal) {
+        (Err(TerminalFailure::Failed(cause)), Some(journal))
+            if journal.failure() == Some(cause.as_str()) =>
+        {
+            Some(journal.pause_failure_receipt())
+        }
+        _ => None,
+    };
+    batch.complete_with_receipt(result, receipt);
+}
+
+async fn settle_members_for_user_pause(
+    session: &Session,
+    pending_publications: &mut Publications,
+    publisher: &Publisher,
+) -> TerminalResult {
+    let Some(agents) = &session.agents else {
+        return check_journal_health(session);
+    };
+
+    // Normal admissions always leave PAUSE_PUBLICATION_RESERVE free. Only
+    // this actor consumes it. Until that cursor drains, the registry rejects
+    // both registration and wake, and restored members start idle. Repeated
+    // cancellations therefore have no new work to pause.
+    if agents.registry.work_admission_paused() {
+        return check_journal_health(session);
+    }
+    assert!(pending_publications.used() < PUBLICATION_CAPACITY);
+    let paused = agents.pause_members_for_user_collecting().await;
+    let (events, error) = paused.into_parts();
+    let events = events.collect::<Vec<_>>();
+    if events.is_empty() {
+        // A concurrent final report can supersede every tentative pause.
+        agents.registry.release_work_admission();
+    } else {
+        assert!(pending_publications.push_pause(publisher.clone(), publisher.epoch(), events));
+    }
+
+    if let Some(error) = error {
+        return Err(TerminalFailure::from_error(error));
+    }
+
+    check_journal_health(session)
+}
+
+fn check_journal_health(session: &Session) -> TerminalResult {
+    let Some(journal) = session.journal.as_ref() else {
+        return Ok(());
+    };
+    let Some(failure) = journal.failure().map(str::to_owned) else {
+        return Ok(());
+    };
+    Err(TerminalFailure::Failed(failure))
+}
+
+fn release_pause_work_gate(session: &Session) {
+    if let Some(agents) = &session.agents {
+        agents.registry.release_work_admission();
     }
 }
 
@@ -709,7 +937,8 @@ pub(super) async fn open_with_capacity(
     warnings.extend(catalog.warnings().iter().cloned());
 
     let (publisher, receiver) = Publisher::open(capacity);
-    let session_cancel = CancellationToken::new();
+    let shutdown = SessionShutdown::new();
+    let session_cancel = shutdown.lifetime().clone();
     let base_emitter = EventEmitter::from_sink(Arc::new(publisher.clone()), session_cancel.clone());
     let mut session = compose_session(
         &options,
@@ -785,7 +1014,11 @@ pub(super) async fn open_with_capacity(
         command_tx,
         Arc::clone(&watches),
         Arc::clone(&warnings),
-        session_cancel.clone(),
+        Arc::clone(&shutdown),
+        #[cfg(test)]
+        &publisher,
+        #[cfg(test)]
+        process_exits.resubscribe(),
     );
     #[cfg(test)]
     let handle = {
@@ -796,7 +1029,8 @@ pub(super) async fn open_with_capacity(
             .map(|state| state.registry.notices_for(&dx_core::AgentId::root()));
         handle
     };
-    let events = SessionEvents::new(receiver, session_cancel.clone());
+    let events = SessionEvents::new(receiver, Arc::clone(&shutdown));
+    let pause_rx = shutdown.subscribe_pause_requests();
     let mut state = ActorState {
         session,
         paths,
@@ -809,6 +1043,8 @@ pub(super) async fn open_with_capacity(
         publisher,
         pending_publications: Publications::new(),
         session_cancel,
+        shutdown,
+        pause_rx,
         session_id,
         idle_wake,
         wake_on_finish,
@@ -824,6 +1060,12 @@ pub(super) async fn open_with_capacity(
         watches,
         next_turn,
         pending_queued,
+        #[cfg(test)]
+        admission_park: None,
+        #[cfg(test)]
+        automatic_admission_park: None,
+        retired: None,
+        terminal_failure: None,
         wake,
         command_rx,
     };
@@ -843,9 +1085,15 @@ pub(super) async fn open_with_capacity(
 
 async fn run_actor(mut state: ActorState) {
     loop {
-        if state.session_cancel.is_cancelled() {
-            state.cleanup().await;
+        if state.session_cancel.is_cancelled() || state.command_rx.is_closed() {
             break;
+        }
+
+        // A pause request outranks queued turns, automatic wakeups and normal
+        // command traffic while the lifetime is live.
+        if state.shutdown.pause_pending() {
+            state.settle_pause_request().await;
+            continue;
         }
 
         if state.discovery.has_ready() && state.discovery_fits() {
@@ -862,6 +1110,7 @@ async fn run_actor(mut state: ActorState) {
 
             if state.idle_wake == IdleWake::Automatic
                 && state.wake_pending
+                && !state.shutdown.is_suppressed()
                 && state.deliver_automatic_wake().await
             {
                 continue;
@@ -880,6 +1129,7 @@ async fn run_actor(mut state: ActorState) {
                 task_changes,
                 discovery,
                 wake,
+                pause_rx,
                 ..
             } = &mut state;
             let has_pending = !pending_publications.is_empty();
@@ -895,6 +1145,7 @@ async fn run_actor(mut state: ActorState) {
             let task_changed = wait_optional_change(task_changes);
             let has_discovery = discovery.has_receivers();
             let discovery_changed = discovery.wait_ready();
+            let pause_changed = pause_rx.changed();
             let shutdown = session_cancel.cancelled();
             let agent_wake = async {
                 match wake.as_ref() {
@@ -909,6 +1160,7 @@ async fn run_actor(mut state: ActorState) {
                 sent = publication, if has_pending => IdleEvent::Publication(sent),
                 exit = process_exits.recv(), if can_process_exit => IdleEvent::ProcessExit(exit),
                 () = discovery_changed, if has_discovery => IdleEvent::Discovery,
+                _ = pause_changed => IdleEvent::Pause,
                 command = command_rx.recv() => IdleEvent::Command(command),
                 () = watches_changed => IdleEvent::Watch,
                 () = process_changed => IdleEvent::Watch,
@@ -920,15 +1172,13 @@ async fn run_actor(mut state: ActorState) {
 
         match event {
             IdleEvent::Command(Some(command)) => state.handle_idle_command(command).await,
-            IdleEvent::Command(None) | IdleEvent::Shutdown => {
-                state.cleanup().await;
-                break;
-            }
+            IdleEvent::Command(None) | IdleEvent::Shutdown => break,
             IdleEvent::Publication(sent) => {
                 if sent {
-                    state.pending_publications.complete_front();
+                    if state.pending_publications.complete_front() {
+                        release_pause_work_gate(&state.session);
+                    }
                 } else {
-                    state.cleanup().await;
                     break;
                 }
             }
@@ -938,6 +1188,7 @@ async fn run_actor(mut state: ActorState) {
                     state.resolve_discovery().await;
                 }
             }
+            IdleEvent::Pause => state.settle_pause_request().await,
             IdleEvent::Watch => state.publish_watches_now(),
             IdleEvent::Wake => {
                 #[cfg(test)]
@@ -946,20 +1197,145 @@ async fn run_actor(mut state: ActorState) {
             }
         }
     }
+
+    let shutdown = Arc::clone(&state.shutdown);
+    let result = state.cleanup().await;
+    drop(state);
+    shutdown.finish(result);
 }
 
 impl ActorState {
-    async fn cleanup(&mut self) {
-        self.session_cancel.cancel();
+    async fn settle_pause_request(&mut self) {
+        settle_pause_if_requested(
+            &self.session,
+            &mut self.pending_publications,
+            &self.publisher,
+            &self.shutdown,
+        )
+        .await;
+    }
+
+    async fn cleanup(&mut self) -> TerminalResult {
+        self.shutdown.begin_shutdown();
         fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
+        let pending_pause = self.shutdown.take_pending_pause();
+        self.pending_publications.clear();
+
+        // Cleanup makes a best effort through every stage and retains the first
+        // meaningful failure for the shared terminal result, including a
+        // previously observed retirement failure promised to terminal callers.
+        let mut failure: Option<TerminalFailure> = self.terminal_failure.take();
+
         self.discovery.shutdown().await;
+        self.warming.reset().await;
+        let mcp_warnings = self.session.mcp.stop_all().await;
+        if failure.is_none() && !mcp_warnings.is_empty() {
+            failure = Some(TerminalFailure::Failed(format!(
+                "cannot stop MCP servers: {}",
+                mcp_warnings.join("; ")
+            )));
+        }
+
+        // Stop the owned swarm watchdog and join its existing step before
+        // detaching journal ownership or taking the final sync.
+        if let Some(watchdog) = self.session.watchdog.take()
+            && let Err(error) = watchdog.stop().await
+            && failure.is_none()
+        {
+            failure = Some(TerminalFailure::Failed(format!(
+                "swarm watchdog task failed: {error}"
+            )));
+        }
 
         if let Some(agents) = &self.session.agents {
-            let _ = agents.pause_members().await;
+            let paused = if pending_pause.is_some() {
+                agents.pause_members_for_user_collecting().await
+            } else {
+                agents.pause_members_collecting().await
+            };
+            let (_, error) = paused.into_parts();
+            if let Some(error) = error
+                && failure.is_none()
+            {
+                failure = Some(TerminalFailure::from_error(error));
+            }
+        }
+
+        if let Some(agents) = &self.session.agents {
+            agents.registry.abandon_all();
+            agents.registry.wait_for_member_loops_stopped().await;
+            agents.registry.release_work_admission();
+            if let Err(error) = agents.flush_task_writer().await
+                && failure.is_none()
+            {
+                failure = Some(TerminalFailure::Failed(error.to_owned()));
+            }
+            let mut binding = agents
+                .runtime
+                .binding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            binding.journal = None;
+        }
+
+        if let Some(error) = self.collect_retired().await
+            && failure.is_none()
+        {
+            failure = Some(error);
         }
 
         self.session.processes.shutdown().await;
-        crate::metrics::flush_journal(self.session.journal.as_ref()).await;
+
+        if let Some(journal) = &self.session.journal {
+            dx_core::metrics::flush_sink(Some(journal.metrics_sink())).await;
+            journal.wait_for_pending_writes().await;
+            if let Err(error) = journal.sync().await
+                && failure.is_none()
+            {
+                failure = Some(TerminalFailure::from_error(error));
+            }
+        }
+
+        self.watches.close();
+        let result = match failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        };
+        if let Some(batch) = pending_pause {
+            batch.complete(result.clone());
+        }
+        result
+    }
+
+    async fn collect_retired(&mut self) -> Option<TerminalFailure> {
+        let failure = match self.retired.take()? {
+            RetiredJournal::Failed(failure) => failure,
+            RetiredJournal::Pending(task) => match task.await {
+                Ok(result) => result.err()?,
+                Err(error) => {
+                    return Some(TerminalFailure::Failed(format!(
+                        "retired journal finalizer failed: {error}"
+                    )));
+                }
+            },
+        };
+        // The observer can consume the batch after the switch. Check at
+        // collection, not at settlement or when the writer lock is released.
+        if failure.receipt.is_some_and(|receipt| receipt.observed()) {
+            return None;
+        }
+        Some(failure.error)
+    }
+
+    async fn retire_journal(&mut self, journal: Arc<SessionJournal>) {
+        let pending = journal.has_pending_writes();
+        let finalize = finalize_journal(journal, self.reported_journal_failure);
+        self.retired = if pending {
+            Some(RetiredJournal::Pending(tokio::spawn(finalize)))
+        } else {
+            // A successful switch must immediately free a quiescent writer.
+            finalize.await.err().map(RetiredJournal::Failed)
+        };
     }
 
     fn publish_watches_now(&self) {
@@ -1086,7 +1462,11 @@ impl ActorState {
             exit,
         );
 
-        if queued && self.idle_wake == IdleWake::Automatic && self.notify_on_exit {
+        if queued
+            && self.idle_wake == IdleWake::Automatic
+            && self.notify_on_exit
+            && !self.shutdown.is_suppressed()
+        {
             #[cfg(test)]
             self.watches.wake_observed.notify_one();
             self.wake_pending = true;
@@ -1107,16 +1487,28 @@ impl ActorState {
 
         match self.deliver_notices(scope).await {
             Ok(true) => {
+                #[cfg(test)]
+                self.park_before_automatic_registration_for_test().await;
                 let id = allocate_turn_id(&mut self.next_turn);
-                self.run_turn_and_commands(TurnSpec {
-                    id,
-                    text: String::new(),
-                    images: Vec::new(),
-                    source: UserMessageSource::Submitted,
-                    announce: false,
-                    finish: None,
-                })
-                .await;
+                if let Some(cancel) = self.shutdown.begin_automatic_turn(id) {
+                    self.run_registered_turn(
+                        TurnSpec {
+                            id,
+                            text: String::new(),
+                            images: Vec::new(),
+                            source: UserMessageSource::Submitted,
+                            announce: false,
+                            finish: None,
+                        },
+                        cancel,
+                    )
+                    .await;
+                } else {
+                    // A cancellation linearized before automatic admission:
+                    // the delivered notices stay in conversation for the next
+                    // explicit prompt, but no paid automatic turn starts.
+                    self.pending_publications.finish_turn();
+                }
             }
             Ok(false) => self.pending_publications.finish_turn(),
             Err(()) => {
@@ -1129,6 +1521,11 @@ impl ActorState {
     }
 
     async fn handle_idle_command(&mut self, command: ActorCommand) {
+        // Re-arm automatic wake only after successful qualifying explicit
+        // operations: submissions, steers and queues re-arm inside their
+        // handlers; a successful resume, set-mode or set-model acknowledgement
+        // re-arms here (including an Ok no-op set-mode request). Rejected
+        // admissions preserve the previous suppression state.
         match command {
             ActorCommand::Submit {
                 prompt,
@@ -1153,6 +1550,9 @@ impl ActorState {
                 reply: response,
             } => {
                 let result = self.resume_session(id).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
                 reply(response, result);
             }
             ActorCommand::SetMode {
@@ -1160,6 +1560,9 @@ impl ActorState {
                 reply: response,
             } => {
                 let result = self.set_mode(mode).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
                 reply(response, result);
             }
             ActorCommand::SetModel {
@@ -1167,6 +1570,9 @@ impl ActorState {
                 reply: response,
             } => {
                 let result = self.set_model(pin).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
                 reply(response, result);
             }
             #[cfg(test)]
@@ -1201,6 +1607,127 @@ impl ActorState {
                 }
             }
             #[cfg(test)]
+            ActorCommand::ArmAdmissionPark {
+                parked,
+                release,
+                reply: response,
+            } => {
+                let previous = self.admission_park.replace((parked, release));
+                debug_assert!(previous.is_none(), "one admission park at a time");
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::ArmAutomaticAdmissionPark {
+                parked,
+                release,
+                reply: response,
+            } => {
+                let previous = self.automatic_admission_park.replace((parked, release));
+                debug_assert!(previous.is_none(), "one automatic admission park at a time");
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::HoldJournalWriteContaining {
+                text,
+                reply: response,
+            } => {
+                if let Some(journal) = &self.session.journal {
+                    let hold = journal.hold_next_write_containing_for_test(text);
+                    reply(response, Ok(hold));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no journal to hold".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::WatchPendingWriteBarrier { reply: response } => {
+                if let Some(journal) = &self.session.journal {
+                    reply(response, Ok(journal.pending_write_wait_observer_for_test()));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no journal to observe".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::InjectPressurePublication {
+                marker,
+                reply: response,
+            } => {
+                if !self.pending_publications.has_space(1) {
+                    reply(response, Err(publication_busy()));
+                } else {
+                    let epoch = self.publisher.epoch();
+                    self.pending_publications
+                        .push_available(PendingPublication::agent(
+                            &self.publisher,
+                            epoch,
+                            AgentEvent::Warning { message: marker },
+                        ));
+                    reply(response, Ok(()));
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::TaskWriterForTest { reply: response } => {
+                if let Some(agents) = &self.session.agents {
+                    reply(response, Ok(agents.task_writer.clone()));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no task writer".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::WaitForJournalIdle { reply: response } => {
+                if let Some(journal) = &self.session.journal {
+                    journal.wait_for_pending_writes().await;
+                }
+                reply(response, Ok(()));
+            }
+            #[cfg(test)]
+            ActorCommand::SteerMemberForTest {
+                agent,
+                text,
+                reply: response,
+            } => {
+                let result = if let Some(agents) = &self.session.agents {
+                    use dx_tools::agent_tools::AgentSpawner as _;
+                    let spawner = crate::spawner::SessionSpawner::new(Arc::clone(agents));
+                    spawner
+                        .steer(&dx_core::subagent::AgentId::new(agent), text)
+                        .await
+                        .map(|_| ())
+                        .map_err(SessionError::Busy)
+                } else {
+                    Err(SessionError::InvalidInput(
+                        "session has no child agents".into(),
+                    ))
+                };
+                reply(response, result);
+            }
+            #[cfg(test)]
+            ActorCommand::FailNextWatchdogStop { reply: response } => {
+                if let Some(watchdog) = self.session.watchdog.as_mut() {
+                    watchdog.fail_next_stop_for_test();
+                    reply(response, Ok(()));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput("session has no watchdog".into())),
+                    );
+                }
+            }
+            #[cfg(test)]
             ActorCommand::AbortCatalogTask { reply: response } => {
                 self.discovery.abort_catalog_task_for_test();
                 reply(response, Ok(()));
@@ -1220,6 +1747,28 @@ impl ActorState {
                         supports_reasoning: self.session.agent.supports_reasoning(),
                         context_limit: config.model.context_limit,
                         max_output_tokens: config.model.max_output_tokens,
+                        has_pending_notice: self.session.agents.as_ref().is_some_and(|state| {
+                            !state
+                                .registry
+                                .notices_for(&dx_core::AgentId::root())
+                                .is_empty()
+                        }),
+                    }),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::ObserveDiagnostics { reply: response } => {
+                reply(
+                    response,
+                    Ok(ObservedDiagnostics {
+                        cancelled_by_user: self.shutdown.is_suppressed(),
+                        wake_pending: self.wake_pending,
+                        swarm_user_paused: self
+                            .session
+                            .agents
+                            .as_ref()
+                            .map(|state| state.swarm.user_paused()),
+                        discovery_pending: self.discovery.pending(),
                         has_pending_notice: self.session.agents.as_ref().is_some_and(|state| {
                             !state
                                 .registry
@@ -1301,6 +1850,7 @@ impl ActorState {
                         },
                     );
                     self.queue.commit_add(QueuedInput { id: item_id, text });
+                    self.shutdown.rearm();
                     let _ = response.send(Ok(ticket));
                     self.enqueue_queue_update();
                 }
@@ -1326,7 +1876,6 @@ impl ActorState {
             );
             return;
         }
-
         let id = allocate_turn_id(&mut self.next_turn);
         match commit_prompt_message(
             &mut self.session,
@@ -1341,16 +1890,24 @@ impl ActorState {
                 self.attachments.consume(&prompt.attachments);
                 let (finish, finished) = oneshot::channel();
                 let ticket = TurnTicket::new(id, finished);
-                // Acknowledge admission before the turn publishes any event.
+                // Install the fresh turn token after commitment and before the
+                // caller can observe admission, so an immediate cancel from
+                // another task reaches this turn.
+                let cancel = self.shutdown.begin_explicit_turn(id);
                 let _ = response.send(Ok(ticket));
-                self.run_turn_and_commands(TurnSpec {
-                    id,
-                    text,
-                    images,
-                    source: UserMessageSource::Submitted,
-                    announce: true,
-                    finish: Some(finish),
-                })
+                #[cfg(test)]
+                self.park_after_admission_for_test().await;
+                self.run_registered_turn(
+                    TurnSpec {
+                        id,
+                        text,
+                        images,
+                        source: UserMessageSource::Submitted,
+                        announce: true,
+                        finish: Some(finish),
+                    },
+                    cancel,
+                )
                 .await;
             }
             Err(error) => {
@@ -1404,6 +1961,7 @@ impl ActorState {
                         },
                     );
                     self.queue.commit_add(QueuedInput { id: item_id, text });
+                    self.shutdown.rearm();
                     let _ = response.send(Ok(()));
                     self.enqueue_queue_update();
                 }
@@ -1429,7 +1987,6 @@ impl ActorState {
             );
             return;
         }
-
         let id = allocate_turn_id(&mut self.next_turn);
         match commit_prompt_message(
             &mut self.session,
@@ -1441,15 +1998,21 @@ impl ActorState {
         .await
         {
             Ok(_) => {
+                let cancel = self.shutdown.begin_explicit_turn(id);
                 let _ = response.send(Ok(()));
-                self.run_turn_and_commands(TurnSpec {
-                    id,
-                    text,
-                    images: Vec::new(),
-                    source: UserMessageSource::Submitted,
-                    announce: true,
-                    finish: None,
-                })
+                #[cfg(test)]
+                self.park_after_admission_for_test().await;
+                self.run_registered_turn(
+                    TurnSpec {
+                        id,
+                        text,
+                        images: Vec::new(),
+                        source: UserMessageSource::Submitted,
+                        announce: true,
+                        finish: None,
+                    },
+                    cancel,
+                )
                 .await;
             }
             Err(error) => {
@@ -1496,6 +2059,7 @@ impl ActorState {
                     },
                 );
                 self.queue.commit_add(QueuedInput { id: item_id, text });
+                self.shutdown.rearm();
                 let _ = response.send(Ok(()));
                 self.enqueue_queue_update();
             }
@@ -1604,6 +2168,15 @@ impl ActorState {
     }
 
     async fn resume_session(&mut self, id: SessionId) -> Result<(), SessionError> {
+        // Finish and release any previous retirement before targeting a
+        // candidate: this both frees the predecessor's writer lock for an
+        // immediate A -> B -> A switch and reports a newly discovered failure
+        // once without permanently poisoning retries.
+        if let Some(error) = self.collect_retired().await {
+            self.terminal_failure.get_or_insert_with(|| error.clone());
+            return Err(error.into_error());
+        }
+
         let candidate = SessionJournal::open_candidate(
             &self.paths,
             &id,
@@ -1637,6 +2210,13 @@ impl ActorState {
             return Err(SessionError::Locked(message));
         }
 
+        let selection = self
+            .session
+            .preview_model_pin(&policy.pin)
+            .map_err(|error| {
+                SessionError::InvalidInput(format!("cannot select resumed model: {error}"))
+            })?;
+
         let old_epoch = self.publisher.epoch();
         // Five transitions, two selection warnings, pause and interruption
         // cursors, and optionally the old hub's diagnostics.
@@ -1645,10 +2225,30 @@ impl ActorState {
             return Err(publication_busy());
         }
 
-        self.warming.reset().await;
-        crate::metrics::flush_journal(self.session.journal.as_ref()).await;
+        // Validate every fallible producer-retirement boundary before changing
+        // active policy, discovery, model, reasoning or warning state. A stopped
+        // task writer is rejected here while the active session is untouched.
+        if let Some(agents) = &self.session.agents
+            && let Err(error) = agents.flush_task_writer().await
+        {
+            self.terminal_failure
+                .get_or_insert_with(|| TerminalFailure::Failed(error.to_owned()));
+            return Err(SessionError::Failed(error.to_owned()));
+        }
 
-        let mut retired = false;
+        // Stop and join the old watchdog before candidate policy is applied.
+        // Local failures restore a fresh watchdog for the still-active owner.
+        let old_watchdog = self.session.watchdog.take();
+        let had_watchdog = old_watchdog.is_some();
+        if let Some(watchdog) = old_watchdog
+            && let Err(error) = watchdog.stop().await
+        {
+            self.restore_watchdog(had_watchdog);
+            return Err(SessionError::Failed(format!(
+                "swarm watchdog task failed: {error}"
+            )));
+        }
+
         if replaces_hub {
             let warnings = self.discovery.retire_for_mode(&mut self.session).await;
             self.pending_publications
@@ -1659,52 +2259,51 @@ impl ActorState {
                     .push_available(PendingPublication::agent(
                         &self.publisher,
                         old_epoch,
-                        AgentEvent::Warning { message },
+                        AgentEvent::Warning {
+                            message: message.clone(),
+                        },
                     ));
-                return Err(SessionError::Storage(
-                    crate::driver::mcp::RETIREMENT_FAILURE_WARNING.to_owned(),
-                ));
+                self.restore_watchdog(had_watchdog);
+                return Err(SessionError::Storage(message));
             }
-            retired = true;
         }
 
-        let (journal, loaded) = match candidate.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                if retired {
-                    self.discovery
-                        .restart_for_mode(&self.session, self.session.mode);
-                }
-                return Err(map_session_error(
-                    format!("cannot resume session {id}"),
-                    error,
-                ));
-            }
+        // Quiescence is irreversible. From here on a failed switch must
+        // close the owner, not restart a watchdog on an abandoned roster.
+        let old_journal = self.session.journal.clone();
+        self.warming.reset().await;
+        let old_paused = if let Some(agents) = &self.session.agents {
+            agents.pause_members_collecting().await
+        } else {
+            Default::default()
         };
-
-        // Every validation above ran before the active session was touched.
-        if let Err(error) = self
-            .session
-            .select_model_from_row(&policy.pin.model, Some(policy.pin.route.id()))
-        {
-            if retired {
-                self.discovery
-                    .restart_for_mode(&self.session, self.session.mode);
+        if let Some(agents) = &self.session.agents {
+            agents.registry.abandon_all();
+            agents.registry.wait_for_member_loops_stopped().await;
+            if let Err(error) = agents.flush_task_writer().await {
+                return Err(self.fail_after_quiescence(SessionError::Failed(error.to_owned())));
             }
-            return Err(SessionError::InvalidInput(format!(
-                "cannot select resumed model: {error}"
-            )));
         }
+
+        // Only repair the candidate once the old producers are retired.
+        let (journal, loaded) = candidate.accept().await.map_err(|error| {
+            self.fail_after_quiescence(map_session_error(
+                format!("cannot resume session {id}"),
+                error,
+            ))
+        })?;
+
+        let _ = self.session.install_model_selection(selection);
+        let selection_warning = self.session.take_selection_warning();
         self.session.agent.set_mode(policy.mode);
         self.session.mode = policy.mode;
-        if retired {
+        if replaces_hub {
             self.discovery.restart_for_mode(&self.session, policy.mode);
         }
         let effort = loaded.reasoning_effort;
         self.session.agent.set_reasoning_effort(effort);
         let profile = self.session.agent.reasoning_profile().clone();
         let clamp_warning = self.session.agent.set_reasoning_profile(profile);
-        let selection_warning = self.session.take_selection_warning();
 
         let target_id = id.to_string();
         let adoption = Adoption {
@@ -1723,7 +2322,12 @@ impl ActorState {
             swarm: loaded.swarm,
             reasoning: true,
         };
-        let bound = bind_session(&mut self.session, adoption).await;
+        let bound = bind_prepared_session(&mut self.session, adoption).await;
+        if let Some(journal) = old_journal {
+            self.retire_journal(journal).await;
+        }
+        self.restore_watchdog(had_watchdog);
+        let bound_paused = bound.paused;
 
         let restored_ids = bound
             .queued
@@ -1756,15 +2360,33 @@ impl ActorState {
         }
         self.session_id = bound.id;
 
-        // Old-member announcements were committed in the session being left,
-        // so capture that epoch before opening the replacement's epoch.
-        self.pending_publications
-            .push_batch(&self.publisher, old_epoch, bound.paused.events());
+        // Old-member announcements belong to the epoch being left.
+        self.pending_publications.push_batch(
+            &self.publisher,
+            old_epoch,
+            old_paused.events().chain(bound_paused.events()),
+        );
         self.publisher.advance_epoch();
         self.enqueue_resumed_transitions(selection_warning, clamp_warning);
         self.publish_watches_now();
 
         Ok(())
+    }
+
+    fn fail_after_quiescence(&mut self, error: SessionError) -> SessionError {
+        let failure = TerminalFailure::from_error(error);
+        self.terminal_failure.get_or_insert_with(|| failure.clone());
+        self.shutdown.begin_shutdown();
+        failure.into_error()
+    }
+
+    fn restore_watchdog(&mut self, had_watchdog: bool) {
+        if had_watchdog
+            && self.session.watchdog.is_none()
+            && let Some(agents) = &self.session.agents
+        {
+            self.session.watchdog = Some(crate::swarm_hub::spawn_watchdog(&agents.swarm));
+        }
     }
 
     fn enqueue_resumed_transitions(
@@ -1914,7 +2536,34 @@ impl ActorState {
         }
     }
 
+    #[cfg(test)]
+    async fn park_after_admission_for_test(&mut self) {
+        if let Some((parked, release)) = self.admission_park.take() {
+            let _ = parked.send(());
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn park_before_automatic_registration_for_test(&mut self) {
+        if let Some((parked, release)) = self.automatic_admission_park.take() {
+            let _ = parked.send(());
+            let _ = release.await;
+        }
+    }
+
     async fn run_turn_and_commands(&mut self, spec: TurnSpec) {
+        let cancel = self.shutdown.begin_explicit_turn(spec.id);
+        self.run_registered_turn(spec, cancel).await;
+    }
+
+    async fn run_registered_turn(&mut self, spec: TurnSpec, cancel: CancellationToken) {
+        let turn_id = spec.id;
+        self.drive_turn_and_commands(spec, cancel).await;
+        self.shutdown.finish_turn(turn_id);
+    }
+
+    async fn drive_turn_and_commands(&mut self, spec: TurnSpec, cancel: CancellationToken) {
         let ActorState {
             session,
             queue,
@@ -1923,6 +2572,8 @@ impl ActorState {
             publisher,
             pending_publications,
             session_cancel,
+            shutdown: session_shutdown,
+            pause_rx,
             watches,
             next_turn,
             pending_queued,
@@ -1940,7 +2591,6 @@ impl ActorState {
         } = self;
 
         let epoch = publisher.epoch();
-        let cancel = session_cancel.child_token();
         let turn_publisher = publisher.turn(epoch, spec.id);
         let turn_emitter = turn_publisher
             .emitter(cancel.clone())
@@ -2003,6 +2653,7 @@ impl ActorState {
         let mut conversation = prepared.take_conversation();
         let turn_cancel = prepared.cancel.clone();
         let mut closed = false;
+        let mut discard_pending = false;
         let outcome = {
             let run = session
                 .agent
@@ -2016,6 +2667,24 @@ impl ActorState {
             // TurnStarted. Lifecycle, commands, watches and exits remain live
             // while the barrier waits for stream capacity.
             while !closed && !pending_publications.is_empty() {
+                if session_cancel.is_cancelled() {
+                    turn_cancel.cancel();
+                    pending_publications.clear();
+                    discard_pending = true;
+                    closed = true;
+                    break;
+                }
+                if session_shutdown.pause_pending() {
+                    settle_pause_if_requested(
+                        &*session,
+                        pending_publications,
+                        &*publisher,
+                        &*session_shutdown,
+                    )
+                    .await;
+                    continue;
+                }
+
                 let event = {
                     let has_pending = !pending_publications.is_empty();
                     let can_process_exit = pending_publications.has_space(1);
@@ -2025,6 +2694,8 @@ impl ActorState {
                             .await
                     };
                     let shutdown = session_cancel.cancelled();
+                    let turn_stopped = turn_cancel.cancelled();
+                    let pause_changed = pause_rx.changed();
                     let watches_changed = watches.notify.notified();
                     let process_changed = wait_change(process_changes);
                     let agent_changed = wait_optional_change(agent_changes);
@@ -2033,8 +2704,10 @@ impl ActorState {
                     tokio::select! {
                         biased;
                         () = shutdown => ActiveEvent::Shutdown,
+                        () = turn_stopped => ActiveEvent::TurnCancelled,
                         sent = publication, if has_pending => ActiveEvent::Publication(sent),
                         exit = process_exits.recv(), if can_process_exit => ActiveEvent::ProcessExit(exit),
+                        _ = pause_changed => ActiveEvent::Pause,
                         command = command_rx.recv() => ActiveEvent::Command(command),
                         () = watches_changed => ActiveEvent::Watch,
                         () = process_changed => ActiveEvent::Watch,
@@ -2044,13 +2717,31 @@ impl ActorState {
                 };
 
                 match event {
-                    ActiveEvent::Publication(true) => pending_publications.complete_front(),
+                    ActiveEvent::Publication(true) => {
+                        if pending_publications.complete_front() {
+                            release_pause_work_gate(session);
+                        }
+                    }
                     ActiveEvent::Publication(false)
                     | ActiveEvent::Shutdown
                     | ActiveEvent::Command(None) => {
                         turn_cancel.cancel();
                         pending_publications.clear();
+                        discard_pending = true;
                         closed = true;
+                    }
+                    ActiveEvent::TurnCancelled => {
+                        turn_cancel.cancel();
+                        closed = true;
+                    }
+                    ActiveEvent::Pause => {
+                        settle_pause_if_requested(
+                            &*session,
+                            pending_publications,
+                            &*publisher,
+                            &*session_shutdown,
+                        )
+                        .await;
                     }
                     ActiveEvent::ProcessExit(result) => {
                         if let Ok(exit) = result {
@@ -2063,7 +2754,7 @@ impl ActorState {
                                 exit_epoch,
                                 exit,
                             );
-                            if queued && *notify_on_exit {
+                            if queued && *notify_on_exit && !session_shutdown.is_suppressed() {
                                 *wake_pending = true;
                             }
                         }
@@ -2080,6 +2771,7 @@ impl ActorState {
                     ActiveEvent::Command(Some(command)) => {
                         ActiveTurns {
                             session: &*session,
+                            shutdown: &*session_shutdown,
                             queue,
                             publisher,
                             watches,
@@ -2098,11 +2790,34 @@ impl ActorState {
                 }
             }
 
+            if turn_cancel.is_cancelled() {
+                closed = true;
+            }
+
             if closed {
-                pending_publications.clear();
-                run.as_mut().await
+                if discard_pending {
+                    pending_publications.clear();
+                }
+                Err(dx_core::AgentError::Cancelled)
             } else {
                 loop {
+                    if session_cancel.is_cancelled() {
+                        turn_cancel.cancel();
+                        pending_publications.clear();
+                        closed = true;
+                        break run.as_mut().await;
+                    }
+                    if session_shutdown.pause_pending() {
+                        settle_pause_if_requested(
+                            &*session,
+                            pending_publications,
+                            &*publisher,
+                            &*session_shutdown,
+                        )
+                        .await;
+                        continue;
+                    }
+
                     let event = {
                         let has_pending = !pending_publications.is_empty();
                         let can_process_exit = pending_publications.has_space(1);
@@ -2122,6 +2837,9 @@ impl ActorState {
                                 std::future::pending().await
                             }
                         };
+                        let pause_changed = async {
+                            let _ = pause_rx.changed().await;
+                        };
                         let watch = async {
                             tokio::select! {
                                 () = watches.notify.notified() => {}
@@ -2136,6 +2854,7 @@ impl ActorState {
                             session_cancel.cancelled(),
                             publication,
                             process_exit,
+                            pause_changed,
                             command_rx.recv(),
                             watch,
                         )
@@ -2144,10 +2863,13 @@ impl ActorState {
 
                     match event {
                         ActiveEvent::Publication(true) => {
-                            pending_publications.complete_front();
+                            if pending_publications.complete_front() {
+                                release_pause_work_gate(session);
+                            }
                         }
                         ActiveEvent::Publication(false)
                         | ActiveEvent::Shutdown
+                        | ActiveEvent::TurnCancelled
                         | ActiveEvent::Command(None) => {
                             // Continue driving the agent through its cancellation
                             // settlement instead of dropping the in-flight future.
@@ -2167,6 +2889,15 @@ impl ActorState {
                                 &*session_id,
                             );
                         }
+                        ActiveEvent::Pause => {
+                            settle_pause_if_requested(
+                                &*session,
+                                pending_publications,
+                                &*publisher,
+                                &*session_shutdown,
+                            )
+                            .await;
+                        }
                         ActiveEvent::ProcessExit(result) => {
                             if let Ok(exit) = result {
                                 let exit_epoch = publisher.epoch();
@@ -2178,7 +2909,7 @@ impl ActorState {
                                     exit_epoch,
                                     exit,
                                 );
-                                if queued && *notify_on_exit {
+                                if queued && *notify_on_exit && !session_shutdown.is_suppressed() {
                                     *wake_pending = true;
                                 }
                             }
@@ -2186,6 +2917,7 @@ impl ActorState {
                         ActiveEvent::Command(Some(command)) => {
                             ActiveTurns {
                                 session: &*session,
+                                shutdown: &*session_shutdown,
                                 queue,
                                 publisher,
                                 watches,
@@ -2284,19 +3016,22 @@ enum ActiveEvent {
     Finished(Result<dx_core::agent::TurnOutcome, dx_core::AgentError>),
     ProcessExit(Result<ProcessExit, broadcast::error::RecvError>),
     Watch,
+    Pause,
     Command(Option<ActorCommand>),
     Shutdown,
+    TurnCancelled,
 }
 
 /// Select one active-turn step with completion priority over commands.
 ///
 /// Kept as one function used by the actor loop so the ready/ready ordering is
 /// tested on the production selector rather than a parallel implementation.
-async fn select_active_step<Run, Publication, Exit, Command, Watch>(
+async fn select_active_step<Run, Publication, Exit, Pause, Command, Watch>(
     run: &mut std::pin::Pin<&mut Run>,
     shutdown: impl std::future::Future<Output = ()>,
     publication: Publication,
     process_exit: Exit,
+    pause: Pause,
     command: Command,
     watches: Watch,
 ) -> ActiveEvent
@@ -2304,6 +3039,7 @@ where
     Run: std::future::Future<Output = Result<dx_core::agent::TurnOutcome, dx_core::AgentError>>,
     Publication: std::future::Future<Output = bool>,
     Exit: std::future::Future<Output = Result<ProcessExit, broadcast::error::RecvError>>,
+    Pause: std::future::Future<Output = ()>,
     Command: std::future::Future<Output = Option<ActorCommand>>,
     Watch: std::future::Future<Output = ()>,
 {
@@ -2313,6 +3049,7 @@ where
         sent = publication => ActiveEvent::Publication(sent),
         result = run.as_mut() => ActiveEvent::Finished(result),
         exit = process_exit => ActiveEvent::ProcessExit(exit),
+        () = pause => ActiveEvent::Pause,
         command = command => ActiveEvent::Command(command),
         () = watches => ActiveEvent::Watch,
     }
@@ -2320,6 +3057,7 @@ where
 
 struct ActiveTurns<'a> {
     session: &'a Session,
+    shutdown: &'a SessionShutdown,
     queue: &'a mut Queue,
     publisher: &'a Publisher,
     watches: &'a WatchHub,
@@ -2390,6 +3128,7 @@ impl ActiveTurns<'_> {
                             },
                         );
                         self.queue.commit_add(QueuedInput { id: item_id, text });
+                        self.shutdown.rearm();
                         // Acknowledge admission before publishing queue state.
                         let _ = response.send(Ok(ticket));
                         let epoch = self.publisher.epoch();
@@ -2430,6 +3169,7 @@ impl ActiveTurns<'_> {
                 }
 
                 self.session.agent.steer(text);
+                self.shutdown.rearm();
                 reply(response, Ok(()));
             }
             ActorCommand::Queue {
@@ -2465,6 +3205,7 @@ impl ActiveTurns<'_> {
                             },
                         );
                         self.queue.commit_add(QueuedInput { id: item_id, text });
+                        self.shutdown.rearm();
                         let _ = response.send(Ok(()));
                         let epoch = self.publisher.epoch();
                         let transition = queue_transition(self.queue, self.watches, epoch);
@@ -2539,6 +3280,103 @@ impl ActiveTurns<'_> {
                 }
             }
             #[cfg(test)]
+            ActorCommand::ArmAdmissionPark {
+                reply: response, ..
+            } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before arming admission".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::ArmAutomaticAdmissionPark {
+                reply: response, ..
+            } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before arming automatic admission".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::HoldJournalWriteContaining {
+                text,
+                reply: response,
+            } => {
+                if let Some(journal) = &self.session.journal {
+                    let hold = journal.hold_next_write_containing_for_test(text);
+                    reply(response, Ok(hold));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no journal to hold".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::WatchPendingWriteBarrier { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before observing journal writes".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::InjectPressurePublication {
+                reply: response, ..
+            } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before injecting publication pressure".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::TaskWriterForTest { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before stopping the task writer".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::WaitForJournalIdle { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before observing journal idleness".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::SteerMemberForTest {
+                reply: response, ..
+            } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before steering a member".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
+            ActorCommand::FailNextWatchdogStop { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before arming watchdog failure".into(),
+                    )),
+                );
+            }
+            #[cfg(test)]
             ActorCommand::ObserveState { reply: response } => {
                 reply(
                     response,
@@ -2556,14 +3394,321 @@ impl ActiveTurns<'_> {
                     )),
                 );
             }
+            #[cfg(test)]
+            ActorCommand::ObserveDiagnostics { reply: response } => {
+                reply(
+                    response,
+                    Err(SessionError::Busy(
+                        "finish the current turn before observing diagnostics".into(),
+                    )),
+                );
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ActiveEvent, ActorCommand, select_active_step};
+    use super::{
+        ActiveEvent, ActorCommand, PUBLICATION_CAPACITY, PendingPublication, Publications,
+        select_active_step,
+    };
     use dx_core::agent::{TurnFinish, TurnOutcome};
+    use dx_core::event::AgentEvent;
+    use dx_core::policy::Mode;
+    use dx_core::subagent::ChildStatus;
+
+    use super::super::stream::{EventKind, SessionTransition};
+
+    fn member_event(agent: &str) -> AgentEvent {
+        AgentEvent::MemberState {
+            agent: agent.to_owned(),
+            name: None,
+            status: ChildStatus::Paused,
+            queued: false,
+        }
+    }
+
+    #[test]
+    fn paused_publication_cursors_are_immutable_bounded_and_epoch_ordered() {
+        let (publisher, _receiver) = super::Publisher::open(1);
+        let mut publications = Publications::new();
+        let first_epoch = publisher.epoch();
+
+        publications.push_available(PendingPublication::transition(
+            &publisher,
+            first_epoch,
+            SessionTransition::ModeChanged { mode: Mode::Plan },
+        ));
+        assert!(publications.push_pause(publisher.clone(), first_epoch, vec![member_event("a1")]));
+        publications.push_available(PendingPublication::transition(
+            &publisher,
+            first_epoch,
+            SessionTransition::ModeChanged { mode: Mode::Coding },
+        ));
+        let second_epoch = publisher.advance_epoch();
+        assert!(publications.push_pause(publisher.clone(), second_epoch, vec![member_event("a2")]));
+
+        let mut order = Vec::new();
+        for publication in &publications.items {
+            match publication {
+                PendingPublication::Transition { .. } => order.push(("transition", 0, Vec::new())),
+                PendingPublication::Pause {
+                    publisher, events, ..
+                } => order.push((
+                    "pause",
+                    publisher.epoch(),
+                    events
+                        .iter()
+                        .map(|event| match event {
+                            AgentEvent::MemberState { agent, .. } => agent.clone(),
+                            _ => unreachable!("pause cursor holds member states"),
+                        })
+                        .collect(),
+                )),
+                _ => unreachable!("test queues transitions and pauses only"),
+            }
+        }
+        assert_eq!(
+            order.len(),
+            4,
+            "intervening records keep their own positions"
+        );
+        assert_eq!(order[0].0, "transition");
+        assert_eq!(order[1], ("pause", first_epoch, vec!["a1".to_owned()]));
+        assert_eq!(order[2].0, "transition");
+        assert_eq!(order[3], ("pause", second_epoch, vec!["a2".to_owned()]));
+        assert_ne!(
+            first_epoch, second_epoch,
+            "separate cursors keep their own epoch"
+        );
+
+        let mut full = Publications::new();
+        for index in 0..PUBLICATION_CAPACITY - 1 {
+            full.push_available(PendingPublication::agent(
+                &publisher,
+                second_epoch,
+                AgentEvent::Warning {
+                    message: format!("record-{index}"),
+                },
+            ));
+        }
+        assert!(
+            full.push_pause(publisher.clone(), second_epoch, vec![member_event("a3")]),
+            "one reserved physical slot accepts the next pause cursor"
+        );
+        assert!(
+            !full.push_pause(publisher.clone(), second_epoch, vec![member_event("a4")]),
+            "a saturated outbox refuses another pause cursor without panicking or merging"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_cursors_respect_turn_reservations_and_publish_in_order() {
+        let (publisher, mut receiver) = super::Publisher::open(128);
+        let mut publications = Publications::new();
+        let first_epoch = publisher.epoch();
+        assert!(publications.reserve_turn());
+
+        for index in 0..PUBLICATION_CAPACITY - super::PAUSE_PUBLICATION_RESERVE - 3 {
+            publications.push_available(PendingPublication::agent(
+                &publisher,
+                first_epoch,
+                AgentEvent::Warning {
+                    message: format!("ordinary-{index}"),
+                },
+            ));
+        }
+        assert!(
+            publications.push_pause(
+                publisher.clone(),
+                first_epoch,
+                vec![member_event("reserved-pause")]
+            ),
+            "the reserved physical slot accepts one pause cursor alongside a turn reservation"
+        );
+        assert!(
+            !publications.push_pause(
+                publisher.clone(),
+                first_epoch,
+                vec![member_event("overflow-pause")]
+            ),
+            "an active turn reservation counts against the pause admission bound"
+        );
+        for index in 0..3 {
+            publications.push_turn(PendingPublication::agent(
+                &publisher,
+                first_epoch,
+                AgentEvent::Warning {
+                    message: format!("turn-{index}"),
+                },
+            ));
+        }
+        publications.finish_turn();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        while !publications.is_empty() {
+            assert!(
+                publications.flush_front(cancel.clone()).await,
+                "bounded publications flush"
+            );
+            publications.complete_front();
+        }
+
+        let mut observed = Vec::new();
+        while let Ok(record) = receiver.try_recv() {
+            observed.push(record);
+        }
+        assert_eq!(
+            observed.len(),
+            (PUBLICATION_CAPACITY - super::PAUSE_PUBLICATION_RESERVE - 3) + 1 + 3,
+            "every accepted publication is delivered exactly once"
+        );
+        let pause_index = observed
+            .iter()
+            .position(|record| {
+                matches!(
+                    &record.kind,
+                    EventKind::Agent { event, .. }
+                        if matches!(event.as_ref(), AgentEvent::MemberState { agent, .. } if agent == "reserved-pause")
+                )
+            })
+            .expect("pause cursor emitted");
+        assert_eq!(
+            pause_index,
+            PUBLICATION_CAPACITY - super::PAUSE_PUBLICATION_RESERVE - 3,
+            "pause cursor stays behind all ordinary records queued before it"
+        );
+        assert!(observed.iter().all(|record| record.epoch == first_epoch));
+        assert!(observed[..pause_index].iter().all(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::Warning { message } if message.starts_with("ordinary-"))
+        )));
+        assert!(observed[pause_index + 1..].iter().all(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::Warning { message } if message.starts_with("turn-"))
+        )));
+    }
+
+    #[tokio::test]
+    async fn pause_cursor_bound_counts_an_in_flight_publication_front() {
+        let (publisher, mut receiver) = super::Publisher::open(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let epoch = publisher.epoch();
+        assert!(
+            publisher
+                .publish_agent(
+                    AgentEvent::Warning {
+                        message: "stream-filled".to_owned(),
+                    },
+                    &cancel,
+                )
+                .await,
+            "stream channel starts full"
+        );
+        let mut publications = Publications::new();
+        assert!(publications.reserve_turn());
+        publications.push_available(PendingPublication::agent(
+            &publisher,
+            epoch,
+            AgentEvent::Warning {
+                message: "ordinary-front".to_owned(),
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = publications.flush_front(cancel.clone()) => {
+                panic!("the full stream must keep the publication front pending")
+            }
+            _ = std::future::ready(()) => {}
+        }
+        assert!(publications.flushing.is_some());
+
+        let mut ordinary_pushed = 0;
+        while publications.has_space(1) {
+            publications.push_available(PendingPublication::agent(
+                &publisher,
+                epoch,
+                AgentEvent::Warning {
+                    message: format!("ordinary-{ordinary_pushed}"),
+                },
+            ));
+            ordinary_pushed += 1;
+        }
+        assert_eq!(
+            ordinary_pushed + 1,
+            PUBLICATION_CAPACITY - super::PAUSE_PUBLICATION_RESERVE - 3,
+            "ordinary admissions leave exactly the reserved pause slot beyond the reservation"
+        );
+        assert!(
+            publications.push_pause(
+                publisher.clone(),
+                epoch,
+                vec![member_event("pending-front-pause")],
+            ),
+            "the reserved physical slot accepts one pause cursor"
+        );
+        assert!(
+            !publications.push_pause(
+                publisher.clone(),
+                epoch,
+                vec![member_event("pending-front-overflow")],
+            ),
+            "pending front and turn reservation fill the physical bound"
+        );
+        for index in 0..3 {
+            publications.push_turn(PendingPublication::agent(
+                &publisher,
+                epoch,
+                AgentEvent::Warning {
+                    message: format!("turn-{index}"),
+                },
+            ));
+        }
+        publications.finish_turn();
+
+        let filled = receiver.try_recv().expect("stream-filled record");
+        assert!(matches!(
+            filled.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::Warning { message } if message == "stream-filled")
+        ));
+        let mut observed = Vec::new();
+        while !publications.is_empty() {
+            assert!(
+                publications.flush_front(cancel.clone()).await,
+                "pending front and queued publications flush in order"
+            );
+            publications.complete_front();
+            observed.push(receiver.try_recv().expect("flushed record"));
+        }
+        assert_eq!(
+            observed.len(),
+            PUBLICATION_CAPACITY,
+            "every accepted record, reserved pause and turn publication is delivered"
+        );
+        let pause_index = observed
+            .iter()
+            .position(|record| {
+                matches!(
+                    &record.kind,
+                    EventKind::Agent { event, .. }
+                        if matches!(
+                            event.as_ref(),
+                            AgentEvent::MemberState { agent, .. } if agent == "pending-front-pause"
+                        )
+                )
+            })
+            .expect("pause cursor emitted");
+        assert_eq!(
+            pause_index,
+            PUBLICATION_CAPACITY - super::PAUSE_PUBLICATION_RESERVE - 3,
+            "pause cursor follows the pending front and ordinary records"
+        );
+        assert!(observed.iter().all(|record| record.epoch == epoch));
+    }
 
     #[tokio::test]
     async fn completion_beats_a_populated_command_channel() {
@@ -2590,6 +3735,7 @@ mod tests {
             std::future::pending::<
                 Result<super::ProcessExit, tokio::sync::broadcast::error::RecvError>,
             >(),
+            std::future::pending::<()>(),
             command_rx.recv(),
             std::future::pending::<()>(),
         )
@@ -2604,6 +3750,98 @@ mod tests {
                 }))
             ),
             "a ready completion must win over a populated command channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_pause_cursors_drain_in_epoch_order_through_publisher() {
+        let (publisher, mut receiver) = super::Publisher::open(8);
+        let first_epoch = publisher.epoch();
+        let mut publications = Publications::new();
+        publications.push_available(PendingPublication::transition(
+            &publisher,
+            first_epoch,
+            SessionTransition::ModeChanged { mode: Mode::Plan },
+        ));
+        assert!(
+            publications.push_pause(
+                publisher.clone(),
+                first_epoch,
+                vec![member_event("a1"), member_event("a2")],
+            ),
+            "first epoch cursor accepted"
+        );
+        publications.push_available(PendingPublication::agent(
+            &publisher,
+            first_epoch,
+            AgentEvent::Warning {
+                message: "between".to_owned(),
+            },
+        ));
+        let second_epoch = publisher.advance_epoch();
+        assert_ne!(first_epoch, second_epoch);
+        assert!(
+            publications.push_pause(publisher.clone(), second_epoch, vec![member_event("a3")],),
+            "second epoch cursor accepted"
+        );
+        publications.push_available(PendingPublication::agent(
+            &publisher,
+            second_epoch,
+            AgentEvent::Warning {
+                message: "tail".to_owned(),
+            },
+        ));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        while !publications.is_empty() {
+            assert!(
+                publications.flush_front(cancel.clone()).await,
+                "each publication drains through the real publisher"
+            );
+            publications.complete_front();
+        }
+        let mut records = Vec::new();
+        while let Ok(record) = receiver.try_recv() {
+            records.push(record);
+        }
+        assert_eq!(
+            records.len(),
+            6,
+            "every event in every cursor delivered once"
+        );
+        let labels = records
+            .iter()
+            .map(|record| match &record.kind {
+                EventKind::Transition(SessionTransition::ModeChanged { mode }) => {
+                    format!("mode-{mode:?}@{}", record.epoch)
+                }
+                EventKind::Agent { event, .. } => match event.as_ref() {
+                    AgentEvent::MemberState { agent, .. } => {
+                        format!("{agent}@{}", record.epoch)
+                    }
+                    AgentEvent::Warning { message } => {
+                        format!("{message}@{}", record.epoch)
+                    }
+                    other => panic!("unexpected event: {other:?}"),
+                },
+                other => panic!("unexpected kind: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                format!("mode-Plan@{first_epoch}"),
+                format!("a1@{first_epoch}"),
+                format!("a2@{first_epoch}"),
+                format!("between@{first_epoch}"),
+                format!("a3@{second_epoch}"),
+                format!("tail@{second_epoch}"),
+            ],
+            "multiple cursors keep FIFO order, immutability and their own epochs"
+        );
+        assert!(
+            records.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+            "delivered sequence numbers strictly increase"
         );
     }
 }

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -541,10 +541,34 @@ enum WriterState {
     Failed { held: Option<OpenJournal> },
 }
 
+/// Shared by the sealed writer, its failed pause outcomes and retirement.
+/// A delayed observer must not keep the journal or its lock alive.
+#[derive(Clone, Default)]
+pub(crate) struct PauseFailureReceipt(Arc<AtomicBool>);
+
+impl PauseFailureReceipt {
+    pub(crate) fn observe(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn observed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct JournalWriter {
     state: Mutex<WriterState>,
     failure: std::sync::OnceLock<String>,
+    pause_failure: PauseFailureReceipt,
     failed: tokio::sync::Notify,
+    /// Dispatched journal jobs (record writes and syncs) that have not
+    /// finished yet. A dropped caller future does not release its job; teardown
+    /// waits here before the final sync and owner release.
+    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
+    /// Test observation of calls that reach the pending-write barrier. Never
+    /// touched in production builds.
+    #[cfg(test)]
+    wait_entered: tokio::sync::watch::Sender<u64>,
     /// Barriers paid, for the one test that holds the batching contract.
     #[cfg(test)]
     barriers: AtomicU64,
@@ -556,6 +580,11 @@ struct JournalWriter {
     /// record lands on disk.
     #[cfg(test)]
     hold_next_write: Mutex<Option<std::sync::Arc<WriteHold>>>,
+    /// Like `hold_next_write`, but only for the next record whose rendered
+    /// bytes contain a needle, so a test can park one specific record behind
+    /// other journal activity.
+    #[cfg(test)]
+    hold_next_write_containing: Mutex<Option<(String, std::sync::Arc<WriteHold>)>>,
 }
 
 /// A record write a test can park, and release from either side.
@@ -569,6 +598,7 @@ struct JournalWriter {
 pub(crate) struct WriteHold {
     released: Mutex<bool>,
     ready: std::sync::Condvar,
+    entered: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -578,6 +608,7 @@ impl WriteHold {
 
     /// The writing side: block until released, and never past the ceiling.
     fn wait(&self) {
+        self.entered.notify_one();
         let released = self
             .released
             .lock()
@@ -592,6 +623,11 @@ impl WriteHold {
         }
     }
 
+    /// Resolves once a writer has reached this hold.
+    pub(crate) async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
     /// The test side: let the held write proceed. Never blocks.
     pub(crate) fn release(&self) {
         let mut released = self
@@ -603,12 +639,72 @@ impl WriteHold {
     }
 }
 
+/// Keeps one dispatched journal job counted until its blocking closure ends.
+struct PendingWriteJob(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl PendingWriteJob {
+    fn start(counter: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        counter.send_modify(|active| *active = active.saturating_add(1));
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for PendingWriteJob {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|active| *active = active.saturating_sub(1));
+    }
+}
+
+/// Owns a blocking job's resources ahead of its completion guard. Struct
+/// fields drop in declaration order, so the writer and every other captured
+/// resource are released before `pending` decrements the in-flight count,
+/// including when the operation panics.
+struct BlockingJob<R> {
+    resources: R,
+    _pending: PendingWriteJob,
+}
+
+impl<R> BlockingJob<R> {
+    fn new(resources: R, pending: PendingWriteJob) -> Self {
+        Self {
+            resources,
+            _pending: pending,
+        }
+    }
+
+    fn run<T>(self, operation: impl FnOnce(&R) -> T) -> T {
+        let result = operation(&self.resources);
+        drop(self);
+        result
+    }
+}
+
+struct SyncResources {
+    writer: Arc<JournalWriter>,
+    params: Arc<JournalParams>,
+}
+
+struct WriteResources {
+    writer: Arc<JournalWriter>,
+    params: Arc<JournalParams>,
+    rendered: Option<Vec<u8>>,
+    #[cfg(test)]
+    hold: Option<Arc<WriteHold>>,
+    #[cfg(test)]
+    matching_hold: Option<Arc<WriteHold>>,
+}
+
 impl JournalWriter {
     fn new(state: WriterState) -> Self {
         Self {
             state: Mutex::new(state),
             failure: std::sync::OnceLock::new(),
+            pause_failure: PauseFailureReceipt::default(),
             failed: tokio::sync::Notify::new(),
+            in_flight: Arc::new(tokio::sync::watch::channel(0).0),
+            #[cfg(test)]
+            wait_entered: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             barriers: AtomicU64::new(0),
             #[cfg(test)]
@@ -617,6 +713,8 @@ impl JournalWriter {
             fail_next_write_containing: Mutex::new(None),
             #[cfg(test)]
             hold_next_write: Mutex::new(None),
+            #[cfg(test)]
+            hold_next_write_containing: Mutex::new(None),
         }
     }
 
@@ -624,6 +722,10 @@ impl JournalWriter {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn track_write(&self) -> PendingWriteJob {
+        PendingWriteJob::start(&self.in_flight)
     }
 
     #[cfg(test)]
@@ -1056,6 +1158,14 @@ impl SessionJournal {
         self.writer.failure.get().map(String::as_str)
     }
 
+    pub(crate) fn pause_failure_receipt(&self) -> PauseFailureReceipt {
+        self.writer.pause_failure.clone()
+    }
+
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        *self.writer.in_flight.borrow() != 0
+    }
+
     pub async fn wait_for_failure(&self) {
         let failed = self.writer.failed.notified();
         if self.failure().is_none() {
@@ -1098,6 +1208,23 @@ impl SessionJournal {
             .hold_next_write
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&hold));
+
+        hold
+    }
+
+    /// Hold the next record write whose rendered bytes contain `needle`.
+    #[cfg(test)]
+    pub(crate) fn hold_next_write_containing_for_test(
+        &self,
+        needle: impl Into<String>,
+    ) -> std::sync::Arc<WriteHold> {
+        let hold = std::sync::Arc::new(WriteHold::default());
+        *self
+            .writer
+            .hold_next_write_containing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) =
+            Some((needle.into(), std::sync::Arc::clone(&hold)));
 
         hold
     }
@@ -1162,12 +1289,16 @@ impl SessionJournal {
     pub async fn sync(&self) -> Result<(), SessionError> {
         let writer = Arc::clone(&self.writer);
         let params = Arc::clone(&self.params);
+        let pending = writer.track_write();
 
         let started = std::time::Instant::now();
-        let result = tokio::task::spawn_blocking(move || writer.sync(&params))
-            .await
-            .map_err(|error| SessionError::Io(std::io::Error::other(error)))
-            .and_then(|result| result);
+        let job = BlockingJob::new(SyncResources { writer, params }, pending);
+        let result = tokio::task::spawn_blocking(move || {
+            job.run(|resources| resources.writer.sync(&resources.params))
+        })
+        .await
+        .map_err(|error| SessionError::Io(std::io::Error::other(error)))
+        .and_then(|result| result);
 
         let session = self.id().as_str();
         let elapsed_ms = started.elapsed().as_millis();
@@ -1198,9 +1329,29 @@ impl SessionJournal {
         self.writer.barriers.load(Ordering::Relaxed)
     }
 
+    /// Wait until every dispatched record write and sync job has finished.
+    ///
+    /// Cancellation drops a caller's await, not the blocking job it dispatched.
+    /// Teardown awaits this before the final sync and owner drop so no pending
+    /// job can retain the writer lock or land after completion.
+    pub(crate) async fn wait_for_pending_writes(&self) {
+        #[cfg(test)]
+        self.writer
+            .wait_entered
+            .send_modify(|entered| *entered = entered.saturating_add(1));
+        let mut active = self.writer.in_flight.subscribe();
+        let _ = active.wait_for(|count| *count == 0).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_write_wait_observer_for_test(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.writer.wait_entered.subscribe()
+    }
+
     async fn persist(&self, rendered: Option<Vec<u8>>) -> Result<(), SessionError> {
         let writer = Arc::clone(&self.writer);
         let params = Arc::clone(&self.params);
+        let pending = writer.track_write();
 
         #[cfg(test)]
         let hold = writer
@@ -1208,25 +1359,66 @@ impl SessionJournal {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(hold) = hold {
-                hold.wait();
+        #[cfg(test)]
+        let matching_hold = {
+            let mut guard = writer
+                .hold_next_write_containing
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let matches = guard.as_ref().is_some_and(|(needle, _)| {
+                rendered
+                    .as_deref()
+                    .is_some_and(|bytes| String::from_utf8_lossy(bytes).contains(needle.as_str()))
+            });
+            if matches {
+                guard.take().map(|(_, hold)| hold)
+            } else {
+                None
             }
+        };
 
-            writer.write(&params, rendered.as_deref(), |file, line| {
+        let resources = WriteResources {
+            writer,
+            params,
+            rendered,
+            #[cfg(test)]
+            hold,
+            #[cfg(test)]
+            matching_hold,
+        };
+        let job = BlockingJob::new(resources, pending);
+        tokio::task::spawn_blocking(move || {
+            job.run(|resources| {
                 #[cfg(test)]
-                if writer.fail_matching_write(line) {
-                    return Err(std::io::Error::other("injected journal write failure"));
+                if let Some(hold) = &resources.hold {
+                    hold.wait();
+                }
+                #[cfg(test)]
+                if let Some(hold) = &resources.matching_hold {
+                    hold.wait();
                 }
 
-                #[cfg(test)]
-                if writer.fail_next_write.swap(false, Ordering::Relaxed) {
-                    return Err(std::io::Error::other("injected journal write failure"));
-                }
+                resources.writer.write(
+                    &resources.params,
+                    resources.rendered.as_deref(),
+                    |file, line| {
+                        #[cfg(test)]
+                        if resources.writer.fail_matching_write(line) {
+                            return Err(std::io::Error::other("injected journal write failure"));
+                        }
 
-                file.write_all(line)
+                        #[cfg(test)]
+                        if resources
+                            .writer
+                            .fail_next_write
+                            .swap(false, Ordering::Relaxed)
+                        {
+                            return Err(std::io::Error::other("injected journal write failure"));
+                        }
+
+                        file.write_all(line)
+                    },
+                )
             })
         })
         .await
@@ -1966,6 +2158,7 @@ mod sync_tests {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use dx_core::journal::AgentJournal;
     use dx_core::policy::Mode;
@@ -1973,9 +2166,61 @@ mod tests {
     use dx_core::tool::{ToolCall, ToolResult};
     use tempfile::TempDir;
 
-    use super::{JournalLine, JournalRecord, SessionError, SessionId, SessionJournal};
+    use super::{
+        BlockingJob, JournalLine, JournalRecord, PendingWriteJob, SessionError, SessionId,
+        SessionJournal,
+    };
     use crate::state::StatePaths;
     use crate::usage::UsageLedger;
+
+    struct DropProbe {
+        active: tokio::sync::watch::Receiver<usize>,
+        released_before_guard: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if *self.active.borrow() == 1 {
+                self.released_before_guard.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_job_releases_resources_before_the_pending_guard_including_unwind() {
+        for panic_inside in [false, true] {
+            let (counter, _) = tokio::sync::watch::channel(0usize);
+            let counter = Arc::new(counter);
+            let pending = PendingWriteJob::start(&counter);
+            let released = Arc::new(AtomicBool::new(false));
+            let probe = DropProbe {
+                active: counter.subscribe(),
+                released_before_guard: Arc::clone(&released),
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                BlockingJob::new(probe, pending).run(|_| {
+                    if panic_inside {
+                        panic!("blocking job unwind");
+                    }
+                    7
+                })
+            }));
+            if panic_inside {
+                assert!(result.is_err(), "probe panic propagates");
+            } else {
+                assert_eq!(result.expect("job returns"), 7);
+            }
+            assert!(
+                released.load(Ordering::SeqCst),
+                "resources drop while the guard still counts the job (panic={panic_inside})"
+            );
+            assert_eq!(
+                *counter.borrow(),
+                0,
+                "the guard decrements after resources drop (panic={panic_inside})"
+            );
+        }
+    }
 
     #[test]
     fn a_journal_read_is_bounded() {

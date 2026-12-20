@@ -1089,6 +1089,34 @@ pub struct MemberHandle {
     /// Cancelled when the member is removed or the registry is abandoned; ends
     /// the member loop.
     pub lifetime: CancellationToken,
+    _loops: Option<MemberLoopCount>,
+}
+
+/// Counts one live member loop until the handle (or its last field) is
+/// dropped. Kept as a field so moving fields out of a handle stays possible.
+#[derive(Debug)]
+struct MemberLoopCount(Arc<watch::Sender<usize>>);
+
+impl Drop for MemberLoopCount {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|active| *active = active.saturating_sub(1));
+    }
+}
+
+/// Keeps one launcher task counted until it has dropped every runtime clone.
+///
+/// A launcher may await a member loop from an outer task that owns runtime
+/// state besides the handle; session teardown waits for both.
+pub struct LauncherTaskGuard {
+    loops: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for LauncherTaskGuard {
+    fn drop(&mut self) {
+        self.loops
+            .send_modify(|active| *active = active.saturating_sub(1));
+    }
 }
 
 /// Runs member loops for the registry.
@@ -1105,8 +1133,8 @@ pub trait MemberLauncher: Send + Sync {
 pub enum WakeOutcome {
     /// The member is running a turn with this input now.
     Started,
-    /// The member is waiting for a concurrency slot; this input runs when one
-    /// frees.
+    /// The member is waiting for a concurrency slot or for its cancelled
+    /// turn to finish reporting before this input can run.
     Queued,
     /// The member was working and its turn was handed this input at its next
     /// step boundary, so the member acts on it in the same turn.
@@ -1211,9 +1239,12 @@ impl BufferedInput {
 struct ChildEntry {
     request: SpawnRequest,
     status: ChildStatus,
-    /// Waiting for a concurrency slot. Only a `Sleeping` member is queued; the
+    /// Waiting to start. Only a `Sleeping` member is queued; the
     /// flag exists so a person can tell waiting work from an idle member.
     queued: bool,
+    /// A user-cancelled turn still owns the live steering queue until its
+    /// report arrives. A fresh wake waits in the inbox with its own token.
+    settling_cancellation: bool,
     /// Inputs that arrived while the member was working or queued, in arrival
     /// order. They run as one turn, joined with a blank line.
     inbox: Vec<BufferedInput>,
@@ -1269,9 +1300,14 @@ struct RegistryInner {
     next: u64,
     children: BTreeMap<AgentId, ChildEntry>,
     spawns_this_turn: u32,
-    /// Members waiting for a concurrency slot, in wake order.
+    /// Members waiting for a slot or a cancelled report, in wake order.
     wake_queue: VecDeque<AgentId>,
     launcher: Option<LauncherRef>,
+    /// Held from an atomic user-pause mutation until its announcement cursor
+    /// reaches the session stream. New member work is refused while it is set,
+    /// so a second nonempty pause cannot outrun the single reserved publication
+    /// obligation before that announcement is published.
+    work_admission_paused: bool,
 }
 
 /// Session-wide tracking of members.
@@ -1285,6 +1321,9 @@ pub struct AgentRegistry {
     notices: Arc<Mutex<BTreeMap<AgentId, NoticeQueue>>>,
     /// Bumped on every state transition so waiters can wake without polling.
     version_tx: watch::Sender<u64>,
+    /// Number of live member loop handles; zero after every spawned runtime
+    /// has exited and dropped its runtime ownership.
+    loops: Arc<watch::Sender<usize>>,
 }
 
 impl AgentRegistry {
@@ -1296,7 +1335,25 @@ impl AgentRegistry {
             limits,
             notices: Arc::new(Mutex::new(BTreeMap::new())),
             version_tx,
+            loops: Arc::new(watch::channel(0).0),
         }
+    }
+
+    /// Count an outer launcher task until its returned guard is dropped.
+    pub fn track_launcher_task(&self) -> LauncherTaskGuard {
+        self.loops.send_modify(|active| *active += 1);
+        LauncherTaskGuard {
+            loops: Arc::clone(&self.loops),
+        }
+    }
+
+    /// Wait until every live member loop and tracked launcher task has exited.
+    ///
+    /// Used by session teardown after abandoning the registry so no member task
+    /// still holds the session journal when its owner is dropped.
+    pub async fn wait_for_member_loops_stopped(&self) {
+        let mut active = self.loops.subscribe();
+        let _ = active.wait_for(|count| *count == 0).await;
     }
 
     pub fn limits(&self) -> AgentLimits {
@@ -1441,8 +1498,31 @@ impl AgentRegistry {
     /// succeeds.
     pub fn check_capacity(&self, additional: usize) -> Result<(), String> {
         let inner = self.lock_inner();
+        Self::work_admission_error(&inner)?;
 
         Self::capacity_error(&self.limits, &inner, additional)
+    }
+
+    /// Reopen member admission after a cancellation's pause cursor drains.
+    pub fn release_work_admission(&self) {
+        self.lock_inner().work_admission_paused = false;
+    }
+
+    /// Whether a cancellation pause announcement is still holding new member
+    /// work back from the registry.
+    pub fn work_admission_paused(&self) -> bool {
+        self.lock_inner().work_admission_paused
+    }
+
+    fn work_admission_error(inner: &RegistryInner) -> Result<(), String> {
+        if inner.work_admission_paused {
+            Err(
+                "member work is paused while the prior cancellation pause announcement is published"
+                    .to_owned(),
+            )
+        } else {
+            Ok(())
+        }
     }
 
     /// Why `request` cannot be registered now, or `Ok(())` when it can.
@@ -1465,6 +1545,8 @@ impl AgentRegistry {
         inner: &RegistryInner,
         request: &SpawnRequest,
     ) -> Result<(), String> {
+        Self::work_admission_error(inner)?;
+
         if inner.launcher.is_none() {
             return Err("no member runtime installed".to_owned());
         }
@@ -1508,6 +1590,7 @@ impl AgentRegistry {
                     request,
                     status: ChildStatus::Sleeping,
                     queued: false,
+                    settling_cancellation: false,
                     inbox: Vec::new(),
                     board_seen: 0,
                     started: Instant::now(),
@@ -1529,12 +1612,15 @@ impl AgentRegistry {
                 return Err(format!("`{id}` has no live member loop"));
             }
 
+            self.loops.send_modify(|active| *active += 1);
+
             (
                 launcher,
                 MemberHandle {
                     agent: id,
                     commands: receiver,
                     lifetime,
+                    _loops: Some(MemberLoopCount(Arc::clone(&self.loops))),
                 },
             )
         };
@@ -1581,7 +1667,7 @@ impl AgentRegistry {
             return TurnStart::Unreachable;
         };
 
-        if full {
+        if full || entry.settling_cancellation {
             entry.inbox.push(input);
             entry.status = ChildStatus::Sleeping;
 
@@ -1702,10 +1788,17 @@ impl AgentRegistry {
         })
     }
 
-    /// Start queued members while slots are free, in wake order.
+    /// Start eligible members in wake order. A cancelled turn still owns its
+    /// steering queue, so leave its next wake in place until the report arrives.
     fn drain_wake_queue(limits: &AgentLimits, inner: &mut RegistryInner) {
         while Self::working_count(inner) < limits.max_concurrent {
-            let Some(id) = inner.wake_queue.pop_front() else {
+            let next = inner.wake_queue.iter().position(|id| {
+                !inner
+                    .children
+                    .get(id)
+                    .is_some_and(|entry| entry.settling_cancellation)
+            });
+            let Some(id) = next.and_then(|index| inner.wake_queue.remove(index)) else {
                 return;
             };
 
@@ -1828,6 +1921,8 @@ impl AgentRegistry {
                 return Err(format!("unknown agent `{id}`"));
             };
 
+            Self::work_admission_error(&inner)?;
+
             let (status, queued) = (entry.status, entry.queued);
 
             match status {
@@ -1894,6 +1989,7 @@ impl AgentRegistry {
                         }
 
                         if let Some(request) = request {
+                            self.loops.send_modify(|active| *active += 1);
                             launch = Some((
                                 launcher,
                                 request,
@@ -1901,6 +1997,7 @@ impl AgentRegistry {
                                     agent: id.clone(),
                                     commands: receiver,
                                     lifetime,
+                                    _loops: Some(MemberLoopCount(Arc::clone(&self.loops))),
                                 },
                             ));
                         }
@@ -1959,15 +2056,45 @@ impl AgentRegistry {
             return notice;
         }
 
-        let Some(entry) = inner.children.get_mut(&id) else {
+        let RegistryInner {
+            children,
+            wake_queue,
+            ..
+        } = &mut *inner;
+        let Some(entry) = children.get_mut(&id) else {
             return notice;
         };
 
-        entry.status = status;
-        entry.queued = false;
         entry.report = Some(report.clone());
         entry.steps = report.steps;
         entry.turns += 1;
+
+        // Published and queued under the same guard: an `agent_wait` that sees
+        // the report must not be able to drain an empty notice queue and then be
+        // handed the same report again by a wake turn. Lock order stays
+        // inner -> notices.
+        self.notices_for(parent).push(notice.clone());
+
+        // A fresh wake accepted after publication belongs to the next turn.
+        // Only now can it compete for a slot. Preserve its token and inbox
+        // even if the old report says Paused. A failed member loop exits.
+        if std::mem::take(&mut entry.settling_cancellation) && entry.queued {
+            if status != ChildStatus::Failed {
+                Self::drain_wake_queue(&self.limits, &mut inner);
+                drop(inner);
+                self.bump();
+                return notice;
+            }
+
+            wake_queue.retain(|queued| queued != &id);
+            if let Some(cancel) = &entry.turn_cancel {
+                cancel.cancel();
+            }
+            entry.inbox.clear();
+        }
+
+        entry.status = status;
+        entry.queued = false;
         entry.turn_cancel = None;
         entry.turn_stop = None;
         entry.finished = Some(Instant::now());
@@ -1998,21 +2125,17 @@ impl AgentRegistry {
             entry.inbox.extend(steered);
         }
 
-        // Published and queued under the same guard: an `agent_wait` that sees
-        // the report must not be able to drain an empty notice queue and then be
-        // handed the same report again by a wake turn. Lock order stays
-        // inner -> notices.
-        self.notices_for(parent).push(notice.clone());
+        if !inner.work_admission_paused {
+            if status == ChildStatus::Sleeping {
+                let buffered = inner.children.get_mut(&id).and_then(Self::take_input);
 
-        if status == ChildStatus::Sleeping {
-            let buffered = inner.children.get_mut(&id).and_then(Self::take_input);
-
-            if let Some(input) = buffered {
-                let _ = Self::start_turn(&self.limits, &mut inner, &id, input);
+                if let Some(input) = buffered {
+                    let _ = Self::start_turn(&self.limits, &mut inner, &id, input);
+                }
             }
-        }
 
-        Self::drain_wake_queue(&self.limits, &mut inner);
+            Self::drain_wake_queue(&self.limits, &mut inner);
+        }
 
         drop(inner);
         self.bump();
@@ -2026,14 +2149,29 @@ impl AgentRegistry {
     /// and the inputs that were waiting are discarded rather than run in a later
     /// session. Returns the members this changed, in id order.
     pub fn pause_all(&self) -> Vec<AgentId> {
-        let ids = self
-            .lock_inner()
-            .children
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
+        self.pause_all_inner(false)
+    }
 
-        self.pause(&ids)
+    /// Atomically pause every current member and, when anything changed, hold
+    /// new member work until the caller releases the announcement gate. This
+    /// makes the single reserved pause-publication slot a real admission
+    /// invariant across actual spawn and wake sources.
+    pub fn pause_all_for_cancellation(&self) -> Vec<AgentId> {
+        self.pause_all_inner(true)
+    }
+
+    fn pause_all_inner(&self, hold_admission: bool) -> Vec<AgentId> {
+        let mut inner = self.lock_inner();
+        let ids = inner.children.keys().cloned().collect::<Vec<_>>();
+        let paused = Self::pause_locked(&mut inner, &ids, hold_admission);
+        if hold_admission && !paused.is_empty() {
+            inner.work_admission_paused = true;
+        }
+
+        drop(inner);
+        self.bump();
+
+        paused
     }
 
     /// Pause the named members, and nobody else.
@@ -2044,6 +2182,20 @@ impl AgentRegistry {
     /// result.
     pub fn pause(&self, ids: &[AgentId]) -> Vec<AgentId> {
         let mut inner = self.lock_inner();
+        let paused = Self::pause_locked(&mut inner, ids, false);
+        Self::drain_wake_queue(&self.limits, &mut inner);
+
+        drop(inner);
+        self.bump();
+
+        paused
+    }
+
+    fn pause_locked(
+        inner: &mut RegistryInner,
+        ids: &[AgentId],
+        user_cancellation: bool,
+    ) -> Vec<AgentId> {
         let mut paused = Vec::new();
 
         for id in ids {
@@ -2059,6 +2211,14 @@ impl AgentRegistry {
                 entry.turn_stop = None;
                 entry.status = ChildStatus::Paused;
                 entry.queued = false;
+                entry.settling_cancellation = user_cancellation;
+
+                // A successful report may still be in flight. Discard steering
+                // here, before a fresh wake can be accepted, not when that
+                // report arrives. Draining does not mark board posts delivered.
+                if let Some(steering) = &entry.steering {
+                    drop(steering.drain());
+                }
                 entry.inbox.clear();
                 entry.finished = Some(Instant::now());
                 paused.push(entry.request.id.clone());
@@ -2075,9 +2235,6 @@ impl AgentRegistry {
         }
 
         inner.wake_queue.retain(|queued| !paused.contains(queued));
-
-        drop(inner);
-        self.bump();
 
         paused
     }
@@ -2251,6 +2408,7 @@ impl AgentRegistry {
                     request: member.request,
                     status,
                     queued: false,
+                    settling_cancellation: false,
                     inbox: Vec::new(),
                     // A restored member's cursor is the board's own, rebuilt from
                     // the journaled `board_read` records; nothing is buffered, so
@@ -3423,6 +3581,176 @@ mod tests {
         assert_eq!(launcher.turn("a1").0, "first");
     }
 
+    fn single_slot_during_cancelled_report() -> (AgentRegistry, FakeLauncher) {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        for id in ["a1", "a2", "a3"] {
+            registry.register(request_with(id, "old")).expect(id);
+        }
+        let (_, old) = launcher.turn("a1");
+        registry.pause_all_for_cancellation();
+        assert!(old.is_cancelled());
+        registry.release_work_admission();
+
+        assert_eq!(
+            registry.wake(&AgentId::new("a2"), "hold".into()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.turn("a2").0, "hold");
+        assert_eq!(
+            registry.wake(&AgentId::new("a1"), "fresh".into()),
+            Ok(WakeOutcome::Queued)
+        );
+        (registry, launcher)
+    }
+
+    #[test]
+    fn deferred_wake_keeps_its_place_when_report_precedes_free_slot() {
+        for status in [ChildStatus::Paused, ChildStatus::Sleeping] {
+            let (registry, launcher) = single_slot_during_cancelled_report();
+            let parent = AgentId::root();
+            let id = AgentId::new("a1");
+            let queued = registry.turn_cancel(&id).expect("queued scope");
+            assert_eq!(
+                registry.wake(&AgentId::new("a3"), "later".into()),
+                Ok(WakeOutcome::Queued)
+            );
+            assert_eq!(
+                registry.wake(&id, "follow-up".into()),
+                Ok(WakeOutcome::Queued)
+            );
+            assert!(launcher.next("a1").is_none() && launcher.next("a3").is_none());
+
+            registry.end_turn(report("a1", status), &parent);
+            assert!(launcher.next("a1").is_none() && launcher.next("a3").is_none());
+            registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+            assert!(
+                launcher.next("a3").is_none(),
+                "later wake overtook a1 after {status:?}"
+            );
+            let (input, running) = launcher.turn("a1");
+            assert_eq!(input, "fresh\n\nfollow-up");
+            assert!(!running.is_cancelled());
+            queued.cancel();
+            assert!(running.is_cancelled());
+
+            registry.end_turn(report("a1", ChildStatus::Paused), &parent);
+            assert_eq!(launcher.turn("a3").0, "later");
+            registry.end_turn(report("a3", ChildStatus::Sleeping), &parent);
+            assert!(launcher.next("a1").is_none() && launcher.next("a3").is_none());
+            assert!(registry.pending(&[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn deferred_wake_does_not_block_a_free_slot_or_start_before_its_report() {
+        let (registry, launcher) = single_slot_during_cancelled_report();
+        let parent = AgentId::root();
+        assert_eq!(
+            registry.wake(&AgentId::new("a3"), "ready".into()),
+            Ok(WakeOutcome::Queued)
+        );
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a3").0, "ready");
+        registry.end_turn(report("a3", ChildStatus::Sleeping), &parent);
+        assert!(launcher.next("a1").is_none());
+        assert_eq!(registry.pending(&[]), [AgentId::new("a1")]);
+        registry.end_turn(report("a1", ChildStatus::Paused), &parent);
+        assert_eq!(launcher.turn("a1").0, "fresh");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert!(registry.pending(&[]).is_empty());
+    }
+
+    #[test]
+    fn deferred_wake_is_discarded_on_repeated_cancellation_removal_or_failure() {
+        for outcome in [
+            ChildStatus::Paused,
+            ChildStatus::Removed,
+            ChildStatus::Failed,
+        ] {
+            let (registry, launcher) = single_slot_during_cancelled_report();
+            let parent = AgentId::root();
+            let id = AgentId::new("a1");
+            let queued = registry.turn_cancel(&id).expect("queued scope");
+            if outcome == ChildStatus::Paused {
+                registry.pause_all_for_cancellation();
+                assert!(queued.is_cancelled());
+                registry.release_work_admission();
+            } else if outcome == ChildStatus::Removed {
+                registry.remove(std::slice::from_ref(&id)).expect("remove");
+                assert!(queued.is_cancelled());
+            }
+            let status = if outcome == ChildStatus::Failed {
+                ChildStatus::Failed
+            } else {
+                ChildStatus::Paused
+            };
+            registry.end_turn(report("a1", status), &parent);
+            assert!(queued.is_cancelled(), "{outcome:?}");
+            assert!(registry.pending(std::slice::from_ref(&id)).is_empty());
+            registry.end_turn(report("a2", ChildStatus::Paused), &parent);
+            assert!(launcher.next("a1").is_none());
+            assert!(registry.pending(&[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn deferred_wake_after_a_second_pause_has_a_new_queue_position() {
+        let (registry, launcher) = single_slot_during_cancelled_report();
+        let parent = AgentId::root();
+        let id = AgentId::new("a1");
+        registry.pause_all_for_cancellation();
+        registry.release_work_admission();
+        registry.end_turn(report("a2", ChildStatus::Paused), &parent);
+        assert!(registry.pending(&[]).is_empty());
+
+        // Queue a3 first this time. A stale position for a1 would let its
+        // replacement wake overtake a3 when the slot becomes available.
+        registry.register(request_with("a4", "hold")).expect("a4");
+        assert_eq!(launcher.turn("a4").0, "hold");
+        assert_eq!(
+            registry.wake(&AgentId::new("a3"), "first".into()),
+            Ok(WakeOutcome::Queued)
+        );
+        assert_eq!(
+            registry.wake(&id, "replacement".into()),
+            Ok(WakeOutcome::Queued)
+        );
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        registry.end_turn(report("a4", ChildStatus::Sleeping), &parent);
+        assert!(launcher.next("a1").is_none());
+        assert_eq!(launcher.turn("a3").0, "first");
+        registry.end_turn(report("a3", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a1").0, "replacement");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert!(registry.pending(&[]).is_empty());
+    }
+
+    #[test]
+    fn named_pause_gives_the_slot_to_the_earliest_eligible_wake_before_new_arrivals() {
+        let (registry, launcher) = single_slot_during_cancelled_report();
+        let parent = AgentId::root();
+        assert_eq!(
+            registry.wake(&AgentId::new("a3"), "ready".into()),
+            Ok(WakeOutcome::Queued)
+        );
+        registry.pause(&[AgentId::new("a2")]);
+        registry.register(request_with("a4", "new")).expect("a4");
+        assert!(launcher.next("a4").is_none(), "new arrival stole the slot");
+        assert_eq!(launcher.turn("a3").0, "ready");
+        registry.end_turn(report("a2", ChildStatus::Paused), &parent);
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert!(launcher.next("a1").is_none() && launcher.next("a3").is_none());
+        registry.end_turn(report("a3", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a1").0, "fresh");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a4").0, "new");
+        registry.end_turn(report("a4", ChildStatus::Sleeping), &parent);
+        assert!(registry.pending(&[]).is_empty());
+    }
+
     /// A wake that arrives while the member works goes to the running turn's
     /// steering queue, which is the same queue root steering uses, so the member
     /// acts on it in the turn it is about. Nothing is buffered for a later turn.
@@ -3579,6 +3907,108 @@ mod tests {
         registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
 
         assert_eq!(launcher.turn("a1").0, "one more thing");
+    }
+
+    #[tokio::test]
+    async fn cancelled_steering_is_discarded_before_announcement_release() {
+        late_success_after_cancelling_steering(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_steering_is_discarded_after_announcement_release() {
+        late_success_after_cancelling_steering(true).await;
+    }
+
+    async fn late_success_after_cancelling_steering(release_first: bool) {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+        let agents = std::slice::from_ref(&id);
+        registry.register(request("a1")).expect("registered");
+        let (_, cancel) = launcher.turn("a1");
+        registry.attach_steering(&id, Steering::default());
+        assert_eq!(
+            registry.wake_board_message(&id, "post #4".into(), 4, "obsolete".into()),
+            Ok(WakeOutcome::Steered)
+        );
+        assert_eq!(registry.pause_all_for_cancellation(), agents);
+        assert!(cancel.is_cancelled());
+
+        // The agent already finished successfully before the pause, but its
+        // final report can race publication of the pause announcement.
+        if release_first {
+            registry.release_work_admission();
+        }
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        if !release_first {
+            registry.release_work_admission();
+        }
+        assert!(launcher.next("a1").is_none(), "unsolicited turn");
+        assert!(registry.pending(agents).is_empty(), "stranded input");
+        assert!(matches!(
+            futures_util::poll!(Box::pin(registry.wait_for_change(agents, None))),
+            std::task::Poll::Ready(true)
+        ));
+        assert_eq!(registry.delivered_board(&id), 0);
+        assert_eq!(
+            registry.wake_board_message(&id, "post #4".into(), 4, "fresh".into()),
+            Ok(WakeOutcome::Started)
+        );
+        let (input, _, _, upto) = launcher.turn_with_marks("a1");
+        assert_eq!(upto, Some(4));
+        assert_eq!(input, "post #4\n\nfresh");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &AgentId::root());
+        assert!(launcher.next("a1").is_none());
+        assert!(registry.pending(agents).is_empty());
+    }
+
+    #[test]
+    fn fresh_wake_during_cancelled_report_survives_and_remains_cancellable() {
+        for status in [ChildStatus::Sleeping, ChildStatus::Paused] {
+            let (registry, launcher) = registry_with(AgentLimits::default());
+            let id = AgentId::new("a1");
+            let parent = AgentId::root();
+            let agents = std::slice::from_ref(&id);
+            registry.register(request("a1")).expect("registered");
+            let (_, old) = launcher.turn("a1");
+            registry.attach_steering(&id, Steering::default());
+            assert_eq!(
+                registry.wake_board_message(&id, "post #4".into(), 4, "obsolete".into()),
+                Ok(WakeOutcome::Steered)
+            );
+            assert_eq!(registry.pause_all_for_cancellation(), agents);
+            assert!(old.is_cancelled());
+            registry.release_work_admission();
+
+            // Explicit input and its follow-up arrive after publication but
+            // before the cancelled turn finishes journaling its report.
+            assert_eq!(
+                registry.wake_board_message(&id, "post #4".into(), 4, "fresh".into()),
+                Ok(WakeOutcome::Queued)
+            );
+            let fresh = registry.turn_cancel(&id).expect("fresh cancellation scope");
+            assert_eq!(
+                registry.wake(&id, "follow-up".into()),
+                Ok(WakeOutcome::Queued)
+            );
+            assert!(launcher.next("a1").is_none());
+
+            registry.end_turn(report("a1", status), &parent);
+            assert_eq!(registry.report(&id).expect("old report").status, status);
+            assert_eq!(registry.notices_for(&parent).drain().len(), 1);
+            assert_eq!(registry.pending(agents), agents);
+            assert_eq!(registry.delivered_board(&id), 0);
+            let (input, cancel, _, upto) = launcher.turn_with_marks("a1");
+            assert_eq!(input, "post #4\n\nfresh\n\nfollow-up");
+            assert_eq!(upto, Some(4));
+            assert!(launcher.next("a1").is_none(), "duplicate turn");
+            assert!(!fresh.is_cancelled());
+            assert_eq!(registry.pause_all_for_cancellation(), agents);
+            assert!(fresh.is_cancelled() && cancel.is_cancelled());
+            registry.end_turn(report("a1", ChildStatus::Paused), &parent);
+            registry.release_work_admission();
+            assert!(launcher.next("a1").is_none());
+            assert!(registry.pending(agents).is_empty());
+        }
     }
 
     /// A turn that was interrupted drops what it never delivered, exactly as it
@@ -4910,5 +5340,51 @@ mod tests {
         };
 
         assert_eq!(named.line(), "a1 (worker-1) tester 12s");
+    }
+
+    #[test]
+    fn cancellation_pause_gate_refuses_member_spawn_and_wake_until_released() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let parent = AgentId::root();
+        registry.register(request_with("a1", "first")).expect("a1");
+        assert_eq!(launcher.turn("a1").0, "first");
+
+        assert_eq!(
+            registry.pause_all_for_cancellation(),
+            vec![AgentId::new("a1")]
+        );
+        assert!(registry.work_admission_paused());
+        registry.end_turn(report("a1", ChildStatus::Paused), &parent);
+
+        let capacity_error = registry
+            .check_capacity(1)
+            .expect_err("paused work admission refuses spawn capacity");
+        assert!(
+            capacity_error.contains("pause announcement"),
+            "{capacity_error}"
+        );
+        let register_error = registry
+            .register(request_with("a2", "second"))
+            .expect_err("paused work admission refuses a real registration");
+        assert!(
+            register_error.contains("pause announcement"),
+            "{register_error}"
+        );
+        let wake_error = registry
+            .wake(&AgentId::new("a1"), "wake while gated".to_owned())
+            .expect_err("paused work admission refuses a real wake");
+        assert!(wake_error.contains("pause announcement"), "{wake_error}");
+        assert_eq!(launcher.launches("a1"), 1);
+        assert_eq!(launcher.launches("a2"), 0);
+
+        registry.release_work_admission();
+        assert!(!registry.work_admission_paused());
+        assert!(registry.check_capacity(1).is_ok());
+        assert!(registry.register(request_with("a2", "second")).is_ok());
+        assert_eq!(
+            registry.wake(&AgentId::new("a1"), "wake after release".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.turn("a1").0, "wake after release");
     }
 }

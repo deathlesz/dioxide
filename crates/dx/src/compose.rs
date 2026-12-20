@@ -118,6 +118,8 @@ pub struct Session {
     pub(crate) prompt_inputs: Arc<PromptInputs>,
     /// The child factory's shared view of the root's tools and prompts.
     pub(crate) child_view: Option<Arc<std::sync::RwLock<RootView>>>,
+    /// The swarm watchdog task, stopped and joined by teardown.
+    pub(crate) watchdog: Option<crate::swarm_hub::WatchdogTask>,
 }
 
 impl Session {
@@ -740,6 +742,7 @@ async fn build_with(
             instructions: instructions.clone(),
         }),
         child_view: children.child_view,
+        watchdog: children.watchdog,
         journal,
         model_catalog: Vec::new(),
         reasoning_models: settings.reasoning_models.clone(),

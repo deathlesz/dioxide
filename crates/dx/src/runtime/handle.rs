@@ -7,10 +7,10 @@
 use dx_core::agent::TurnOutcome;
 use dx_core::policy::Mode;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 
 use super::actor::{self, ActorCommand};
 use super::open::{OpenOptions, SessionError};
+use super::shutdown::{CancelAllRequest, SessionShutdown};
 use super::stream::{SessionEvent, TurnId};
 use super::subscriptions::{
     AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot, TasksSnapshot, Versioned,
@@ -42,16 +42,20 @@ impl Prompt {
 /// The one controller for a live session.
 pub struct SessionHandle {
     #[cfg(test)]
+    pub(crate) process_exits: tokio::sync::broadcast::Receiver<dx_tools::ProcessExit>,
+    #[cfg(test)]
     pub(crate) root_notices: Option<dx_core::subagent::NoticeQueue>,
-    commands: mpsc::Sender<ActorCommand>,
+    #[cfg(test)]
+    pub(crate) member_waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    commands: Option<mpsc::Sender<ActorCommand>>,
     watches: std::sync::Arc<WatchHub>,
     warnings: std::sync::Arc<[String]>,
-    shutdown: CancellationToken,
+    shutdown: std::sync::Arc<SessionShutdown>,
 }
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
-        self.shutdown.cancel();
+        self.shutdown.begin_shutdown();
     }
 }
 
@@ -66,12 +70,18 @@ impl SessionHandle {
         commands: mpsc::Sender<ActorCommand>,
         watches: std::sync::Arc<WatchHub>,
         warnings: std::sync::Arc<[String]>,
-        shutdown: CancellationToken,
+        shutdown: std::sync::Arc<SessionShutdown>,
+        #[cfg(test)] publisher: &super::stream::Publisher,
+        #[cfg(test)] process_exits: tokio::sync::broadcast::Receiver<dx_tools::ProcessExit>,
     ) -> Self {
         Self {
             #[cfg(test)]
+            process_exits,
+            #[cfg(test)]
             root_notices: None,
-            commands,
+            #[cfg(test)]
+            member_waiting: publisher.member_waiting_counter(),
+            commands: Some(commands),
             watches,
             warnings,
             shutdown,
@@ -92,14 +102,175 @@ impl SessionHandle {
         &self,
         make: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> ActorCommand,
     ) -> Result<T, SessionError> {
+        if self.shutdown.lifetime().is_cancelled() {
+            return Err(SessionError::Closed);
+        }
+
         let (reply, response) = oneshot::channel();
 
         self.commands
+            .as_ref()
+            .ok_or(SessionError::Closed)?
             .send(make(reply))
             .await
             .map_err(|_| SessionError::Closed)?;
 
         response.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Cancel the active turn without sending through the command channel or
+    /// waiting for event capacity. An idle session is a no-op, and an older
+    /// request never reaches a later turn.
+    pub async fn cancel(&self) -> Result<(), SessionError> {
+        self.shutdown.cancel_active();
+        Ok(())
+    }
+
+    /// Cancel the active turn and pause every working member through one
+    /// coalesced watch request acknowledged after member settlement.
+    pub async fn cancel_all(&self) -> Result<(), SessionError> {
+        match self.shutdown.begin_cancel_all() {
+            CancelAllRequest::Terminal => self.shutdown.wait_terminal().await,
+            CancelAllRequest::Batch(batch) => {
+                #[cfg(test)]
+                self.shutdown.park_cancel_all_signal_for_test().await;
+                self.shutdown.announce_pause();
+                self.shutdown.wait_for_batch(&batch).await
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_pause_pending_for_test(&self, forced: bool) {
+        self.shutdown.force_pause_pending_for_test(forced);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_cancel_all_signal_park_for_test(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.shutdown.arm_cancel_all_signal_park_for_test()
+    }
+
+    /// Idempotently cancel the lifetime and await the actor's one terminal
+    /// result. Every concurrent caller observes that same result.
+    pub async fn shutdown(&self) -> Result<(), SessionError> {
+        self.shutdown.begin_shutdown();
+        self.shutdown.wait_terminal().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_command_channel_for_test(&mut self) {
+        self.commands.take();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn arm_admission_park_for_test(
+        &self,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), SessionError> {
+        let (parked_tx, parked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.request(|reply| ActorCommand::ArmAdmissionPark {
+            parked: parked_tx,
+            release: release_rx,
+            reply,
+        })
+        .await?;
+        Ok((parked_rx, release_tx))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn arm_automatic_admission_park_for_test(
+        &self,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), SessionError> {
+        let (parked_tx, parked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.request(|reply| ActorCommand::ArmAutomaticAdmissionPark {
+            parked: parked_tx,
+            release: release_rx,
+            reply,
+        })
+        .await?;
+        Ok((parked_rx, release_tx))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_journal_write_containing_for_test(
+        &self,
+        text: impl Into<String>,
+    ) -> Result<std::sync::Arc<crate::session::WriteHold>, SessionError> {
+        let text = text.into();
+        self.request(|reply| ActorCommand::HoldJournalWriteContaining { text, reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inject_pressure_publication_for_test(
+        &self,
+        marker: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        let marker = marker.into();
+        self.request(|reply| ActorCommand::InjectPressurePublication { marker, reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn watch_pending_write_barrier_for_test(
+        &self,
+    ) -> Result<watch::Receiver<u64>, SessionError> {
+        self.request(|reply| ActorCommand::WatchPendingWriteBarrier { reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_journal_idle_for_test(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::WaitForJournalIdle { reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commands_full_for_test(&self) -> bool {
+        self.commands.as_ref().expect("controller").capacity() == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn steer_member_for_test(
+        &self,
+        agent: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        let agent = agent.into();
+        let text = text.into();
+        self.request(|reply| ActorCommand::SteerMemberForTest { agent, text, reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fail_next_watchdog_stop_for_test(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::FailNextWatchdogStop { reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn task_writer_for_test(
+        &self,
+    ) -> Result<mpsc::UnboundedSender<crate::spawner::TaskWrite>, SessionError> {
+        self.request(|reply| ActorCommand::TaskWriterForTest { reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn stop_task_writer_for_test(&self) -> Result<(), SessionError> {
+        self.task_writer_for_test()
+            .await?
+            .send(crate::spawner::TaskWrite::Stop)
+            .map_err(|_| SessionError::Closed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn member_send_blocked_for_test(&self) -> usize {
+        self.member_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn submit(&self, prompt: Prompt) -> Result<TurnTicket, SessionError> {
@@ -162,6 +333,14 @@ impl SessionHandle {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn observe_diagnostics(
+        &self,
+    ) -> Result<super::actor::ObservedDiagnostics, SessionError> {
+        self.request(|reply| ActorCommand::ObserveDiagnostics { reply })
+            .await
+    }
+
     pub fn watch_queue(&self) -> watch::Receiver<Versioned<QueueSnapshot>> {
         self.watches.subscribe_queue()
     }
@@ -217,12 +396,12 @@ impl TurnTicket {
 /// The one ordered session event receiver.
 pub struct SessionEvents {
     receiver: mpsc::Receiver<SessionEvent>,
-    shutdown: CancellationToken,
+    shutdown: std::sync::Arc<SessionShutdown>,
 }
 
 impl Drop for SessionEvents {
     fn drop(&mut self) {
-        self.shutdown.cancel();
+        self.shutdown.begin_shutdown();
     }
 }
 
@@ -233,7 +412,10 @@ impl std::fmt::Debug for SessionEvents {
 }
 
 impl SessionEvents {
-    pub(crate) fn new(receiver: mpsc::Receiver<SessionEvent>, shutdown: CancellationToken) -> Self {
+    pub(crate) fn new(
+        receiver: mpsc::Receiver<SessionEvent>,
+        shutdown: std::sync::Arc<SessionShutdown>,
+    ) -> Self {
         Self { receiver, shutdown }
     }
 

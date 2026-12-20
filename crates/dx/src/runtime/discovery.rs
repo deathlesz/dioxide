@@ -236,6 +236,7 @@ impl RuntimeDiscovery {
     pub(crate) async fn shutdown(&mut self) {
         if let Some(task) = self.catalog_task.take() {
             task.abort();
+            let _ = task.await;
         }
         self.catalog = None;
         self.ready_catalog = None;

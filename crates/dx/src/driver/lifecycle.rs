@@ -227,6 +227,21 @@ async fn install(
 /// The session actor and the legacy driver both call this one installation so a
 /// switch cannot leave one handle pointing at the previous journal.
 pub(crate) async fn bind(session: &mut Session, adoption: Adoption) -> BoundSession {
+    bind_with(session, adoption, false).await
+}
+
+/// Bind an adopted session whose previous producers the runtime already
+/// quiesced and live-retired. The shared spawner does not repeat pause, sync,
+/// or abandon work the runtime owns at that boundary.
+pub(crate) async fn bind_prepared(session: &mut Session, adoption: Adoption) -> BoundSession {
+    bind_with(session, adoption, true).await
+}
+
+async fn bind_with(
+    session: &mut Session,
+    adoption: Adoption,
+    producers_quiesced: bool,
+) -> BoundSession {
     let Adoption {
         id,
         journal,
@@ -255,9 +270,14 @@ pub(crate) async fn bind(session: &mut Session, adoption: Adoption) -> BoundSess
         .agent
         .set_request_namespace(format!("{id}-{}", uuid::Uuid::new_v4()));
     let paused = if let Some(state) = &session.agents {
-        state
-            .rebind_collecting(Some(Arc::clone(&journal)), &tasks, members, swarm)
-            .await
+        if producers_quiesced {
+            state.rebind_prepared(Some(Arc::clone(&journal)), &tasks, members, swarm);
+            Default::default()
+        } else {
+            state
+                .rebind_collecting(Some(Arc::clone(&journal)), &tasks, members, swarm)
+                .await
+        }
     } else {
         Default::default()
     };

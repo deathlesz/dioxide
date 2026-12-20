@@ -5,6 +5,7 @@ mod actor;
 mod discovery;
 pub mod handle;
 pub mod open;
+pub(crate) mod shutdown;
 pub mod stream;
 pub mod subscriptions;
 

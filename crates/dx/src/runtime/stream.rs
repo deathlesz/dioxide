@@ -4,6 +4,8 @@
 //! committed under the same short lock, so cancellation can never strand a
 //! number and controls cannot overtake the agent events around them.
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +108,28 @@ pub struct SessionEvent {
 struct Stream {
     sender: mpsc::Sender<SessionEvent>,
     next_seq: Mutex<u64>,
+    /// Members currently waiting for stream capacity, for actor-level
+    /// backpressure tests. Never touched in production builds.
+    #[cfg(test)]
+    member_waiting: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+struct MemberWaitGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl MemberWaitGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+#[cfg(test)]
+impl Drop for MemberWaitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Where a publisher's immutable epoch comes from.
@@ -166,6 +190,8 @@ impl Publisher {
                 stream: Arc::new(Stream {
                     sender,
                     next_seq: Mutex::new(1),
+                    #[cfg(test)]
+                    member_waiting: Arc::new(AtomicUsize::new(0)),
                 }),
                 epoch: EpochSource::Shared(Arc::new(AtomicU64::new(1))),
                 turn: None,
@@ -183,6 +209,11 @@ impl Publisher {
     /// The epoch this publisher stamps on its records.
     pub fn epoch(&self) -> u64 {
         self.epoch.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn member_waiting_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.stream.member_waiting)
     }
 
     /// Advance the shared epoch once after a successful session switch.
@@ -258,6 +289,9 @@ impl Publisher {
     }
 
     async fn send_record(&self, kind: EventKind, cancel: &CancellationToken) -> bool {
+        #[cfg(test)]
+        let _member_wait = matches!(self.origin, Origin::Member { .. })
+            .then(|| MemberWaitGuard::new(Arc::clone(&self.stream.member_waiting)));
         let permit = tokio::select! {
             biased;
             () = cancel.cancelled() => return false,
@@ -266,6 +300,8 @@ impl Publisher {
                 Err(_) => return false,
             },
         };
+        #[cfg(test)]
+        drop(_member_wait);
 
         let mut next = self
             .stream

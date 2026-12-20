@@ -53,21 +53,35 @@ pub struct SpawnerState {
     pub spawn_gates: std::sync::Mutex<std::collections::HashMap<AgentId, Arc<tokio::sync::Notify>>>,
 }
 
-/// The old registry is discarded during rebind. Keep only the identities
-/// needed to announce the committed pauses in their original epoch.
+/// Confirmed member-pause identities and the first persistence failure
+/// encountered while recording them.
 #[derive(Default)]
-pub(crate) struct PausedMembers(Vec<(AgentId, Option<String>)>);
+pub(crate) struct PausedMembers {
+    entries: Vec<(AgentId, Option<String>)>,
+    error: Option<crate::session::SessionError>,
+}
 
 impl PausedMembers {
     pub(crate) fn events(self) -> impl Iterator<Item = AgentEvent> {
-        self.0
+        self.into_parts().0
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        impl Iterator<Item = AgentEvent>,
+        Option<crate::session::SessionError>,
+    ) {
+        let events = self
+            .entries
             .into_iter()
             .map(|(id, name)| AgentEvent::MemberState {
                 agent: id.to_string(),
                 name,
                 status: ChildStatus::Paused,
                 queued: false,
-            })
+            });
+        (events, self.error)
     }
 }
 
@@ -140,11 +154,6 @@ impl SpawnerState {
         members: Vec<RestoredMember>,
         swarm: Option<dx_core::swarm::Swarm>,
     ) -> PausedMembers {
-        let id = journal
-            .as_ref()
-            .map(|journal| journal.id().to_string())
-            .unwrap_or_else(|| "run".to_owned());
-
         // The previous session's members must not outlive the switch: their
         // state changes and reports would be journaled into the new session.
         let previous_journal = self.runtime.journal();
@@ -158,6 +167,26 @@ impl SpawnerState {
             );
         }
         self.registry.abandon_all();
+
+        self.rebind_prepared(journal, records, members, swarm);
+
+        paused
+    }
+
+    /// Rebind after the caller has already quiesced the previous session's
+    /// producers and established its retirement barrier. No pause, sync, or
+    /// abandon is repeated here.
+    pub(crate) fn rebind_prepared(
+        &self,
+        journal: Option<Arc<SessionJournal>>,
+        records: &[TaskRecord],
+        members: Vec<RestoredMember>,
+        swarm: Option<dx_core::swarm::Swarm>,
+    ) {
+        let id = journal
+            .as_ref()
+            .map(|journal| journal.id().to_string())
+            .unwrap_or_else(|| "run".to_owned());
 
         // Kept beside the binding: `switch_session` takes the journal, and the
         // spend tap still has to be installed on it afterwards.
@@ -188,8 +217,6 @@ impl SpawnerState {
         if let Some(journal) = &spend_journal {
             journal.set_spend_tap(crate::swarm_hub::WeakSpendTap::tap(&self.swarm));
         }
-
-        paused
     }
 
     /// Pause every member, and record the interruption in the journal it
@@ -201,8 +228,8 @@ impl SpawnerState {
     /// reported while the pause was being recorded is left as its report says.
     /// Returns how many interruptions were recorded.
     pub async fn pause_members(&self) -> usize {
-        let paused = self.pause_members_collecting().await;
-        let recorded = paused.0.len();
+        let paused = self.pause_members_inner(true, false).await;
+        let recorded = paused.entries.len();
         for event in paused.events() {
             self.events.send(event).await;
         }
@@ -210,10 +237,34 @@ impl SpawnerState {
     }
 
     /// Journal each confirmed interruption before returning its identity.
-    async fn pause_members_collecting(&self) -> PausedMembers {
+    pub(crate) async fn pause_members_collecting(&self) -> PausedMembers {
+        self.pause_members_inner(false, false).await
+    }
+
+    /// Pause working members for a user cancellation and record the swarm hold.
+    /// The registry atomically holds new member work while changed members
+    /// exist, until the actor publishes this operation's pause announcement.
+    pub(crate) async fn pause_members_for_user_collecting(&self) -> PausedMembers {
+        self.pause_members_inner(true, true).await
+    }
+
+    async fn pause_members_inner(
+        &self,
+        note_user_pause: bool,
+        hold_work_for_announcement: bool,
+    ) -> PausedMembers {
         let journal = self.runtime.journal();
+        let changed = if hold_work_for_announcement {
+            self.registry.pause_all_for_cancellation()
+        } else {
+            self.registry.pause_all()
+        };
+        if note_user_pause && !changed.is_empty() {
+            self.swarm.note_user_pause();
+        }
+
         let mut recorded = PausedMembers::default();
-        for id in self.registry.pause_all() {
+        for id in changed {
             let snapshot = self.registry.snapshots_of(std::slice::from_ref(&id)).pop();
 
             // The turn may have ended between the pause and this record — the
@@ -228,7 +279,8 @@ impl SpawnerState {
             }
 
             if let Some(journal) = &journal
-                && let Err(_error) = journal
+                && recorded.error.is_none()
+                && let Err(error) = journal
                     .append(crate::session::JournalRecord::MemberState {
                         agent: id.to_string(),
                         status: ChildStatus::Paused,
@@ -240,10 +292,11 @@ impl SpawnerState {
                     agent = %id,
                     "cannot journal the pause"
                 );
+                recorded.error = Some(error);
             }
 
             recorded
-                .0
+                .entries
                 .push((id, snapshot.and_then(|snapshot| snapshot.name)));
         }
         recorded
@@ -536,52 +589,62 @@ impl MemberLauncher for SpawnerLauncher {
         let unreported = request.clone();
         let gate = state.take_spawn_gate(&request.id);
         let lifetime = handle.lifetime.clone();
+        let task_guard = state.registry.track_launcher_task();
 
         tokio::spawn(async move {
             if let Some(gate) = gate {
-                gate.notified().await;
+                tokio::select! {
+                    () = gate.notified() => {}
+                    () = lifetime.cancelled() => {}
+                }
             }
 
-            let Err(error) = tokio::spawn(run_member(runtime, request, handle)).await else {
-                return;
-            };
+            let result = tokio::spawn(run_member(runtime, request, handle)).await;
+            if let Err(error) = result {
+                // The member loop only unwinds on a panic: every other exit is
+                // a report the loop made itself. The slot has to be released
+                // either way, or every later spawn would queue behind a member
+                // that can never finish, and the turn has to reach the same
+                // finishing path so the event stream, the journal, and the
+                // registry agree.
+                let (status, summary) = match error.is_cancelled() {
+                    true => (
+                        ChildStatus::Paused,
+                        "the agent was cancelled before it reported".to_owned(),
+                    ),
+                    false => (
+                        ChildStatus::Failed,
+                        format!("the agent task stopped unexpectedly: {error}"),
+                    ),
+                };
 
-            // The member loop only unwinds on a panic: every other exit is a
-            // report the loop made itself. The slot has to be released either
-            // way, or every later spawn would queue behind a member that can
-            // never finish, and the turn has to reach the same finishing path so
-            // the event stream, the journal, and the registry agree.
-            let (status, summary) = match error.is_cancelled() {
-                true => (
-                    ChildStatus::Paused,
-                    "the agent was cancelled before it reported".to_owned(),
-                ),
-                false => (
-                    ChildStatus::Failed,
-                    format!("the agent task stopped unexpectedly: {error}"),
-                ),
-            };
+                let events = crate::children::exceptional_member_emitter(
+                    &reported,
+                    &unreported.id,
+                    lifetime,
+                );
 
-            let events =
-                crate::children::exceptional_member_emitter(&reported, &unreported.id, lifetime);
-
-            crate::children::finish_turn(
-                &reported,
-                &unreported,
-                AgentReport {
-                    agent: unreported.id.clone(),
-                    role: unreported.role.clone(),
+                crate::children::finish_turn(
+                    &reported,
+                    &unreported,
+                    AgentReport {
+                        agent: unreported.id.clone(),
+                        role: unreported.role.clone(),
+                        status,
+                        summary,
+                        steps: 0,
+                        usage: dx_core::usage::Usage::default(),
+                        worktree: unreported.worktree.clone(),
+                        elapsed_ms: 0,
+                    },
                     status,
-                    summary,
-                    steps: 0,
-                    usage: dx_core::usage::Usage::default(),
-                    worktree: unreported.worktree.clone(),
-                    elapsed_ms: 0,
-                },
-                status,
-                &events,
-            )
-            .await;
+                    &events,
+                )
+                .await;
+            }
+
+            drop(reported);
+            drop(task_guard);
         });
     }
 }
@@ -1102,6 +1165,10 @@ pub enum TaskWrite {
     },
     /// Acknowledged once every entry queued before it has been handled.
     Barrier(tokio::sync::oneshot::Sender<()>),
+
+    /// Stops the writer task so teardown tests can exercise a failed barrier.
+    #[cfg(test)]
+    Stop,
 }
 
 /// Start the single writer that appends task records, and return its queue.
@@ -1123,6 +1190,8 @@ pub fn spawn_task_writer() -> tokio::sync::mpsc::UnboundedSender<TaskWrite> {
 
                     continue;
                 }
+                #[cfg(test)]
+                TaskWrite::Stop => break,
             };
 
             if let Err(_error) = journal
