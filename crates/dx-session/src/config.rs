@@ -1790,6 +1790,7 @@ fn parse_layer(
                     | "agents"
                     | "tools"
                     | "swarm"
+                    | "warming"
                     | "mcp"
             ) {
                 warnings.push(format!(
@@ -4945,6 +4946,14 @@ mod tests {
         assert!(trusted.warming.enabled);
         assert_eq!(trusted.warming.interval, Duration::from_secs(120));
         assert_eq!(trusted.warming.duration, Duration::from_secs(1_200));
+        assert!(
+            !trusted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unknown configuration section `warming`")),
+            "{:?}",
+            trusted.warnings
+        );
 
         // interval >= duration warns and disables warming cleanly.
         fixture.write(
