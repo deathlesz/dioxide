@@ -2,19 +2,15 @@ name: CI
 
 on:
   pull_request:
-  push:
     branches: [master]
+  # Dispatch on master to refresh shared Rust and Nix caches after dependency changes.
   workflow_dispatch:
-  # The release workflow runs the same gate before it builds anything.
-  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  # Called from the release workflow, this inherits the caller's ref; the prefix
-  # keeps the two runs in separate groups so neither cancels the other.
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -26,7 +22,13 @@ env:
   DX_SANDBOX_TESTS: required
 
 jobs:
+  inputs:
+    uses: ./.github/workflows/build-inputs.yml
+
+  # Keep required check names visible on every PR. Only skip a confirmed no-op.
   cargo:
+    needs: inputs
+    if: "!cancelled() && (needs.inputs.result != 'success' || needs.inputs.outputs.cargo != 'false')"
     name: fmt, clippy, tests, benches
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -88,6 +90,8 @@ jobs:
         run: cargo bench --workspace --no-run --locked
 
   nix:
+    needs: inputs
+    if: "!cancelled() && (needs.inputs.result != 'success' || needs.inputs.outputs.nix != 'false')"
     name: nix flake check
     runs-on: ubuntu-24.04
     timeout-minutes: 90

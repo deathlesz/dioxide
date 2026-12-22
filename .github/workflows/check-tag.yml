@@ -1,0 +1,50 @@
+name: Check release tag
+
+on:
+  workflow_call:
+    outputs:
+      sha:
+        value: ${{ jobs.check.outputs.sha }}
+      version:
+        value: ${{ jobs.check.outputs.version }}
+      prerelease:
+        value: ${{ jobs.check.outputs.prerelease }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Restrict v* tag creation and prevent updates/deletion in repository rules.
+      - name: Require a master commit and matching workspace version
+        id: tag
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")
+          if [[ $sha != "$(git rev-parse HEAD)" ]] || ! git rev-list --first-parent refs/remotes/origin/master |
+            grep -Fx "$sha" >/dev/null; then
+            echo '::error::Tag must match checkout and be on the first-parent history of master'
+            exit 1
+          fi
+
+          version=${GITHUB_REF_NAME#v}
+          manifest=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ -z $version || $version == *$'\n'* || $version != "$manifest" ]]; then
+            echo '::error::Tag does not match the workspace version'
+            exit 1
+          fi
+
+          prerelease=false
+          if [[ $version == *-* ]]; then prerelease=true; fi
+          printf 'sha=%s\nversion=%s\nprerelease=%s\n' "$sha" "$version" "$prerelease" >> "$GITHUB_OUTPUT"

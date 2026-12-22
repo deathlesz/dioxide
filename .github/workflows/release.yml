@@ -23,42 +23,13 @@ env:
 
 jobs:
   prepare:
-    name: Check tag
-    runs-on: ubuntu-24.04
+    uses: ./.github/workflows/check-tag.yml
 
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Tag matches the workspace version
-        id: version
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          version="${tag#v}"
-          manifest=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-
-          if [ "$version" != "$manifest" ]; then
-            echo "::error::tag $tag does not match workspace version $manifest"
-            exit 1
-          fi
-
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-          case "$version" in
-            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
-          esac
-
-  ci:
-    name: CI
-    uses: ./.github/workflows/ci.yml
-
+  # Require both CI checks on up-to-date PRs to master. Restore push CI
+  # and the release CI call before relaxing those branch protections.
   build:
     name: Build ${{ matrix.target }}
-    needs: [prepare, ci]
+    needs: prepare
 
     strategy:
       fail-fast: true

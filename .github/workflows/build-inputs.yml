@@ -1,0 +1,76 @@
+name: Check build inputs
+
+on:
+  workflow_call:
+    outputs:
+      cargo:
+        value: ${{ jobs.changes.outputs.cargo }}
+      nix:
+        value: ${{ jobs.changes.outputs.nix }}
+      docker:
+        value: ${{ jobs.changes.outputs.docker }}
+      image_sha:
+        value: ${{ jobs.changes.outputs.image_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      cargo: ${{ steps.diff.outputs.cargo }}
+      nix: ${{ steps.diff.outputs.nix }}
+      docker: ${{ steps.diff.outputs.docker }}
+      image_sha: ${{ steps.diff.outputs.image_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: diff
+        env:
+          # Compare the entire proposed merge against its base, not just the last push.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+
+          workspace=(Cargo.toml Cargo.lock crates)
+          workflows=.github/workflows
+          # Keep image inputs aligned with .dockerignore. Recheck a changed workflow itself.
+          image=("${workspace[@]}" Dockerfile .dockerignore "$workflows/docker.yml" "$workflows/build-inputs.yml")
+
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            # Docs-only merges do not publish an image. Follow the first-parent
+            # history to the master commit that last changed the image inputs.
+            sha=$(git log -1 --first-parent --format=%H "$GITHUB_SHA" -- "${image[@]}")
+
+            [[ -n $sha ]]
+
+            echo "image_sha=$sha" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed() {
+            local key=$1 value=true
+            shift
+
+            if [[ $GITHUB_EVENT_NAME != workflow_dispatch && $BASE != 0000000000000000000000000000000000000000 ]]; then
+              [[ $BASE =~ ^[0-9a-f]{40}$ ]]
+
+              if git diff --quiet "$BASE" "$GITHUB_SHA" -- "$@"; then
+                value=false
+              elif [[ $? != 1 ]]; then
+                exit 1
+              fi
+            fi
+
+            echo "$key=$value" >> "$GITHUB_OUTPUT"
+          }
+
+          checks=("${workspace[@]}" "$workflows/ci.yml" "$workflows/build-inputs.yml")
+
+          changed cargo "${checks[@]}" .cargo rust-toolchain rust-toolchain.toml rustfmt.toml .rustfmt.toml clippy.toml .clippy.toml
+          changed nix "${checks[@]}" flake.nix flake.lock nix
+          changed docker "${image[@]}"

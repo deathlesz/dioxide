@@ -25,13 +25,104 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  PUSH: ${{ github.event_name != 'pull_request' }}
 
 jobs:
-  build:
-    name: Build ${{ matrix.platform }}
+  inputs:
+    uses: ./.github/workflows/build-inputs.yml
 
-    strategy:
+  check_tag:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/check-tag.yml
+
+  resolve:
+    needs: [check_tag, inputs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.lookup.outputs.mode }}
+      digest: ${{ steps.lookup.outputs.digest }}
+    steps:
+      - name: Find the master build for these image inputs
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.inputs.outputs.image_sha }}
+        run: |
+          set -euo pipefail
+
+          api() {
+            local attempt response
+
+            for attempt in 1 2 3 4; do
+              if response=$(gh api --method GET "$@"); then
+                printf '%s' "$response"
+                return 0
+              fi
+
+              if (( attempt < 4 )); then sleep 5; fi
+            done
+
+            return 1
+          }
+
+          fallback() {
+            echo "$1; building from the validated tag"
+            echo 'mode=build' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          # The tag event can arrive before the master run is visible.
+          for attempt in {1..7}; do
+            run=$(api "$actions/workflows/docker.yml/runs" -f event=push -f branch=master -f head_sha="$SHA" |
+              jq -c --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+                .workflow_runs | map(select(.repository.full_name == $repo and
+                  .event == "push" and .head_branch == "master" and .head_sha == $sha))
+                | max_by(.created_at, .id)')
+            [[ -n $run ]] || exit 1
+            if [[ $run != null ]]; then break; fi
+            if (( attempt == 7 )); then fallback "No master run"; fi
+            sleep 10
+          done
+
+          id=$(jq -er '.id | numbers' <<< "$run")
+          echo "Checking $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          deadline=$((SECONDS + 6600))
+          until [[ $(jq -er '.status' <<< "$run") == completed ]]; do
+            if (( SECONDS >= deadline )); then
+              echo '::error::Timed out waiting for master Docker build'
+              exit 1
+            fi
+            sleep 30
+            run=$(api "$actions/runs/$id")
+          done
+          if ! jq -e '.conclusion == "success"' <<< "$run" >/dev/null; then
+            echo '::error::Master Docker build did not succeed. Retry that build first.'
+            exit 1
+          fi
+
+          name="multiarch-$id-$(jq -er '.run_attempt | numbers' <<< "$run")"
+          artifact=$(api "$actions/runs/$id/artifacts" -f name="$name" |
+            jq -c --arg name "$name" '.artifacts | map(select(.name == $name)) | first')
+          if [[ $artifact == null ]]; then fallback "Missing index artifact"; fi
+          expired=$(jq -r '.expired' <<< "$artifact")
+          if [[ $expired == true ]]; then fallback "Expired index artifact"; fi
+          [[ $expired == false ]]
+          artifact_id=$(jq -er '.id | numbers' <<< "$artifact")
+          gh api "$actions/artifacts/$artifact_id/zip" > index.zip
+          digest=$(unzip -p index.zip index.txt | jq -Rser 'select(test("^sha256:[0-9a-f]{64}\\n?\\z")) | rtrimstr("\\n")')
+          printf 'mode=promote\ndigest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  pr:
+    needs: inputs
+    if: github.event_name == 'pull_request' && needs.inputs.outputs.docker == 'true'
+    name: Build ${{ matrix.platform }}
+    permissions:
+      contents: read
+    strategy: &platforms
       fail-fast: true
       matrix:
         include:
@@ -45,6 +136,29 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
 
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+  build:
+    needs: [inputs, check_tag, resolve]
+    if: >-
+      !cancelled() && github.event_name == 'push' &&
+      needs.inputs.result == 'success' &&
+      ((github.ref == 'refs/heads/master' && needs.inputs.outputs.docker == 'true') ||
+       (needs.check_tag.result == 'success' && needs.resolve.result == 'success' &&
+        needs.resolve.outputs.mode == 'build'))
+    name: Publish ${{ matrix.platform }}
+    strategy: *platforms
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
@@ -56,7 +170,6 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: env.PUSH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -76,14 +189,11 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
-          # Pull requests read the cache but do not write it, so they cannot
-          # evict the default branch's layers.
-          cache-to: ${{ env.PUSH == 'true' && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
       - name: Record digest
-        if: env.PUSH == 'true'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -91,7 +201,6 @@ jobs:
           touch "digests/${DIGEST#sha256:}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.PUSH == 'true'
         with:
           name: digest-${{ matrix.arch }}
           path: digests/*
@@ -101,7 +210,7 @@ jobs:
   merge:
     name: Publish multi-arch image
     needs: build
-    if: github.event_name != 'pull_request'
+    if: "!cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request'"
     runs-on: ubuntu-24.04
 
     permissions:
@@ -135,12 +244,81 @@ jobs:
       - name: Create manifest list
         working-directory: digests
         run: |
-          tags=$(jq --raw-output '.tags | map("--tag " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          set -euo pipefail
 
-          # shellcheck disable=SC2046,SC2086
-          docker buildx imagetools create $tags $(printf "$IMAGE@sha256:%s " *)
+          jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON" > "$RUNNER_TEMP/tags"
+          args=()
+          while read -r tag; do args+=(--tag "$tag"); done < "$RUNNER_TEMP/tags"
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/index.json" "${args[@]}"
 
-      - name: Inspect
+      - name: Record published index
+        id: record
+        run: |
+          set -euo pipefail
+
+          jq -er '.["containerimage.descriptor"].digest | select(type == "string" and test("^sha256:[0-9a-f]{64}\\z"))' \
+            "$RUNNER_TEMP/index.json" > "$RUNNER_TEMP/index.txt"
+
+      - name: Inspect published index
+        run: docker buildx imagetools inspect "$IMAGE@$(<"$RUNNER_TEMP/index.txt")"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/master'
+        with:
+          name: multiarch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/index.txt
+          if-no-files-found: error
+
+  promote:
+    name: Promote master image by digest
+    needs: resolve
+    if: needs.resolve.outputs.mode == 'promote'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Verify both platforms and attach release tags
+        id: promote
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+          DIGEST: ${{ needs.resolve.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          source_image="$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$source_image" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture]
+              | (index("amd64") != null and index("arm64") != null)' >/dev/null
+
+          jq -er '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON" > tags
+
+          args=()
+          while read -r tag; do args+=(--tag "$tag"); done < tags
+          docker buildx imagetools create "${args[@]}" "$source_image"
+
+          while read -r tag; do
+            hash=$(docker buildx imagetools inspect --raw "$tag" | sha256sum)
+
+            if [[ sha256:${hash%% *} != "$DIGEST" ]]; then
+              echo "::error::$tag does not match the master image"
+              exit 1
+            fi
+          done < tags
