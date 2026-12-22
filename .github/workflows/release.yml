@@ -115,12 +115,19 @@ jobs:
           case "${TARGET%%-*}" in
             x86_64) machine=X86-64 ;;
             aarch64) machine=AArch64 ;;
-            *) exit 1 ;;
+            *) echo "::error::Unsupported release target: $TARGET"; exit 1 ;;
           esac
 
           headers=$(LC_ALL=C readelf -hlWd "$worker")
-          grep -q "Machine:.*$machine" <<< "$headers"
-          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then exit 1; fi
+          if ! grep -q "Machine:.*$machine" <<< "$headers"; then
+            echo "::error::Expected $machine for $worker"
+            echo "$headers"
+            exit 1
+          fi
+          if grep -E 'INTERP|NEEDED' <<< "$headers"; then
+            echo "::error::$worker must be statically linked without an interpreter"
+            exit 1
+          fi
 
           mkdir -p "dist/$name"
           cp "$binary" "$worker" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
