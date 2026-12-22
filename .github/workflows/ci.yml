@@ -67,14 +67,17 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           target=x86_64-unknown-linux-musl
+
           cargo build --locked --profile fast --package dx-codemode-worker \
             --target "$target" --bin dx-codemode-worker --example sandbox_probe
+
           dir="$PWD/target/$target/fast"
           for binary in "$dir/dx-codemode-worker" "$dir/examples/sandbox_probe"; do
             headers=$(LC_ALL=C readelf -hlWd "$binary")
             grep -q 'Machine:.*X86-64' <<< "$headers"
             if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then exit 1; fi
           done
+
           echo "DX_TEST_CODEMODE_WORKER=$dir/dx-codemode-worker" >> "$GITHUB_ENV"
           echo "DX_TEST_CODEMODE_PROBE=$dir/examples/sandbox_probe" >> "$GITHUB_ENV"
 

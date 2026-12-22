@@ -2,7 +2,12 @@
 
 ## Usage
 
-Add `inputs.dx.url = "github:deathlesz/dioxide";` to your flake. Import `dx.nixosModules.dx` for system defaults or `dx.homeModules.dx` for user overrides. You can use both.
+Add `inputs.dx.url = "github:deathlesz/dioxide";` to your flake. Import either or both:
+
+- `dx.nixosModules.dx` for `/etc/xdg/dx/config.toml`
+- `dx.homeModules.dx` for `$XDG_CONFIG_HOME/dx/config.toml`
+
+Home Manager example:
 
 ```nix
 programs.dx = {
@@ -11,7 +16,7 @@ programs.dx = {
 };
 ```
 
-NixOS writes `/etc/xdg/dx/config.toml`; Home Manager writes `$XDG_CONFIG_HOME/dx/config.toml`. Unset options leave lower layers intact. Both install dx from its own nixpkgs pin. To use yours:
+Both install dx from its own nixpkgs pin. To use yours:
 
 ```nix
 {
@@ -24,11 +29,13 @@ NixOS writes `/etc/xdg/dx/config.toml`; Home Manager writes `$XDG_CONFIG_HOME/dx
 
 ## Options
 
-Under `programs.dx`, set `enable` (default `false`), `package` (default `packages.<system>.dx`), `skills` (named paths) and `settings` (non-secret TOML options). Both sets default to `{}`.
+Under `programs.dx`, `enable` defaults to false, `package` to `dx.packages.<system>.dx`, and `settings` and `skills` to `{}`.
 
 ### `programs.dx.settings`
 
-Integers are positive unless noted. Use Home Manager for model and endpoint selection, coding mode, proxy, extra skill paths, compaction, warming and MCP servers. System config cannot grant these permissions or relax limits.
+Use Home Manager for model selection and coding mode. dx ignores both in system config. NixOS can require plan mode and tighten limits.
+
+Home Manager only: `provider.base_url`, `network.proxy`, `skills.paths`, compaction, warming, MCP servers, `tools.lazy_mcp` and `tools.codemode_timeout_ms`. Integers are positive unless noted.
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
@@ -36,8 +43,8 @@ Integers are positive unless noted. Use Home Manager for model and endpoint sele
 | `provider.base_url` | string | OpenRouter only. |
 | `provider.catalog_timeout_ms` | int | Catalog deadline. |
 | `network.proxy` | string | `env` (default), `direct` or a [proxy URL](design.md#d02--project-root-and-configuration). |
-| `agent.max_steps` | int | Per turn; unlimited if unset. |
-| `agent.max_output_tokens` | int | Output budget. |
+| `agent.max_steps` | int | 1–100,000 per turn; unlimited if unset. |
+| `agent.max_output_tokens` | int | 1–4,294,967,295 tokens. |
 | `agent.context_limit`, `agent.context_limit_fallback` | int | Override catalog window or fill missing data, respectively. |
 | `agent.reasoning_effort` | string | `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `agent.mode` | string | `coding` or `plan`. |
@@ -68,15 +75,16 @@ Integers are positive unless noted. Use Home Manager for model and endpoint sele
 
 ### Subagent roles
 
-A named role replaces the built-in definition. Children cannot gain tools the parent lacks. Removing Bash alone does not prevent writes. See [worktree limits](design.md#d14--worktrees).
+Roles replace built-ins but can't exceed parent permissions. For a reader, allow specific tools:
 
 ```nix
 programs.dx.settings.agents.roles.reader = {
-  instructions = "Only read.";
-  tools = ["-bash"]; # edit the inherited set
-  isolation = "shared";
+  instructions = "Read the requested files and summarize them.";
+  tools = ["read_file"];
 };
 ```
+
+See [worktree limits](design.md#d14--worktrees).
 
 ## MCP servers
 
@@ -85,12 +93,12 @@ Under `programs.dx.settings.mcp.servers.<name>`, choose one transport:
 - Local: `command` (argument list), optional `cwd` relative to the project root and `pass_env` (variable names).
 - Remote: `url`, optional `bearer_token_env` (variable name) and `headers` (header names mapped to variable names).
 
-Set `plan` to `"mutating"` or `"read-only"`. Only the latter allows planning. Local planning servers get no network or `pass_env`, so `npx` may fail. Remote read-only behavior depends on the server.
+Only `plan = "read-only"` allows planning. Local planning servers get no network or `pass_env`; install executables ahead of time. Remote servers must enforce read-only behavior themselves.
 
 ```nix
 programs.dx.settings.mcp.servers = {
   filesystem = {
-    command = ["npx" "-y" "@modelcontextprotocol/server-filesystem" "/work"];
+    command = ["mcp-server-filesystem" "/work"];
     pass_env = ["HOME"];
     plan = "read-only";
   };
@@ -101,20 +109,15 @@ programs.dx.settings.mcp.servers = {
 };
 ```
 
-Export `LINEAR_TOKEN` before launching dx. A missing variable prevents that server from starting.
+Install `mcp-server-filesystem` on `PATH` and export `LINEAR_TOKEN` before launching dx.
 
 ## Pinned skills
 
 ```nix
-programs.dx.skills.commit = pkgs.fetchFromGitHub {
-  owner = "example";
-  repo = "dx-skill-commit";
-  rev = "0123456789abcdef0123456789abcdef01234567";
-  hash = "sha256-...";
-};
+programs.dx.skills.commit = ./skills/commit; # contains SKILL.md
 ```
 
-Each name is one path segment using letters, digits, `.`, `_` or `-`. Modules link skills individually under `dx/skills` beside the config. Manually installed skills can coexist; dx refuses to overwrite managed links.
+Names allow letters, digits, `.`, `_` and `-`, except `.` and `..` alone. Modules link each skill under `dx/skills` beside the config. dx won't overwrite managed links.
 
 ## Checks
 

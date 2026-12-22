@@ -50,6 +50,8 @@ RUN arch=$(uname -m) \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
+LABEL org.opencontainers.image.description="A fast, personal Rust coding agent"
+
 # bash runs the shell tool, git backs root discovery and worktrees, and
 # bubblewrap is the planning sandbox. ca-certificates is for Git over HTTPS;
 # dx itself uses bundled roots.

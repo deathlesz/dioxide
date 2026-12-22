@@ -93,8 +93,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools binutils
+
           cargo_env=$(printf '%s' "$MUSL_TARGET" | tr '[:lower:]-' '[:upper:]_')
           cc_env=$(printf '%s' "$MUSL_TARGET" | tr '-' '_')
+
           env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
             "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
             cargo build --release --locked --package dx-codemode-worker --target "$MUSL_TARGET"
@@ -115,6 +117,7 @@ jobs:
             aarch64) machine=AArch64 ;;
             *) exit 1 ;;
           esac
+
           headers=$(LC_ALL=C readelf -hlWd "$worker")
           grep -q "Machine:.*$machine" <<< "$headers"
           if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then exit 1; fi
