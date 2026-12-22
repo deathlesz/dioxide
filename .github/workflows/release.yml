@@ -97,7 +97,8 @@ jobs:
           cargo_env=$(printf '%s' "$MUSL_TARGET" | tr '[:lower:]-' '[:upper:]_')
           cc_env=$(printf '%s' "$MUSL_TARGET" | tr '-' '_')
 
-          env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
+          # Jammy’s musl-gcc adds an interpreter to static PIE. Use it only for C sources.
+          env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=rust-lld" \
             "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
             cargo build --release --locked --package dx-codemode-worker --target "$MUSL_TARGET"
 

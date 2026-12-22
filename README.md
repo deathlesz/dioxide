@@ -40,7 +40,7 @@ rustup target add "$gnu" "$musl"
 
 cc_key=$(printf '%s' "$musl" | tr '-' '_')
 cargo_key=$(printf '%s' "$musl" | tr '[:lower:]-' '[:upper:]_')
-export "CC_$cc_key=musl-gcc" "CARGO_TARGET_${cargo_key}_LINKER=musl-gcc"
+export "CC_$cc_key=musl-gcc" "CARGO_TARGET_${cargo_key}_LINKER=rust-lld"
 export "CARGO_TARGET_${cargo_key}_RUSTFLAGS=-C target-feature=+crt-static"
 
 cargo build --release --locked -p dx --target "$gnu"
