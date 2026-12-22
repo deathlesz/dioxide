@@ -38,7 +38,7 @@ RUN arch=$(uname -m) \
     && cargo_env=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_') \
     && cc_env=$(printf '%s' "$target" | tr '-' '_') \
     && rustup target add "$target" \
-    && env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
+    && env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=rust-lld" \
         "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
         cargo build --release --locked --package dx-codemode-worker --target "$target" \
     && worker="target/$target/release/dx-codemode-worker" \
