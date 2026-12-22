@@ -93,9 +93,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools binutils
+
           cargo_env=$(printf '%s' "$MUSL_TARGET" | tr '[:lower:]-' '[:upper:]_')
           cc_env=$(printf '%s' "$MUSL_TARGET" | tr '-' '_')
-          env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
+
+          # Jammy’s musl-gcc adds an interpreter to static PIE. Use it only for C sources.
+          env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=rust-lld" \
             "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
             cargo build --release --locked --package dx-codemode-worker --target "$MUSL_TARGET"
 
@@ -113,11 +116,19 @@ jobs:
           case "${TARGET%%-*}" in
             x86_64) machine=X86-64 ;;
             aarch64) machine=AArch64 ;;
-            *) exit 1 ;;
+            *) echo "::error::Unsupported release target: $TARGET"; exit 1 ;;
           esac
+
           headers=$(LC_ALL=C readelf -hlWd "$worker")
-          grep -q "Machine:.*$machine" <<< "$headers"
-          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then exit 1; fi
+          if ! grep -q "Machine:.*$machine" <<< "$headers"; then
+            echo "::error::Expected $machine for $worker"
+            echo "$headers"
+            exit 1
+          fi
+          if grep -E 'INTERP|NEEDED' <<< "$headers"; then
+            echo "::error::$worker must be statically linked without an interpreter"
+            exit 1
+          fi
 
           mkdir -p "dist/$name"
           cp "$binary" "$worker" README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"

@@ -38,7 +38,7 @@ RUN arch=$(uname -m) \
     && cargo_env=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_') \
     && cc_env=$(printf '%s' "$target" | tr '-' '_') \
     && rustup target add "$target" \
-    && env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=musl-gcc" \
+    && env "CC_$cc_env=musl-gcc" "CARGO_TARGET_${cargo_env}_LINKER=rust-lld" \
         "CARGO_TARGET_${cargo_env}_RUSTFLAGS=-C target-feature=+crt-static" \
         cargo build --release --locked --package dx-codemode-worker --target "$target" \
     && worker="target/$target/release/dx-codemode-worker" \
@@ -49,6 +49,8 @@ RUN arch=$(uname -m) \
     && cp "$worker" target/release/dx-codemode-worker
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+LABEL org.opencontainers.image.description="A fast, personal Rust coding agent"
 
 # bash runs the shell tool, git backs root discovery and worktrees, and
 # bubblewrap is the planning sandbox. ca-certificates is for Git over HTTPS;
