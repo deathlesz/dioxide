@@ -439,8 +439,7 @@ impl LiveProject {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("DX_LOG", "off")
             .env_remove("DX_MODEL")
-            .env_remove("DX_MODE")
-            .env_remove("DX_BASE_URL");
+            .env_remove("DX_MODE");
 
         command
     }

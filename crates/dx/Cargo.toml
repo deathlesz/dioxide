@@ -19,6 +19,7 @@ futures-util.workspace = true
 crossterm.workspace = true
 dx-core.workspace = true
 dx-session.workspace = true
+dx-litellm.workspace = true
 dx-headless.workspace = true
 dx-http.workspace = true
 dx-mcp.workspace = true

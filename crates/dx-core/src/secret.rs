@@ -13,6 +13,7 @@ use zeroize::ZeroizeOnDrop;
 pub const CREDENTIAL_VARIABLES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "OPENCODE_GO_API_KEY",
+    "LITELLM_API_KEY",
     "OPENAI_API_KEY",
     "DX_CHATGPT_USAGE_TOKEN",
     "DX_CHATGPT_ACCOUNT_ID",

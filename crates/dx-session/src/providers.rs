@@ -10,6 +10,7 @@ use dx_chatgpt::ChatGptClient;
 use dx_core::error::ProviderError;
 use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
 use dx_http::ProxyPolicy;
+use dx_litellm::{KeyInfo, LiteLlmClient};
 use dx_opencode::OpenCodeGoClient;
 use dx_openrouter::OpenRouterClient;
 
@@ -17,22 +18,37 @@ use dx_openrouter::OpenRouterClient;
 pub const OPENROUTER: &str = dx_core::route::OPENROUTER;
 /// The provider id OpenCode Go models are tagged with.
 pub const OPENCODE_GO: &str = dx_core::route::OPENCODE_GO;
+/// The provider id LiteLLM models are tagged with.
+pub const LITELLM: &str = dx_core::route::LITELLM;
+
+/// OpenRouter's fixed production endpoint. `dx-openrouter` owns the value; the
+/// constant is repeated here because that crate keeps its `DEFAULT_BASE_URL`
+/// internal.
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
 /// Which client a request is sent to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Route {
     OpenRouter,
     OpencodeGo,
     ChatGpt,
+    Litellm,
 }
 
 impl Route {
-    pub const ALL: [Self; 3] = [Self::OpenRouter, Self::OpencodeGo, Self::ChatGpt];
+    pub const ALL: [Self; 4] = [
+        Self::OpenRouter,
+        Self::OpencodeGo,
+        Self::ChatGpt,
+        Self::Litellm,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::OpenRouter => OPENROUTER,
             Self::OpencodeGo => OPENCODE_GO,
             Self::ChatGpt => dx_core::route::CHATGPT,
+            Self::Litellm => LITELLM,
         }
     }
 
@@ -54,6 +70,7 @@ impl Route {
             Self::OpenRouter => "OpenRouter",
             Self::OpencodeGo => "OpenCode Go",
             Self::ChatGpt => "ChatGPT",
+            Self::Litellm => "LiteLLM",
         }
     }
 }
@@ -66,11 +83,26 @@ pub struct Catalog {
     pub warnings: Vec<String>,
 }
 
+/// One route's installed client entry: provider handle plus any usage client.
+type InstalledRoute = (
+    Option<Arc<dyn Provider>>,
+    Option<Arc<OpenCodeGoClient>>,
+    Option<Arc<LiteLlmClient>>,
+);
+
+/// A built LiteLLM client entry: the provider handle with its cache scope
+/// plus the usage client, ready to install together.
+type LiteLlmClientEntry = (
+    Option<(Arc<dyn Provider>, Option<PathBuf>)>,
+    Option<Arc<LiteLlmClient>>,
+);
+
 /// What one limits read for a route produced.
 pub(crate) enum RouteLimits {
     /// The provider returned its current usage windows.
     Available(dx_opencode::UsageLimits),
     ChatGpt(Vec<dx_chatgpt::UsageWindow>),
+    Litellm(KeyInfo),
     /// The route has no documented read-only subscription quota source.
     Unavailable(&'static str),
     /// The route supports limits, but no credential is active.
@@ -83,20 +115,36 @@ pub(crate) enum RouteLimits {
 const OPENROUTER_LIMITS_UNAVAILABLE: &str =
     "OpenRouter is not a subscription route; subscription limits are not queried";
 
-#[derive(Default)]
 struct Clients {
     entries: BTreeMap<Route, Arc<dyn Provider>>,
     scopes: BTreeMap<Route, PathBuf>,
     generation: u64,
     go_usage: Option<Arc<OpenCodeGoClient>>,
     chatgpt_usage: Option<Arc<ChatGptClient>>,
+    litellm_usage: Option<Arc<LiteLlmClient>>,
+    /// The canonical LiteLLM endpoint installed with the current client. It
+    /// lives beside the entries so the URL and its client can never disagree.
+    litellm_base_url: String,
+}
+
+impl Default for Clients {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            scopes: BTreeMap::new(),
+            generation: 0,
+            go_usage: None,
+            chatgpt_usage: None,
+            litellm_usage: None,
+            litellm_base_url: dx_litellm::DEFAULT_BASE_URL.to_owned(),
+        }
+    }
 }
 
 pub struct RoutingProvider {
     clients: Arc<Mutex<Clients>>,
     publication: Arc<Mutex<()>>,
     cache_root: Option<PathBuf>,
-    openrouter_base_url: String,
     opencode_base_url: String,
     usage_token: Option<dx_core::Secret>,
     usage_account: Option<dx_core::Secret>,
@@ -112,19 +160,23 @@ impl std::fmt::Debug for RoutingProvider {
 impl RoutingProvider {
     pub fn new(settings: &crate::config::Settings) -> Result<Self, ProviderError> {
         let routing = Self {
-            clients: Arc::default(),
+            clients: Arc::new(Mutex::new(Clients {
+                litellm_base_url: settings.litellm_base_url.clone(),
+                ..Clients::default()
+            })),
             publication: Arc::default(),
             cache_root: settings.catalog_cache_root.clone(),
-            openrouter_base_url: settings.base_url.clone(),
             opencode_base_url: crate::config::DEFAULT_OPENCODE_GO_BASE_URL.to_owned(),
             usage_token: settings.chatgpt_usage_token.clone(),
             usage_account: settings.chatgpt_account_id.clone(),
             proxy: settings.proxy.clone(),
         };
         for (route, key) in [
-            (Route::OpenRouter, settings.openrouter_api_key.as_deref()),
-            (Route::OpencodeGo, settings.opencode_go_api_key.as_deref()),
+            (Route::OpenRouter, settings.openrouter_api_key.as_ref()),
+            (Route::OpencodeGo, settings.opencode_go_api_key.as_ref()),
+            (Route::Litellm, settings.litellm_api_key.as_ref()),
         ] {
+            let key = key.map(dx_core::Secret::expose);
             routing.set_credential(route, key)?;
         }
 
@@ -132,6 +184,82 @@ impl RoutingProvider {
             routing.set_chatgpt(path, true)?;
         }
         Ok(routing)
+    }
+
+    /// Replace the LiteLLM endpoint in use and reinstall its client.
+    ///
+    /// Called after a login or logout changes the saved gateway URL. The new
+    /// client and cache scope are built and validated before anything is
+    /// installed; the endpoint, client, and usage client are then swapped
+    /// together under the publication lock, so a rejected URL or client
+    /// leaves the previous endpoint and client in force.
+    pub(crate) fn set_litellm_endpoint(
+        &self,
+        base_url: String,
+        key: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let url = dx_litellm::url::LiteLlmUrl::parse(&base_url)
+            .map_err(|error| ProviderError::Other(error.to_string()))?;
+        let canonical = url.canonical();
+        let (entry, litellm_usage) = self.litellm_entry(key, &canonical, &url)?;
+
+        let _publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        clients.generation += 1;
+        clients.litellm_base_url = canonical;
+        clients.scopes.remove(&Route::Litellm);
+        if let Some((client, scope)) = entry {
+            clients.entries.insert(Route::Litellm, client);
+            clients
+                .scopes
+                .extend(scope.map(|path| (Route::Litellm, path)));
+        } else {
+            clients.entries.remove(&Route::Litellm);
+        }
+        clients.litellm_usage = litellm_usage;
+
+        Ok(())
+    }
+
+    /// Build the LiteLLM client, cache scope, and usage client for one
+    /// endpoint before any of them replaces live state.
+    fn litellm_entry(
+        &self,
+        key: Option<&str>,
+        canonical: &str,
+        url: &dx_litellm::url::LiteLlmUrl,
+    ) -> Result<LiteLlmClientEntry, ProviderError> {
+        let scope = crate::catalog_cache::scope(
+            self.cache_root.as_deref(),
+            Route::Litellm,
+            &url.model_group_info(),
+            "",
+        );
+        let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
+            return Ok((None, None));
+        };
+        let client = Arc::new(LiteLlmClient::with_base_url_and_proxy(
+            canonical,
+            key,
+            &self.proxy,
+        )?);
+        let provider: Arc<dyn Provider> = client.clone();
+
+        Ok((Some((provider, scope)), Some(client)))
+    }
+
+    pub fn litellm_base_url(&self) -> String {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .litellm_base_url
+            .clone()
     }
 
     pub(crate) fn set_chatgpt(
@@ -167,7 +295,7 @@ impl RoutingProvider {
         } else {
             (None, None)
         };
-        self.replace_entry(Route::ChatGpt, entry, None, chatgpt_usage);
+        self.replace_entry(Route::ChatGpt, entry, None, chatgpt_usage, None);
         Ok(())
     }
 
@@ -189,7 +317,6 @@ impl RoutingProvider {
             })),
             publication: Arc::default(),
             cache_root: None,
-            openrouter_base_url: crate::config::DEFAULT_BASE_URL.to_owned(),
             opencode_base_url: dx_opencode::DEFAULT_BASE_URL.to_owned(),
             usage_token: None,
             usage_account: None,
@@ -231,15 +358,19 @@ impl RoutingProvider {
         route: Route,
         key: Option<&str>,
     ) -> Result<(), ProviderError> {
-        let (client, go_usage): (Option<Arc<dyn Provider>>, Option<Arc<OpenCodeGoClient>>) =
+        if route == Route::Litellm {
+            return self.set_litellm_endpoint(self.litellm_base_url(), key);
+        }
+        let (client, go_usage, litellm_usage): InstalledRoute =
             match key.filter(|key| !key.trim().is_empty()) {
                 Some(key) => match route {
                     Route::OpenRouter => (
                         Some(Arc::new(OpenRouterClient::with_base_url_and_proxy(
-                            &self.openrouter_base_url,
+                            OPENROUTER_BASE_URL,
                             key,
                             &self.proxy,
                         )?)),
+                        None,
                         None,
                     ),
                     Route::OpencodeGo => {
@@ -249,21 +380,27 @@ impl RoutingProvider {
                             &self.proxy,
                         )?);
                         let provider: Arc<dyn Provider> = client.clone();
-                        (Some(provider), Some(client))
+                        (Some(provider), Some(client), None)
                     }
-                    Route::ChatGpt => return Err(subscription_unavailable()),
+                    Route::Litellm | Route::ChatGpt => return Err(subscription_unavailable()),
                 },
-                None => (None, None),
+                None => (None, None, None),
             };
         // The cache is keyed by route and endpoint only: a credential never
         // reaches a snapshot path or payload.
         let endpoint = match route {
-            Route::OpenRouter => format!("{}/models", self.openrouter_base_url),
+            Route::OpenRouter => format!("{OPENROUTER_BASE_URL}/models"),
             Route::OpencodeGo => format!("{}/v1/models", self.opencode_base_url),
-            Route::ChatGpt => return Err(subscription_unavailable()),
+            Route::Litellm | Route::ChatGpt => return Err(subscription_unavailable()),
         };
         let scope = crate::catalog_cache::scope(self.cache_root.as_deref(), route, &endpoint, "");
-        self.replace_entry(route, client.map(|client| (client, scope)), go_usage, None);
+        self.replace_entry(
+            route,
+            client.map(|client| (client, scope)),
+            go_usage,
+            None,
+            litellm_usage,
+        );
         Ok(())
     }
 
@@ -273,7 +410,7 @@ impl RoutingProvider {
         route: Route,
         entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
     ) {
-        self.replace_entry(route, entry, None, None);
+        self.replace_entry(route, entry, None, None, None);
     }
 
     fn replace_entry(
@@ -282,6 +419,7 @@ impl RoutingProvider {
         entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
         go_usage: Option<Arc<OpenCodeGoClient>>,
         chatgpt_usage: Option<Arc<ChatGptClient>>,
+        litellm_usage: Option<Arc<LiteLlmClient>>,
     ) {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
@@ -296,6 +434,7 @@ impl RoutingProvider {
         match route {
             Route::OpencodeGo => clients.go_usage = go_usage,
             Route::ChatGpt => clients.chatgpt_usage = chatgpt_usage,
+            Route::Litellm => clients.litellm_usage = litellm_usage,
             Route::OpenRouter => {}
         }
     }
@@ -339,6 +478,21 @@ impl RoutingProvider {
                 };
                 match client.usage_limits().await {
                     Ok(limits) => RouteLimits::Available(limits),
+                    Err(error) => RouteLimits::Failed(error),
+                }
+            }
+            Route::Litellm => {
+                let client = self
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .litellm_usage
+                    .clone();
+                let Some(client) = client else {
+                    return RouteLimits::NotConnected;
+                };
+                match client.key_info().await {
+                    Ok(info) => RouteLimits::Litellm(info),
                     Err(error) => RouteLimits::Failed(error),
                 }
             }
@@ -518,7 +672,7 @@ impl RoutingProvider {
 fn unavailable(route: Route) -> ProviderError {
     match route {
         Route::ChatGpt => subscription_unavailable(),
-        Route::OpenRouter | Route::OpencodeGo => ProviderError::Auth(format!(
+        Route::OpenRouter | Route::OpencodeGo | Route::Litellm => ProviderError::Auth(format!(
             "no {} credential is configured; run `dx login {}` or `/login {}` and try again",
             route.id(),
             route.id(),
@@ -907,9 +1061,11 @@ mod tests {
     fn route_ids_do_not_accept_aliases() {
         assert_eq!(Route::from_id("openrouter"), Some(Route::OpenRouter));
         assert_eq!(Route::from_id("opencode-go"), Some(Route::OpencodeGo));
+        assert_eq!(Route::from_id("litellm"), Some(Route::Litellm));
         assert_eq!(Route::from_id("opencode"), None);
         assert_eq!(Route::OpenRouter.id(), "openrouter");
         assert_eq!(Route::OpencodeGo.id(), "opencode-go");
+        assert_eq!(Route::Litellm.id(), "litellm");
     }
 
     #[test]
@@ -920,6 +1076,7 @@ mod tests {
         // filtered by `Route::id()`, so the two must spell the id the same way.
         assert_eq!(OPENCODE_GO, dx_opencode::PROVIDER_ID);
         assert_eq!(dx_core::route::CHATGPT, dx_chatgpt::PROVIDER_ID);
+        assert_eq!(super::LITELLM, dx_litellm::PROVIDER_ID);
     }
 
     #[tokio::test]
@@ -1015,21 +1172,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invalid_litellm_endpoint_leaves_the_previous_client_and_url_active() {
+        use dx_http::test_support::{FakeServer, Reply};
+
+        let catalog_json = r#"{"data":[{"model_group":"vendor/old"}]}"#;
+        let server = FakeServer::start(vec![Reply::json(catalog_json)]).await;
+        let mut settings = crate::compose::tests::settings();
+        settings.litellm_base_url = format!("{}/v1", server.base_url());
+        settings.litellm_api_key = Some(dx_core::Secret::new("key"));
+        settings.openrouter_api_key = None;
+        let routing = RoutingProvider::new(&settings).unwrap();
+
+        for invalid in [
+            "not a url",
+            "http://user:secret@gw.example.com",
+            "http://gw.example.com/v1?api_key=secret",
+        ] {
+            let error = routing
+                .set_litellm_endpoint(invalid.to_owned(), Some("new-key"))
+                .expect_err("invalid endpoint is refused");
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert_eq!(
+                routing.litellm_base_url(),
+                format!("{}/v1", server.base_url())
+            );
+            assert!(routing.provider_authenticated(Route::Litellm));
+        }
+
+        // The original client still answers on the original endpoint.
+        let found = catalog(&routing).await;
+        assert!(found.warnings.is_empty(), "{found:?}");
+        assert_eq!(found.models[0].id, "vendor/old");
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(
+            server.requests()[0].authorization.as_deref(),
+            Some("Bearer key")
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_is_retained_when_the_provider_credential_is_replaced() {
         use dx_http::test_support::{FakeServer, Reply};
 
-        let catalog_json = r#"{"data":[{"id":"vendor/proxied"}]}"#;
+        let catalog_json = r#"{"data":[{"model_group":"vendor/proxied"}]}"#;
         let origin = FakeServer::start(vec![Reply::status(500, "{}"); 2]).await;
         let proxy = FakeServer::start(vec![Reply::json(catalog_json); 2]).await;
         let mut settings = crate::compose::tests::settings();
-        settings.base_url = origin.base_url();
+        settings.litellm_base_url = origin.base_url();
+        settings.litellm_api_key = Some(dx_core::Secret::new("key"));
+        settings.openrouter_api_key = None;
         settings.proxy = dx_http::ProxyPolicy::parse(&proxy.base_url()).unwrap();
         let routing = RoutingProvider::new(&settings).unwrap();
 
         for credential in ["key", "replacement"] {
             if credential == "replacement" {
                 routing
-                    .set_credential(Route::OpenRouter, Some(credential))
+                    .set_credential(Route::Litellm, Some(credential))
                     .unwrap();
             }
             let found = catalog(&routing).await;
@@ -1041,7 +1239,7 @@ mod tests {
         assert!(
             requests
                 .iter()
-                .all(|request| request.path == format!("{}/models", origin.base_url()))
+                .all(|request| request.path == format!("{}/model_group/info", origin.base_url()))
         );
         assert_eq!(requests[0].authorization.as_deref(), Some("Bearer key"));
         assert_eq!(

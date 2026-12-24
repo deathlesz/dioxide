@@ -31,13 +31,17 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, value_name = "MODE")]
     pub mode: Option<ModeArg>,
 
+    /// Model pin in route:model-id form. Overrides `DX_MODEL` and
+    /// `provider.model` for this run.
+    #[arg(long, global = true, value_name = "MODEL")]
+    pub model: Option<String>,
+
     /// Trust this project's configuration for this run only.
     ///
-    /// Project configuration may define MCP servers, select the provider
-    /// endpoint, or change the network proxy. It is restricted unless the
-    /// project has been trusted, which is normally decided interactively.
-    /// This flag grants that trust without
-    /// recording it, so it is safe in a script.
+    /// Project configuration may define MCP servers, set the LiteLLM gateway
+    /// URL, or change the network proxy. It is restricted unless the project
+    /// has been trusted, which is normally decided interactively. This flag
+    /// grants that trust without recording it, so it is safe in a script.
     #[arg(long, global = true)]
     pub trust_project: bool,
 
@@ -57,6 +61,10 @@ pub enum Command {
     Login {
         #[arg(value_enum)]
         provider: LoginProvider,
+
+        /// Gateway base URL for `litellm`; other routes reject it.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 
     /// Remove a local credential.
@@ -89,6 +97,8 @@ pub enum LoginProvider {
     Openrouter,
     /// Masked API-key entry for OpenCode Go.
     OpencodeGo,
+    /// Gateway URL and masked API-key entry for LiteLLM.
+    Litellm,
 }
 
 #[derive(Debug, Args)]
@@ -100,10 +110,6 @@ pub struct RunArgs {
     /// Output format written to stdout.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
-
-    /// Model pin in route:model-id form.
-    #[arg(long, value_name = "MODEL")]
-    pub model: Option<String>,
 
     /// Maximum model steps in the turn. Unlimited when omitted.
     #[arg(long, value_name = "N")]
@@ -329,8 +335,31 @@ mod tests {
         };
 
         assert_eq!(args.format, OutputFormat::Json);
-        assert_eq!(args.model.as_deref(), Some("vendor/model"));
+        assert_eq!(cli.model.as_deref(), Some("vendor/model"));
         assert_eq!(args.max_steps, Some(4));
+    }
+
+    #[test]
+    fn model_is_a_global_option_for_the_tui_and_every_subcommand() {
+        let cli = Cli::try_parse_from(["dx", "--model", "litellm:vendor/model"]).expect("parses");
+        assert!(cli.command.is_none());
+        assert_eq!(cli.model.as_deref(), Some("litellm:vendor/model"));
+
+        let cli = Cli::try_parse_from([
+            "dx",
+            "--resume",
+            "session-1",
+            "--model",
+            "litellm:vendor/model",
+        ])
+        .expect("parses");
+        assert_eq!(cli.resume.as_deref(), Some("session-1"));
+        assert_eq!(cli.model.as_deref(), Some("litellm:vendor/model"));
+
+        let cli =
+            Cli::try_parse_from(["dx", "run", "go", "--model", "vendor/model"]).expect("parses");
+        assert_eq!(cli.model.as_deref(), Some("vendor/model"));
+        assert!(matches!(cli.command, Some(Command::Run(_))));
     }
 
     #[test]
@@ -365,12 +394,13 @@ mod tests {
             ("chatgpt", LoginProvider::Chatgpt),
             ("openrouter", LoginProvider::Openrouter),
             ("opencode-go", LoginProvider::OpencodeGo),
+            ("litellm", LoginProvider::Litellm),
         ] {
             for subcommand in ["login", "logout"] {
                 let cli = Cli::try_parse_from(["dx", subcommand, argument]).expect("parses");
 
                 let provider = match cli.command {
-                    Some(Command::Login { provider }) | Some(Command::Logout { provider }) => {
+                    Some(Command::Login { provider, .. }) | Some(Command::Logout { provider }) => {
                         provider
                     }
                     other => panic!("expected a credential command, got {other:?}"),
@@ -379,6 +409,17 @@ mod tests {
                 assert_eq!(provider, expected, "{subcommand} {argument}");
             }
         }
+
+        // Only `dx login` takes `--url`, and only for a route that has an endpoint.
+        let cli =
+            Cli::try_parse_from(["dx", "login", "litellm", "--url", "host:4000"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login { url: Some(ref url), .. }) if url == "host:4000"
+        ));
+        let error = Cli::try_parse_from(["dx", "logout", "litellm", "--url", "host:4000"])
+            .expect_err("logout takes no url");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
 
         // The first-party OpenAI API-key route stays retired.
         let error = Cli::try_parse_from(["dx", "login", "openai"]).expect_err("rejected");

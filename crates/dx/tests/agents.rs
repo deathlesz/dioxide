@@ -21,7 +21,7 @@ impl Project {
     fn new(server: &FakeServer) -> Self {
         Self::with_config(
             server,
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
         )
     }
 
@@ -52,10 +52,11 @@ impl Project {
             .env("XDG_STATE_HOME", self.home.path().join("state"))
             .env("XDG_CACHE_HOME", self.home.path().join("cache"))
             .env("XDG_CONFIG_DIRS", self.home.path().join("xdg"))
-            .env("OPENROUTER_API_KEY", "test-key")
+            .env("LITELLM_API_KEY", "test-key")
+            .env_remove("OPENROUTER_API_KEY")
             .env_remove("OPENCODE_GO_API_KEY")
             .env_remove("OPENAI_API_KEY")
-            .env("DX_BASE_URL", &self.base_url)
+            .env("LITELLM_BASE_URL", &self.base_url)
             .env("DX_LOG", "off")
             .env_remove("DX_MODEL")
             .env_remove("DX_MODE")
@@ -92,10 +93,11 @@ impl Project {
             .env("XDG_STATE_HOME", self.home.path().join("state"))
             .env("XDG_CACHE_HOME", self.home.path().join("cache"))
             .env("XDG_CONFIG_DIRS", self.home.path().join("xdg"))
-            .env("OPENROUTER_API_KEY", "test-key")
+            .env("LITELLM_API_KEY", "test-key")
+            .env_remove("OPENROUTER_API_KEY")
             .env_remove("OPENCODE_GO_API_KEY")
             .env_remove("OPENAI_API_KEY")
-            .env("DX_BASE_URL", &self.base_url)
+            .env("LITELLM_BASE_URL", &self.base_url)
             .env("DX_LOG", "off")
             .env_remove("DX_MODEL")
             .env_remove("DX_MODE")
@@ -398,7 +400,7 @@ async fn a_child_runs_on_the_model_effort_and_system_section_its_spec_names() {
                     &json!({ "agents": [
                         {
                             "prompt": "count the files",
-                            "model": "openrouter:vendor/child",
+                            "model": "litellm:vendor/child",
                             "reasoning_effort": "low",
                             "system_prompt": "Child rules."
                         },
@@ -423,7 +425,7 @@ async fn a_child_runs_on_the_model_effort_and_system_section_its_spec_names() {
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
+        "[provider]\nmodel = \"litellm:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
     );
 
     let output = project
@@ -444,7 +446,8 @@ async fn a_child_runs_on_the_model_effort_and_system_section_its_spec_names() {
     let pinned = request_for_prompt(&requests, "count the files");
 
     assert_eq!(pinned.body["model"], json!("vendor/child"));
-    assert_eq!(pinned.body["reasoning"], json!({ "effort": "low" }));
+    assert_eq!(pinned.body["reasoning_effort"], json!("low"));
+    assert!(pinned.body.get("reasoning").is_none(), "{:?}", pinned.body);
     assert_eq!(
         pinned.body["max_tokens"],
         json!(4000),
@@ -475,7 +478,12 @@ async fn a_child_runs_on_the_model_effort_and_system_section_its_spec_names() {
     let inherited = request_for_prompt(&requests, "check the imports");
 
     assert_eq!(inherited.body["model"], json!("vendor/parent"));
-    assert_eq!(inherited.body["reasoning"], json!({ "effort": "high" }));
+    assert_eq!(inherited.body["reasoning_effort"], json!("high"));
+    assert!(
+        inherited.body.get("reasoning").is_none(),
+        "{:?}",
+        inherited.body
+    );
     assert_eq!(
         inherited.body["max_tokens"],
         json!(8192),
@@ -699,7 +707,7 @@ async fn agents_can_be_disabled_by_configuration() {
 
     let disabled = Project::with_config(
         &server_tools,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nenabled = false\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents]\nenabled = false\n",
     );
 
     let output = disabled
@@ -793,7 +801,7 @@ async fn an_unknown_role_is_refused_with_a_useful_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_concurrency_limit_queues_a_second_batch() {
     let config =
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n";
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n";
     // The child is held open so it is still working when the parent asks for a
     // second one. Without the gate the child finishes in microseconds and the
     // slot really is free, which is not the case being tested.
@@ -1000,7 +1008,7 @@ async fn an_isolated_child_works_in_a_worktree_without_touching_the_parent() {
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents.roles.builder]\nisolation = \
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents.roles.builder]\nisolation = \
          \"worktree\"\n",
     )
     .expect("write config");
@@ -1148,7 +1156,7 @@ async fn a_dirty_working_tree_refuses_a_worktree_child() {
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
 
@@ -1228,7 +1236,7 @@ async fn a_batch_that_fails_after_starting_reports_the_started_child_and_creates
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
 
@@ -1545,7 +1553,7 @@ async fn a_resumed_session_gives_a_new_child_an_unused_id() {
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents.roles.builder]\nisolation = \
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents.roles.builder]\nisolation = \
          \"worktree\"\n",
     )
     .expect("write config");
@@ -1856,7 +1864,7 @@ async fn a_builtin_implementer_works_in_a_worktree_on_a_clean_repository() {
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
     // The worktree is created from HEAD, so the config has to be committed for
@@ -1922,7 +1930,7 @@ async fn a_builtin_implementer_refuses_a_dirty_working_tree_without_falling_back
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
 
@@ -2180,7 +2188,7 @@ async fn a_spawn_tools_list_resolves_against_the_roles_tools() {
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents.roles.reader]\ntools = \
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents.roles.reader]\ntools = \
          [\"read_file\", \"bash\"]\n",
     );
 
@@ -2273,7 +2281,7 @@ async fn a_spawn_tools_edit_cannot_readd_a_disabled_tool() {
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[tools]\ndisabled = [\"bash\"]\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[tools]\ndisabled = [\"bash\"]\n",
     );
 
     let output = project
@@ -2346,7 +2354,7 @@ async fn a_role_that_names_a_task_tool_receives_it() {
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents.roles.planner]\ntools = \
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents.roles.planner]\ntools = \
          [\"task_list\"]\n",
     );
 
@@ -2894,7 +2902,7 @@ async fn setting_a_model_keeps_the_conversation_and_switches_the_next_request() 
                 tool_stream(
                     "call-model",
                     "agent_update",
-                    &json!({ "agent": "a1", "model": "openrouter:vendor/child" }),
+                    &json!({ "agent": "a1", "model": "litellm:vendor/child" }),
                 ),
                 6,
             ))
@@ -2922,7 +2930,7 @@ async fn setting_a_model_keeps_the_conversation_and_switches_the_next_request() 
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
+        "[provider]\nmodel = \"litellm:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
     );
 
     let output = project
@@ -2945,7 +2953,7 @@ async fn setting_a_model_keeps_the_conversation_and_switches_the_next_request() 
 
     assert!(
         content.contains(
-            "will use `openrouter:vendor/child` with reasoning effort `high` from its next turn; \
+            "will use `litellm:vendor/child` with reasoning effort `high` from its next turn; \
              its conversation is kept."
         ),
         "{content}"
@@ -2964,7 +2972,8 @@ async fn setting_a_model_keeps_the_conversation_and_switches_the_next_request() 
         .expect("the member's second turn");
 
     assert_eq!(second.body["model"], json!("vendor/child"));
-    assert_eq!(second.body["reasoning"], json!({ "effort": "high" }));
+    assert_eq!(second.body["reasoning_effort"], json!("high"));
+    assert!(second.body.get("reasoning").is_none(), "{:?}", second.body);
     assert_eq!(user_texts(second), ["count the files", "count the tests"]);
     assert!(
         second.body["messages"]
@@ -3015,7 +3024,7 @@ async fn a_model_change_refuses_an_unauthenticated_route_an_unsupported_effort_a
                 tool_stream(
                     "call-narrow",
                     "agent_update",
-                    &json!({ "agent": "a1", "model": "openrouter:vendor/narrow" }),
+                    &json!({ "agent": "a1", "model": "litellm:vendor/narrow" }),
                 ),
                 6,
             ))
@@ -3024,7 +3033,7 @@ async fn a_model_change_refuses_an_unauthenticated_route_an_unsupported_effort_a
                 tool_stream(
                     "call-working",
                     "agent_update",
-                    &json!({ "agent": "a1", "model": "openrouter:vendor/child" }),
+                    &json!({ "agent": "a1", "model": "litellm:vendor/child" }),
                 ),
                 6,
             ))
@@ -3037,7 +3046,7 @@ async fn a_model_change_refuses_an_unauthenticated_route_an_unsupported_effort_a
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
+        "[provider]\nmodel = \"litellm:vendor/parent\"\n\n[agent]\nreasoning_effort = \"high\"\n",
     );
 
     let output = project
@@ -3126,7 +3135,7 @@ async fn a_named_group_spawns_numbered_members_that_queue_and_are_removed_togeth
 
     let project = Project::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents]\nmax_concurrent = 1\n",
     );
 
     let output = project

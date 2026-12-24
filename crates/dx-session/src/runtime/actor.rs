@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use super::discovery::RuntimeDiscovery;
 use super::handle::{Prompt, SessionEvents, SessionHandle, TurnTicket};
 use super::open::{
-    IdleWake, OpenOptions, ResumeRestrictions, SessionError, compose_session, map_session_error,
-    prepare_journal,
+    IdleWake, OpenOptions, OpenTarget, ResumeRestrictions, SessionError, compose_session,
+    map_session_error, prepare_journal,
 };
 use super::processes::ProgressControl;
 use super::requests::{
@@ -192,6 +192,11 @@ pub(super) enum ActorCommand {
     },
     SaveApiKey {
         provider: &'static str,
+        key: dx_core::Secret,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    SaveLitellm {
+        url: Option<String>,
         key: dx_core::Secret,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
@@ -763,6 +768,10 @@ struct ActorState {
     btw: SideQuestions,
     auth_sources: crate::AuthSources,
     auth_generation: u64,
+    /// The canonical LiteLLM URL saved in `auth.json`, mirrored into every
+    /// auth snapshot so a frontend can tell a saved endpoint from the active one.
+    litellm_saved_url: Option<String>,
+    remember_model: bool,
     limits: LimitsController,
     progress_control: ProgressControl,
     progress_task: Option<tokio::task::JoinHandle<()>>,
@@ -1272,6 +1281,23 @@ pub(super) async fn open_with_capacity(
     session.agent.set_snapshot(snapshot.clone());
     let discovery = RuntimeDiscovery::start(&mut session).await;
 
+    // Opening a resumed session in remember mode counts as an applied
+    // selection, so the resumed pin becomes the TUI's remembered model once
+    // the session is open.
+    if options.remember_model
+        && matches!(options.target, OpenTarget::Resume(_))
+        && !session.agent.model().trim().is_empty()
+    {
+        let pin = ModelPin {
+            route: session.selected_route(),
+            model: session.agent.model().to_owned(),
+        };
+        if let Err(message) = crate::last_model::remember_async(options.paths.clone(), pin).await {
+            tracing::warn!(target: "dx::runtime", "{message}");
+            warnings.push(message);
+        }
+    }
+
     let session_id = prepared.journal.id().to_string();
     let project_root = options.settings.root.path.clone();
     let max_image_encoded_bytes = options.settings.max_image_encoded_bytes;
@@ -1282,6 +1308,7 @@ pub(super) async fn open_with_capacity(
     let resume_restrictions = options.capabilities.resume;
     let paths = options.paths.clone();
     let auth_sources = options.services.auth_sources;
+    let remember_model = options.remember_model;
 
     let (queued, queue_paused, attachments, initial_usage) = match prepared.loaded.as_ref() {
         Some(loaded) => (
@@ -1342,6 +1369,18 @@ pub(super) async fn open_with_capacity(
             },
         );
     }
+
+    // The saved URL is only a display copy of what the routing provider already
+    // resolved; a read failure is reported alongside the other startup
+    // warnings instead of being silently dropped, so a corrupted auth.json is
+    // visible rather than a mystery.
+    let litellm_saved_url = match crate::auth::stored_litellm_base_url(&crate::auth::path(&paths)) {
+        Ok(url) => url,
+        Err(error) => {
+            warnings.push(error.to_string());
+            None
+        }
+    };
 
     let watches = Arc::new(WatchHub::new(publisher.epoch()));
     let watches_for_btw = Arc::clone(&watches);
@@ -1422,6 +1461,8 @@ pub(super) async fn open_with_capacity(
         btw: SideQuestions::new(publisher_for_btw, watches_for_btw),
         auth_sources,
         auth_generation: 0,
+        litellm_saved_url,
+        remember_model,
         limits: LimitsController::new(watches_for_limits),
         progress_control,
         progress_task: Some(progress_task),
@@ -1434,6 +1475,7 @@ pub(super) async fn open_with_capacity(
         boundary: Boundary::default(),
         command_rx,
     };
+    state.watches.seed_auth(state.auth_snapshot());
     state.enqueue_initial_publications(initial_queued, initial_attachments);
 
     tokio::spawn(run_actor(state));
@@ -1469,6 +1511,7 @@ async fn run_actor(mut state: ActorState) {
 
         if !state.discovery.pending()
             && state.pending_skill_turn
+            && session_has_model(&state.session)
             && state
                 .pending_publications
                 .has_space(TURN_PUBLICATION_RESERVE + 2)
@@ -1491,6 +1534,7 @@ async fn run_actor(mut state: ActorState) {
             if state.idle_wake == IdleWake::Automatic
                 && state.wake_pending
                 && !state.shutdown.is_suppressed()
+                && session_has_model(&state.session)
                 && state.deliver_automatic_wake().await
             {
                 continue;
@@ -2029,6 +2073,15 @@ impl ActorState {
         self.warming.start(&self.session, emitter);
     }
 
+    fn auth_snapshot(&self) -> super::subscriptions::AuthSnapshot {
+        super::auth::snapshot(
+            &self.auth_sources,
+            self.session.litellm_base_url.clone(),
+            self.session.litellm_base_url_env.is_some(),
+            self.litellm_saved_url.clone(),
+        )
+    }
+
     fn publish_watches_now(&self) {
         publish_watches(
             &self.session,
@@ -2037,8 +2090,7 @@ impl ActorState {
             self.publisher.epoch(),
             &self.session_id,
         );
-        self.watches
-            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.watches.publish_auth(self.auth_snapshot());
         self.watches
             .publish_catalog(self.discovery.catalog_snapshot());
         self.watches.publish_mcp(self.discovery.mcp_snapshot());
@@ -2214,33 +2266,44 @@ impl ActorState {
     async fn apply_credentials(
         &mut self,
         route: Route,
-        api_key: Option<String>,
+        api_key: Option<Secret>,
     ) -> Result<(), SessionError> {
         self.warming.reset().await;
-        if let Err(error) = self.session.set_credential(route, api_key.as_deref()) {
+        let key = api_key.as_ref().map(Secret::expose);
+        if let Err(error) = self.session.set_credential(route, key) {
             return Err(SessionError::InvalidInput(format!(
                 "cannot switch credentials: {error}"
             )));
         }
 
+        self.credential_changed(route, key).await
+    }
+
+    /// Publish auth state and restart catalog discovery after a credential or
+    /// endpoint change already installed on the session.
+    async fn credential_changed(
+        &mut self,
+        route: Route,
+        api_key: Option<&str>,
+    ) -> Result<(), SessionError> {
         if route == Route::ChatGpt {
             return Ok(());
         }
 
         let environment = super::auth::environment_key(route.id()).is_some();
-        let source = match (&api_key, environment) {
+        let source = match (api_key.filter(|key| !key.trim().is_empty()), environment) {
             (Some(_), true) => crate::auth::AuthSource::Environment,
             (Some(_), false) => crate::auth::AuthSource::Stored,
-            (None, _) => crate::auth::AuthSource::Missing,
+            _ => crate::auth::AuthSource::Missing,
         };
         match route {
             Route::OpenRouter => self.auth_sources.openrouter = source,
             Route::OpencodeGo => self.auth_sources.opencode_go = source,
             Route::ChatGpt => {}
+            Route::Litellm => self.auth_sources.litellm = source,
         }
         self.auth_generation = self.auth_generation.wrapping_add(1);
-        self.watches
-            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.watches.publish_auth(self.auth_snapshot());
         self.limits
             .invalidate(AUTH_CHANGED_REASON, self.session.selected_route());
         self.refresh_catalog_after_credentials().await?;
@@ -2276,6 +2339,9 @@ impl ActorState {
         let Some(route) = Route::from_id(provider).filter(|route| route.stores_api_key()) else {
             return Ok(());
         };
+        if route == Route::Litellm {
+            return self.save_litellm_command(None, key).await;
+        }
         self.require_space(3)?;
         let paths = self.paths.clone();
         let active =
@@ -2286,6 +2352,123 @@ impl ActorState {
                 })?
                 .map_err(SessionError::InvalidInput)?;
         self.apply_credentials(route, active).await
+    }
+
+    /// Save the LiteLLM key and optional normalized gateway URL, then install
+    /// the effective endpoint and key on the live routing provider.
+    ///
+    /// The credential is written before the endpoint is installed, because the
+    /// client needs the committed key to be built. If the install then fails,
+    /// the previous slot is restored so `auth.json` and the live session never
+    /// disagree.
+    async fn save_litellm_command(
+        &mut self,
+        url: Option<String>,
+        key: Secret,
+    ) -> Result<(), SessionError> {
+        self.require_space(3)?;
+        let env_url = self.session.litellm_base_url_env.clone();
+        let fallback = self.session.litellm_config_base_url.clone();
+        let paths = self.paths.clone();
+        let (previous, credentials) = tokio::task::spawn_blocking(move || {
+            let previous = crate::auth::stored_litellm_slot(&crate::auth::path(&paths))
+                .map_err(|error| error.to_string())?;
+            let credentials =
+                super::auth::save_litellm_key(&paths, key, url, env_url.as_deref(), &fallback)?;
+
+            Ok::<_, String>((previous, credentials))
+        })
+        .await
+        .map_err(|error| SessionError::Storage(format!("credential save task failed: {error}")))?
+        .map_err(SessionError::InvalidInput)?;
+
+        self.warming.reset().await;
+        let key = credentials.key.as_ref().map(Secret::expose);
+        if let Err(error) = self
+            .session
+            .set_litellm_endpoint(credentials.url.clone(), key)
+        {
+            let paths = self.paths.clone();
+            let rollback = tokio::task::spawn_blocking(move || {
+                crate::auth::restore_litellm(&crate::auth::path(&paths), &previous)
+            })
+            .await;
+
+            if let Ok(Err(restore_error)) = rollback {
+                tracing::warn!(target: "dx::runtime", "could not restore the saved LiteLLM credential: {restore_error}");
+            }
+
+            return Err(SessionError::InvalidInput(format!(
+                "cannot install the LiteLLM endpoint: {error}"
+            )));
+        }
+        self.litellm_saved_url = credentials.stored_url;
+        self.credential_changed(Route::Litellm, key).await
+    }
+
+    async fn logout_command(&mut self, provider: String) -> Result<(), SessionError> {
+        let Some(route) = crate::model_select::route(&provider) else {
+            return Err(SessionError::InvalidInput(format!(
+                "unknown provider `{provider}`; use `litellm`, `openrouter`, `opencode-go`, or \
+                 `chatgpt`"
+            )));
+        };
+        self.require_space(4)?;
+        if route == Route::ChatGpt {
+            super::auth::logout_chatgpt(&self.paths)
+                .await
+                .map_err(SessionError::InvalidInput)?;
+            self.update_chatgpt(false).await?;
+            return Ok(());
+        }
+
+        if route == Route::Litellm {
+            self.warming.reset().await;
+            let env_url = self.session.litellm_base_url_env.clone();
+            let fallback = self.session.litellm_config_base_url.clone();
+            let previous = crate::auth::stored_litellm_slot(&crate::auth::path(&self.paths))
+                .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
+            let credentials =
+                super::auth::remove_litellm_key(&self.paths, env_url.as_deref(), &fallback)
+                    .await
+                    .map_err(SessionError::InvalidInput)?;
+            let key = credentials.key.as_ref().map(Secret::expose);
+            if let Err(error) = self
+                .session
+                .set_litellm_endpoint(credentials.url.clone(), key)
+            {
+                crate::auth::restore_litellm(&crate::auth::path(&self.paths), &previous)
+                    .map_err(|restore_error| {
+                        SessionError::InvalidInput(format!(
+                            "cannot install the LiteLLM endpoint ({error}) and could not restore                              the saved credential: {restore_error}"
+                        ))
+                    })?;
+
+                return Err(SessionError::InvalidInput(format!(
+                    "cannot install the LiteLLM endpoint: {error}"
+                )));
+            }
+            self.litellm_saved_url = credentials.stored_url;
+            self.credential_changed(Route::Litellm, key).await?;
+            if let Some((variable, _)) = crate::auth::environment_credential(route.id())
+                && self.pending_publications.has_space(1)
+            {
+                self.enqueue_warning(format!("{variable} is set, so the session stays connected"));
+            }
+            return Ok(());
+        }
+
+        let environment = super::auth::remove_api_key(&self.paths, route)
+            .await
+            .map_err(SessionError::InvalidInput)?;
+        self.apply_credentials(route, environment).await?;
+        if let Some((variable, _)) = crate::auth::environment_credential(route.id())
+            && self.pending_publications.has_space(1)
+        {
+            self.enqueue_warning(format!("{variable} is set, so the session stays connected"));
+        }
+
+        Ok(())
     }
 
     async fn update_chatgpt(&mut self, connected: bool) -> Result<(), SessionError> {
@@ -2303,8 +2486,7 @@ impl ActorState {
             crate::auth::AuthSource::Missing
         };
         self.auth_generation = self.auth_generation.wrapping_add(1);
-        self.watches
-            .publish_auth(super::auth::snapshot(&self.auth_sources));
+        self.watches.publish_auth(self.auth_snapshot());
         self.limits
             .invalidate(AUTH_CHANGED_REASON, self.session.selected_route());
         self.refresh_catalog_after_credentials().await?;
@@ -2314,34 +2496,6 @@ impl ActorState {
             crate::chatgpt_auth::SIGNED_OUT
         };
         self.enqueue_warning(message.to_owned());
-
-        Ok(())
-    }
-
-    async fn logout_command(&mut self, provider: String) -> Result<(), SessionError> {
-        let Some(route) = crate::model_select::route(&provider) else {
-            return Err(SessionError::InvalidInput(format!(
-                "unknown provider `{provider}`; use `openrouter`, `opencode-go`, or `chatgpt`"
-            )));
-        };
-        self.require_space(4)?;
-        if route == Route::ChatGpt {
-            super::auth::logout_chatgpt(&self.paths)
-                .await
-                .map_err(SessionError::InvalidInput)?;
-            self.update_chatgpt(false).await?;
-            return Ok(());
-        }
-
-        let environment = super::auth::remove_api_key(&self.paths, route)
-            .await
-            .map_err(SessionError::InvalidInput)?;
-        self.apply_credentials(route, environment).await?;
-        if let Some((variable, _)) = crate::auth::environment_credential(route.id())
-            && self.pending_publications.has_space(1)
-        {
-            self.enqueue_warning(format!("{variable} is set, so the session stays connected"));
-        }
 
         Ok(())
     }
@@ -2873,6 +3027,12 @@ impl ActorState {
     }
 
     async fn btw_ask(&mut self, id: u64, question: String) -> Result<(), SessionError> {
+        if !session_has_model(&self.session) {
+            return Err(SessionError::InvalidInput(
+                self.no_model_message("asking a side question"),
+            ));
+        }
+
         super::side::ask_idle(&mut self.btw, &self.session, id, question).await;
         Ok(())
     }
@@ -2909,10 +3069,12 @@ impl ActorState {
 
         let model = self.session.agent.model().to_owned();
         let effort = self.session.agent.reasoning_effort();
+        let pin = (!model.trim().is_empty())
+            .then(|| format!("{}:{model}", self.session.selected_route().id()));
         let pending = SessionJournal::pending(
             &self.paths,
             &self.project_root,
-            Some(format!("{}:{model}", self.session.selected_route().id())),
+            pin,
             mode,
             effort,
             None,
@@ -3205,10 +3367,12 @@ impl ActorState {
         };
         let model = self.session.agent.model().to_owned();
         let effort = self.session.agent.reasoning_effort();
+        let pin = (!model.trim().is_empty())
+            .then(|| format!("{}:{model}", self.session.selected_route().id()));
         let pending = SessionJournal::pending(
             &self.paths,
             &self.project_root,
-            Some(format!("{}:{model}", self.session.selected_route().id())),
+            pin,
             self.session.mode,
             effort,
             None,
@@ -3289,7 +3453,7 @@ impl ActorState {
     async fn prepare_handoff(&mut self) -> Result<TurnSpec, SessionError> {
         if !session_has_model(&self.session) {
             return Err(SessionError::InvalidInput(
-                "no model is selected: choose one with /model before handing off".into(),
+                self.no_model_message("handing off"),
             ));
         }
         if let Some(message) = self.discovery.pending_message() {
@@ -3384,8 +3548,7 @@ impl ActorState {
                 };
                 if !session_has_model(&self.session) {
                     return Err(SessionError::InvalidInput(
-                        "no model is selected: choose one with /model before starting a swarm"
-                            .into(),
+                        self.no_model_message("starting a swarm"),
                     ));
                 }
                 if let Some(message) = self.discovery.pending_message() {
@@ -3726,6 +3889,17 @@ impl ActorState {
                 reply: response,
             } => {
                 let result = self.save_api_key_command(provider, key).await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::SaveLitellm {
+                url,
+                key,
+                reply: response,
+            } => {
+                let result = self.save_litellm_command(url, key).await;
                 if result.is_ok() {
                     self.shutdown.rearm();
                 }
@@ -4072,6 +4246,22 @@ impl ActorState {
         }
     }
 
+    /// The actionable error for an action that needs a selected model.
+    ///
+    /// A prompt without credentials or without a model must name the next
+    /// step: `/login` when no provider credential is configured, and `/model`
+    /// for the missing selection itself.
+    fn no_model_message(&self, action: &str) -> String {
+        if self.session.has_credentials {
+            format!("no model is selected: choose one with /model before {action}")
+        } else {
+            format!(
+                "no model is selected and no provider credentials are configured: sign in with \
+                 /login and choose a model with /model before {action}"
+            )
+        }
+    }
+
     async fn submit_idle(
         &mut self,
         prompt: Prompt,
@@ -4090,7 +4280,7 @@ impl ActorState {
             reply(
                 response,
                 Err(SessionError::InvalidInput(
-                    "no model is selected: choose one with /model before sending a prompt".into(),
+                    self.no_model_message("sending a prompt"),
                 )),
             );
             return;
@@ -4233,7 +4423,7 @@ impl ActorState {
             reply(
                 response,
                 Err(SessionError::InvalidInput(
-                    "no model is selected: choose one with /model before sending a prompt".into(),
+                    self.no_model_message("sending a prompt"),
                 )),
             );
             return;
@@ -4453,6 +4643,7 @@ impl ActorState {
         }
 
         let warning = self.session.install_model_selection(selection);
+        self.remember_selected_model(&pin).await;
 
         if let Some(message) = warning {
             self.enqueue_warning(message);
@@ -4468,6 +4659,28 @@ impl ActorState {
         self.publish_watches_now();
 
         Ok(())
+    }
+
+    /// Persist the applied selection as the TUI's remembered model, reporting
+    /// a write failure as a warning rather than failing the selection.
+    ///
+    /// The write is awaited so selections are ordered and a fast shutdown
+    /// cannot drop the last one. A failure reaches the user the same way a
+    /// startup resume's failure does, instead of only the log file.
+    async fn remember_selected_model(&mut self, pin: &ModelPin) {
+        if !self.remember_model {
+            return;
+        }
+
+        let paths = self.paths.clone();
+        let pin = pin.clone();
+
+        if let Err(message) = crate::last_model::remember_async(paths, pin).await {
+            tracing::warn!(target: "dx::runtime", "{message}");
+            if self.pending_publications.has_space(1) {
+                self.enqueue_warning(message);
+            }
+        }
     }
 
     async fn resume_session(&mut self, id: SessionId) -> Result<(), SessionError> {
@@ -4603,6 +4816,7 @@ impl ActorState {
         let model_changed = self.session.selected_route() != policy.pin.route
             || self.session.agent.model() != policy.pin.model;
         let _ = self.session.install_model_selection(selection);
+        self.remember_selected_model(&policy.pin).await;
         let selection_warning = self.session.take_selection_warning();
         self.session.agent.set_mode(policy.mode);
         self.session.mode = policy.mode;
@@ -4762,7 +4976,7 @@ impl ActorState {
     }
 
     async fn take_queued_turn(&mut self) -> Option<TurnSpec> {
-        if self.discovery.pending() {
+        if self.discovery.pending() || !session_has_model(&self.session) {
             return None;
         }
 
@@ -6059,6 +6273,9 @@ impl ActiveTurns<'_> {
                 reply(response, Ok(()));
             }
             ActorCommand::SaveApiKey {
+                reply: response, ..
+            }
+            | ActorCommand::SaveLitellm {
                 reply: response, ..
             }
             | ActorCommand::ChatGptLogin { reply: response }

@@ -580,7 +580,7 @@ async fn rewind_refuses_while_a_turn_is_running() {
 #[tokio::test]
 async fn rewind_refuses_while_discovery_is_pending() {
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         Reply::json("{}"),
@@ -1096,7 +1096,7 @@ async fn fork_copies_evidence_images_audit_and_projection_without_side_state() {
 }
 
 #[tokio::test]
-async fn fork_updates_the_provider_session_id_for_the_next_request() {
+async fn fork_preserves_history_for_the_next_request() {
     let server = TestServer::start(vec![text_reply("forked reply")]).await;
     let fixture = Fixture::new();
     let id = create_journal(
@@ -1126,12 +1126,14 @@ async fn fork_updates_the_provider_session_id_for_the_next_request() {
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
-    assert_eq!(request.body["session_id"], json!(fork_id));
-    assert_ne!(request.body["session_id"], json!(id.to_string()));
+    // LiteLLM carries no per-session header or session_id field; the fork is
+    // visible in its own journal, which the next request's history follows.
+    assert_eq!(request.body["model"], json!("vendor/model-a"));
     assert_eq!(
         request_texts(request),
         vec!["first prompt", "first reply", "next question"]
     );
+    assert_ne!(fork_id, id.to_string());
     assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
     let loaded = load_read_only(
         &fixture.paths,
@@ -1308,18 +1310,14 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
 
     let models = json!({"data": [
         {
-            "id": "vendor/model-a",
-            "name": "Model A",
-            "context_length": 64000,
-            "supported_parameters": ["reasoning"],
-            "reasoning": {"supported_efforts": ["low"]}
+            "model_group": "vendor/model-a",
+            "max_input_tokens": 64000,
+            "supported_reasoning_efforts": ["low"]
         },
         {
-            "id": "vendor/model-b",
-            "name": "Model B",
-            "context_length": 128000,
-            "supported_parameters": ["reasoning"],
-            "reasoning": {"supported_efforts": ["medium"]}
+            "model_group": "vendor/model-b",
+            "max_input_tokens": 128000,
+            "supported_reasoning_efforts": ["medium"]
         }
     ]})
     .to_string();
@@ -1351,7 +1349,7 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
     let saved = SessionJournal::create(
         &fixture.paths,
         &fixture.project,
-        Some("openrouter:vendor/model-b".to_owned()),
+        Some("litellm:vendor/model-b".to_owned()),
         Mode::Coding,
         ReasoningEffort::Max,
         Arc::clone(&fixture.ledger),
@@ -1595,11 +1593,9 @@ async fn resume_matches_fresh_start_state_and_advances_epoch_once() {
 
     let models = json!({"data": [
         {
-            "id": "vendor/model-a",
-            "name": "Model A",
-            "context_length": 64000,
-            "supported_parameters": ["reasoning"],
-            "reasoning": {"supported_efforts": ["low"]}
+            "model_group": "vendor/model-a",
+            "max_input_tokens": 64000,
+            "supported_reasoning_efforts": ["low"]
         }
     ]})
     .to_string();
@@ -1695,10 +1691,11 @@ async fn resume_matches_fresh_start_state_and_advances_epoch_once() {
 
 #[tokio::test]
 async fn limits_open_on_current_route_and_invalidate_on_model_change() {
-    use crate::runtime::subscriptions::LimitsView;
+    use crate::runtime::subscriptions::{LimitUnit, LimitsView};
 
+    let key_info = r#"{"info":{"spend":"1.5","max_budget":"10","budget_reset_at":1750000000}}"#;
     let server = TestServer::start_with_models(
-        vec![text_reply("unused")],
+        vec![Reply::json(key_info)],
         &["vendor/model-a", "vendor/model-b"],
     )
     .await;
@@ -1716,26 +1713,40 @@ async fn limits_open_on_current_route_and_invalidate_on_model_change() {
         limits
             .wait_for(|snapshot| {
                 snapshot.value.request_id == 1
-                    && matches!(&snapshot.value.view, LimitsView::Unavailable { reason } if reason.contains("OpenRouter"))
+                    && matches!(&snapshot.value.view, LimitsView::Available { .. })
             })
             .await
             .expect("limits watcher stays open")
     })
     .await
-    .expect("openrouter limits publish unavailable");
-    assert_eq!(limits.borrow().value.route.as_deref(), Some("openrouter"));
-    assert!(
-        server.requests().is_empty(),
-        "opening limits must not query an unsupported route"
+    .expect("litellm limits publish the key budget");
+    assert_eq!(limits.borrow().value.route.as_deref(), Some("litellm"));
+    let window = match &limits.borrow().value.view {
+        LimitsView::Available { windows } => {
+            assert_eq!(windows.len(), 1);
+            windows[0].clone()
+        }
+        other => panic!("expected an available key budget: {other:?}"),
+    };
+    assert_eq!(window.name, "Budget");
+    assert_eq!(window.unit, LimitUnit::Usd);
+    assert_eq!(window.used_percent, Some(15));
+    assert_eq!(window.amount_used.as_deref(), Some("1.5"));
+    assert_eq!(window.amount_limit.as_deref(), Some("10"));
+    assert_eq!(window.reset_at, Some(1_750_000_000));
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "the key info read reached the gateway"
     );
 
     let duplicate_version = limits.borrow().version;
     handle.open_usage_limits(1).await.expect("duplicate open");
 
     assert_eq!(limits.borrow().version, duplicate_version);
-    assert!(server.requests().is_empty());
+    assert_eq!(server.requests().len(), 1);
 
-    let pin = crate::model_select::ModelPin::parse("openrouter:vendor/model-b").unwrap();
+    let pin = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
     handle.set_model(pin).await.expect("model changes");
     tokio::time::timeout(Duration::from_secs(5), async {
         limits
@@ -1748,8 +1759,8 @@ async fn limits_open_on_current_route_and_invalidate_on_model_change() {
     })
     .await
     .expect("model change invalidates open limits");
-    assert_eq!(limits.borrow().value.route.as_deref(), Some("openrouter"));
-    assert!(server.requests().is_empty());
+    assert_eq!(limits.borrow().value.route.as_deref(), Some("litellm"));
+    assert_eq!(server.requests().len(), 1);
     handle.close_usage_limits(1).await.expect("limits close");
     handle.shutdown().await.expect("shutdown");
 }
@@ -2368,7 +2379,7 @@ async fn skill_discovery_never_starts_a_turn_in_an_adopted_session() {
     for resume in [true, false] {
         let gate = Arc::new(Notify::new());
         let server = FakeServer::start(vec![
-            Reply::json(json!({"data":[{"id":"vendor/model-a"}]}).to_string())
+            Reply::json(json!({"data":[{"model_group":"vendor/model-a"}]}).to_string())
                 .with_gate(Arc::clone(&gate)),
             text_reply("only requested"),
             text_reply("extra"),
@@ -2461,12 +2472,12 @@ async fn limits_resume_invalidates_delayed_supported_route() {
     handle.resume(target).await.unwrap();
     assert_eq!(
         handle.observe_state().await.unwrap().route.as_deref(),
-        Some("openrouter")
+        Some("litellm")
     );
     gate.notify_one();
     go.wait_for_served(1).await;
     assert_eq!(limits.borrow().epoch, 2);
-    assert_eq!(limits.borrow().value.route.as_deref(), Some("openrouter"));
+    assert_eq!(limits.borrow().value.route.as_deref(), Some("litellm"));
     assert!(
         matches!(&limits.borrow().value.view, LimitsView::Unavailable {reason} if reason.contains("model changed")),
         "{:?}",

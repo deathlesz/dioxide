@@ -56,11 +56,11 @@ impl Project {
             json!({"tool_calls":[{"index":0,"id":"read","function":{"name":"read_file","arguments":json!({"path":"sample.txt"}).to_string()}}]}),
             "tool_calls",
         );
-        let models = Reply::json(r#"{"data":[{"id":"vendor/model-a"}]}"#);
+        let models = Reply::json(r#"{"data":[{"model_group":"vendor/model-a"}]}"#);
         let server = FakeServer::start([models, read].into_iter().chain(replies).collect()).await;
         let env = EnvSource::Map(BTreeMap::from([
-            ("OPENROUTER_API_KEY".into(), "test-key".into()),
-            ("DX_BASE_URL".into(), server.base_url()),
+            ("LITELLM_API_KEY".into(), "test-key".into()),
+            ("LITELLM_BASE_URL".into(), server.base_url()),
             (
                 "XDG_STATE_HOME".into(),
                 base.join("state").to_str().unwrap().into(),
@@ -92,7 +92,7 @@ impl Project {
             ),
         )
         .unwrap();
-        settings.model = Some("openrouter:vendor/model-a".into());
+        settings.model = Some("litellm:vendor/model-a".into());
         settings.mode = Mode::Coding;
         OpenOptions {
             settings,
@@ -100,6 +100,7 @@ impl Project {
             target,
             explicit_model: true,
             explicit_mode: true,
+            remember_model: false,
             capabilities: Default::default(),
             services: Services {
                 auth_sources: Default::default(),

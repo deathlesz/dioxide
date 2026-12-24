@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 const BASELINE_KEY: &str = "sk-or-doctor-baseline-SECRET-0123456789";
 const STORED_OR_KEY: &str = "sk-or-stored-SECRET-0123456789";
 const STORED_GO_KEY: &str = "oc_sk-stored-SECRET-0123456789";
+const STORED_LITELLM_KEY: &str = "sk-litellm-stored-SECRET-0123456789";
 const CHATGPT_ACCESS: &str = "ACCESS-SECRET-SENTINEL-0123456789";
 const CHATGPT_REFRESH: &str = "REFRESH-SECRET-SENTINEL-0123456789";
 const MCP_TOKEN: &str = "MCP-TOKEN-SECRET-SENTINEL";
@@ -75,10 +76,11 @@ impl DoctorFixture {
             .env("TERM", "xterm-256color")
             .env_remove("OPENCODE_GO_API_KEY")
             .env_remove("OPENAI_API_KEY")
+            .env_remove("LITELLM_API_KEY")
+            .env_remove("LITELLM_BASE_URL")
             .env_remove("DX_CHATGPT_USAGE_TOKEN")
             .env_remove("DX_CHATGPT_ACCOUNT_ID")
             .env_remove("DX_MODE")
-            .env_remove("DX_BASE_URL")
             .env_remove("DX_IMAGE_PROTOCOL")
             .env_remove("TMUX")
             .env_remove("TERM_PROGRAM")
@@ -520,6 +522,7 @@ fn stored_credentials_are_reported_and_never_printed() {
         "version": 1,
         "openrouter": {"api_key": STORED_OR_KEY},
         "opencode_go": {"api_key": STORED_GO_KEY},
+        "litellm": {"api_key": STORED_LITELLM_KEY},
         "chatgpt": {
             "host_id": "urn:uuid:doctor-test",
             "operation": "operation-1",
@@ -564,12 +567,14 @@ fn stored_credentials_are_reported_and_never_printed() {
         credentials["data"]["sources"]["opencode_go"],
         json!("stored")
     );
+    assert_eq!(credentials["data"]["sources"]["litellm"], json!("stored"));
     assert_eq!(credentials["data"]["sources"]["chatgpt"], json!("stored"));
     assert_no_secret(
         &output,
         &[
             STORED_OR_KEY,
             STORED_GO_KEY,
+            STORED_LITELLM_KEY,
             CHATGPT_ACCESS,
             CHATGPT_REFRESH,
             BASELINE_KEY,
@@ -588,7 +593,7 @@ fn stored_credentials_are_reported_and_never_printed() {
 
     assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
     assert!(
-        text.contains("openrouter: stored; opencode-go: stored; chatgpt: stored"),
+        text.contains("litellm: stored; openrouter: stored; opencode-go: stored; chatgpt: stored"),
         "{text}"
     );
     assert_no_secret(
@@ -631,10 +636,13 @@ fn environment_credentials_win_and_secrets_never_appear() {
         credentials["data"]["sources"]["opencode_go"],
         json!("missing")
     );
+    assert_eq!(credentials["data"]["sources"]["litellm"], json!("missing"));
     let detail = credentials["detail"].as_str().unwrap_or_default();
 
     assert!(
-        detail.contains("OPENCODE_GO_API_KEY") && detail.contains("dx login chatgpt"),
+        detail.contains("OPENCODE_GO_API_KEY")
+            && detail.contains("LITELLM_API_KEY")
+            && detail.contains("dx login chatgpt"),
         "{detail}"
     );
     assert_no_secret(&output, &[STORED_OR_KEY, BASELINE_KEY]);
@@ -663,6 +671,7 @@ fn missing_credentials_fail_with_guidance() {
     assert!(
         detail.contains("OPENROUTER_API_KEY")
             && detail.contains("OPENCODE_GO_API_KEY")
+            && detail.contains("LITELLM_API_KEY")
             && detail.contains("dx login"),
         "{detail}"
     );

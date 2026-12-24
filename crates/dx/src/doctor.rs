@@ -433,10 +433,13 @@ fn check_credentials(paths: &StatePaths) -> Check {
     let env = EnvSource::Process;
     let openrouter_env = env.get("OPENROUTER_API_KEY");
     let opencode_env = env.get("OPENCODE_GO_API_KEY");
-    let resolved = (|| -> Result<(AuthSource, AuthSource, AuthSource), String> {
+    let litellm_env = env.get("LITELLM_API_KEY");
+    let resolved = (|| -> Result<(AuthSource, AuthSource, AuthSource, AuthSource), String> {
         let openrouter = auth::resolve(paths, auth::OPENROUTER, openrouter_env.as_deref())
             .map_err(|error| error.to_string())?;
         let opencode_go = auth::resolve(paths, auth::OPENCODE_GO, opencode_env.as_deref())
+            .map_err(|error| error.to_string())?;
+        let litellm = auth::resolve(paths, auth::LITELLM, litellm_env.as_deref())
             .map_err(|error| error.to_string())?;
         let chatgpt_source =
             if auth::chatgpt_connected(&auth_path).map_err(|error| error.to_string())? {
@@ -445,10 +448,15 @@ fn check_credentials(paths: &StatePaths) -> Check {
                 AuthSource::Missing
             };
 
-        Ok((openrouter.source, opencode_go.source, chatgpt_source))
+        Ok((
+            openrouter.source,
+            opencode_go.source,
+            litellm.source,
+            chatgpt_source,
+        ))
     })();
 
-    let (openrouter, opencode_go, chatgpt) = match resolved {
+    let (openrouter, opencode_go, litellm, chatgpt) = match resolved {
         Ok(sources) => sources,
         Err(error) => {
             return Check::fail(
@@ -463,7 +471,8 @@ fn check_credentials(paths: &StatePaths) -> Check {
         }
     };
     let summary = format!(
-        "openrouter: {}; opencode-go: {}; chatgpt: {}",
+        "litellm: {}; openrouter: {}; opencode-go: {}; chatgpt: {}",
+        source_label(litellm),
         source_label(openrouter),
         source_label(opencode_go),
         source_label(chatgpt)
@@ -471,12 +480,13 @@ fn check_credentials(paths: &StatePaths) -> Check {
     let data = json!({
         "auth_file": auth_path.display().to_string(),
         "sources": {
+            "litellm": source_label(litellm),
             "openrouter": source_label(openrouter),
             "opencode_go": source_label(opencode_go),
             "chatgpt": source_label(chatgpt),
         },
     });
-    let present = [openrouter, opencode_go, chatgpt]
+    let present = [openrouter, opencode_go, litellm, chatgpt]
         .into_iter()
         .filter(|source| *source != AuthSource::Missing)
         .count();
@@ -486,8 +496,9 @@ fn check_credentials(paths: &StatePaths) -> Check {
             "credentials",
             "no usable credentials are configured",
             Some(
-                "set OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, or run `dx login openrouter`, \
-                 `dx login opencode-go`, or `dx login chatgpt`"
+                "set LITELLM_API_KEY, OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, or run \
+                 `dx login litellm`, `dx login openrouter`, `dx login opencode-go`, or \
+                 `dx login chatgpt`"
                     .to_owned(),
             ),
             data,
@@ -495,6 +506,10 @@ fn check_credentials(paths: &StatePaths) -> Check {
     }
 
     let mut missing = Vec::new();
+
+    if litellm == AuthSource::Missing {
+        missing.push("litellm (set LITELLM_API_KEY or run `dx login litellm`)");
+    }
 
     if openrouter == AuthSource::Missing {
         missing.push("openrouter (set OPENROUTER_API_KEY or run `dx login openrouter`)");
@@ -739,7 +754,10 @@ fn check_config_and_trust(
         root.clone(),
         launch_dir.to_path_buf(),
         &config_paths,
-        &CliOverrides::default(),
+        &CliOverrides {
+            model: cli.model.clone(),
+            ..CliOverrides::default()
+        },
         &EnvSource::Process,
         false,
         (&snapshot, effective_trust),
@@ -909,7 +927,7 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
     if model.is_none() {
         detail_parts.push(
             "no model configured: pass --model, set DX_MODEL, or set provider.model (headless \
-             runs require one; the TUI uses DEFAULT_MODEL)"
+             runs require one; the TUI starts without a model and remembers the last selection)"
                 .to_owned(),
         );
     }

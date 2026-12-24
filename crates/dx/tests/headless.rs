@@ -30,7 +30,7 @@ impl Project {
         std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
         std::fs::write(
             dir.path().join(".dx/config.toml"),
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
         )
         .expect("write config");
 
@@ -101,10 +101,11 @@ impl Project {
             .env("XDG_STATE_HOME", self.home.path().join("state"))
             .env("XDG_CACHE_HOME", self.home.path().join("cache"))
             .env("XDG_CONFIG_DIRS", self.home.path().join("xdg"))
-            .env("OPENROUTER_API_KEY", "test-key")
+            .env("LITELLM_API_KEY", "test-key")
+            .env_remove("OPENROUTER_API_KEY")
             .env_remove("OPENCODE_GO_API_KEY")
             .env_remove("OPENAI_API_KEY")
-            .env("DX_BASE_URL", &self.base_url)
+            .env("LITELLM_BASE_URL", &self.base_url)
             .env("DX_LOG", "off")
             .env_remove("DX_TEST_CODEMODE_WORKER")
             .env_remove("DX_TEST_CODEMODE_PROBE")
@@ -226,7 +227,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
     let project = Project::new(&server);
     project
         .command()
-        .args(["run", "go", "--model", "openrouter:vendor/test-model"])
+        .args(["run", "go", "--model", "litellm:vendor/test-model"])
         .assert()
         .success();
     assert_eq!(server.requests()[0].body["model"], "vendor/test-model");
@@ -240,14 +241,14 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .file_name();
     project
         .command()
-        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("LITELLM_API_KEY")
         .args(["--resume", id.to_str().unwrap(), "run", "continue"])
         .assert()
         .failure()
         .stderr(
-            predicates::str::contains("no openrouter credential")
-                .and(predicates::str::contains("dx login openrouter"))
-                .and(predicates::str::contains("/login openrouter")),
+            predicates::str::contains("no litellm credential")
+                .and(predicates::str::contains("dx login litellm"))
+                .and(predicates::str::contains("/login litellm")),
         );
     project
         .command()
@@ -264,6 +265,10 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .stderr(predicates::str::contains(
             "ChatGPT subscription requires sign-in",
         ));
+    // Resume follows the session's saved pin when configuration does not
+    // choose one (a configured model outranks the saved pin).
+    project.write(".dx/config.toml", "[provider]\n");
+
     let journal = project
         .home
         .path()
@@ -271,7 +276,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .join(&id)
         .join("journal.jsonl");
     let baseline = std::fs::read_to_string(&journal).unwrap();
-    assert!(baseline.contains(r#""provider":"openrouter""#));
+    assert!(baseline.contains(r#""provider":"litellm""#));
     for (route, message) in [
         ("chatgpt", "ChatGPT subscription requires sign-in"),
         ("openai", "unsupported billing route"),
@@ -279,7 +284,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         std::fs::write(
             &journal,
             baseline.replace(
-                r#""provider":"openrouter""#,
+                r#""provider":"litellm""#,
                 &format!(r#""provider":"{route}""#),
             ),
         )
@@ -312,7 +317,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
             "run",
             "continue",
             "--model",
-            "openrouter:vendor/test-model",
+            "litellm:vendor/test-model",
         ])
         .assert()
         .failure()
@@ -396,6 +401,7 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
     for (route, key, label) in [
         ("openrouter", "sk-or-piped-key", "OpenRouter"),
         ("opencode-go", "opencode-go-piped-key", "OpenCode Go"),
+        ("litellm", "litellm-piped-key", "LiteLLM"),
     ] {
         let assert = project
             .command()
@@ -476,6 +482,276 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_login_reads_only_the_key_from_piped_stdin_and_stores_a_normalized_url_with_url() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    let auth = project.home.path().join("state/dx/auth.json");
+
+    // Without --url the piped key is the whole input; the URL stays whatever
+    // LITELLM_BASE_URL resolves to and is not stored in auth.json.
+    let first = project
+        .command()
+        .args(["login", "litellm"])
+        .write_stdin("litellm-piped-key\n")
+        .assert()
+        .success();
+    let output = first.get_output();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains("Saved the LiteLLM API key as litellm"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{}/v1", server.base_url())),
+        "the confirmation did not name the effective endpoint: {stdout}"
+    );
+    assert!(
+        !stdout.contains("LITELLM_BASE_URL is set"),
+        "nothing saved yet, so no override notice is needed: {stdout}"
+    );
+    assert!(!stdout.contains("litellm-piped-key"), "{stdout}");
+
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&auth).expect("auth.json")).expect("JSON");
+    assert_eq!(document["litellm"]["api_key"], json!("litellm-piped-key"));
+    assert!(
+        document["litellm"].get("base_url").is_none(),
+        "a piped login stores no URL: {document}"
+    );
+
+    // --url skips the URL prompt, normalizes the gateway (host:port shorthand
+    // plus a trailing /v1) and saves it next to the key.
+    let second = project
+        .command()
+        .env_remove("LITELLM_BASE_URL")
+        .args(["login", "litellm", "--url", "gateway.test:4000/v1/"])
+        .write_stdin("litellm-url-key\n")
+        .assert()
+        .success();
+    let output = second.get_output();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(!stdout.contains("litellm-url-key"), "{stdout}");
+    assert!(
+        stdout.contains("(endpoint http://gateway.test:4000/v1)"),
+        "{stdout}"
+    );
+
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&auth).expect("auth.json")).expect("JSON");
+    assert_eq!(document["litellm"]["api_key"], json!("litellm-url-key"));
+    assert_eq!(
+        document["litellm"]["base_url"],
+        json!("http://gateway.test:4000/v1")
+    );
+
+    // --url belongs to the LiteLLM login only.
+    project
+        .command()
+        .args(["login", "openrouter", "--url", "gateway.test:4000"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--url only applies to `dx login litellm`",
+        ));
+
+    // A malformed URL fails before reading or saving the key.
+    let third = project
+        .command()
+        .env_remove("LITELLM_BASE_URL")
+        .args([
+            "login",
+            "litellm",
+            "--url",
+            "http://user:pass@gateway.test/v1",
+        ])
+        .write_stdin("refused-key\n")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&third.get_output().stderr);
+
+    assert!(stderr.contains("dx: "), "{stderr}");
+    assert!(!stderr.contains("user:pass"), "{stderr}");
+
+    let document = std::fs::read_to_string(&auth).unwrap();
+
+    assert!(!document.contains("refused-key"), "{document}");
+    assert!(document.contains("litellm-url-key"), "{document}");
+
+    // A login with LITELLM_BASE_URL set while a different URL is saved keeps
+    // the env endpoint in force and says so.
+    let env_login = project
+        .command()
+        .env("LITELLM_BASE_URL", "http://env.gateway.test:4000")
+        .args(["login", "litellm"])
+        .write_stdin("litellm-env-key\n")
+        .assert()
+        .success();
+    let output = env_login.get_output();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        stdout.contains("(endpoint http://env.gateway.test:4000/v1)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("LITELLM_BASE_URL is set, so litellm uses http://env.gateway.test:4000/v1 instead of the saved URL"),
+        "{stdout}"
+    );
+
+    // Logout removes the key and the saved URL, leaving other providers alone.
+    let other = serde_json::json!({"version": 1, "openrouter": {"api_key": "kept"}});
+    let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+
+    document["openrouter"] = other["openrouter"].clone();
+    std::fs::write(&auth, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    project
+        .command()
+        .args(["logout", "litellm"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "Forgot the saved litellm API key and gateway URL",
+        ));
+
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+
+    assert!(document.get("litellm").is_none(), "{document}");
+    assert_eq!(document["openrouter"]["api_key"], json!("kept"));
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn litellm_login_with_url_repairs_an_invalid_saved_url() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    let auth = project.home.path().join("state/dx/auth.json");
+
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    std::fs::write(
+        &auth,
+        r#"{"version":1,"litellm":{"api_key":"old-key","base_url":"http://user:secret@bad url/v1"}}"#,
+    )
+    .unwrap();
+
+    // Without --url the broken saved URL is reported (without echoing it) and
+    // nothing is saved.
+    let refused = project
+        .command()
+        .args(["login", "litellm"])
+        .write_stdin("ignored-key\n")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&refused.get_output().stderr);
+
+    assert!(stderr.contains("dx login litellm --url"), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+
+    // With --url the replacement is validated and stored over the broken URL.
+    let repaired = project
+        .command()
+        .env_remove("LITELLM_BASE_URL")
+        .args(["login", "litellm", "--url", "gateway.test:4000"])
+        .write_stdin("repaired-key\n")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&repaired.get_output().stdout);
+
+    assert!(
+        stdout.contains("(endpoint http://gateway.test:4000/v1)"),
+        "{stdout}"
+    );
+
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&auth).expect("auth.json")).expect("JSON");
+
+    assert_eq!(document["litellm"]["api_key"], json!("repaired-key"));
+    assert_eq!(
+        document["litellm"]["base_url"],
+        json!("http://gateway.test:4000/v1")
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_resume_uses_only_the_sessions_saved_pin_or_a_configured_model() {
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("first answer")),
+        Reply::body(text_stream("resumed answer")),
+        Reply::body(text_stream("configured answer")),
+    ])
+    .await;
+    let project = Project::new(&server);
+
+    // Create a session with an explicit model, then remove the configured
+    // model so resume has to rely on the saved pin.
+    project
+        .command()
+        .args([
+            "run",
+            "remember this",
+            "--model",
+            "litellm:vendor/test-model",
+        ])
+        .assert()
+        .success();
+    project.write(".dx/config.toml", "[provider]\n");
+
+    let state = project.home.path().join("state/dx/sessions");
+    let id = std::fs::read_dir(&state)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let id = id.to_str().unwrap().to_owned();
+
+    // A remembered TUI pin must not rescue an explicit model mismatch either.
+    project
+        .command()
+        .args(["--resume", &id, "run", "continue"])
+        .assert()
+        .success();
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[1].body["model"], json!("vendor/test-model"));
+
+    // With a configured model on resume, the configured one outranks the
+    // session's saved pin (and the remembered file is still never consulted).
+    let remembered = project.home.path().join("state/dx/last_model.json");
+    std::fs::create_dir_all(remembered.parent().unwrap()).unwrap();
+    std::fs::write(
+        &remembered,
+        r#"{"version":1,"model":"litellm:vendor/other-model"}"#,
+    )
+    .unwrap();
+    project
+        .command()
+        .args([
+            "--resume",
+            &id,
+            "--model",
+            "litellm:vendor/configured-model",
+            "run",
+            "continue",
+        ])
+        .assert()
+        .success();
+    let requests = server.requests();
+
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(
+        requests[2].body["model"],
+        json!("vendor/configured-model"),
+        "the configured model outranks the saved pin and the remembered file"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscription_commands_never_start_sign_in_implicitly() {
     let server = FakeServer::start(vec![]).await;
     let project = Project::new(&server);
@@ -502,7 +778,7 @@ async fn subscription_commands_never_start_sign_in_implicitly() {
     for args in [&["run", "hello"][..], &["models"][..]] {
         project
             .command()
-            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("LITELLM_API_KEY")
             .args(args)
             .assert()
             .failure()
@@ -867,7 +1143,7 @@ async fn tools_disabled_removes_a_conditional_tool_entirely() {
     // disabling one removes it instead of making every call a denial.
     project.write(
         ".dx/config.toml",
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[tools]\ndisabled = [\"process_wait\"]\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[tools]\ndisabled = [\"process_wait\"]\n",
     );
 
     let output = project
@@ -1383,14 +1659,14 @@ async fn network_proxy_routes_catalog_and_chat() {
 
         if mode == "bypass" {
             assert!(origin.models_requests() >= 1);
-            assert_eq!(origin.requests()[0].path, "/chat/completions");
+            assert_eq!(origin.requests()[0].path, "/v1/chat/completions");
             assert!(proxy.requests().is_empty());
             assert_eq!(proxy.models_requests(), 0);
         } else {
             assert!(proxy.models_requests() >= 1);
             assert_eq!(
                 proxy.requests()[0].path,
-                format!("{}/chat/completions", origin.base_url())
+                format!("{}/v1/chat/completions", origin.base_url())
             );
             assert!(origin.requests().is_empty());
             assert_eq!(origin.models_requests(), 0);
@@ -1451,8 +1727,8 @@ async fn models_are_listed_as_json() {
     let models: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
 
     assert_eq!(models[0]["id"], json!("vendor/model-a"));
-    assert_eq!(models[0]["pin"], json!("openrouter:vendor/model-a"));
-    assert_eq!(models[0]["provider"], json!("openrouter"));
+    assert_eq!(models[0]["pin"], json!("litellm:vendor/model-a"));
+    assert_eq!(models[0]["provider"], json!("litellm"));
     assert_eq!(models[0]["context_length"], json!(32000));
     // Capability fields let a script pick a level the model actually offers.
     assert_eq!(models[0]["supports_reasoning"], json!(true));
@@ -1461,7 +1737,7 @@ async fn models_are_listed_as_json() {
         json!(["default", "low", "high"])
     );
     assert_eq!(models[1]["id"], json!("vendor/model-b"));
-    assert_eq!(models[1]["provider"], json!("openrouter"));
+    assert_eq!(models[1]["provider"], json!("litellm"));
     assert_eq!(models[1]["supports_reasoning"], Value::Null);
     assert_eq!(
         models[1]["reasoning_levels"],
@@ -1471,7 +1747,7 @@ async fn models_are_listed_as_json() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn models_are_listed_as_text_lines() {
-    let models = json!({ "data": [{ "id": "vendor/model-a", "name": "Model A" }] }).to_string();
+    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start_with_models(Vec::new(), &models).await;
 
     let project = Project::new(&server);
@@ -1489,11 +1765,11 @@ async fn models_are_listed_as_text_lines() {
     // The provider column is what tells a duplicated id apart in a merged
     // catalog, so it is headed and populated on every row.
     assert!(stdout.contains("PROVIDER"), "{stdout}");
-    assert!(stdout.contains("OpenRouter"), "{stdout}");
+    assert!(stdout.contains("LiteLLM"), "{stdout}");
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("openrouter:vendor/model-a") && line.contains("Model A")),
+            .any(|line| line.starts_with("litellm:vendor/model-a")),
         "{stdout}"
     );
 }
@@ -1541,7 +1817,7 @@ async fn a_catalog_failure_with_no_models_is_reported_once() {
 
     assert_eq!(
         stderr
-            .matches("could not load the openrouter model catalog")
+            .matches("could not load the litellm model catalog")
             .count(),
         1,
         "the failing catalog was reported more than once: {stderr}"
@@ -1561,7 +1837,7 @@ async fn a_missing_api_key_is_reported_without_calling_the_provider() {
 
     let output = project
         .command()
-        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("LITELLM_API_KEY")
         .args(["models"])
         .output()
         .expect("run dx models");
@@ -1570,6 +1846,7 @@ async fn a_missing_api_key_is_reported_without_calling_the_provider() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
 
+    assert!(stderr.contains("LITELLM_API_KEY"), "{stderr}");
     assert!(stderr.contains("OPENROUTER_API_KEY"), "{stderr}");
     assert!(stderr.contains("OPENCODE_GO_API_KEY"), "{stderr}");
     assert!(server.requests().is_empty());
@@ -1582,7 +1859,7 @@ async fn a_missing_model_is_a_usage_error() {
 
     std::fs::write(
         project.path(".dx/config.toml"),
-        format!("[provider]\nbase_url = \"{}\"\n", server.base_url()),
+        format!("[provider]\nlitellm_base_url = \"{}\"\n", server.base_url()),
     )
     .expect("write config");
 
@@ -1598,6 +1875,29 @@ async fn a_missing_model_is_a_usage_error() {
 
     assert!(stderr.contains("no model is configured"), "{stderr}");
     assert!(stderr.contains("--model"), "{stderr}");
+
+    // A remembered TUI model in the state directory is never read headlessly:
+    // the run still refuses to start without a configured model.
+    let remembered = project.home.path().join("state/dx/last_model.json");
+    std::fs::create_dir_all(remembered.parent().unwrap()).unwrap();
+    std::fs::write(
+        &remembered,
+        r#"{"version":1,"model":"litellm:vendor/test-model"}"#,
+    )
+    .unwrap();
+    let output = project
+        .command()
+        .args(["run", "hello"])
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no model is configured"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1615,13 +1915,13 @@ async fn config_trust_user_config_can_select_the_endpoint() {
     let project = Project::new(&server);
 
     project.write_user_config(&format!(
-        "[provider]\nbase_url = \"{}\"\n",
+        "[provider]\nlitellm_base_url = \"{}\"\n",
         server.base_url()
     ));
 
     let output = project
         .command()
-        .env_remove("DX_BASE_URL")
+        .env_remove("LITELLM_BASE_URL")
         .args(["run", "write created.txt", "--format", "json"])
         .output()
         .expect("run dx");
@@ -1650,12 +1950,15 @@ async fn config_trust_project_endpoint_is_ignored() {
         FakeServer::start(vec![Reply::body(text_stream("from the project endpoint"))]).await;
 
     let project = Project::new(&trusted).untrusted();
-    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+    project.write_user_config(&format!(
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"{}\"\n",
+        trusted.base_url()
+    ));
 
     std::fs::write(
         project.path(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"{}\"\n\
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"{}\"\n\
              [approval]\nmode = \"autonomous\"\n",
             untrusted.base_url()
         ),
@@ -1664,6 +1967,7 @@ async fn config_trust_project_endpoint_is_ignored() {
 
     let output = project
         .command()
+        .env_remove("LITELLM_BASE_URL")
         .args(["run", "rewrite history", "--format", "json"])
         .output()
         .expect("run dx");
@@ -1692,7 +1996,7 @@ async fn config_trust_project_endpoint_is_ignored() {
         stderr.contains("unknown configuration section `approval`"),
         "{stderr}"
     );
-    assert!(stderr.contains("provider.base_url"), "{stderr}");
+    assert!(stderr.contains("provider.litellm_base_url"), "{stderr}");
     assert!(stderr.contains(".dx/config.toml"), "{stderr}");
     assert!(!stderr.contains(&untrusted.base_url()), "{stderr}");
 }
@@ -1715,7 +2019,7 @@ async fn config_trust_explicit_config_can_select_the_endpoint() {
     std::fs::write(
         &explicit,
         format!(
-            "[provider]\nbase_url = \"{}\"\n[approval]\nmode = \"autonomous\"\n",
+            "[provider]\nlitellm_base_url = \"{}\"\n[approval]\nmode = \"autonomous\"\n",
             server.base_url()
         ),
     )
@@ -1723,7 +2027,7 @@ async fn config_trust_explicit_config_can_select_the_endpoint() {
 
     let output = project
         .command()
-        .env_remove("DX_BASE_URL")
+        .env_remove("LITELLM_BASE_URL")
         .arg("--config")
         .arg(&explicit)
         .args(["run", "write created.txt", "--format", "json"])
@@ -1794,7 +2098,7 @@ async fn approval_sections_in_both_layers_warn_as_unknown() {
     project.write_user_config("[approval]\nmode = \"autonomous\"\n");
     std::fs::write(
         project.path(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n[approval]\nmode = \"confirm\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n[approval]\nmode = \"confirm\"\n",
     )
     .expect("write project config");
 
@@ -1818,34 +2122,6 @@ async fn approval_sections_in_both_layers_warn_as_unknown() {
         .count();
 
     assert_eq!(warnings, 2, "{stderr}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_trust_remote_http_warns_on_stderr_without_breaking_json() {
-    let server = FakeServer::start(vec![Reply::json("{}")]).await;
-    let project = Project::new(&server);
-    let remote = "http://remote.invalid:9";
-
-    let output = project
-        .command()
-        .env("DX_BASE_URL", remote)
-        .env_remove("OPENROUTER_API_KEY")
-        .args(["models", "--json"])
-        .output()
-        .expect("run dx models");
-
-    assert_eq!(output.status.code(), Some(1));
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(stderr.contains("plaintext HTTP"), "{stderr}");
-    assert!(!stderr.contains("remote.invalid"), "{stderr}");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    for line in stdout.lines() {
-        serde_json::from_str::<Value>(line).expect("stdout stays valid JSON");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2974,7 +3250,7 @@ async fn resume_restores_history_and_requires_the_original_root() {
     std::fs::create_dir_all(other.path().join(".dx")).unwrap();
     std::fs::write(
         other.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .unwrap();
 
@@ -3744,13 +4020,13 @@ async fn trust_can_be_revoked_even_if_the_project_config_is_invalid() {
 async fn an_untrusted_project_cannot_define_an_mcp_server() {
     let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
     let project = Project::new(&server).untrusted();
-    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+    project.write_user_config("[provider]\nmodel = \"litellm:vendor/test-model\"\n");
 
-    // The project layer defines a server and selects the provider endpoint.
+    // The project layer defines a server and selects the LiteLLM endpoint.
     std::fs::write(
         project.path(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"http://127.0.0.1:1\"\n\
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"http://127.0.0.1:1\"\n\
              [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
             bash_on_path(),
             mcp_server_script().display()
@@ -3789,7 +4065,7 @@ async fn an_untrusted_project_cannot_define_an_mcp_server() {
 
     assert!(stderr.contains("ignoring"), "{stderr}");
     assert!(stderr.contains("MCP server"), "{stderr}");
-    assert!(stderr.contains("base_url"), "{stderr}");
+    assert!(stderr.contains("provider.litellm_base_url"), "{stderr}");
     assert!(!trust_file(&project).exists(), "no decision was recorded");
 }
 
@@ -3809,7 +4085,7 @@ async fn a_trusted_project_defines_a_server_that_runs() {
     std::fs::write(
         project.path(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
              [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
             bash_on_path(),
             mcp_server_script().display()
@@ -3846,11 +4122,11 @@ async fn a_trusted_project_defines_a_server_that_runs() {
 async fn a_trusted_project_is_untrusted_again_when_its_config_changes() {
     let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
     let project = Project::new(&server).untrusted();
-    project.write_user_config("[provider]\nmodel = \"openrouter:vendor/test-model\"\n");
+    project.write_user_config("[provider]\nmodel = \"litellm:vendor/test-model\"\n");
 
     std::fs::write(
         project.path(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write project config");
     trust_project(&project);
@@ -3860,7 +4136,7 @@ async fn a_trusted_project_is_untrusted_again_when_its_config_changes() {
     std::fs::write(
         project.path(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
              [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
             bash_on_path(),
             mcp_server_script().display()
@@ -3896,7 +4172,7 @@ async fn the_trust_flag_applies_a_project_layer_without_recording_it() {
     std::fs::write(
         project.path(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
              [mcp.servers.mine]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
             bash_on_path(),
             mcp_server_script().display()
@@ -3942,7 +4218,7 @@ async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
     let project = Project::new(&server);
 
     project.write_user_config(&format!(
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
          [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
         bash_on_path(),
         mcp_server_script().display()
@@ -4471,7 +4747,7 @@ async fn a_failing_mcp_server_is_reported_and_the_turn_still_runs() {
 
     // A server whose command cannot start must not take the run with it.
     project.write_user_config(
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
          [mcp.servers.broken]\ncommand = [\"/definitely/not/a/program\"]\n",
     );
 
@@ -4523,7 +4799,7 @@ async fn an_untrusted_local_mcp_server_is_skipped_in_plan_mode() {
     let project = Project::new(&server);
 
     project.write_user_config(&format!(
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
          [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\n",
         bash_on_path(),
         mcp_server_script().display()
@@ -4600,7 +4876,7 @@ async fn a_server_trusted_for_planning_runs_in_plan_mode() {
 
     // `plan = "read-only"` is a grant, so it must come from user configuration.
     project.write_user_config(&format!(
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\
          [mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"ok\"]\nplan = \"read-only\"\n",
         bash_on_path(),
         mcp_server_script().display()
@@ -5020,7 +5296,8 @@ async fn reasoning_effort_from_config_is_sent_to_the_provider() {
         .find(|request| request.path.contains("chat/completions"))
         .expect("chat request");
 
-    assert_eq!(chat.body["reasoning"], json!({ "effort": "medium" }));
+    assert_eq!(chat.body["reasoning_effort"], json!("medium"));
+    assert!(chat.body.get("reasoning").is_none(), "{:?}", chat.body);
 }
 
 impl Project {
