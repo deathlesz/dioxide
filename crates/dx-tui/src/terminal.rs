@@ -54,6 +54,12 @@ impl PanicHookRestore {
     }
 
     fn restore(&self) {
+        // Replacing the hook while unwinding aborts the process, so leave it
+        // for an unwind and restore it only on normal exits.
+        if std::thread::panicking() {
+            return;
+        }
+
         let previous = self
             .previous
             .lock()
@@ -147,6 +153,48 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{PanicHookRestore, is_ui_thread};
+
+    #[test]
+    fn hook_cleanup_during_unwind_preserves_the_original_panic() {
+        if std::env::var_os("DX_TEST_HOOK_UNWIND").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "terminal::tests::hook_cleanup_during_unwind_preserves_the_original_panic",
+                ])
+                .env("DX_TEST_HOOK_UNWIND", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "the unwind path did not exit cleanly: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the unwind test did not run: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        struct Cleanup(PanicHookRestore);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.restore();
+            }
+        }
+
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = Cleanup(PanicHookRestore::install(
+                false,
+                std::thread::current().id(),
+            ));
+            panic!("original");
+        })
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"original"));
+    }
 
     #[test]
     fn restoring_the_guard_restores_the_previous_panic_hook() {
