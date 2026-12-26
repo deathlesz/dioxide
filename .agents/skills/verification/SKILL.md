@@ -39,6 +39,8 @@ Run only relevant parts while iterating, but do not claim full verification with
 
 Sandbox-required tests need both binaries and a working `bwrap` with user namespaces. If the environment cannot provide them, say so explicitly instead of silently skipping.
 
+Verify all the relevant documentation was updated.
+
 ## Different change types
 
 - **Nix / Cargo.lock / deny.toml**: also run `nix fmt` and `nix flake check`. Use `nix build --no-link` when checking builds and avoid `path:.`.

@@ -67,6 +67,7 @@ Use the repository [verification skill](../.agents/skills/verification/SKILL.md)
 - Report every failed or skipped check. Do not claim a check passed without running it.
 - The optional pre-commit hook (`.githooks/pre-commit`) checks whitespace and, for Rust/Cargo changes, formatting and Clippy. Enable it with `git config --local core.hooksPath .githooks` unless another hook path is configured.
 - CI uses `--locked`, `--all-targets --all-features`, and release builds, so it is authoritative over the local hook.
+- Verify all the relevant documentation was updated.
 
 ## Nix, Docker, and CI
 
