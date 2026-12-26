@@ -1626,9 +1626,8 @@ impl AgentRegistry {
                 break;
             };
 
-            match self.wake_with_mode(&id, input, true) {
-                Ok((_, true)) => break,
-                Ok((_, false)) | Err(_) => {}
+            if let Ok((_, true)) = self.wake_with_mode(&id, input, true) {
+                break;
             }
         }
 
