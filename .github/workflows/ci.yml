@@ -27,7 +27,7 @@ env:
 
 jobs:
   cargo:
-    name: fmt, clippy, tests, benches
+    name: fmt, clippy, tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -86,9 +86,6 @@ jobs:
 
       - name: Tests
         run: cargo test --profile fast --workspace --locked
-
-      - name: Benches compile
-        run: cargo bench --workspace --no-run --locked
 
   nix:
     name: nix flake check

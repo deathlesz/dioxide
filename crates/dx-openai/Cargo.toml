@@ -28,12 +28,7 @@ test-support = ["dx-http/test-support"]
 [dev-dependencies]
 dx-http = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
-divan.workspace = true
 tempfile.workspace = true
-
-[[bench]]
-name = "sse"
-harness = false
 
 [lints]
 workspace = true

@@ -32,11 +32,6 @@ nix.workspace = true
 [dev-dependencies]
 dx-openai = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-divan.workspace = true
-
-[[bench]]
-name = "render"
-harness = false
 
 [lints]
 workspace = true

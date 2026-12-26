@@ -125,9 +125,6 @@ sha2 = "0.11.1"
 pulldown-cmark = "0.13.6"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy", "parsing"] }
 
-# Benchmark harness for the render, wrap, and SSE paths (`cargo bench`).
-divan = "0.1.21"
-
 tempfile = "3.27.0"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"

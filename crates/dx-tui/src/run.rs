@@ -28,11 +28,6 @@ use self::copy::finish_copy;
 use self::keys::handle_key;
 use self::mouse::handle_mouse_with_commands;
 
-/// The event drain, exposed for the render benchmark so it can measure the path
-/// the run loop uses instead of a copy of it.
-#[doc(hidden)]
-pub use self::attention::drain_events as bench_drain_events;
-
 /// Minimum gap between content-driven redraws.
 ///
 /// The loop waits on channels and one deadline instead of polling the terminal,
