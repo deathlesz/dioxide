@@ -319,12 +319,13 @@ impl Utf8Stream {
         self.pending.extend_from_slice(bytes);
 
         let mut output = String::new();
+        let mut offset = 0;
 
-        loop {
-            match std::str::from_utf8(&self.pending) {
+        while offset < self.pending.len() {
+            match std::str::from_utf8(&self.pending[offset..]) {
                 Ok(text) => {
                     output.push_str(text);
-                    self.pending.clear();
+                    offset = self.pending.len();
 
                     break;
                 }
@@ -333,26 +334,30 @@ impl Utf8Stream {
 
                     if valid > 0 {
                         output.push_str(
-                            std::str::from_utf8(&self.pending[..valid])
+                            std::str::from_utf8(&self.pending[offset..offset + valid])
                                 .expect("the decoder reported this prefix as valid"),
                         );
                     }
 
+                    offset += valid;
+
                     match error.error_len() {
                         Some(invalid) => {
                             output.push('\u{FFFD}');
-                            self.pending.drain(..valid + invalid);
+                            offset += invalid;
                         }
                         None => {
                             // An incomplete sequence at the end: keep it for the
                             // next chunk rather than emitting a broken character.
-                            self.pending.drain(..valid);
-
                             break;
                         }
                     }
                 }
             }
+        }
+
+        if offset > 0 {
+            self.pending.drain(..offset);
         }
 
         output
@@ -1046,6 +1051,37 @@ mod tests {
 
         assert_eq!(stream.push(b"a\xffb"), "a\u{FFFD}b");
         assert!(!stream.has_pending());
+    }
+
+    #[test]
+    fn long_invalid_runs_decode_like_lossy_utf8_across_arbitrary_chunks() {
+        let mut bytes = Vec::new();
+
+        for index in 0..2048 {
+            bytes.extend(std::iter::repeat_n(0xff, index % 17 + 1));
+            bytes.extend_from_slice(format!("ok-{index}-\u{e9}-\u{20ac}-\u{1f600}").as_bytes());
+
+            if index % 5 == 0 {
+                bytes.extend_from_slice(&[0xe2, 0x82]);
+            }
+        }
+
+        bytes.extend_from_slice(&[0xe2, 0x82]);
+
+        let expected = String::from_utf8_lossy(&bytes).into_owned();
+
+        for chunk_size in [1, 2, 3, 7, 64, 8192] {
+            let mut stream = Utf8Stream::new();
+            let mut decoded = String::new();
+
+            for chunk in bytes.chunks(chunk_size) {
+                decoded.push_str(&stream.push(chunk));
+            }
+
+            decoded.push_str(&stream.finish());
+
+            assert_eq!(decoded, expected, "chunk size {chunk_size}");
+        }
     }
 
     #[test]
