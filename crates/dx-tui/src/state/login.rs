@@ -243,7 +243,7 @@ impl AppState {
         self.login.auto_opened = None;
     }
 
-    /// Take a validated API-key submission, closing the form on success.
+    /// Take a validated API-key submission without closing the form.
     pub fn take_api_key_login(&mut self) -> Option<(&'static str, dx_core::Secret)> {
         let modal = self.login.modal.as_ref()?;
         if modal.litellm_stage.is_some() || modal.api_key_provider.is_none() {
@@ -255,12 +255,11 @@ impl AppState {
         let provider = modal.api_key_provider?;
         let modal = self.login.modal.as_mut()?;
         let key = std::mem::take(&mut modal.buffer);
-        self.complete_login();
 
         Some((provider, key))
     }
 
-    /// Take a validated LiteLLM key submission, closing the form on success.
+    /// Take a validated LiteLLM key submission without closing the form.
     pub fn take_litellm_login(&mut self) -> Option<(Option<String>, dx_core::Secret)> {
         let modal = self.login.modal.as_ref()?;
         if modal.litellm_stage != Some(LitellmLoginStage::Key) {
@@ -272,7 +271,6 @@ impl AppState {
         let modal = self.login.modal.as_mut()?;
         let key = std::mem::take(&mut modal.buffer);
         let url = modal.litellm_url.clone();
-        self.complete_login();
 
         Some((url, key))
     }

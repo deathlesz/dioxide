@@ -192,6 +192,18 @@ pub(super) fn handle_provider_key(
     }
 }
 
+fn restore_login_secret(state: &mut AppState, command: TuiCommand) {
+    let secret = match command {
+        TuiCommand::SaveApiKey { key, .. }
+        | TuiCommand::SaveLitellm { key, .. }
+        | TuiCommand::ChatGptPaste { key, .. } => key,
+        _ => return,
+    };
+    if let Some(modal) = state.login.modal.as_mut() {
+        modal.buffer = secret;
+    }
+}
+
 pub(super) fn handle_login_key(
     state: &mut AppState,
     key: KeyEvent,
@@ -224,7 +236,10 @@ pub(super) fn handle_login_key(
         match key.code {
             KeyCode::Enter => {
                 if let Some((provider, key)) = state.take_api_key_login() {
-                    let _ = commands.send(TuiCommand::SaveApiKey { provider, key });
+                    match commands.send(TuiCommand::SaveApiKey { provider, key }) {
+                        Ok(()) => state.complete_login(),
+                        Err(error) => restore_login_secret(state, error.into_inner()),
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -274,8 +289,10 @@ pub(super) fn handle_login_key(
             }
         }
         KeyCode::Enter => {
-            if let Some((generation, key)) = state.take_chatgpt_paste() {
-                let _ = commands.send(TuiCommand::ChatGptPaste { generation, key });
+            if let Some((generation, key)) = state.take_chatgpt_paste()
+                && let Err(error) = commands.send(TuiCommand::ChatGptPaste { generation, key })
+            {
+                restore_login_secret(state, error.into_inner());
             }
         }
         KeyCode::Backspace => {
@@ -356,7 +373,10 @@ fn handle_litellm_login_key(
         crate::state::LitellmLoginStage::Key => {
             if key.code == KeyCode::Enter {
                 if let Some((url, key)) = state.take_litellm_login() {
-                    let _ = commands.send(TuiCommand::SaveLitellm { url, key });
+                    match commands.send(TuiCommand::SaveLitellm { url, key }) {
+                        Ok(()) => state.complete_login(),
+                        Err(error) => restore_login_secret(state, error.into_inner()),
+                    }
                 }
 
                 return;
@@ -1630,6 +1650,195 @@ mod tests {
             }
             _ => true,
         })
+    }
+
+    fn fill_command_queue(commands: &crate::bridge::TuiCommandSender) {
+        while commands.send(TuiCommand::ListSessions).is_ok() {}
+    }
+
+    fn drain_commands(received: &mut tokio::sync::mpsc::Receiver<TuiCommand>) -> Vec<TuiCommand> {
+        let mut commands = Vec::new();
+
+        while let Ok(command) = received.try_recv() {
+            commands.push(command);
+        }
+
+        commands
+    }
+
+    #[test]
+    fn refused_api_key_submission_keeps_the_secret_and_retries() {
+        let mut state = fresh_state();
+        state.set_input("keep draft");
+        let (commands, mut received) = crate::bridge::command_channel();
+        let secret = "sk-or-refused-secret";
+
+        run_command(&mut state, &commands, "/login openrouter");
+        type_text(&mut state, &commands, secret);
+        fill_command_queue(&commands);
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(state.login.modal.is_some(), "a refused form closed");
+        assert_eq!(state.login.modal.as_ref().unwrap().buffer.expose(), secret);
+        assert!(!format!("{:?}", state.login.modal).contains(secret));
+        assert_eq!(state.input(), "keep draft");
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        let sent = drain_commands(&mut received);
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, TuiCommand::SaveApiKey { .. }))
+                .count(),
+            1
+        );
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            TuiCommand::SaveApiKey { provider, key }
+                if *provider == "openrouter" && key.expose() == secret
+        )));
+        assert!(!format!("{sent:?}").contains(secret));
+        assert!(state.login.modal.is_none());
+        assert_eq!(state.input(), "keep draft");
+    }
+
+    #[test]
+    fn refused_litellm_submission_keeps_the_secret_and_retries() {
+        let mut state = fresh_state();
+        state.set_input("keep draft");
+        let (commands, mut received) = crate::bridge::command_channel();
+        let secret = "sk-litellm-refused-secret";
+
+        run_command(&mut state, &commands, "/login litellm");
+        press(&mut state, &commands, KeyCode::Enter);
+        type_text(&mut state, &commands, secret);
+        fill_command_queue(&commands);
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(state.login.modal.is_some(), "a refused form closed");
+        assert_eq!(state.login.modal.as_ref().unwrap().buffer.expose(), secret);
+        assert!(!format!("{:?}", state.login.modal).contains(secret));
+        assert_eq!(state.input(), "keep draft");
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        let sent = drain_commands(&mut received);
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, TuiCommand::SaveLitellm { .. }))
+                .count(),
+            1
+        );
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            TuiCommand::SaveLitellm { url, key } if url.is_none() && key.expose() == secret
+        )));
+        assert!(!format!("{sent:?}").contains(secret));
+        assert!(state.login.modal.is_none());
+        assert_eq!(state.input(), "keep draft");
+    }
+
+    #[test]
+    fn refused_chatgpt_paste_keeps_the_callback_and_retries() {
+        use crate::bridge::{ChatGptLoginAttempt, ChatGptLoginSnapshot, ChatGptLoginUpdate};
+
+        let mut state = fresh_state();
+        state.set_input("keep draft");
+        let (commands, mut received) = crate::bridge::command_channel();
+        let callback = "http://127.0.0.1:1455/auth/callback?code=refused-secret";
+
+        run_command(&mut state, &commands, "/login chatgpt");
+        let generation = state.login.modal.as_ref().unwrap().attempt_generation;
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptLogin { generation: sent }) if sent == generation
+        ));
+        let _ = state.apply_chatgpt_login(ChatGptLoginSnapshot {
+            attempt: ChatGptLoginAttempt {
+                epoch: 1,
+                generation,
+            },
+            update: ChatGptLoginUpdate::Link(dx_core::Secret::new(
+                "https://auth.example/authorize",
+            )),
+        });
+        type_text(&mut state, &commands, callback);
+        fill_command_queue(&commands);
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(state.login.modal.is_some());
+        assert_eq!(
+            state.login.modal.as_ref().unwrap().buffer.expose(),
+            callback
+        );
+        assert!(!format!("{:?}", state.login.modal).contains(callback));
+        assert_eq!(state.input(), "keep draft");
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        let sent = drain_commands(&mut received);
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, TuiCommand::ChatGptPaste { .. }))
+                .count(),
+            1
+        );
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            TuiCommand::ChatGptPaste { generation: sent, key }
+                if *sent == generation && key.expose() == callback
+        )));
+        assert!(!format!("{sent:?}").contains(callback));
+        assert!(state.login.modal.is_some());
+        assert_eq!(state.input(), "keep draft");
+    }
+
+    #[test]
+    fn refused_chatgpt_login_start_cancels_the_form_and_restores_the_picker() {
+        let mut state = fresh_state();
+        state.set_input("keep draft");
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        fill_command_queue(&commands);
+        run_command(&mut state, &commands, "/login chatgpt");
+        assert!(
+            state.login.modal.is_none(),
+            "a refused start opened the form"
+        );
+        assert_eq!(state.input(), "keep draft");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        run_command(&mut state, &commands, "/login chatgpt");
+        assert!(state.login.modal.is_some());
+        let sent = drain_commands(&mut received);
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, TuiCommand::ChatGptLogin { .. }))
+                .count(),
+            1
+        );
+
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut state, &commands, "/login");
+        type_text(&mut state, &commands, "chat");
+        fill_command_queue(&commands);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(state.login.modal.is_none());
+        let picker = state.login.picker.as_ref().expect("picker restored");
+        assert_eq!(picker.search.as_str(), "chat");
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(state.login.modal.is_some());
+        let sent = drain_commands(&mut received);
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, TuiCommand::ChatGptLogin { .. }))
+                .count(),
+            1
+        );
     }
 
     #[test]

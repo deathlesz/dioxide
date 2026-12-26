@@ -203,8 +203,12 @@ pub(super) fn launch_login(
 
         return;
     }
-    if let Some(generation) = state.begin_login(provider, origin) {
-        let _ = commands.send(TuiCommand::ChatGptLogin { generation });
+    if let Some(generation) = state.begin_login(provider, origin)
+        && commands
+            .send(TuiCommand::ChatGptLogin { generation })
+            .is_err()
+    {
+        let _ = state.cancel_login();
     }
 }
 
