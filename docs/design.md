@@ -79,7 +79,7 @@ On context overflow, dx tries to compact at a safe boundary or halve the output 
 
 ## D12 — Skills
 
-First match wins: project `.dx/skills`, project `.agents/skills`, user, system, then `skills.paths` in order. Duplicate names warn. dx loads descriptions first and instructions on demand. `/skill <name> <value>` replaces every `$ARGUMENTS` in the body. A skill without a placeholder rejects a value.
+First match wins: project `.dx/skills`, project `.agents/skills`, user, system, then `skills.paths` in order. Duplicate names warn. dx loads descriptions first and instructions on demand. `/skill:<name> [value]` replaces every `$ARGUMENTS` in the body; the value is optional, and a skill without a placeholder rejects a value.
 
 `.agents/skills` entries must stay inside the project. dx doesn't install there or replace Nix-managed links.
 

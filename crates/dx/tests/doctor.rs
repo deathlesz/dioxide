@@ -78,7 +78,7 @@ impl DoctorFixture {
             .env_remove("OPENAI_API_KEY")
             .env_remove("LITELLM_API_KEY")
             .env_remove("LITELLM_BASE_URL")
-            .env_remove("DX_CHATGPT_USAGE_TOKEN")
+            .env_remove("DX_CHATGPT_SAMPLE_TOKEN")
             .env_remove("DX_CHATGPT_ACCOUNT_ID")
             .env_remove("DX_MODE")
             .env_remove("DX_IMAGE_PROTOCOL")

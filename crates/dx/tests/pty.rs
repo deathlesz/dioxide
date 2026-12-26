@@ -37,6 +37,7 @@ impl TuiFixture {
         std::fs::create_dir_all(project.path().join(".dx")).expect("config dir");
         std::fs::write(project.path().join(".dx/config.toml"), config).expect("write config");
         write_notify_shim(home.path());
+        write_browser_shim(home.path());
 
         Self {
             project,
@@ -106,8 +107,9 @@ impl TuiFixture {
             ("GIT_CONFIG_GLOBAL", "/dev/null".to_owned()),
             ("GIT_CONFIG_SYSTEM", "/dev/null".to_owned()),
             ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
-            // Shadow any real `notify-send` so a finished turn never raises a
-            // desktop notification from the developer's machine.
+            // Shadow any real `notify-send` and `xdg-open` so a finished turn
+            // never raises a desktop notification and a sign-in link never
+            // launches the developer's browser.
             (
                 "PATH",
                 format!(
@@ -119,6 +121,10 @@ impl TuiFixture {
             (
                 "DX_NOTIFY_LOG",
                 notify_log(self.home.path()).display().to_string(),
+            ),
+            (
+                "DX_OPEN_LOG",
+                open_log(self.home.path()).display().to_string(),
             ),
         ]
     }
@@ -198,6 +204,14 @@ impl TuiFixture {
             .map(str::to_owned)
             .collect()
     }
+
+    /// How many times the browser helper ran, without recording the URL.
+    fn browser_open_count(&self) -> usize {
+        std::fs::read_to_string(open_log(self.home.path()))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
 }
 
 fn notify_shim_dir(home: &std::path::Path) -> std::path::PathBuf {
@@ -206,6 +220,10 @@ fn notify_shim_dir(home: &std::path::Path) -> std::path::PathBuf {
 
 fn notify_log(home: &std::path::Path) -> std::path::PathBuf {
     home.join("notifications.log")
+}
+
+fn open_log(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("browser-opens.log")
 }
 
 /// Install a `notify-send` that only records its arguments.
@@ -226,6 +244,23 @@ fn write_notify_shim(home: &std::path::Path) {
     let body = "#!/bin/sh\nif [ -n \"$DX_NOTIFY_LOG\" ]; then\n  line=\"$1\"\n  shift\n  for argument in \"$@\"; do\n    line=\"$line\t$argument\"\n  done\n  printf '%s\\n' \"$line\" >> \"$DX_NOTIFY_LOG\"\nfi\nexit 0\n";
 
     std::fs::write(&path, body).expect("notify shim");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// Install an `xdg-open` shim that records one invocation without its URL.
+///
+/// The sign-in flow opens the authorization link through `xdg-open` on
+/// `PATH`; a real helper would launch the developer's browser on
+/// `auth.openai.com`. The shim keeps the suite off the desktop and never
+/// writes the URL itself into the log.
+fn write_browser_shim(home: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = notify_shim_dir(home);
+    let path = directory.join("xdg-open");
+    let body = "#!/bin/sh\nif [ -n \"$DX_OPEN_LOG\" ]; then\n  printf 'open\\n' >> \"$DX_OPEN_LOG\"\nfi\nexit 0\n";
+
+    std::fs::write(&path, body).expect("browser shim");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
@@ -1253,8 +1288,40 @@ async fn a_new_session_reports_mcp_servers_stopped_and_withdraws_their_tools() {
     assert!(session.wait_for("original session", Duration::from_secs(20)));
     assert!(session.wait_for_idle(Duration::from_secs(20)));
     session.send(b"/mcp\r");
-    assert!(session.wait_for("fake  ready", Duration::from_secs(20)));
-    assert!(session.wait_for("mcp__fake__echo", Duration::from_secs(20)));
+    assert!(
+        session.wait_for_visible("MCP servers", Duration::from_secs(20)),
+        "the MCP drawer did not open: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("running", Duration::from_secs(20)),
+        "the server was not listed as running: {:?}",
+        session.text()
+    );
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("Tools:", Duration::from_secs(20)),
+        "the MCP details never opened: {:?}",
+        session.text()
+    );
+    assert!(
+        session.text().contains("mcp__fake__echo"),
+        "the MCP details did not list the tools: {:?}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Tools:", Duration::from_secs(20)),
+        "the MCP details did not return to the list: {:?}",
+        session.text()
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("s stop", Duration::from_secs(20)),
+        "the MCP drawer did not close: {:?}",
+        session.text()
+    );
 
     // The driver handles the two commands in order: the switch first, then the
     // prompt, so the request below is the new session's first.
@@ -1270,12 +1337,39 @@ async fn a_new_session_reports_mcp_servers_stopped_and_withdraws_their_tools() {
     assert!(session.wait_for_idle(Duration::from_secs(20)));
     session.send(b"/mcp\r");
     assert!(
-        session.wait_for("fake  stopped", Duration::from_secs(20)),
+        session.wait_for_visible("MCP servers", Duration::from_secs(20)),
+        "the MCP drawer did not open in the new session: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("stopped", Duration::from_secs(20)),
         "the previous server was not reported as stopped: {:?}",
         session.text()
     );
-    assert!(session.text().contains("1 server(s), 0 tool(s)"));
-    assert!(!session.text().contains("mcp__fake__echo"));
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("No tools available", Duration::from_secs(20)),
+        "the stopped server's details were missing: {:?}",
+        session.text()
+    );
+    assert!(
+        !session.text().contains("mcp__fake__echo"),
+        "a stopped server still listed tools: {:?}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("No tools available", Duration::from_secs(20)),
+        "the stopped server's details did not close: {:?}",
+        session.text()
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Enter details", Duration::from_secs(20)),
+        "the MCP drawer did not close: {:?}",
+        session.text()
+    );
 
     let requests = server.requests();
     assert_eq!(requests.len(), 3, "{requests:?}");
@@ -1428,7 +1522,7 @@ async fn a_session_without_a_configured_model_starts_model_less_and_remembers_th
     );
     session.send(b"\r");
     assert!(
-        session.wait_for_gone("model picker", Duration::from_secs(20)),
+        session.wait_for_gone("Model", Duration::from_secs(20)),
         "the picker never closed: {:?}",
         session.screen
     );
@@ -1856,11 +1950,21 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
         session.text()
     );
     session.resize(120, 26);
-    // The wide layout must be on screen, not merely in the byte history: the
-    // assertions below are about what the narrow layout replaces.
+    session.send(b"?tasks\r");
     assert!(
-        session.wait_for_visible("Tasks (0)", timeout),
-        "the wide layout never rendered: {}",
+        session.wait_for_visible("Tasks", timeout),
+        "the tasks drawer never opened in the wide layout: {}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("No tasks", timeout),
+        "the wide layout never rendered its empty tasks drawer: {}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("No tasks", timeout),
+        "the tasks drawer did not close: {}",
         session.text()
     );
     session.send(b"?agents\r");
@@ -1882,11 +1986,6 @@ async fn keyboard_navigation_works_across_wide_and_narrow_dashboard_sizes() {
         session.text()
     );
     session.resize(68, 16);
-    assert!(
-        session.wait_for_gone("Tasks (0)", timeout),
-        "the narrow layout never replaced the wide one: {}",
-        session.text()
-    );
     assert!(session.wait_for_visible("Coding · ", timeout));
     assert!(
         session.wait_for_visible("No processes", timeout),
@@ -2096,6 +2195,17 @@ async fn an_ordinary_edit_applies_without_an_approval_panel() {
         "the ordinary edit never finished: {:?}",
         session.screen
     );
+    assert!(
+        session.wait_for_visible("✓ Edited 1 file", Duration::from_secs(20)),
+        "the collapsed edit summary was missing: {:?}",
+        session.text()
+    );
+    session.send(b"\x0f");
+    assert!(
+        session.wait_for_visible("Edited app.txt", Duration::from_secs(20)),
+        "the expanded edit details were missing: {:?}",
+        session.text()
+    );
 
     let (success, screen) = session.quit();
 
@@ -2104,7 +2214,7 @@ async fn an_ordinary_edit_applies_without_an_approval_panel() {
         std::fs::read_to_string(fixture.project.path().join("app.txt")).expect("read file"),
         "new\n"
     );
-    assert!(screen.contains("← Edited app.txt"), "{screen:?}");
+    assert!(screen.contains("Edited app.txt"), "{screen:?}");
     assert!(!screen.contains("approval required"), "{screen:?}");
 }
 
@@ -2179,7 +2289,7 @@ async fn transcript_long_tool_output_is_visible_and_scrollable() {
     session.send(b"show the long output\r");
 
     assert!(
-        session.wait_for_visible("✓ Read long-output.txt", Duration::from_secs(20)),
+        session.wait_for_visible("✓ Read 1 file", Duration::from_secs(20)),
         "the collapsed read row was missing: {:?}",
         session.screen
     );
@@ -2242,13 +2352,8 @@ async fn patch_previews_show_the_diff_and_expand_with_ctrl_o() {
     session.send(b"create the preview file\r");
 
     assert!(
-        session.wait_for("◐ Patched", Duration::from_secs(20)),
-        "the friendly patch header never appeared: {:?}",
-        session.screen
-    );
-    assert!(
-        session.wait_for_visible("(5 earlier lines)", Duration::from_secs(20)),
-        "the collapsed preview marker was missing: {:?}",
+        session.wait_for_visible("✓ Edited 1 file", Duration::from_secs(20)),
+        "the finished patch summary never appeared: {:?}",
         session.screen
     );
     assert!(
@@ -2262,6 +2367,11 @@ async fn patch_previews_show_the_diff_and_expand_with_ctrl_o() {
     assert!(
         session.wait_for_visible("@@ -0,0 +1,10 @@", Duration::from_secs(20)),
         "ctrl+o did not expand the patch preview: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("Patched", Duration::from_secs(20)),
+        "the expanded patch header was missing: {:?}",
         session.screen
     );
     assert!(fixture.project.path().join("preview.txt").exists());
@@ -2353,7 +2463,7 @@ async fn mouse_wheel_scrolls_the_transcript_and_capture_is_restored() {
     assert!(session.wait_for_ready(Duration::from_secs(20)));
     session.send(b"show the long output\r");
 
-    assert!(session.wait_for_visible("✓ Read mouse-output.txt", Duration::from_secs(20)));
+    assert!(session.wait_for_visible("✓ Read 1 file", Duration::from_secs(20)));
     session.send(b"\x0f");
     session.drain();
 
@@ -2477,13 +2587,19 @@ async fn a_tui_turn_reads_then_edits_without_approval() {
         session.screen
     );
     assert!(
-        session.text().contains("✓") && session.text().contains("Read"),
-        "the read result was not reported: {:?}",
+        session.wait_for_visible("✓ Read 1 file, edited 1 file", Duration::from_secs(20)),
+        "the combined read/edit summary was missing: {:?}",
         session.screen
     );
     assert!(
         !session.text().contains("approval required"),
         "an ordinary edit asked for approval: {:?}",
+        session.screen
+    );
+    session.send(b"\x0f");
+    assert!(
+        session.wait_for_visible("Edited app.txt", Duration::from_secs(20)),
+        "the expanded edit details were missing: {:?}",
         session.screen
     );
 
@@ -2494,7 +2610,7 @@ async fn a_tui_turn_reads_then_edits_without_approval() {
         std::fs::read_to_string(fixture.project.path().join("app.txt")).expect("read file"),
         "new\n"
     );
-    assert!(screen.contains("← Edited app.txt"), "{screen:?}");
+    assert!(screen.contains("Edited app.txt"), "{screen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2784,7 +2900,7 @@ async fn the_reasoning_picker_shows_the_levels_the_model_advertises() {
     );
 
     assert!(
-        session.wait_for("↑↓ choose", Duration::from_secs(20)),
+        session.wait_for("Reasoning", Duration::from_secs(20)),
         "the picker never opened: {:?}",
         session.screen
     );
@@ -2854,7 +2970,7 @@ async fn model_picker_changes_the_model_at_a_turn_boundary() {
     session.send(b"/model\r");
 
     assert!(
-        session.wait_for("model picker", Duration::from_secs(20)),
+        session.wait_for("Model", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -2913,7 +3029,7 @@ async fn the_picker_updates_when_catalog_metadata_arrives() {
     session.send(b"/model\r");
 
     assert!(
-        session.wait_for("model picker", Duration::from_secs(20)),
+        session.wait_for("Model", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -3163,7 +3279,7 @@ async fn the_picker_is_available_before_a_model_is_configured() {
     session.send(b"/model\r");
 
     assert!(
-        session.wait_for("model picker", Duration::from_secs(20)),
+        session.wait_for("Model", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -3178,7 +3294,7 @@ async fn the_picker_is_available_before_a_model_is_configured() {
     // The picker closes immediately, but the footer model is updated by the
     // driver's ModelChanged event, so the redraw is what proves the switch.
     assert!(
-        session.wait_for_gone("model picker", Duration::from_secs(20)),
+        session.wait_for_gone("Model", Duration::from_secs(20)),
         "the picker never closed: {:?}",
         session.screen
     );
@@ -4174,14 +4290,24 @@ async fn enter_runs_only_exact_commands_and_refuses_stray_tokens() {
     let timeout = Duration::from_secs(20);
 
     assert!(session.wait_for_ready(timeout));
-    session.send(b"/pla\r");
 
+    // Tab only completes a partial command; Enter then runs the exact command.
+    session.send(b"/pla\t\r");
+    wait_for_journal(&fixture, "\"mode\":\"plan\"").await;
+    session.send(b"/code\r");
+    wait_for_journal(&fixture, "\"mode\":\"coding\"").await;
+
+    // Enter on a partial command runs its highlighted first suggestion.
+    session.send(b"/pla\r");
+    wait_for_journal_count(&fixture, "\"mode\":\"plan\"", 2).await;
+
+    session.send(b"/zzz\r");
     assert!(
-        session.wait_for("unknown command /pla", timeout),
-        "a partial command was accepted: {:?}",
+        session.wait_for("unknown command /zzz", timeout),
+        "an unknown command was accepted: {:?}",
         session.screen
     );
-    assert!(!session_journal(&fixture).contains("\"mode\":\"plan\""));
+    session.send(b"\x15");
 
     session.send(b"/plan extra\r");
     assert!(
@@ -4189,24 +4315,21 @@ async fn enter_runs_only_exact_commands_and_refuses_stray_tokens() {
         "a stray argument was accepted: {:?}",
         session.screen
     );
-    assert!(!session_journal(&fixture).contains("\"mode\":\"plan\""));
+    session.send(b"\x15");
 
     session.send(b"/reasoning \r");
     assert!(
-        session.wait_for_visible("reasoning level", timeout),
+        session.wait_for_visible("Reasoning", timeout),
         "Enter accepted the completion row instead of opening the picker: {:?}",
         session.screen
     );
     session.send(b"\x1b");
     assert!(
-        session.wait_for_gone("reasoning level", timeout),
+        session.wait_for_gone("Reasoning", timeout),
         "{:?}",
         session.screen
     );
 
-    // Tab still completes a partial command; Enter runs the completed exact one.
-    session.send(b"/pla\t\r");
-    wait_for_journal(&fixture, "\"mode\":\"plan\"").await;
     assert!(
         server.requests().is_empty(),
         "a command-only session reached the provider"
@@ -4226,15 +4349,47 @@ async fn chatgpt_sign_in_masks_paste_and_cancel_does_not_start_a_turn() {
 
     session.send(b"/login chatgpt\r");
     assert!(session.wait_for("auth.openai.com", Duration::from_secs(20)));
+    let open_deadline = Instant::now() + Duration::from_secs(10);
+    while fixture.browser_open_count() < 1 {
+        assert!(
+            Instant::now() < open_deadline,
+            "the ready sign-in link was not auto-opened: {:?}",
+            session.screen
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fixture.browser_open_count(),
+        1,
+        "the ready sign-in link was auto-opened more than once"
+    );
+    // Finish rendering the link frame before input resumes, so a late chunk
+    // cannot repaint the modal after Esc has closed it.
+    session.drain();
+    assert!(session.visible.contains("auth.openai.com"));
     let callback = "http://127.0.0.1:1455/auth/callback?code=private-callback";
     session.send(format!("\x1b[200~{callback}\x1b[201~\r").as_bytes());
     session.send(b"\x1b");
-    assert!(session.wait_for("ChatGPT sign-in was cancelled", Duration::from_secs(20)));
+    assert!(
+        session.wait_for_gone("ctrl+o open browser", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        !session.screen.contains("ChatGPT sign-in was cancelled"),
+        "typed cancellation must not become a transcript warning: {:?}",
+        session.screen
+    );
 
     session.send(b"/logout chatgpt\r");
     assert!(session.wait_for("Signed out locally.", Duration::from_secs(20)));
     let (success, screen) = session.quit();
     assert!(success);
+    assert_eq!(
+        fixture.browser_open_count(),
+        1,
+        "cancelling or quitting must not open another browser"
+    );
     assert!(!screen.contains("private-callback"));
     assert!(server.requests().is_empty());
     let file = fixture.home.path().join("state/dx/auth.json");
@@ -4377,50 +4532,35 @@ async fn tui_login_and_logout_litellm_prompt_for_the_url_then_the_masked_key() {
 
     session.send(b"/login litellm\r");
     assert!(
-        session.wait_for("Sign in to LiteLLM", Duration::from_secs(20)),
+        session.wait_for("Gateway URL", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
-    assert!(
-        session.wait_for("Gateway URL:", Duration::from_secs(20)),
-        "{:?}",
-        session.screen
-    );
-    // The hint shows the current effective URL from LITELLM_BASE_URL.
-    assert!(
-        session.wait_for(&server.litellm_base_url(), Duration::from_secs(20)),
-        "{:?}",
-        session.screen
-    );
+    assert!(session.screen.contains("LiteLLM"), "{:?}", session.screen);
 
     // An invalid URL is refused in place and does not advance to the key.
     session.send(b"user:pass@bad url\r");
     assert!(
-        session.wait_for("Gateway URL:", Duration::from_secs(20)),
+        session.wait_for("Gateway URL", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
     assert!(
-        session.wait_for("Sign in to LiteLLM", Duration::from_secs(20)),
-        "the prompt closed on an invalid URL: {:?}",
+        session.wait_for("invalid LiteLLM URL", Duration::from_secs(20)),
+        "the prompt did not show the validation error: {:?}",
         session.screen
     );
     session.send(&[0x7f; "user:pass@bad url".len()]);
     session.send(b"gateway.example:4000/\r");
 
     assert!(
-        session.wait_for("API key (hidden):", Duration::from_secs(20)),
+        session.wait_for("API key", Duration::from_secs(20)),
         "{:?}",
-        session.screen
-    );
-    assert!(
-        session.wait_for("http://gateway.example:4000/v1", Duration::from_secs(20)),
-        "the normalized URL was not shown at the key step: {:?}",
         session.screen
     );
     session.send(b"litellm-tui-secret\r");
     assert!(
-        session.wait_for_gone("API key (hidden):", Duration::from_secs(20)),
+        session.wait_for_gone("Gateway URL", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -4527,6 +4667,15 @@ async fn chatgpt_login_is_rejected_while_a_turn_is_running() {
         "{:?}",
         session.screen
     );
+    // A refused command restores the typed draft for correction; dismiss the
+    // completion popup and clear it so Ctrl-D can leave cleanly later.
+    session.send(b"\x1b");
+    session.send(b"\x15");
+    assert!(
+        session.wait_for_gone("/login chatgpt", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
 
     gate.notify_one();
 
@@ -4554,6 +4703,11 @@ async fn a_saved_legacy_key_still_connects_and_can_be_removed() {
     .unwrap();
     let mut session = Session::start_command(fixture.command_without_key());
     wait_for_models_requests(&server, 1).await;
+    assert!(
+        session.wait_for_input_ready(Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
     assert_eq!(
         server.models_authorizations().last(),
         Some(&Some("Bearer saved-gateway-key".into()))
@@ -4776,7 +4930,7 @@ async fn reasoning_picker_opens_from_the_command_and_alt_e() {
     session.send(b"/reasoning\r");
 
     assert!(
-        session.wait_for_visible("reasoning level", Duration::from_secs(20)),
+        session.wait_for_visible("Reasoning", Duration::from_secs(20)),
         "the reasoning picker never opened: {:?}",
         session.screen
     );
@@ -4784,7 +4938,7 @@ async fn reasoning_picker_opens_from_the_command_and_alt_e() {
     session.send(b"\x1b");
 
     assert!(
-        session.wait_for_gone("reasoning level", Duration::from_secs(20)),
+        session.wait_for_gone("Reasoning", Duration::from_secs(20)),
         "the picker did not close: {:?}",
         session.screen
     );
@@ -4793,7 +4947,7 @@ async fn reasoning_picker_opens_from_the_command_and_alt_e() {
     session.send(b"\x1be");
 
     assert!(
-        session.wait_for_visible("reasoning level", Duration::from_secs(20)),
+        session.wait_for_visible("Reasoning", Duration::from_secs(20)),
         "alt+e did not open the reasoning picker: {:?}",
         session.screen
     );
@@ -4819,7 +4973,7 @@ async fn a_tool_card_appears_at_dispatch_and_streams_its_output() {
     let gate_dir = tempfile::TempDir::new().expect("gate dir");
     let gate = gate_dir.path().join("release");
     let command = format!(
-        "printf 'streamed-line'\\n'; while [ ! -e '{}' ]; do sleep 0.02; done; printf 'done\\n'",
+        "printf 'streamed-%s\\n' 'line'; while [ ! -e '{}' ]; do sleep 0.02; done; printf 'done\\n'",
         gate.display()
     );
     let server = FakeServer::start(vec![
@@ -4835,17 +4989,17 @@ async fn a_tool_card_appears_at_dispatch_and_streams_its_output() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-
+    session.send(b"\x0f");
     session.send(b"run it\r");
 
     assert!(
-        session.wait_for("printf '", Duration::from_secs(20)),
+        session.wait_for("printf 'streamed-%s", Duration::from_secs(20)),
         "the tool card header never appeared: {:?}",
         session.screen
     );
     assert!(
-        session.wait_for("streamed-line", Duration::from_secs(20)),
-        "the running card did not stream its output: {:?}",
+        session.wait_for_visible("streamed-line", Duration::from_secs(20)),
+        "the expanded running card did not stream its distinct output: {:?}",
         session.screen
     );
     assert!(
@@ -4965,6 +5119,7 @@ async fn periodic_background_output_never_rewrites_state_and_adds_one_bounded_no
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
+    session.send(b"\x0f");
     session.send(b"start the periodic writer\r");
 
     assert!(
@@ -5152,9 +5307,13 @@ async fn a_live_background_card_stays_before_later_tool_output() {
         session.screen
     );
 
-    // Let the last frame land before comparing rows.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(session.wait_for("ORDER-FINAL", Duration::from_secs(5)));
+    // Wait for the final frame to paint before comparing row order.
+    assert!(
+        session.wait_for_visible("ORDER-FINAL", Duration::from_secs(20)),
+        "the final answer never reached the visible frame: {:?}",
+        session.screen
+    );
+    assert!(session.wait_for_idle(Duration::from_secs(20)));
 
     let background = session
         .row_of("printf '")
@@ -5184,7 +5343,7 @@ async fn process_reports_list_view_and_kill_a_background_command() {
         Reply::body(tool_stream(
             "call-1",
             "bash",
-            &serde_json::json!({ "command": "sleep 30", "background": true }),
+            &serde_json::json!({ "command": "printf 'PROC-%s' OUT; sleep 30", "background": true }),
         )),
         Reply::body(text_stream("process started")),
     ])
@@ -5197,45 +5356,115 @@ async fn process_reports_list_view_and_kill_a_background_command() {
     session.send(b"start it in the background\r");
 
     assert!(
-        session.wait_for("process-1", Duration::from_secs(20)),
+        session.wait_for("process started", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
-    // The running-process snapshot is published at the turn boundary.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(session.wait_for_idle(Duration::from_secs(20)));
 
-    session.send(b"/process list\r");
-
-    assert!(
-        session.wait_for("bytes", Duration::from_secs(20)),
-        "the process report never appeared: {:?}",
-        session.screen
-    );
-    assert!(
-        session.text().contains("process-1"),
-        "the report did not name the process: {:?}",
-        session.screen
-    );
-    assert!(
-        session.text().contains("sleep 30"),
-        "the report did not show the command: {:?}",
-        session.screen
-    );
-
-    session.send(b"/process view process-1\r");
+    session.send(b"/process\r");
 
     assert!(
-        session.wait_for("process-1 output:", Duration::from_secs(20)),
-        "the collected output was not printed: {:?}",
-        session.screen
+        session.wait_for_visible("Processes", Duration::from_secs(20)),
+        "the process drawer never opened: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("process-1", Duration::from_secs(20)),
+        "the process drawer did not list process-1: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("sleep 30", Duration::from_secs(20)),
+        "the process drawer did not show the command: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("running", Duration::from_secs(20)),
+        "the process row did not show its state: {:?}",
+        session.text()
     );
 
-    session.send(b"/process stop process-1\r");
+    session.send(b"\r");
+
+    assert!(
+        session.wait_for_visible("PROC-OUT", Duration::from_secs(20)),
+        "the collected process output was not shown: {:?}",
+        session.text()
+    );
+    assert!(
+        !session.text().contains("process-1 output:"),
+        "the old transcript report came back: {:?}",
+        session.text()
+    );
+
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("PROC-OUT", Duration::from_secs(20)),
+        "Esc did not return from process details to the list: {:?}",
+        session.text()
+    );
+    session.send(b"s");
+    assert!(
+        session.wait_for_visible(
+            "Stop printf 'PROC-%s' OUT; sleep 30?",
+            Duration::from_secs(20)
+        ),
+        "s did not ask to confirm the stop: {:?}",
+        session.text()
+    );
+    session.send(b"\r");
 
     assert!(
         session.wait_for("process-1 stopped", Duration::from_secs(20)),
         "the stop was never reported: {:?}",
         session.screen
+    );
+
+    let status_deadline = Instant::now() + Duration::from_secs(20);
+    let terminal_state = loop {
+        let text = session.text().to_owned();
+
+        if let Some(word) = ["exited", "signalled", "failed"].into_iter().find(|word| {
+            text.lines()
+                .any(|line| line.contains("process-1") && line.contains(word))
+        }) {
+            break word;
+        }
+
+        assert!(
+            Instant::now() < status_deadline,
+            "the stopped process row never showed a terminal state: {text:?}"
+        );
+
+        if let Ok(chunk) = session.receiver.recv_timeout(Duration::from_millis(100)) {
+            session.feed(&chunk);
+        }
+    };
+    assert!(
+        matches!(terminal_state, "exited" | "signalled" | "failed"),
+        "{terminal_state}"
+    );
+
+    // The output stays accessible after the process exits.
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("PROC-OUT", Duration::from_secs(20)),
+        "the stopped process lost its output: {:?}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("PROC-OUT", Duration::from_secs(20)),
+        "Esc did not close the process details: {:?}",
+        session.text()
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Processes", Duration::from_secs(20)),
+        "Esc did not close the process drawer: {:?}",
+        session.text()
     );
 
     let (success, _screen) = session.quit();
@@ -5808,13 +6037,16 @@ async fn a_process_from_the_previous_session_neither_notifies_nor_wakes_the_new_
     let mut exited = false;
 
     while Instant::now() < deadline {
-        session.send(b"/process list\r");
+        session.send(b"/process\r");
 
-        if session.wait_for_visible("exited (exit 0)", Duration::from_millis(500)) {
+        if session.wait_for_visible("exit 0", Duration::from_millis(700)) {
             exited = true;
 
             break;
         }
+
+        session.send(b"\x1b");
+        let _ = session.wait_for_gone("Processes", Duration::from_millis(300));
     }
 
     assert!(
@@ -5822,6 +6054,8 @@ async fn a_process_from_the_previous_session_neither_notifies_nor_wakes_the_new_
         "the old process never finished: {:?}",
         session.screen
     );
+    session.send(b"\x1b");
+    let _ = session.wait_for_gone("Processes", Duration::from_secs(2));
 
     session.send(b"hello again\r");
 
@@ -5854,14 +6088,17 @@ async fn a_process_from_the_previous_session_neither_notifies_nor_wakes_the_new_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopped_process_produces_no_notice() {
-    let server = FakeServer::start(vec![Reply::body(tool_stream(
-        "call-bg",
-        "bash",
-        &serde_json::json!({
-            "command": "sleep 30",
-            "background": true
-        }),
-    ))])
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-bg",
+            "bash",
+            &serde_json::json!({
+                "command": "sleep 30",
+                "background": true
+            }),
+        )),
+        Reply::body(text_stream("process started")),
+    ])
     .await;
     let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
@@ -5870,19 +6107,69 @@ async fn a_stopped_process_produces_no_notice() {
     session.send(b"start the watcher\r");
 
     assert!(
-        session.wait_for("process-1", Duration::from_secs(20)),
+        session.wait_for("process started", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
+    assert!(session.wait_for_idle(Duration::from_secs(20)));
 
-    session.send(b"/process stop process-1\r");
+    session.send(b"/process\r");
+    assert!(
+        session.wait_for_visible("Processes", Duration::from_secs(20)),
+        "the process drawer never opened: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("process-1", Duration::from_secs(20)),
+        "the process row was missing: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("running", Duration::from_secs(20)),
+        "the process row was not running: {:?}",
+        session.text()
+    );
+    session.send(b"s");
+    assert!(
+        session.wait_for_visible("Stop sleep 30?", Duration::from_secs(20)),
+        "the stop confirmation was missing: {:?}",
+        session.text()
+    );
+    session.send(b"\r");
 
     assert!(
         session.wait_for("process-1 stopped", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A terminal process row is the positive state transition proving the
+    // stopped exit was handled before asserting it left no notice or wake.
+    let status_deadline = Instant::now() + Duration::from_secs(20);
+    let terminal_state = loop {
+        let text = session.text().to_owned();
+
+        if let Some(word) = ["exited", "signalled", "failed"].into_iter().find(|word| {
+            text.lines()
+                .any(|line| line.contains("process-1") && line.contains(word))
+        }) {
+            break word;
+        }
+
+        assert!(
+            Instant::now() < status_deadline,
+            "the stopped process row never showed a terminal state: {text:?}"
+        );
+
+        if let Ok(chunk) = session.receiver.recv_timeout(Duration::from_millis(100)) {
+            session.feed(&chunk);
+        }
+    };
+    assert!(
+        matches!(terminal_state, "exited" | "signalled" | "failed"),
+        "{terminal_state}"
+    );
+    assert!(session.wait_for_idle(Duration::from_secs(20)));
 
     assert!(
         !session_journal(&fixture).contains("<process_notice"),
@@ -5892,8 +6179,10 @@ async fn a_stopped_process_produces_no_notice() {
 
     let requests = server.requests();
 
-    assert_eq!(requests.len(), 1, "a stopped process started a turn");
+    assert_eq!(requests.len(), 2, "a stopped process started a turn");
 
+    session.send(b"\x1b");
+    let _ = session.wait_for_gone("Processes", Duration::from_secs(2));
     let (success, _screen) = session.quit();
 
     assert!(success);
@@ -6125,7 +6414,7 @@ async fn a_stalled_helper_keeps_the_tui_usable_and_falls_back() {
     // long before the copy deadline expires.
     session.send(b"?");
     assert!(
-        session.wait_for_visible("Command palette", Duration::from_millis(1_500)),
+        session.wait_for_visible("Commands", Duration::from_millis(1_500)),
         "the UI was blocked by a stalled helper: {:?}",
         session.screen
     );
@@ -6134,7 +6423,7 @@ async fn a_stalled_helper_keeps_the_tui_usable_and_falls_back() {
     // A bare Escape followed at once by another byte reads as an Alt chord, so
     // the palette must be seen closed before the quit key may follow it.
     assert!(
-        session.wait_for_gone("Command palette", Duration::from_secs(5)),
+        session.wait_for_gone("Commands", Duration::from_secs(5)),
         "Escape did not close the palette: {:?}",
         session.visible
     );
@@ -6202,11 +6491,20 @@ async fn slash_new_starts_an_empty_session_and_shows_the_banner_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_background_process_leaves_the_notice() {
+    let gate_dir = TempDir::new().expect("gate dir");
+    let gate = gate_dir.path().join("release");
+    let command = format!(
+        "printf 'BG-%s' 'READY-MARKER'; while [ ! -e '{}' ]; do sleep 0.02; done",
+        gate.display()
+    );
     let server = FakeServer::start(vec![
         Reply::body(tool_stream(
             "call-1",
             "bash",
-            &serde_json::json!({ "command": "sleep 2", "background": true }),
+            &serde_json::json!({
+                "command": command,
+                "background": true
+            }),
         )),
         Reply::body(text_stream("process started")),
         Reply::body(text_stream("second turn done")),
@@ -6216,7 +6514,9 @@ async fn a_finished_background_process_leaves_the_notice() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-
+    // Expand cards so streamed progress and the finished result are both
+    // observable in the transcript as well as in the live notice.
+    session.send(b"\x0f");
     session.send(b"start a background process\r");
 
     assert!(
@@ -6225,14 +6525,17 @@ async fn a_finished_background_process_leaves_the_notice() {
         session.screen
     );
     assert!(
-        session.wait_for("process-1", Duration::from_secs(20)),
-        "the running process was not in the notice: {:?}",
+        session.wait_for_visible("Running printf", Duration::from_secs(20)),
+        "the running background card was missing: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("BG-READY-MARKER", Duration::from_secs(20)),
+        "the running background card did not stream its output: {:?}",
         session.screen
     );
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-
-    session.send(b"idle\r");
+    std::fs::write(&gate, "go").expect("release the background process");
 
     assert!(
         session.wait_for("second turn done", Duration::from_secs(20)),
@@ -6240,21 +6543,45 @@ async fn a_finished_background_process_leaves_the_notice() {
         session.screen
     );
 
-    // The notice is redrawn from the driver's running-process snapshot at the
-    // end of the second turn. That snapshot is a separate event, so under load
-    // it can render a frame after the answer; wait for it instead of assuming
-    // both share one frame.
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    while session.text().contains("process running") && Instant::now() < deadline {
-        session.drain();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
+    // The live state is gone; the finished card keeps its command, result and
+    // output after the second turn.
     assert!(
-        !session.text().contains("process running"),
+        session.wait_for_gone("1 process running", Duration::from_secs(10)),
         "a finished process still occupied the notice: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_gone("Running printf", Duration::from_secs(10)),
+        "a finished process still occupied the live card: {:?}",
+        session.text()
+    );
+    assert!(
+        session.wait_for_visible("✓ Ran printf", Duration::from_secs(20)),
+        "the finished background card lost its success state or command: {:?}",
         session.screen
+    );
+    assert!(
+        session.wait_for_visible("BG-READY-MARKER", Duration::from_secs(20)),
+        "the finished background card lost its output: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("process-1", Duration::from_secs(20)),
+        "the finished background card lost its process identity: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible(
+            "started process-1 in the background",
+            Duration::from_secs(20)
+        ),
+        "the finished background card lost its result: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.text().contains("1 process running") && !session.text().contains("Running printf"),
+        "a finished process still occupied live state: {:?}",
+        session.text()
     );
 
     let (success, _screen) = session.quit();
@@ -6263,7 +6590,7 @@ async fn a_finished_background_process_leaves_the_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sessions_shows_saved_sessions_with_their_first_prompt() {
+async fn sessions_command_is_rejected_inline_and_resume_picker_lists_saved_sessions() {
     let server = FakeServer::start(vec![Reply::body(text_stream("noted"))]).await;
     let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
@@ -6277,38 +6604,58 @@ async fn sessions_shows_saved_sessions_with_their_first_prompt() {
         session.screen
     );
 
+    wait_for_journal(&fixture, "remember the lantern").await;
     let id = single_session_id(&fixture);
 
-    // The first call prints the startup snapshot and asks for a rescan, so a
-    // later call is the one that shows the fresh title.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut report = None;
-
-    while Instant::now() < deadline {
-        session.send(b"/sessions\r");
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        session.drain();
-
-        let screen = session.text();
-
-        // The newest report is the last one still on screen.
-        if let Some(line) = screen.lines().rev().find(|line| line.contains(&id))
-            && line.contains("remember the lantern")
-        {
-            report = Some(line.trim().to_owned());
-
-            break;
-        }
-    }
-
-    let report = report.expect("the refreshed report never showed the prompt");
-
-    assert!(report.contains(&id), "{report}");
+    // `/sessions` is removed: it is rejected inline and never becomes a
+    // transcript report or starts a turn.
+    session.send(b"/sessions\r");
     assert!(
-        report.contains(".tmp"),
-        "the report names the project: {report}"
+        session.wait_for_visible("unknown command /sessions", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
     );
-    assert!(report.contains("just now"), "{report}");
+    assert!(!session.text().contains("just now"), "{:?}", session.text());
+    assert!(
+        !session.text().contains("saved session"),
+        "{:?}",
+        session.text()
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "the removed command started a turn"
+    );
+    session.send(b"\x15");
+
+    // Session discovery and resuming live in the `/resume` picker.
+    session.send(b"/resume\r");
+    assert!(
+        session.wait_for_visible("resume session", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("Search: ▏", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("remember the lantern", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        !session.text().contains(&id),
+        "the resume picker displayed the session id {id}: {:?}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Search: ▏", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
 
     let (success, _screen) = session.quit();
 
@@ -6324,7 +6671,7 @@ async fn a_session_is_only_written_once_it_has_something_to_record() {
     assert!(session.wait_for_ready(Duration::from_secs(20)));
 
     // The identifier exists from startup, but an untouched session leaves no
-    // directory behind for `/sessions` to list or for a later run to trip on.
+    // directory behind for `/resume` to list or for a later run to trip on.
     assert!(
         session_dirs(&fixture).is_empty(),
         "a fresh session wrote itself: {:?}",
@@ -6396,14 +6743,14 @@ async fn the_session_picker_lists_titles_and_resumes_the_chosen_session() {
         second.screen
     );
     assert!(
-        second.wait_for(&id, Duration::from_secs(20)),
+        second.wait_for("prime the lantern", Duration::from_secs(20)),
         "{:?}",
         second.screen
     );
     assert!(
-        second.wait_for("prime the lantern", Duration::from_secs(20)),
-        "{:?}",
-        second.screen
+        !second.text().contains(&id),
+        "the picker displayed the session id {id}: {:?}",
+        second.text()
     );
 
     second.send(b"\r");
@@ -6503,11 +6850,13 @@ async fn skill_with_a_value_substitutes_it_in_the_body_and_runs_one_turn() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    wait_for_skills(&mut session).await;
-    session.send(b"/skill review SUMMARIZE-THE-CHANGE\r");
+    session.send(b"/skill:review SUMMARIZE-THE-CHANGE\r");
 
     assert!(
-        session.wait_for("Skill review", Duration::from_secs(20)),
+        session.wait_for(
+            "/skill:review SUMMARIZE-THE-CHANGE",
+            Duration::from_secs(20)
+        ),
         "{:?}",
         session.screen
     );
@@ -6519,8 +6868,8 @@ async fn skill_with_a_value_substitutes_it_in_the_body_and_runs_one_turn() {
 
     let screen = session.text();
     assert!(
-        !screen.contains("SUMMARIZE-THE-CHANGE"),
-        "the value was echoed as a plain prompt: {screen:?}"
+        !screen.contains("SKILL-BODY-SENTINEL"),
+        "collapsed instructions were shown: {screen:?}"
     );
 
     let requests = server.requests();
@@ -6598,8 +6947,7 @@ async fn a_skill_without_a_placeholder_rejects_a_value_without_a_turn() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    wait_for_skills(&mut session).await;
-    session.send(b"/skill review SUMMARIZE-THE-CHANGE\r");
+    session.send(b"/skill:review SUMMARIZE-THE-CHANGE\r");
 
     assert!(
         session.wait_for("takes no value", Duration::from_secs(20)),
@@ -6607,8 +6955,8 @@ async fn a_skill_without_a_placeholder_rejects_a_value_without_a_turn() {
         session.screen
     );
     assert!(
-        !session.text().contains("Skill review"),
-        "{:?}",
+        !session.text().contains("SKILL-BODY-SENTINEL"),
+        "the rejected skill body was rendered: {:?}",
         session.screen
     );
     assert!(
@@ -6623,13 +6971,14 @@ async fn a_skill_without_a_placeholder_rejects_a_value_without_a_turn() {
         "the rejected value was journaled as a prompt: {journal}"
     );
 
+    session.send(&[0x7f; 60]);
     let (success, _screen) = session.quit();
 
     assert!(success);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_skill_command_lists_the_catalog() {
+async fn the_skill_palette_lists_installed_skills_by_name() {
     let server = FakeServer::start(Vec::new()).await;
     let fixture = TuiFixture::new(&server);
 
@@ -6638,14 +6987,20 @@ async fn the_skill_command_lists_the_catalog() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    session.send(b"/skill\r");
+    session.send(b"?");
+    session.send(b"skill");
 
     assert!(
-        session.wait_for("review — Review a change. — user", Duration::from_secs(20)),
+        session.wait_for("/skill:review", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
-
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Commands", Duration::from_secs(5)),
+        "the palette did not close: {:?}",
+        session.screen
+    );
     let (success, screen) = session.quit();
 
     assert!(success, "{screen:?}");
@@ -6654,7 +7009,11 @@ async fn the_skill_command_lists_the_catalog() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skill_activation_loads_the_instructions_before_the_next_request() {
-    let server = FakeServer::start(vec![Reply::body(text_stream("after skill"))]).await;
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("after skill")),
+        Reply::body(text_stream("after prompt")),
+    ])
+    .await;
     let fixture = TuiFixture::new(&server);
 
     fixture.write_user_skill(
@@ -6666,45 +7025,58 @@ async fn skill_activation_loads_the_instructions_before_the_next_request() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    wait_for_skills(&mut session).await;
-    session.send(b"/skill review\r");
+    session.send(b"/skill:review\r");
 
     assert!(
-        session.wait_for("Skill review", Duration::from_secs(20)),
+        session.wait_for("/skill:review", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
-
-    session.send(b"do it\r");
-
     assert!(
         session.wait_for("after skill", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
 
+    // The value-less skill started its own turn; a later prompt follows it.
+    session.send(b"do it\r");
+
+    assert!(
+        session.wait_for("after prompt", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
     let requests = server.requests();
-    let messages = requests[0].body["messages"]
+    assert_eq!(requests.len(), 2, "one request per turn");
+    let first_messages = requests[0].body["messages"]
         .as_array()
         .expect("messages")
         .iter()
         .filter_map(|message| message["content"].as_str())
         .collect::<Vec<_>>();
-
-    let skill = messages
+    assert!(
+        first_messages
+            .iter()
+            .any(|content| content.contains("<skill name=\"review\"")
+                && content.contains("SKILL-BODY-SENTINEL")),
+        "{first_messages:?}"
+    );
+    let second_messages = requests[1].body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    let skill = second_messages
         .iter()
         .position(|content| content.contains("<skill name=\"review\""))
         .expect("skill message");
-    let prompt = messages
+    let prompt = second_messages
         .iter()
         .position(|content| *content == "do it")
         .expect("prompt message");
-
-    assert!(skill < prompt, "{messages:?}");
-    assert!(
-        messages[skill].contains("SKILL-BODY-SENTINEL"),
-        "{messages:?}"
-    );
+    assert!(skill < prompt, "{second_messages:?}");
 
     let id = single_session_id(&fixture);
     let (success, _screen) = session.quit();
@@ -6719,8 +7091,8 @@ async fn skill_activation_loads_the_instructions_before_the_next_request() {
     let mut resumed = Session::start_command(command);
 
     assert!(
-        resumed.wait_for("Skill review", Duration::from_secs(20)),
-        "the restored skill card was not rendered: {:?}",
+        resumed.wait_for("/skill:review", Duration::from_secs(20)),
+        "the restored skill invocation was not rendered: {:?}",
         resumed.screen
     );
     assert!(
@@ -6735,7 +7107,7 @@ async fn skill_activation_loads_the_instructions_before_the_next_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_skill_writes_a_transcript_line() {
+async fn an_unknown_skill_is_rejected_inline() {
     let server = FakeServer::start(Vec::new()).await;
     let fixture = TuiFixture::new(&server);
 
@@ -6744,8 +7116,7 @@ async fn an_unknown_skill_writes_a_transcript_line() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    wait_for_skills(&mut session).await;
-    session.send(b"/skill missing\r");
+    session.send(b"/skill:missing\r");
 
     assert!(
         session.wait_for("unknown skill missing", Duration::from_secs(20)),
@@ -6754,6 +7125,7 @@ async fn an_unknown_skill_writes_a_transcript_line() {
     );
     assert!(!session.text().contains("Skill missing"));
 
+    session.send(&[0x7f; 40]);
     let (success, _screen) = session.quit();
 
     assert!(success);
@@ -6761,20 +7133,24 @@ async fn an_unknown_skill_writes_a_transcript_line() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn skill_is_refused_while_a_turn_is_running() {
+async fn skill_steers_while_a_turn_is_running() {
     let gate = Arc::new(Notify::new());
     let server = FakeServer::start(vec![
         Reply::body(text_stream("after gate")).with_gate(Arc::clone(&gate)),
+        Reply::body(text_stream("after skill")),
     ])
     .await;
     let fixture = TuiFixture::new(&server);
 
-    fixture.write_user_skill("review", "Review a change.", "Check the change.");
+    fixture.write_user_skill(
+        "review",
+        "Review a change.",
+        "SKILL-BODY-SENTINEL: check the change.",
+    );
 
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    wait_for_skills(&mut session).await;
     session.send(b"hello\r");
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -6788,14 +7164,18 @@ async fn skill_is_refused_while_a_turn_is_running() {
         "the turn never reached the provider"
     );
 
-    session.send(b"/skill review\r");
+    session.send(b"/skill:review\r");
 
     assert!(
-        session.wait_for(
-            "finish the current turn before loading a skill",
-            Duration::from_secs(20)
-        ),
-        "{:?}",
+        session.wait_for("/skill:review", Duration::from_secs(20)),
+        "the busy skill was not shown as pending steering: {:?}",
+        session.screen
+    );
+    assert!(
+        !session
+            .text()
+            .contains("finish the current turn before loading a skill"),
+        "the busy skill was refused: {:?}",
         session.screen
     );
 
@@ -6805,6 +7185,47 @@ async fn skill_is_refused_while_a_turn_is_running() {
         session.wait_for("after gate", Duration::from_secs(20)),
         "{:?}",
         session.screen
+    );
+    assert!(
+        session.wait_for("after skill", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    let screen = session.text();
+    assert!(
+        screen.contains("/skill:review"),
+        "the delivered skill invocation is missing: {screen:?}"
+    );
+    assert!(
+        !screen.contains("SKILL-BODY-SENTINEL"),
+        "the steered skill body expanded unasked: {screen:?}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "steering stayed inside one turn");
+    let second = requests[1].body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    let skill = second
+        .iter()
+        .find(|content| content.contains("<skill name=\"review\""))
+        .expect("steered skill message missing");
+    assert!(skill.contains("SKILL-BODY-SENTINEL"), "{second:?}");
+    assert!(
+        second.iter().all(|content| !content.contains("/skill:")),
+        "raw skill command reached the provider: {second:?}"
+    );
+    assert_eq!(
+        second
+            .iter()
+            .filter(|content| content.contains("SKILL-BODY-SENTINEL"))
+            .count(),
+        1,
+        "the skill prompt was duplicated: {second:?}"
     );
 
     let (success, _screen) = session.quit();
@@ -6846,14 +7267,25 @@ async fn cancel_stops_an_in_flight_turn_and_says_so() {
     );
 
     // The reply is still gated, so the turn is genuinely in flight.
+    assert!(
+        session.wait_for_busy(Duration::from_secs(10)),
+        "the turn never became visible before cancellation: {:?}",
+        session.screen
+    );
+
     session.send(b"\x03");
 
     assert!(
-        session.wait_for(
-            "turn cancelled while waiting for the model",
-            Duration::from_secs(10)
-        ),
-        "the turn did not reach a cancelled state: {:?}",
+        session.wait_for_idle(Duration::from_secs(10)),
+        "the turn did not reach its cancelled idle boundary: {:?}",
+        session.screen
+    );
+    assert!(
+        !session
+            .screen
+            .contains("turn cancelled while waiting for the model")
+            && !session.screen.contains("error:"),
+        "cancellation added a synthetic error line: {:?}",
         session.screen
     );
 
@@ -6926,8 +7358,15 @@ async fn cancel_stops_children_a_parent_is_waiting_on() {
     session.send(b"\x03");
 
     assert!(
-        session.wait_for("cancelled while running", Duration::from_secs(15)),
+        session.wait_for_idle(Duration::from_secs(15)),
         "the turn blocked in agent_wait did not cancel: {:?}",
+        session.screen
+    );
+    session.send(b"\x0f");
+    session.drain();
+    assert!(
+        session.wait_for_visible("cancelled while running", Duration::from_secs(15)),
+        "the interrupted call lost its neutral detail: {:?}",
         session.screen
     );
 
@@ -7117,10 +7556,9 @@ async fn esc_leaves_the_children_a_parent_was_waiting_on_working() {
     }
 
     session.send(b"\x1b");
-
     assert!(
-        session.wait_for("child agent still working", Duration::from_secs(15)),
-        "the interrupt did not say the child kept working: {:?}",
+        session.wait_for_idle(Duration::from_secs(15)),
+        "the interrupted coordinator turn never reached its idle boundary: {:?}",
         session.screen
     );
 
@@ -7149,19 +7587,6 @@ async fn esc_leaves_the_children_a_parent_was_waiting_on_working() {
     let (success, screen) = session.quit();
 
     assert!(success, "the interface did not exit cleanly: {screen:?}");
-}
-
-/// Ask for the skill report until discovery has published it.
-async fn wait_for_skills(session: &mut Session) {
-    for _ in 0..40 {
-        session.send(b"/skill\r");
-
-        if session.wait_for("Review a change.", Duration::from_millis(500)) {
-            return;
-        }
-    }
-
-    panic!("skills never loaded: {:?}", session.screen);
 }
 
 /// Wait until the fake provider has answered at least `count` catalog requests.
@@ -7310,15 +7735,20 @@ async fn a_wake_turn_can_be_cancelled_and_the_interface_stays_responsive() {
     session.send(b"\x03");
 
     assert!(
-        session.wait_for(
-            "turn cancelled while waiting for the model",
-            Duration::from_secs(10)
-        ),
-        "the wake turn could not be cancelled: {:?}",
+        session.wait_for_idle(Duration::from_secs(10)),
+        "the wake turn did not reach its cancelled idle boundary: {:?}",
+        session.screen
+    );
+    assert!(
+        !session
+            .screen
+            .contains("turn cancelled while waiting for the model"),
+        "cancellation added synthetic text: {:?}",
         session.screen
     );
 
-    // A cancelled wake must leave the interface reading input.
+    // A cancelled wake must leave the interface reading input; wait for the
+    // turn boundary before Ctrl-C means quit.
     session.send(b"RESPONSIVE-Z");
 
     assert!(
@@ -7327,8 +7757,6 @@ async fn a_wake_turn_can_be_cancelled_and_the_interface_stays_responsive() {
         session.screen
     );
 
-    // The error can render before the cancelled turn finishes its final
-    // durability flush. Wait for its idle boundary before Ctrl-C means quit.
     assert!(
         session.wait_for_idle(Duration::from_secs(10)),
         "the cancelled wake never returned to idle: {:?}",
@@ -8369,5 +8797,242 @@ async fn up_arrow_recalls_the_previous_prompt() {
 
     let (success, _screen) = session.quit();
 
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_f2_focus_reaches_tool_focus_and_restores_draft() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &serde_json::json!({ "command": "printf 'TOOL-OUT'" }),
+        )),
+        Reply::body(text_stream("FIRST-ANSWER")),
+        Reply::body(text_stream("DRAFT-ANSWER")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+    let timeout = Duration::from_secs(20);
+
+    assert!(session.wait_for_ready(timeout));
+    session.send(b"run a tool\r");
+    assert!(
+        session.wait_for("FIRST-ANSWER", timeout),
+        "{:?}",
+        session.screen
+    );
+    assert!(session.wait_for_idle(timeout));
+    assert!(
+        session.wait_for_visible("Ran 1 command", timeout),
+        "the collapsed tool group was missing: {:?}",
+        session.text()
+    );
+
+    let original_draft = "keep-this-draft";
+    session.send(original_draft.as_bytes());
+    assert!(session.wait_for_visible(original_draft, timeout));
+
+    // The xterm F2 escape sequence reaches tool focus without editing the draft.
+    session.send(b"\x1bOQ");
+    assert!(
+        session.wait_for_visible("↑↓ move · enter toggle · esc back", timeout),
+        "F2 did not reach tool focus: {:?}",
+        session.screen
+    );
+    assert!(
+        session
+            .visible
+            .lines()
+            .any(|line| line.contains(original_draft)),
+        "F2 edited the draft: {:?}",
+        session.visible
+    );
+
+    // A lone Esc returns to editing and leaves the draft untouched.
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("↑↓ move · enter toggle · esc back", timeout),
+        "Esc did not leave tool focus: {:?}",
+        session.text()
+    );
+    let draft_after_escape = session
+        .visible
+        .lines()
+        .find(|line| line.contains(original_draft))
+        .map(|line| {
+            let start = line.find(original_draft).expect("draft start");
+
+            line[start..]
+                .trim_end()
+                .trim_end_matches('▏')
+                .trim_end()
+                .to_owned()
+        })
+        .expect("the draft row after Esc");
+    assert_eq!(draft_after_escape, original_draft);
+
+    session.send(b"Z\r");
+    assert!(
+        session.wait_for("DRAFT-ANSWER", timeout),
+        "{:?}",
+        session.screen
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let messages = requests[2].body["messages"].as_array().expect("messages");
+    let user_texts = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    let expected = format!("{original_draft}Z");
+    assert!(
+        user_texts.iter().any(|text| *text == expected),
+        "the provider did not receive the untouched draft plus the marker: {user_texts:?}"
+    );
+
+    let (success, _screen) = session.quit();
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_ctrl_o_retries_login_browser_and_expands_transcript() {
+    let server = FakeServer::start(vec![
+        Reply::body(tool_stream(
+            "call-1",
+            "bash",
+            &serde_json::json!({ "command": "printf 'TOOL-%s' 'OUTPUT-MARKER'" }),
+        )),
+        Reply::body(text_stream("TOOL-TURN-DONE")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+    let timeout = Duration::from_secs(20);
+
+    assert!(session.wait_for_ready(timeout));
+    session.send(b"run a tool\r");
+    assert!(
+        session.wait_for("TOOL-TURN-DONE", timeout),
+        "{:?}",
+        session.screen
+    );
+    assert!(session.wait_for_idle(timeout));
+    assert!(
+        session.wait_for_visible("Ran 1 command", timeout),
+        "{:?}",
+        session.text()
+    );
+    assert!(
+        !session.text().contains("TOOL-OUTPUT-MARKER"),
+        "the tool output was not collapsed: {:?}",
+        session.text()
+    );
+
+    session.send(b"/login chatgpt\r");
+    assert!(
+        session.wait_for_visible("auth.openai.com", timeout),
+        "the ChatGPT login form never appeared: {:?}",
+        session.screen
+    );
+    let auto_open_deadline = Instant::now() + Duration::from_secs(10);
+    while fixture.browser_open_count() < 1 {
+        assert!(
+            Instant::now() < auto_open_deadline,
+            "the ready sign-in link was not auto-opened: {:?}",
+            session.screen
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.browser_open_count(), 1);
+    session.drain();
+
+    // While the login modal is open Ctrl+O retries the browser and never
+    // expands the transcript behind it.
+    session.send(b"\x0f");
+    let manual_open_deadline = Instant::now() + Duration::from_secs(10);
+    while fixture.browser_open_count() < 2 {
+        assert!(
+            Instant::now() < manual_open_deadline,
+            "Ctrl+O while login was open did not open the browser: {:?}",
+            session.screen
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.browser_open_count(), 2);
+    assert!(
+        session.visible.contains("auth.openai.com")
+            || session.visible.contains("ctrl+o open browser"),
+        "the login modal closed on Ctrl+O: {:?}",
+        session.visible
+    );
+    assert!(
+        !session.text().contains("TOOL-OUTPUT-MARKER"),
+        "Ctrl+O expanded the transcript underneath the login modal: {:?}",
+        session.text()
+    );
+
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("ctrl+o open browser", timeout),
+        "Esc did not close the login modal: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.screen.contains("ChatGPT sign-in was cancelled"),
+        "cancelling login became a transcript warning: {:?}",
+        session.screen
+    );
+
+    // With login closed, Ctrl+O now expands the transcript tool details.
+    session.send(b"\x0f");
+    assert!(
+        session.wait_for_visible("TOOL-OUTPUT-MARKER", timeout),
+        "Ctrl+O did not expand the transcript after login closed: {:?}",
+        session.text()
+    );
+
+    let (success, _screen) = session.quit();
+    assert!(success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_removed_slash_forms_are_rejected_inline() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+    let timeout = Duration::from_secs(20);
+
+    assert!(session.wait_for_ready(timeout));
+
+    for (input, expected, forbidden) in [
+        ("/sessions", "unknown command /sessions", "saved session"),
+        ("/process list", "usage: /process", "Processes"),
+        ("/skill review", "unknown command /skill", "Skill review"),
+    ] {
+        session.send(format!("{input}\r").as_bytes());
+        assert!(
+            session.wait_for_visible(expected, timeout),
+            "{input} was not rejected inline: {:?}",
+            session.screen
+        );
+        assert!(
+            !session.text().contains(forbidden),
+            "{input} opened or rendered {forbidden}: {:?}",
+            session.text()
+        );
+        session.send(b"\x15");
+    }
+
+    assert!(
+        server.requests().is_empty(),
+        "a removed command reached the provider: {:?}",
+        server.requests()
+    );
+
+    let (success, _screen) = session.quit();
     assert!(success);
 }
