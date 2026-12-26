@@ -128,7 +128,7 @@ fn classify_with_secret(
 ) -> ProviderError {
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let payload = &parsed["error"];
-    let summary = summarize(body);
+    let summary = summarize_redacted(body, secret);
 
     if let Some(refusal) = hooks.refusal
         && let Some(error) = refusal(status, payload, &summary, retry_after_ms)
@@ -206,14 +206,15 @@ pub fn in_band_error_with_secret(
     // An in-band error frame is bounded by the SSE frame limit, not by the
     // error-body limit an HTTP rejection goes through. Summarize it too, so a
     // huge provider message cannot grow an event or an error display.
-    let message = summarize(&message);
+    let secret = secret.map(Secret::expose);
+    let message = summarize_redacted(&message, secret);
     let error = match status {
         Some(status) => status_error(status, message, None).classified(category),
         None => ProviderError::Other(format!("provider reported an error: {message}"))
             .classified(category),
     };
 
-    scrub(error, secret.map(Secret::expose))
+    scrub(error, secret)
 }
 
 /// Recognize only structured, known codes.
@@ -279,6 +280,15 @@ pub fn stalled(idle: Duration) -> ProviderError {
 
 /// The transport error mapping lives with the HTTP client that produces it.
 pub use dx_http::client::transport_error;
+
+/// Collapse an error body after scrubbing `secret`, so a token crossing the
+/// summary limit cannot leave a visible prefix behind.
+fn summarize_redacted(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) => summarize(&redact(text, secret)),
+        None => summarize(text),
+    }
+}
 
 /// Collapse an error body into one bounded line so logs stay readable and do not
 /// dump a whole HTML page.
@@ -360,7 +370,7 @@ pub fn redact_error(error: ProviderError, needle: &str) -> ProviderError {
         } => ProviderError::PaymentRequired {
             message: redact(&message, needle),
             retry_after_ms,
-            limit_source,
+            limit_source: limit_source.map(|source| redact(&source, needle)),
         },
         ProviderError::Upstream {
             status,

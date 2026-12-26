@@ -82,9 +82,9 @@ where
             }
         }
 
-        Ok(CatalogEntries(
-            data.map(|entries| entries.0).unwrap_or_default(),
-        ))
+        let data = data.ok_or_else(|| de::Error::missing_field("data"))?;
+
+        Ok(CatalogEntries(data.0))
     }
 }
 
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_beside_the_data_array_are_ignored_and_an_absent_one_is_empty() {
+    fn catalog_requires_data_but_allows_empty_arrays_and_other_keys() {
         let entries: CatalogEntries<Entry> =
             serde_json::from_str(r#"{"object":"list","data":[{"id":"one"}]}"#).expect("catalogue");
         let entries = entries.into_entries();
@@ -176,8 +176,12 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "one");
 
-        let empty: CatalogEntries<Entry> = serde_json::from_str("{}").expect("catalogue");
+        let empty: CatalogEntries<Entry> =
+            serde_json::from_str(r#"{"data":[]}"#).expect("empty catalogue");
 
         assert!(empty.into_entries().is_empty());
+        for body in ["{}", r#"{"error":"unavailable"}"#] {
+            assert!(serde_json::from_str::<CatalogEntries<Entry>>(body).is_err());
+        }
     }
 }

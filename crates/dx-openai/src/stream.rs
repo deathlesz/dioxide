@@ -117,7 +117,11 @@ impl Assembler {
         }
 
         let chunk: Chunk = serde_json::from_str(&sse.data).map_err(|error| {
-            dx_core::ProviderError::MalformedStream(format!("invalid chunk JSON: {error}"))
+            dx_core::ProviderError::MalformedStream(format!(
+                "invalid chunk JSON at line {} column {}",
+                error.line(),
+                error.column()
+            ))
         })?;
 
         if let Some(error) = chunk.error {
@@ -142,33 +146,52 @@ impl Assembler {
 
         let mut events = Vec::new();
 
+        if chunk.choices.len() > 1 {
+            return Err(self.reject(format!(
+                "the response contained {} completion choices; only one is supported",
+                chunk.choices.len()
+            )));
+        }
+
+        if let Some(index) = chunk
+            .choices
+            .first()
+            .and_then(|choice| choice.index)
+            .filter(|index| *index != 0)
+        {
+            return Err(self.reject(format!(
+                "the response used completion choice index {index}; only index 0 is supported"
+            )));
+        }
+
         for choice in chunk.choices {
+            let Choice {
+                delta:
+                    Delta {
+                        content,
+                        reasoning,
+                        reasoning_content,
+                        tool_calls,
+                    },
+                finish_reason,
+                ..
+            } = choice;
+
             // Reasoning is display-only. Emit it before content so a frontend
             // can keep the association even when both arrive in one frame.
-            for reasoning in [
-                choice.delta.reasoning.as_deref(),
-                choice.delta.reasoning_content.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for reasoning in [reasoning, reasoning_content].into_iter().flatten() {
                 if !reasoning.is_empty() {
-                    events.push(ProviderEvent::ReasoningDelta(reasoning.to_owned()));
+                    events.push(ProviderEvent::ReasoningDelta(reasoning));
                 }
             }
 
-            let content = choice
-                .delta
-                .content
-                .as_ref()
-                .map(ContentPayload::as_text)
-                .unwrap_or_default();
+            let content = content.map(ContentPayload::into_text).unwrap_or_default();
 
             if !content.is_empty() {
                 events.push(ProviderEvent::TextDelta(content));
             }
 
-            for fragment in choice.delta.tool_calls {
+            for fragment in tool_calls {
                 let indexed = fragment.index.is_some();
                 let index = match self.attribute(&fragment) {
                     Ok(index) => index,
@@ -244,7 +267,7 @@ impl Assembler {
                 }
             }
 
-            if let Some(reason) = choice.finish_reason {
+            if let Some(reason) = finish_reason {
                 self.finish = Some(map_finish_reason(&reason));
                 events.extend(self.flush()?);
             }
@@ -498,6 +521,8 @@ impl ApiError {
 #[derive(Debug, Default, Deserialize)]
 struct Choice {
     #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
     delta: Delta,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -535,14 +560,20 @@ enum ContentPayload {
 }
 
 impl ContentPayload {
-    fn as_text(&self) -> String {
+    fn into_text(self) -> String {
         match self {
-            Self::Text(text) => text.clone(),
-            Self::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| part.text.as_deref())
-                .collect::<Vec<_>>()
-                .join(""),
+            Self::Text(text) => text,
+            Self::Parts(parts) => {
+                let mut text = String::new();
+
+                for part in parts {
+                    if let Some(part) = part.text {
+                        text.push_str(&part);
+                    }
+                }
+
+                text
+            }
         }
     }
 }
@@ -703,6 +734,62 @@ mod tests {
         event(serde_json::json!({
             "choices": [{ "index": 0, "delta": { "tool_calls": [call] } }]
         }))
+    }
+
+    #[test]
+    fn alternative_choices_are_rejected_before_combining_text_or_dispatching_calls() {
+        use serde_json::json;
+
+        let alternatives = event(json!({"choices":[
+            {"delta":{"content":"one"}}, {"delta":{"content":"two"}}
+        ]}));
+        assert!(Assembler::new().on_sse(&alternatives).is_err());
+
+        let mut across_frames = Assembler::new();
+        assert_eq!(
+            across_frames
+                .on_sse(&event(
+                    json!({"choices":[{"index":0,"delta":{"content":"one"}}]})
+                ))
+                .unwrap(),
+            vec![ProviderEvent::TextDelta("one".to_owned())]
+        );
+        assert!(
+            across_frames
+                .on_sse(&event(
+                    json!({"choices":[{"index":1,"delta":{"content":"two"}}]})
+                ))
+                .is_err()
+        );
+        assert!(across_frames.on_sse(&finish_frame()).is_err());
+
+        let mut assembler = Assembler::new();
+        assembler.on_sse(&call_frame(true, "first")).unwrap();
+        let alternative = event(json!({"choices":[{"index":1,"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"{}"}}
+        ]}}]}));
+        assert!(assembler.on_sse(&alternative).is_err());
+        assert!(assembler.on_sse(&finish_frame()).is_err());
+    }
+
+    #[test]
+    fn missing_choice_index_and_usage_only_frames_stay_accepted() {
+        use serde_json::json;
+
+        let missing_index = event(json!({"choices":[{"delta":{"content":"ok"}}]}));
+        assert_eq!(
+            Assembler::new().on_sse(&missing_index).unwrap(),
+            vec![ProviderEvent::TextDelta("ok".to_owned())]
+        );
+
+        let usage_only = event(json!({"choices":[],"usage":{"prompt_tokens":3}}));
+        let events = Assembler::new().on_sse(&usage_only).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Usage(_))),
+            "a usage-only frame stays accepted: {events:?}"
+        );
     }
 
     #[test]

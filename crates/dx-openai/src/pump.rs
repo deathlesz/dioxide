@@ -261,33 +261,55 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(32);
         let url = format!("{}/chat/completions", server.base_url());
         let secret = Secret::new("test-key");
-        let pumped = pump_stream(
-            StreamRequest {
-                http: &http,
-                url: &url,
-                headers: &[],
-                secret: &secret,
-                request: &request,
-                body: request_body,
-                hooks: WireHooks::default(),
-                idle: STREAM_IDLE_TIMEOUT,
-                retry: RetryPolicy::default(),
-                route: Some("openrouter"),
-            },
-            &sender,
-        )
-        .await;
-        drop(sender);
+        let pump = async move {
+            let result = pump_stream(
+                StreamRequest {
+                    http: &http,
+                    url: &url,
+                    headers: &[],
+                    secret: &secret,
+                    request: &request,
+                    body: request_body,
+                    hooks: WireHooks::default(),
+                    idle: STREAM_IDLE_TIMEOUT,
+                    retry: RetryPolicy::default(),
+                    route: Some("openrouter"),
+                },
+                &sender,
+            )
+            .await;
 
-        let mut events = Vec::new();
-        while let Some(event) = receiver.recv().await {
-            events.push(event);
-        }
+            drop(sender);
+            result
+        };
+        let drain = async move {
+            let mut events = Vec::new();
+
+            while let Some(event) = receiver.recv().await {
+                events.push(event);
+            }
+
+            events
+        };
+        let (pumped, mut events) = tokio::join!(pump, drain);
+
         if let Err(error) = pumped {
             events.push(Err(error));
         }
 
         events
+    }
+
+    #[tokio::test]
+    async fn collect_drains_more_deltas_than_the_channel_capacity() {
+        let payload = text_frame("x").repeat(40) + &finish_frame() + "data: [DONE]\n\n";
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            collect(Reply::sse(vec![payload.into_bytes()])),
+        )
+        .await
+        .expect("collector stalled");
+        assert_eq!(texts(&events).concat(), "x".repeat(40));
     }
 
     fn text_frame(text: &str) -> String {
