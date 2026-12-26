@@ -1052,6 +1052,7 @@ dependencies = [
  "dx-http",
  "dx-sandbox",
  "http",
+ "nix 0.32.0",
  "reqwest",
  "rmcp",
  "serde",

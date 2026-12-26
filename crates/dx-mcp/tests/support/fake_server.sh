@@ -21,6 +21,10 @@ set -euo pipefail
 mode="${1:-ok}"
 scratch="${2:-}"
 
+if [ "$mode" = verbose ]; then
+    printf '%2097152s' x >&2
+fi
+
 respond() {
     printf '%s\n' "$1"
 }
@@ -141,8 +145,9 @@ while IFS= read -r line; do
         # Let the cancellation test observe the owned process at exactly
         # this startup phase. It holds the socket open without replying.
         exec 3<>"/dev/tcp/127.0.0.1/$scratch"
-        printf '%s\n' "$$" >&3
-        IFS= read -r _ <&3
+        # A launcher and a child both hold the socket until retirement.
+        (printf '%s\n' "$$" >&3; IFS= read -r _ <&3) &
+        wait "$!"
     fi
     case "$method" in
     initialize)

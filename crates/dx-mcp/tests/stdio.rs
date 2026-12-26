@@ -129,6 +129,13 @@ async fn cancellation_reaps_stdio_during_initialization_and_discovery() {
             !proc_entry.exists(),
             "stdio child survived cancellation during {phase}"
         );
+        assert_eq!(
+            timeout(budget, ready.read_line(&mut message))
+                .await
+                .expect("a descendant kept the socket open")
+                .unwrap(),
+            0
+        );
     }
 }
 

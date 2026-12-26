@@ -187,7 +187,7 @@ async fn a_plan_generation_server_tool_is_allowed_in_plan_mode() {
     let config = ServerConfig {
         name: "fake".to_owned(),
         transport: Transport::Stdio {
-            command: vec![bash(), script().display().to_string(), "ok".to_owned()],
+            command: vec![bash(), script().display().to_string(), "verbose".to_owned()],
             cwd: project.path().to_path_buf(),
         },
         pass_env: Vec::new(),
@@ -203,9 +203,10 @@ async fn a_plan_generation_server_tool_is_allowed_in_plan_mode() {
     )
     .await;
 
-    let Some(ServerState::Ready { .. }) = hub.state("fake") else {
-        return;
-    };
+    assert!(
+        matches!(hub.state("fake"), Some(ServerState::Ready { .. })),
+        "{warnings:?}"
+    );
 
     let tool = hub
         .tools()

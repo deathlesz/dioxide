@@ -100,6 +100,7 @@ async fn stop_connection(
     }
 
     // Even when signaling fails, wait may confirm it already exited.
+    kill_owned_group(&child);
     let _ = child.start_kill();
     match tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
         Ok(Ok(_)) => Ok(()),
@@ -109,6 +110,25 @@ async fn stop_connection(
         Err(_) => Err(format!("timed out retiring local MCP server `{server}`")),
     }
 }
+
+/// Terminate the child's own process group so a launcher's descendants go too.
+#[cfg(unix)]
+fn kill_owned_group(child: &Child) {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::{Pid, getpgid};
+
+    let Some(pid) = child.id() else {
+        return;
+    };
+    let pid = Pid::from_raw(pid as i32);
+
+    if getpgid(Some(pid)).is_ok_and(|group| group == pid) {
+        let _ = killpg(pid, Signal::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_owned_group(_child: &Child) {}
 
 /// One server connection that finished discovery but has not been published.
 pub struct PreparedServer {
@@ -724,7 +744,8 @@ impl McpHub {
             return base;
         }
 
-        for counter in 2..1000u32 {
+        let mut counter = 2u32;
+        loop {
             let suffix = format!("_{counter}");
             let candidate = if base.len() + suffix.len() <= name::MAX_NAME_LEN {
                 format!("{base}{suffix}")
@@ -741,17 +762,15 @@ impl McpHub {
 
                 return candidate;
             }
-        }
 
-        base
+            counter = counter
+                .checked_add(1)
+                .expect("MCP tool name suffix space exhausted");
+        }
     }
 
     fn is_free(&self, candidate: &str) -> bool {
         !self.remote_names.contains_key(candidate)
-            && !self
-                .tool_list
-                .iter()
-                .any(|tool| tool.model_name() == candidate)
     }
 
     /// The tools this hub contributes.
@@ -944,6 +963,7 @@ impl Drop for Running {
         self.admission.close();
         self.handle.close();
         if let Some(child) = self.child.as_mut() {
+            kill_owned_group(child);
             let _ = child.start_kill();
         }
     }
@@ -1402,6 +1422,21 @@ mod tests {
                 "{warnings:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_collision_after_999_names_still_gets_a_free_name() {
+        let mut hub = McpHub::new();
+        hub.remote_names.insert("mcp__srv__t".into(), "t".into());
+        for n in 2..=999 {
+            hub.remote_names
+                .insert(format!("mcp__srv__t_{n}"), "t".into());
+        }
+
+        assert_eq!(
+            hub.unique_name("srv", "t", &mut Vec::new()),
+            "mcp__srv__t_1000"
+        );
     }
 
     #[test]

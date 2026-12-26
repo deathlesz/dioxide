@@ -78,6 +78,11 @@ pub(crate) async fn connect(
         .stdout
         .take()
         .ok_or_else(|| format!("server `{}` has no stdout", config.name))?;
+    if let Some(mut stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        });
+    }
     let transport = AsyncRwTransport::<RoleClient, _, _>::new_client(stdout, stdin);
 
     ClientConfig::default()
@@ -108,6 +113,9 @@ fn spawn_direct(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    command.process_group(0);
 
     command.spawn().map_err(|error| {
         format!(
