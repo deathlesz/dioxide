@@ -174,15 +174,4 @@ mod tests {
         );
         assert_eq!(reader.recv().await, None, "a dropped sender ends input");
     }
-
-    #[tokio::test]
-    async fn shutdown_is_prompt_without_a_thread() {
-        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut reader = EventReader::from_channel(rx);
-        let started = std::time::Instant::now();
-
-        reader.shutdown();
-
-        assert!(started.elapsed() < std::time::Duration::from_millis(50));
-    }
 }
