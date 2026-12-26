@@ -32,6 +32,7 @@ pub fn prompt_history(
         .unwrap_or_else(|_| project_root.to_path_buf());
 
     let mut prompts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     for entry in crate::recall::journals(paths)
         .into_iter()
@@ -45,15 +46,20 @@ pub fn prompt_history(
 
         // Newest first within a journal, and journals are already newest first.
         journal_prompts.reverse();
-        prompts.extend(journal_prompts);
 
-        if prompts.len() >= HISTORY_PROMPT_CAP {
-            break;
+        for prompt in journal_prompts {
+            if !seen.insert(prompt.clone()) {
+                continue;
+            }
+
+            prompts.push(prompt);
+
+            if prompts.len() >= HISTORY_PROMPT_CAP {
+                return prompts;
+            }
         }
     }
 
-    dedupe(&mut prompts);
-    prompts.truncate(HISTORY_PROMPT_CAP);
     prompts
 }
 
@@ -63,6 +69,16 @@ fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+
+    // A journal over the scan budget is not verifiable from its prefix: a
+    // rewind past the cap could already have removed earlier prompts.
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
+
+    if metadata.len() > HISTORY_JOURNAL_BYTES {
+        return Vec::new();
+    }
 
     let mut scan = RecordScan::new(file, HISTORY_JOURNAL_BYTES);
     let mut line = Vec::new();
@@ -123,13 +139,6 @@ fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
     }
 
     prompts.into_iter().map(|(_, text)| text).collect()
-}
-
-/// Drop exact repeats, keeping the newest occurrence.
-fn dedupe(prompts: &mut Vec<String>) {
-    let mut seen = std::collections::HashSet::new();
-
-    prompts.retain(|prompt| seen.insert(prompt.clone()));
 }
 
 /// The subset of a journal line this scan needs.
@@ -285,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_history_stops_at_the_cap() {
+    fn prompt_history_counts_distinct_prompts_toward_the_cap() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let project = fixture.project("mine");
@@ -299,10 +308,28 @@ mod tests {
 
         fixture.journal(&paths, "session-a", &project, &borrowed);
 
+        std::fs::File::open(paths.journal_path("session-a"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        fixture.journal(
+            &paths,
+            "session-b",
+            &project,
+            &[("user", "prompt 298"); HISTORY_PROMPT_CAP],
+        );
+
         let history = prompt_history(&paths, &project, None);
 
         assert_eq!(history.len(), HISTORY_PROMPT_CAP);
-        assert_eq!(history[0], "prompt 299");
+        assert_eq!(&history[..3], &["prompt 298", "prompt 299", "prompt 297"]);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|prompt| prompt.as_str() == "prompt 298")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -340,26 +367,11 @@ mod tests {
     }
 
     #[test]
-    fn prompt_history_repeats_a_prompt_once() {
-        let fixture = Fixture::new();
-        let paths = fixture.paths();
-        let project = fixture.project("mine");
-
-        fixture.journal(&paths, "session-a", &project, &[("user", "same")]);
-        fixture.journal(&paths, "session-b", &project, &[("user", "same")]);
-
-        assert_eq!(
-            prompt_history(&paths, &project, None),
-            vec!["same".to_owned()]
-        );
-    }
-
-    #[test]
     fn prompt_history_forgets_prompts_a_rewind_dropped() {
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let project = fixture.project("mine");
-        let lines = [
+        let mut lines = [
             serde_json::json!({
                 "v": 1,
                 "at": 1,
@@ -434,5 +446,18 @@ mod tests {
             prompt_history(&paths, &project, None),
             vec!["replacement".to_owned(), "kept".to_owned()]
         );
+
+        // The byte cap falls exactly before the rewind, then inside a record.
+        let prefix_len = lines[..4].join("\n").len() + 1;
+        lines[3].push_str(&" ".repeat(super::HISTORY_JOURNAL_BYTES as usize - prefix_len));
+        for padding in ["", " "] {
+            lines[3].push_str(padding);
+            std::fs::write(
+                paths.journal_path("session-a"),
+                format!("{}\n", lines.join("\n")),
+            )
+            .unwrap();
+            assert!(prompt_history(&paths, &project, None).is_empty());
+        }
     }
 }
