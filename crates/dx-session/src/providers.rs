@@ -915,15 +915,14 @@ mod tests {
         );
         assert_eq!(catalog(&routing).await.models.len(), 2);
 
+        // A 200 error envelope must not replace the cached snapshot with an empty list.
+        use dx_http::test_support::{FakeServer, Reply};
+        let server = FakeServer::start(vec![Reply::json(r#"{"error":"unavailable"}"#)]).await;
+        let client =
+            dx_openrouter::OpenRouterClient::with_base_url(server.base_url(), "test-key").unwrap();
         routing.replace(
             Route::OpenRouter,
-            Some((
-                Arc::new(FakeProvider {
-                    models: Vec::new(),
-                    fail: true,
-                }),
-                Some(openrouter.clone()),
-            )),
+            Some((Arc::new(client), Some(openrouter.clone()))),
         );
         routing.replace(Route::OpencodeGo, Some((provider(&[]), Some(go.clone()))));
         let result = routing
