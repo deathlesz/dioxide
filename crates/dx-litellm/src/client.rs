@@ -267,7 +267,10 @@ fn chat_headers(request: &ProviderRequest) -> Vec<(String, String)> {
     vec![
         ("User-Agent".to_owned(), USER_AGENT.to_owned()),
         (INCLUDE_COST_HEADER.to_owned(), "true".to_owned()),
-        (SESSION_ID_HEADER.to_owned(), session_id(request.session_id.as_deref())),
+        (
+            SESSION_ID_HEADER.to_owned(),
+            session_id(request.session_id.as_deref()),
+        ),
     ]
 }
 

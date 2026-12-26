@@ -171,18 +171,16 @@ impl ModelGroupEntry {
     /// group is still usable over the shared chat wire, so it stays in the
     /// catalog. A group with no endpoint list falls back to its `mode`.
     fn serves_chat_endpoint(&self) -> bool {
-        self.supported_endpoints
-            .as_ref()
-            .is_some_and(|endpoints| {
-                endpoints.iter().any(|endpoint| {
-                    LenientString::as_str(endpoint).is_some_and(|endpoint| {
-                        endpoint
-                            .trim()
-                            .trim_end_matches('/')
-                            .eq_ignore_ascii_case("/v1/chat/completions")
-                    })
+        self.supported_endpoints.as_ref().is_some_and(|endpoints| {
+            endpoints.iter().any(|endpoint| {
+                LenientString::as_str(endpoint).is_some_and(|endpoint| {
+                    endpoint
+                        .trim()
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case("/v1/chat/completions")
                 })
             })
+        })
     }
 
     fn into_info(self) -> Option<ModelInfo> {
@@ -653,7 +651,10 @@ mod tests {
         let models = parse_model_groups(body.as_bytes()).expect("catalogue");
 
         assert_eq!(
-            models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
             ["chatgpt/gpt-6.3-astra", "plain-chat"]
         );
         assert_eq!(models[0].context_length, Some(922_000));

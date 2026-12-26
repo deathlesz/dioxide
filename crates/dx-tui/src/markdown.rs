@@ -323,11 +323,7 @@ fn plain_paragraph_line(line: &str) -> bool {
 
     let digits = line.chars().take_while(char::is_ascii_digit).count();
 
-    if digits > 0 && digits <= 9 && matches!(line.chars().nth(digits), Some('.') | Some(')')) {
-        return false;
-    }
-
-    true
+    !(digits > 0 && digits <= 9 && matches!(line.chars().nth(digits), Some('.') | Some(')')))
 }
 
 fn ambiguous_inline_character(character: char) -> bool {
