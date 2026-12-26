@@ -27,6 +27,8 @@ cargo install --git https://github.com/deathlesz/dioxide dx
 docker run --rm -it -v "$PWD:/work" -e OPENROUTER_API_KEY ghcr.io/deathlesz/dioxide
 ```
 
+Docker's default namespace restrictions can prevent Bubblewrap from starting, leaving plan-mode commands and codemode unavailable; use direct tools instead.
+
 Codemode looks for a static `dx-codemode-worker` beside the real `dx` binary. The installer, Nix and Docker ship both. Cargo installs only `dx`.
 
 To build both from one checkout, install Rustup and your distro's musl tools (`musl-gcc`):
@@ -62,13 +64,13 @@ export OPENROUTER_API_KEY=...
 export OPENCODE_GO_API_KEY=...
 dx login chatgpt                 # browser sign-in (eligible ChatGPT plan)
 dx login litellm                 # or openrouter / opencode-go: masked key entry, saved owner-only
-dx login litellm --url http://gateway.example.com:4000   # save the LiteLLM gateway URL too
+dx login litellm --url https://gateway.example.com   # save the LiteLLM gateway URL too
 dx logout litellm                # forget the saved key and URL (any route works)
 ```
 
 Environment keys always win over saved ones. Saved credentials live in `$XDG_STATE_HOME/dx/auth.json`. Over SSH, `dx login chatgpt` shows a URL to open locally; paste the final callback URL back into dx.
 
-The LiteLLM route needs a gateway URL and a key. `LITELLM_BASE_URL` wins over the URL saved with `dx login litellm`, then `provider.litellm_base_url` in config, then `http://localhost:4000/v1`. `dx login litellm` prompts for the URL (blank keeps the current effective URL) and then the masked key; piped stdin without `--url` reads only the key.
+The LiteLLM route needs a gateway URL and a key. `LITELLM_BASE_URL` wins over the URL saved with `dx login litellm`, then `provider.litellm_base_url` in config, then `http://localhost:4000/v1`. Use `https://` for a remote gateway; a bare `host:port` defaults to `http://`. `dx login litellm` prompts for the URL (blank keeps the current effective URL) and then the masked key; piped stdin without `--url` reads only the key.
 
 ## Use
 
