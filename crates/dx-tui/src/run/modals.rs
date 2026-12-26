@@ -943,6 +943,7 @@ mod tests {
             .into_iter()
             .map(|id| ProcessView {
                 session_generation: 0,
+                name: None,
                 id: id.to_owned(),
                 command: "test".to_owned(),
                 state: ProcessState::Running,

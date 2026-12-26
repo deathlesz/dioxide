@@ -157,7 +157,7 @@ impl Activity {
                 .iter()
                 .map(|process| {
                     let running = process.state == ProcessState::Running;
-                    let command = process.command.trim();
+                    let command = process.name.as_deref().unwrap_or(&process.command).trim();
                     let name = if command.is_empty() {
                         process.id.clone()
                     } else {
@@ -571,6 +571,7 @@ mod tests {
         });
         state.processes.views = vec![ProcessView {
             session_generation: 0,
+            name: None,
             id: "process-1".to_owned(),
             command: "cargo test".to_owned(),
             state: ProcessState::Running,
@@ -612,6 +613,7 @@ mod tests {
     fn process(id: &str, command: &str, state: ProcessState) -> ProcessView {
         ProcessView {
             session_generation: 0,
+            name: None,
             id: id.to_owned(),
             command: command.to_owned(),
             state,
@@ -753,6 +755,11 @@ mod tests {
         ];
         Activity::open(&mut state, DownView::Processes);
         let (commands, mut received) = crate::bridge::command_channel();
+
+        state.processes.views[0].name = Some("unit tests".into());
+        let rows = state.activity.rows(&state);
+        assert_eq!(rows[0].name, "unit tests");
+        assert_eq!(rows[1].name, "cargo build");
 
         // From the list: `s` then Esc cancels without sending anything.
         Activity::key(&mut state, KeyCode::Char('s'), &commands);

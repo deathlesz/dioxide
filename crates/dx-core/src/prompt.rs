@@ -32,7 +32,7 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
         crate::codemode::NAME,
         "Compose any available tool in one bounded JavaScript worker",
     ),
-    ("bash", "Run bash; background=true manages a process"),
+    ("bash", "Run bash; give background=true jobs a name"),
     (
         "process_output",
         "Read a managed process's output so far without stopping it",

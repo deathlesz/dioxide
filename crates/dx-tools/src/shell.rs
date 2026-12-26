@@ -26,6 +26,7 @@ use crate::process::{
 #[derive(Debug, Deserialize)]
 struct BashArgs {
     command: String,
+    name: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
@@ -71,6 +72,7 @@ impl Tool for BashTool {
                 "properties": {
                     "command": { "type": "string", "description": "Bash command line" },
                     "timeout_ms": { "type": "integer", "minimum": 1, "description": "Foreground timeout in milliseconds" },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Short display name for a background job, e.g. integration tests" },
                     "background": { "type": "boolean", "description": "Start the command in the background (default false)" },
                     "cwd": { "type": "string", "description": "Working directory; defaults to the launch directory" }
                 },
@@ -105,16 +107,32 @@ impl Tool for BashTool {
         let command = build(ctx, &args.command, args.cwd.as_deref())?;
 
         if args.background {
-            let label = args.command.clone();
-            let id = self.processes.spawn_background(command, label).await?;
+            if args.name.as_deref().is_some_and(|name| {
+                name.trim().is_empty()
+                    || name.chars().count() > 80
+                    || name.chars().any(char::is_control)
+            }) {
+                return Err(ToolError::InvalidArguments(
+                    "name must be 1–80 printable characters".into(),
+                ));
+            }
+
+            let id = self
+                .processes
+                .spawn_named_background(command, args.command, args.name.clone())
+                .await?;
+            let display = args
+                .name
+                .as_ref()
+                .map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
 
             return Ok(ToolOutput {
                 content: format!(
-                    "started {id} in the background; use process_status, process_output, and \
+                    "started {display} in the background; use process_status, process_output, and \
                      process_stop with this id"
                 ),
                 truncated: false,
-                metadata: Some(json!({ "process_id": id, "background": true })),
+                metadata: Some(json!({ "process_id": id, "background": true, "name": args.name })),
                 images: Vec::new(),
                 facts: None,
             });

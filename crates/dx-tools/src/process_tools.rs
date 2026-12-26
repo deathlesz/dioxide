@@ -41,11 +41,18 @@ struct ProcessWaitArgs {
 }
 
 /// The status line `process_status` and `process_wait` share.
+fn process_label(snapshot: &ProcessSnapshot) -> String {
+    snapshot.name.as_ref().map_or_else(
+        || snapshot.id.clone(),
+        |name| format!("{} ({name})", snapshot.id),
+    )
+}
+
 fn status_line(snapshot: &ProcessSnapshot) -> String {
     format!(
         "{id}: {state}, exit code {code}, signal {signal}, {elapsed} ms, {bytes} bytes \
          (truncated: {truncated})",
-        id = snapshot.id,
+        id = process_label(snapshot),
         state = snapshot.state.as_str(),
         code = snapshot
             .exit_code
@@ -282,7 +289,7 @@ impl Tool for ProcessListTool {
             .map(|process| {
                 format!(
                     "{id}: {state}, {elapsed} ms, {bytes} bytes — {command}",
-                    id = process.id,
+                    id = process_label(process),
                     state = process.state.as_str(),
                     elapsed = process.elapsed_ms,
                     bytes = process.total_bytes,

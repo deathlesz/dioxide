@@ -2684,6 +2684,7 @@ mod tests {
             ProcessSnapshot::Loaded {
                 processes: vec![ProcessView {
                     session_generation: 0,
+                    name: None,
                     id: "process-1".to_owned(),
                     command: "sleep 30".to_owned(),
                     state: ProcessState::Running,

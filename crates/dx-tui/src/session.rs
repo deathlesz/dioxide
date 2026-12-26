@@ -1110,7 +1110,7 @@ fn transition_control(
                         "{} {} {}",
                         process.id,
                         process.state.as_str(),
-                        process.command
+                        process.name.as_ref().unwrap_or(&process.command)
                     )
                 })
                 .collect(),

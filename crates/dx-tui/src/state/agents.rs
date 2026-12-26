@@ -389,7 +389,7 @@ impl AppState {
 
         self.agents.current.remove(&agent);
         self.agents.live_reasoning.remove(&agent);
-        self.set_status(format!("{agent} {}", status.as_str()));
+        self.set_status(format!("{} {}", self.agent_label(&agent), status.as_str()));
     }
 
     /// A child's own stream is display detail; the parent card is the
@@ -437,7 +437,7 @@ impl AppState {
             self.agents.current.remove(&agent);
         }
 
-        self.set_status(format!("{agent} {label}"));
+        self.set_status(format!("{} {label}", self.agent_label(&agent)));
     }
 
     /// A member was removed. Its row stays so the removal is visible; the

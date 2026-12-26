@@ -95,6 +95,7 @@ pub struct ProcessChunk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessSnapshot {
     pub id: String,
+    pub name: Option<String>,
     pub command: String,
     /// The session scope that started the process; see
     /// [`ProcessManager::advance_session`].
@@ -128,6 +129,7 @@ struct ManagedState {
 #[derive(Debug)]
 struct Managed {
     id: String,
+    name: Option<String>,
     command: String,
     /// The session scope the process was started in.
     session_generation: u64,
@@ -162,6 +164,7 @@ impl Managed {
 
         ProcessSnapshot {
             id: self.id.clone(),
+            name: self.name.clone(),
             command: self.command.clone(),
             session_generation: self.session_generation,
             state: state.state.unwrap_or(ProcessState::Running),
@@ -405,8 +408,17 @@ impl ProcessManager {
     /// Start a command and return immediately with a process id.
     pub async fn spawn_background(
         &self,
+        command: Command,
+        label: String,
+    ) -> Result<String, ToolError> {
+        self.spawn_named_background(command, label, None).await
+    }
+
+    pub(crate) async fn spawn_named_background(
+        &self,
         mut command: Command,
         label: String,
+        name: Option<String>,
     ) -> Result<String, ToolError> {
         if !group_cleanup_supported() {
             return Err(ToolError::Failed(
@@ -439,6 +451,7 @@ impl ProcessManager {
         let (done, _receiver) = watch::channel(false);
         let managed = Arc::new(Managed {
             id: id.clone(),
+            name,
             command: label,
             session_generation,
             started: Instant::now(),
@@ -628,6 +641,7 @@ impl ProcessManager {
 
         Ok(json!({
             "process_id": snapshot.id,
+            "name": snapshot.name,
             "command": snapshot.command,
             "state": snapshot.state.as_str(),
             "exit_code": snapshot.exit_code,

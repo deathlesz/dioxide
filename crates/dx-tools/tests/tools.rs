@@ -1957,15 +1957,23 @@ async fn cancelling_a_foreground_command_kills_its_process_group() {
 }
 
 #[tokio::test]
-async fn background_processes_can_be_inspected_and_stopped() {
+async fn named_bash_background_processes_can_be_inspected_and_stopped() {
     let fixture = Fixture::new();
     let pid_file = fixture.path("bg-pid");
+    let error = fixture
+        .fail(
+            "bash",
+            json!({"command":"true","background":true,"name":"bad\nname"}),
+        )
+        .await;
+    assert!(error.contains("name"));
 
     let started = fixture
         .ok(
             "bash",
             json!({
                 "command": format!("echo $$ > {}; sleep 30", pid_file.display()),
+                "name": "integration tests",
                 "background": true
             }),
         )
@@ -1987,6 +1995,10 @@ async fn background_processes_can_be_inspected_and_stopped() {
     let listed = fixture.ok("process_list", json!({})).await;
 
     assert!(content(&listed).contains(&process_id));
+    for result in [&status, &listed] {
+        assert!(content(result).contains("integration tests"));
+        assert!(content(result).contains("sleep 30"));
+    }
 
     let output = fixture
         .ok("process_output", json!({ "process_id": process_id }))

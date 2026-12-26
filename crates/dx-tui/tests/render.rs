@@ -6166,6 +6166,7 @@ fn drawer_process(
 ) -> dx_tui::bridge::ProcessView {
     dx_tui::bridge::ProcessView {
         session_generation: 0,
+        name: None,
         id: id.to_owned(),
         command: command.to_owned(),
         state,

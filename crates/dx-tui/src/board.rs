@@ -623,6 +623,7 @@ mod tests {
     fn process(id: &str, command: &str) -> ProcessView {
         ProcessView {
             session_generation: 0,
+            name: None,
             id: id.to_owned(),
             command: command.to_owned(),
             state: ProcessState::Running,

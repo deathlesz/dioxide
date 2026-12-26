@@ -3828,6 +3828,7 @@ mod tests {
     fn process(id: &str, command: &str) -> ProcessView {
         ProcessView {
             session_generation: 0,
+            name: None,
             id: id.to_owned(),
             command: command.to_owned(),
             state: ProcessState::Running,
@@ -5325,6 +5326,7 @@ mod tests {
         activity_state.swarm = None;
         activity_state.processes.views = vec![ProcessView {
             session_generation: 0,
+            name: None,
             id: "process-1".to_owned(),
             command: "watch".to_owned(),
             state: ProcessState::Running,

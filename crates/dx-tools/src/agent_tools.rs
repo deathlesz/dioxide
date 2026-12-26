@@ -402,7 +402,7 @@ impl Tool for SpawnAgentsTool {
                                 },
                                 "name": {
                                     "type": "string",
-                                    "description": "A public name for this member, unique among the members that are not removed: 1 to 24 characters, starting with a lowercase letter, then lowercase letters, digits, or `-`. Reserved: all, user, coordinator, dx. With `count`, the members are named name-1..name-N."
+                                    "description": "Give each member a descriptive public name, unique among the members that are not removed: 1 to 24 characters, starting with a lowercase letter, then lowercase letters, digits, or `-`. Reserved: all, user, coordinator, dx. With `count`, the members are named name-1..name-N."
                                 },
                                 "count": {
                                     "type": "integer",

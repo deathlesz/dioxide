@@ -1136,6 +1136,7 @@ mod tests {
         let (commands, _) = crate::bridge::command_channel();
         state.processes.views.push(crate::bridge::ProcessView {
             session_generation: 0,
+            name: None,
             id: "process-1".to_owned(),
             command: "watch".to_owned(),
             state: dx_core::event::ProcessState::Running,
@@ -4600,6 +4601,7 @@ mod tests {
 
         state.processes.views = vec![crate::bridge::ProcessView {
             session_generation: 0,
+            name: None,
             id: "process-1".to_owned(),
             command: "watch".to_owned(),
             state: dx_core::event::ProcessState::Running,
@@ -6058,6 +6060,7 @@ mod tests {
             .views
             .push(crate::bridge::ProcessView {
                 session_generation: 0,
+                name: None,
                 id: "process-1".to_owned(),
                 command: "watch".to_owned(),
                 state: dx_core::event::ProcessState::Running,
