@@ -510,111 +510,7 @@ impl ResetValue {
 /// accepted; the offset is applied so the result is always UTC. An absent or
 /// unparseable instant stays `None`: a missing reset is not the Unix epoch.
 fn parse_utc_instant(value: &str) -> Option<u64> {
-    let value = value.trim();
-    let (body, offset_seconds) = parse_instant_offset(value)?;
-    let (date, time) = body.split_once('T')?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: i64 = date_parts.next()?.parse().ok()?;
-    let day: i64 = date_parts.next()?.parse().ok()?;
-
-    if date_parts.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=days_in_month(year, month)).contains(&day)
-    {
-        return None;
-    }
-
-    let (clock, fraction) = match time.split_once('.') {
-        Some((clock, fraction)) => (clock, Some(fraction)),
-        None => (time, None),
-    };
-    if let Some(fraction) = fraction
-        && (fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return None;
-    }
-
-    let mut time_parts = clock.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next()?.parse().ok()?;
-
-    if time_parts.next().is_some()
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=59).contains(&second)
-    {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    let seconds = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
-    let utc = seconds.checked_sub(offset_seconds)?;
-
-    u64::try_from(utc).ok()
-}
-
-/// Split an RFC3339 instant into its local date-time body and the offset in
-/// seconds east of UTC.
-fn parse_instant_offset(value: &str) -> Option<(&str, i64)> {
-    if let Some(body) = value.strip_suffix('Z').or_else(|| value.strip_suffix('z')) {
-        return Some((body, 0));
-    }
-
-    if value.len() < 6 || !value.is_char_boundary(value.len() - 6) {
-        return None;
-    }
-
-    let (body, offset) = value.split_at(value.len() - 6);
-    let sign = match offset.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let (hours, minutes) = offset[1..].split_once(':')?;
-
-    if hours.len() != 2
-        || minutes.len() != 2
-        || !hours.bytes().all(|byte| byte.is_ascii_digit())
-        || !minutes.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-
-    let hours: i64 = hours.parse().ok()?;
-    let minutes: i64 = minutes.parse().ok()?;
-
-    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
-        return None;
-    }
-
-    Some((body, sign * (hours * 3_600 + minutes * 60)))
-}
-
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Days since 1970-01-01 for a proleptic Gregorian date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_index = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-
-    era * 146_097 + day_of_era - 719_468
+    dx_openai::time::parse_utc_instant(value, true)
 }
 
 #[cfg(test)]
@@ -969,6 +865,9 @@ mod tests {
             ("1970-01-01T00:00:00+00:00", Some(0)),
             ("1970-01-01T00:00:00+01:00", None),
             ("1970-01-01T00:00:00-01:00", Some(3_600)),
+            ("2026-1-02T03:04:05Z", None),
+            ("2026-01-02T3:04:05Z", None),
+            ("2026-01-02T+3:04:05Z", None),
             ("2026-02-29T00:00:00Z", None),
             ("2026-02-30T00:00:00Z", None),
             ("2026-04-31T00:00:00Z", None),

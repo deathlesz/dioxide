@@ -18,6 +18,7 @@ pub mod pump;
 pub mod replay;
 pub mod retry;
 pub mod stream;
+pub mod time;
 pub mod wire;
 
 /// The credential type a route hands its pump. Re-exported because the

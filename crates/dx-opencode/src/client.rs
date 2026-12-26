@@ -359,73 +359,7 @@ struct UsageMeter {
 /// An absent or unparseable instant stays `None`: a missing reset is not the
 /// Unix epoch.
 fn parse_utc_instant(value: &str) -> Option<u64> {
-    let value = value.trim();
-    let body = value.strip_suffix('Z')?;
-    let (date, time) = body.split_once('T')?;
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: i64 = date_parts.next()?.parse().ok()?;
-    let day: i64 = date_parts.next()?.parse().ok()?;
-
-    if date_parts.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=days_in_month(year, month)).contains(&day)
-    {
-        return None;
-    }
-
-    let (clock, fraction) = match time.split_once('.') {
-        Some((clock, fraction)) => (clock, Some(fraction)),
-        None => (time, None),
-    };
-    if let Some(fraction) = fraction
-        && (fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return None;
-    }
-
-    let mut time_parts = clock.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next()?.parse().ok()?;
-
-    if time_parts.next().is_some()
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=59).contains(&second)
-    {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    let seconds = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
-
-    u64::try_from(seconds).ok()
-}
-
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Days since 1970-01-01 for a proleptic Gregorian date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_index = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-
-    era * 146_097 + day_of_era - 719_468
+    dx_openai::time::parse_utc_instant(value, false)
 }
 
 #[async_trait]
@@ -639,6 +573,9 @@ mod tests {
         for (value, expected) in [
             ("2026-11-21T15:00:00.000Z", Some(1_795_273_200)),
             ("2028-02-29T00:00:00Z", Some(1_835_395_200)),
+            ("2026-1-02T03:04:05Z", None),
+            ("2026-01-02T3:04:05Z", None),
+            ("2026-01-02T+3:04:05Z", None),
             ("2026-02-29T00:00:00Z", None),
             ("2026-02-30T00:00:00Z", None),
             ("2026-04-31T00:00:00Z", None),
@@ -650,6 +587,8 @@ mod tests {
             ("2026-01-01T00:00:-1Z", None),
             ("2026-01-01T00:60:00Z", None),
             ("2026-01-01T24:00:00Z", None),
+            ("2026-01-01T00:00:00+00:00", None),
+            ("2026-01-01T00:00:00z", None),
         ] {
             assert_eq!(super::parse_utc_instant(value), expected, "{value}");
         }
