@@ -128,11 +128,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Point session recall at the session later records go to.
+    /// Point session recall and attachment storage at the session later
+    /// records go to.
     ///
     /// The recall tool holds a clone of this cell for the life of the process,
     /// so `/new-session` and `/resume` re-point it instead of leaving recall
-    /// pinned to the first session of the run.
+    /// pinned to the first session of the run. Started processes keep running
+    /// and stay listable across the switch.
     pub fn set_current_session(&self, id: Option<String>) {
         self.processes.advance_session();
 

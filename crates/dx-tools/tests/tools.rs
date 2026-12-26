@@ -1676,7 +1676,7 @@ async fn the_process_inspection_tools_are_offered_only_while_a_process_is_listab
 
         assert_eq!(
             tool.availability(&caller),
-            Availability::Unavailable("no managed processes in this session".to_owned()),
+            Availability::Unavailable("no managed processes in this dx instance".to_owned()),
             "{name} before any process"
         );
     }

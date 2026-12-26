@@ -241,7 +241,7 @@ impl ProcessManager {
         }
     }
 
-    /// Start a new session scope without stopping existing processes.
+    /// Start a new session scope without stopping or hiding existing processes.
     pub fn advance_session(&self) {
         self.session_generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -469,7 +469,7 @@ impl ProcessManager {
             let requested = state.requested_stop;
             drop(state);
 
-            let _ = waiter.done.send(true);
+            let _ = waiter.done.send_replace(true);
             changes.send_modify(|version| *version += 1);
 
             // Shutdown is not news to an agent that is going away with it.
@@ -500,6 +500,8 @@ impl ProcessManager {
         Ok((output.text(), output.truncated(), output.total_bytes()))
     }
 
+    /// Every process this dx instance manages, including ones started before a
+    /// session switch.
     pub fn list(&self) -> Vec<ProcessSnapshot> {
         self.lock_processes()
             .values()
@@ -515,11 +517,10 @@ impl ProcessManager {
     pub async fn stop(&self, id: &str) -> Result<ProcessSnapshot, ToolError> {
         let managed = self.managed(id)?;
 
+        let mut done = managed.done.subscribe();
         managed.lock_state().requested_stop = true;
 
         if managed.is_running() {
-            let mut done = managed.done.subscribe();
-
             managed.cancel.cancel();
 
             let finished = tokio::time::timeout(STOP_TIMEOUT, async {
@@ -597,10 +598,8 @@ impl ProcessManager {
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
 
-        let ids = self.lock_processes().keys().cloned().collect::<Vec<_>>();
-
-        for id in ids {
-            let _ = self.stop(&id).await;
+        for managed in self.lock_processes().values() {
+            managed.lock_state().requested_stop = true;
         }
 
         let supervisors = std::mem::take(&mut *self.lock_supervisors());
@@ -1706,6 +1705,10 @@ mod tests {
         manager.advance_session();
 
         assert!(!manager.is_current(&manager.snapshot(&before).expect("snapshot")));
+        assert!(
+            manager.list().iter().any(|process| process.id == before),
+            "a process started before the switch must stay listed"
+        );
 
         let after = manager
             .spawn_background(tokio::process::Command::new("true"), "true".into())
@@ -1836,6 +1839,92 @@ mod tests {
         assert!(
             shutdown_exits.try_recv().is_err(),
             "shutdown published a process exit"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_finished_process_retains_completion_without_waiters() {
+        let manager = super::ProcessManager::new(4096);
+        let id = manager
+            .spawn_background(tokio::process::Command::new("true"), "true".into())
+            .await
+            .expect("spawn");
+        let managed = manager.lock_processes().get(&id).cloned().expect("tracked");
+
+        for _ in 0..500 {
+            if !managed.is_running() {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!managed.is_running(), "the process finished");
+        assert!(
+            *managed.done.borrow(),
+            "completion must be retained when no waiter was subscribed"
+        );
+
+        let started = std::time::Instant::now();
+        manager
+            .stop(&id)
+            .await
+            .expect("stop an already finished process");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop waited after the process had already finished"
+        );
+
+        manager.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_concurrent_with_natural_exit_does_not_wait_for_the_timeout() {
+        let manager = super::ProcessManager::new(4096);
+
+        for _ in 0..20 {
+            let mut command = tokio::process::Command::new("bash");
+            command.arg("-c").arg("sleep 0.005");
+            let id = manager
+                .spawn_background(command, "brief".into())
+                .await
+                .expect("spawn");
+            let started = std::time::Instant::now();
+            manager.stop(&id).await.expect("stop");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "stop waited after a concurrent exit"
+            );
+        }
+
+        manager.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_cancels_every_slow_process_concurrently() {
+        let manager = super::ProcessManager::new(4096);
+
+        for index in 0..4 {
+            let mut command = tokio::process::Command::new("bash");
+            command
+                .arg("-c")
+                .arg("trap '' TERM; while :; do sleep 1; done");
+            manager
+                .spawn_background(command, format!("slow {index}"))
+                .await
+                .expect("spawn");
+        }
+
+        let started = std::time::Instant::now();
+        manager.shutdown().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "shutdown stopped slow processes serially: {elapsed:?}"
         );
     }
 }

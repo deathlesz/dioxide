@@ -65,12 +65,12 @@ fn status_line(snapshot: &ProcessSnapshot) -> String {
 ///
 /// `process_list` and `process_status` stay static: they answer the question
 /// before any process exists.
-const NO_PROCESSES: &str = "no managed processes in this session";
+const NO_PROCESSES: &str = "no managed processes in this dx instance";
 
-/// Whether this session has a managed process to inspect at all.
+/// Whether this dx instance has a managed process to inspect at all.
 ///
-/// A finished process stays listable for the session's life, so the condition
-/// is "one exists", not "one is running".
+/// A finished process stays listable for the instance's life, including after
+/// a session switch, so the condition is "one exists", not "one is running".
 fn process_availability(processes: &ProcessManager) -> Availability {
     if processes.is_empty() {
         Availability::Unavailable(NO_PROCESSES.to_owned())
@@ -255,7 +255,7 @@ impl Tool for ProcessListTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "process_list".to_owned(),
-            description: "List every background process started in this session.".to_owned(),
+            description: "List every background process managed by this dx instance.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {},

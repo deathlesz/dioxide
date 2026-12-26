@@ -136,10 +136,20 @@ mod tests {
             assert!(budget.read::<ToWorker>(&input[..]).is_err());
         }
 
-        let body = br#"{"type":"start","version":1,"code":"YQ==","extra":true}"#;
-        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
-        frame.extend_from_slice(body);
-        assert!(budget.read::<ToWorker>(&frame[..]).is_err());
+        let valid = br#"{"type":"start","version":1,"code":"YQ==","timeout_ms":1000}"#;
+        let mut frame = (valid.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(valid);
+        assert!(budget.read::<ToWorker>(&frame[..]).is_ok());
+
+        for body in [
+            br#"{"type":"start","version":1,"code":"YQ==","timeout_ms":1000,"extra":true}"#
+                .as_slice(),
+            br#"{"type":"start","version":1,"code":"***","timeout_ms":1000}"#.as_slice(),
+        ] {
+            let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(body);
+            assert!(budget.read::<ToWorker>(&frame[..]).is_err());
+        }
     }
 
     #[test]

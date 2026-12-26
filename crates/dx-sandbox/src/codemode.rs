@@ -170,12 +170,5 @@ mod tests {
         .collect();
 
         assert_eq!(args, expected);
-
-        for forbidden in ["--bind", "--ro-bind", "--proc", "--dev", "--tmpfs"] {
-            assert!(
-                !args.iter().any(|arg| arg.to_str() == Some(forbidden)),
-                "{forbidden} would expose the host: {args:?}"
-            );
-        }
     }
 }
