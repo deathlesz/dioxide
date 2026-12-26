@@ -57,6 +57,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      - name: Installer regression checks
+        run: sh tests/install.sh
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
