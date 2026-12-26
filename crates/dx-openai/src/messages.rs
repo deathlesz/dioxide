@@ -1,5 +1,7 @@
 //! Prompt serialization for the OpenAI chat-completions dialect.
 
+use std::io::Read;
+
 use base64::Engine;
 use dx_core::error::ProviderError;
 use dx_core::message::{Message, Role};
@@ -167,14 +169,57 @@ fn image_part(image: &dx_core::content::ImageInput) -> Result<Value, ProviderErr
 }
 
 /// Encode a local image attachment for an OpenAI wire request.
+///
+/// The file is opened once and bounded by the byte length recorded when the
+/// attachment was validated, so a replaced or expanded file is refused instead
+/// of read and encoded in full.
 pub fn image_data_url(image: &dx_core::content::ImageInput) -> Result<String, ProviderError> {
-    let bytes = std::fs::read(&image.path).map_err(|error| {
+    let unreadable = |error: std::io::Error| {
         ProviderError::Other(format!(
             "the image attachment {} is missing or unreadable: {error}; resume the session with \
              its attachment directory intact or remove the attachment",
             image.path.display()
         ))
-    })?;
+    };
+    let not_regular = |metadata: std::fs::Metadata| {
+        if metadata.is_file() {
+            return None;
+        }
+
+        Some(ProviderError::Other(format!(
+            "the image attachment {} is not a regular file; resume the session with its \
+             attachment directory intact or remove the attachment",
+            image.path.display()
+        )))
+    };
+    // Check the path before opening so a FIFO is refused instead of blocking
+    // the open; check the descriptor again below so a swap cannot bypass it.
+    if let Some(error) = not_regular(std::fs::metadata(&image.path).map_err(unreadable)?) {
+        return Err(error);
+    }
+    let file = std::fs::File::open(&image.path).map_err(unreadable)?;
+    if let Some(error) = not_regular(file.metadata().map_err(unreadable)?) {
+        return Err(error);
+    }
+
+    let expected = image.bytes;
+    let limit = expected.saturating_add(1);
+    let mut bytes = Vec::new();
+
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+
+    if bytes.len() as u64 != expected {
+        return Err(ProviderError::Other(format!(
+            "the image attachment {} changed size since it was attached: recorded {expected} \
+             bytes, found {}; resume the session with its attachment directory intact or remove \
+             the attachment",
+            image.path.display(),
+            bytes.len()
+        )));
+    }
+
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
 
     Ok(format!("data:{};base64,{encoded}", image.media_type))
@@ -599,6 +644,16 @@ mod tests {
                 > tool_results_percent(&small_counts.estimate(1, 1)),
             "a larger tool result must raise its share"
         );
+    }
+
+    #[test]
+    fn changed_attachment_sizes_are_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let image = stored_image(&dir, "changed.png");
+        for replacement in ["expanded", "short"] {
+            std::fs::write(&image.path, replacement).unwrap();
+            assert!(image_data_url(&image).is_err(), "{replacement}");
+        }
     }
 
     #[test]

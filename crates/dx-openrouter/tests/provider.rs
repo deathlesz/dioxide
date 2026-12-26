@@ -1344,18 +1344,54 @@ async fn a_missing_attachment_is_reported_without_panicking() {
 }
 
 #[tokio::test]
+async fn a_changed_attachment_is_rejected_before_the_request() {
+    let path =
+        std::env::temp_dir().join(format!("dx-changed-attachment-{}.png", std::process::id()));
+
+    std::fs::write(&path, b"pixels").unwrap();
+
+    let server = FakeServer::start(Vec::new()).await;
+    let client = OpenRouterClient::with_base_url(server.base_url(), "test-key").expect("client");
+    let mut request = request("describe this image");
+
+    std::sync::Arc::make_mut(&mut request.messages).push(dx_core::Message::user_with_images(
+        Some("attachment".to_owned()),
+        vec![dx_core::content::ImageInput::new(
+            "image/png",
+            path.clone(),
+            1,
+            1,
+            6,
+        )],
+    ));
+
+    std::fs::write(&path, b"expanded").unwrap();
+
+    let events = collect(&client, request).await;
+    let _ = std::fs::remove_file(&path);
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            Err(error) => Some(error.to_string()),
+            Ok(_) => None,
+        })
+        .expect("provider error");
+
+    assert!(error.contains("changed size"), "{error}");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn missing_credentials_are_distinct_from_network_failures() {
-    let error = match OpenRouterClient::from_api_key(None, "http://[IP_ADDRESS]:1") {
-        Ok(_) => panic!("expected a missing credential error"),
-        Err(error) => error,
-    };
+    let server = FakeServer::start(Vec::new()).await;
+    let client = OpenRouterClient::unauthenticated(server.base_url()).expect("client");
+    let events = collect(&client, request("hi")).await;
 
-    assert!(matches!(error, ProviderError::MissingCredentials));
-
-    let empty = OpenRouterClient::from_api_key(Some(String::new()), "http://[IP_ADDRESS]:1")
-        .expect_err("empty key is rejected");
-
-    assert!(matches!(empty, ProviderError::MissingCredentials));
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::MissingCredentials)]),
+        "{events:?}"
+    );
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test]
