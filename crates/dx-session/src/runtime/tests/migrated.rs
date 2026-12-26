@@ -531,6 +531,46 @@ async fn rewind_keeps_retained_reasoning_and_drops_dropped_reasoning() {
 }
 
 #[tokio::test]
+async fn rewind_keeps_reasoning_from_a_live_turn() {
+    let server = TestServer::start(vec![
+        reasoning_reply("live kept thought", "reply one"),
+        reasoning_reply("live dropped thought", "reply two"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: false }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    for prompt in ["first", "second"] {
+        let ticket = handle
+            .submit(Prompt::new(prompt))
+            .await
+            .expect("prompt admitted");
+        let mut received = Vec::new();
+        collect_turn(ticket, &mut events, &mut received)
+            .await
+            .expect("turn completes");
+    }
+
+    handle.rewind(1).await.expect("rewind accepted");
+    let (entries, prompt) = until_rewound(&mut events).await;
+    assert_eq!(prompt, "second");
+    assert_eq!(
+        history_rows(&entries),
+        vec![
+            (HistoryRole::User, "first".to_owned()),
+            (HistoryRole::Reasoning, "live kept thought".to_owned()),
+            (HistoryRole::Assistant, "reply one".to_owned()),
+        ]
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn rewind_refuses_an_ordinal_out_of_range_without_changing_anything() {
     let server = TestServer::start(vec![text_reply("unused")]).await;
     let fixture = Fixture::new();

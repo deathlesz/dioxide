@@ -4,9 +4,10 @@
 //! and truncates the in-memory conversation; replay applies the same truncation
 //! when the session is resumed. Usage and audit history stay in the journal.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dx_core::CallId;
+use dx_core::codemode::AuditCall;
 use dx_core::message::{Message, Role};
 
 /// Image paths carried by user messages that the rewind drops.
@@ -40,38 +41,71 @@ pub(crate) fn retained_projection(
     projection.filter(|projection| projection.covered_messages <= kept)
 }
 
-/// Every tool-call id a conversation message mentions.
-pub(crate) fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<CallId> {
-    let mut ids = HashSet::new();
-
-    for message in messages {
-        ids.extend(message.tool_calls().map(|call| call.id.clone()));
-        ids.extend(message.results().map(|result| result.call_id.clone()));
-    }
-
-    ids
+/// Parent tool calls a kept conversation still contains, keyed both by raw
+/// call id (for legacy unscoped audit records) and by dispatch occurrence.
+pub(crate) struct RetainedCalls {
+    ids: HashSet<CallId>,
+    scopes: HashSet<(u64, u64)>,
 }
 
-/// Drop nested audit calls whose parent tool call no longer exists in the kept
-/// conversation.
-pub(crate) fn prune_audit(audit: &mut Vec<dx_core::codemode::AuditCall>, kept: &HashSet<CallId>) {
-    let mut alive = kept.clone();
+impl RetainedCalls {
+    pub(crate) fn new<'a>(messages: impl Iterator<Item = (&'a Message, u64)>) -> Self {
+        let mut ids = HashSet::new();
+        let mut scopes = HashSet::new();
+        let mut next_tool: HashMap<u64, u64> = HashMap::new();
 
-    loop {
-        let before = alive.len();
+        for (message, turn) in messages {
+            ids.extend(message.tool_calls().map(|call| call.id.clone()));
+            ids.extend(message.results().map(|result| result.call_id.clone()));
 
-        for call in audit.iter() {
-            if alive.contains(&call.parent_call_id) {
-                alive.insert(call.call.id.clone());
+            if message.role != Role::Assistant {
+                continue;
+            }
+
+            for _ in message.tool_calls() {
+                let occurrence = next_tool.entry(turn).or_insert(0);
+                *occurrence += 1;
+                scopes.insert((turn, *occurrence));
             }
         }
 
-        if alive.len() == before {
+        Self { ids, scopes }
+    }
+
+    fn retains(&self, call: &AuditCall, alive_ids: &HashSet<CallId>) -> bool {
+        if call.parent_occurrence > 0 {
+            self.scopes.contains(&(call.turn, call.parent_occurrence))
+        } else {
+            alive_ids.contains(&call.parent_call_id)
+        }
+    }
+}
+
+/// Drop nested audit calls whose parent tool call no longer exists in the kept
+/// conversation. Scoped records are matched by turn and dispatch occurrence so
+/// a reused provider call id in a dropped turn cannot keep them alive.
+pub(crate) fn prune_audit<'a>(
+    audit: &mut Vec<AuditCall>,
+    messages: impl Iterator<Item = (&'a Message, u64)>,
+) {
+    let kept = RetainedCalls::new(messages);
+    let mut alive_ids = kept.ids.clone();
+
+    loop {
+        let before = alive_ids.len();
+
+        for call in audit.iter() {
+            if kept.retains(call, &alive_ids) {
+                alive_ids.insert(call.call.id.clone());
+            }
+        }
+
+        if alive_ids.len() == before {
             break;
         }
     }
 
-    audit.retain(|call| alive.contains(&call.parent_call_id));
+    audit.retain(|call| kept.retains(call, &alive_ids));
 }
 
 #[cfg(test)]
@@ -82,7 +116,7 @@ mod tests {
     use dx_core::message::{Message, MessageSource};
     use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
 
-    use super::{dropped_attachment_paths, kept_call_ids, prune_audit, retained_projection};
+    use super::{dropped_attachment_paths, prune_audit, retained_projection};
     use crate::session::journal_read::{PromptClass, is_ordinary_prompt, prompt_class};
     use dx_core::context::Projection;
 
@@ -137,9 +171,7 @@ mod tests {
             call("nested-kept", "grandchild-kept"),
         ];
 
-        let kept = kept_call_ids(messages[..1].iter());
-
-        prune_audit(&mut audit, &kept);
+        prune_audit(&mut audit, messages[..1].iter().map(|message| (message, 0)));
 
         assert_eq!(
             audit
@@ -147,6 +179,39 @@ mod tests {
                 .map(|call| call.call.id.as_str().to_owned())
                 .collect::<Vec<_>>(),
             vec!["nested-kept", "grandchild-kept"]
+        );
+    }
+
+    #[test]
+    fn pruning_audit_scopes_reused_parent_ids_by_turn_and_occurrence() {
+        let messages = [Message::assistant(vec![Content::ToolCall(ToolCall::new(
+            "shared",
+            "codemode",
+            serde_json::json!({}),
+        ))])];
+        let call = |turn: u64, id: &str| dx_core::codemode::AuditCall {
+            pending: false,
+            parent_call_id: dx_core::CallId::from("shared".to_owned()),
+            turn,
+            parent_occurrence: 1,
+            call: ToolCall::new(id, "read_file", serde_json::json!({})),
+            result: ToolResult::new(
+                &ToolCall::new(id, "read_file", serde_json::json!({})),
+                ToolStatus::Ok,
+                id,
+                false,
+            ),
+        };
+        let mut audit = vec![call(1, "nested-one"), call(2, "nested-two")];
+
+        prune_audit(&mut audit, messages.iter().map(|message| (message, 1)));
+
+        assert_eq!(
+            audit
+                .iter()
+                .map(|call| call.call.id.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["nested-one"]
         );
     }
 

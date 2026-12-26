@@ -961,6 +961,49 @@ fn publication_busy() -> SessionError {
     SessionError::Busy("the session event stream is backed up; drain events and retry".into())
 }
 
+/// Persist a reasoning effort before installing it on the live agent.
+async fn commit_reasoning_effort(
+    session: &Session,
+    effort: ReasoningEffort,
+) -> Result<(), SessionError> {
+    if let Some(journal) = &session.journal {
+        journal
+            .record_settings(None, session.mode, effort)
+            .await
+            .map_err(|error| map_session_error("cannot record reasoning effort".into(), error))?;
+    }
+
+    session.agent.set_reasoning_effort(effort);
+    Ok(())
+}
+
+/// Read retained audit and reasoning from a session journal, as fork does.
+async fn load_journal_history(
+    paths: StatePaths,
+    id: SessionId,
+    operation: &str,
+) -> Result<
+    Option<(
+        Vec<dx_core::codemode::AuditCall>,
+        Vec<dx_core::event::HistoryReasoning>,
+    )>,
+    SessionError,
+> {
+    let loaded = tokio::task::spawn_blocking(move || crate::session::load_read_only(&paths, &id))
+        .await
+        .map_err(|error| {
+            SessionError::Storage(format!("cannot read {operation} source: {error}"))
+        })?;
+
+    match loaded {
+        Ok(loaded) => Ok(Some((loaded.nested_audit, loaded.reasoning_history))),
+        Err(SessionError::NotFound(_)) => Ok(None),
+        Err(error) => Err(SessionError::Storage(format!(
+            "cannot {operation}: cannot read the session journal: {error}"
+        ))),
+    }
+}
+
 /// The warning text for a failed sign-in, suppressing only a typed cancel.
 fn login_error_warning(error: &crate::chatgpt_auth::Error) -> Option<String> {
     if matches!(error, crate::chatgpt_auth::Error::Cancelled) {
@@ -3727,6 +3770,13 @@ impl ActorState {
             return Err(map_session_error("cannot rewind".into(), error));
         }
 
+        let retained = match self.session.journal.as_ref() {
+            Some(journal) => {
+                load_journal_history(self.paths.clone(), journal.id().clone(), "rewind").await?
+            }
+            None => None,
+        };
+
         self.btw.stop().await;
         self.warming.reset().await;
         self.snapshot.clear();
@@ -3737,12 +3787,31 @@ impl ActorState {
             keep_conversation,
         );
         self.session.agent.set_projection(projection);
-        let kept_calls =
-            crate::driver::rewind::kept_call_ids(self.session.conversation.messages().iter());
-        crate::driver::rewind::prune_audit(&mut self.session.nested_audit, &kept_calls);
-        self.session
-            .reasoning_history
-            .retain(|reasoning| reasoning.before_message < keep_conversation);
+        let (audit, reasoning) = match retained {
+            Some((audit, reasoning)) => (audit, reasoning),
+            None => {
+                let mut audit = std::mem::take(&mut self.session.nested_audit);
+                let conversation = &self.session.conversation;
+                crate::driver::rewind::prune_audit(
+                    &mut audit,
+                    conversation
+                        .messages()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, message)| (message, conversation.turn_at(index))),
+                );
+                let reasoning = self
+                    .session
+                    .reasoning_history
+                    .iter()
+                    .filter(|reasoning| reasoning.before_message < keep_conversation)
+                    .cloned()
+                    .collect();
+                (audit, reasoning)
+            }
+        };
+        self.session.nested_audit = audit;
+        self.session.reasoning_history = reasoning;
 
         let entries = super::requests::history_entries_with_audit(
             &self.session.conversation,
@@ -4025,13 +4094,9 @@ impl ActorState {
 
     async fn set_effort(&mut self, effort: ReasoningEffort) -> Result<(), SessionError> {
         self.require_space(1)?;
-        self.session.agent.set_reasoning_effort(effort);
-        if let Some(journal) = &self.session.journal {
-            let _ = journal
-                .record_settings(None, self.session.mode, effort)
-                .await;
-        }
+        commit_reasoning_effort(&self.session, effort).await?;
         self.enqueue_transition(SessionTransition::ReasoningEffortChanged { effort });
+        self.publish_watches_now();
         Ok(())
     }
 
@@ -4507,25 +4572,13 @@ impl ActorState {
             )));
         }
         let source_id = source_journal.id().clone();
-        let source = {
-            let paths = self.paths.clone();
-            tokio::task::spawn_blocking(move || crate::session::load_read_only(&paths, &source_id))
-                .await
-                .map_err(|error| {
-                    SessionError::Storage(format!("cannot read fork source: {error}"))
-                })?
-        };
+        let source = load_journal_history(self.paths.clone(), source_id, "fork").await?;
         let (source_audit, source_reasoning) = match source {
-            Ok(loaded) => (loaded.nested_audit, loaded.reasoning_history),
-            Err(SessionError::NotFound(_)) => (
+            Some(history) => history,
+            None => (
                 self.session.nested_audit.clone(),
                 self.session.reasoning_history.clone(),
             ),
-            Err(error) => {
-                return Err(SessionError::Storage(format!(
-                    "cannot fork: cannot read the session journal: {error}"
-                )));
-            }
         };
         let model = self.session.agent.model().to_owned();
         let effort = self.session.agent.reasoning_effort();
@@ -5877,7 +5930,7 @@ impl ActorState {
             .map_err(|error| SessionError::InvalidInput(format!("cannot select model: {error}")))?;
         let model = selection.model.clone();
         let effort = selection.effective_effort;
-        if !self.pending_publications.has_space(3) {
+        if !self.pending_publications.has_space(4) {
             return Err(publication_busy());
         }
 
@@ -6722,6 +6775,7 @@ impl ActorState {
                 pending_queued,
                 pending_publications,
                 turn_publisher: &turn_publisher,
+                session_id: &*session_id,
                 idle_wake: *idle_wake,
                 completion_tx: &*completion_tx,
                 pending_skill_preps: &mut *pending_skill_preps,
@@ -6866,6 +6920,7 @@ impl ActorState {
                             pending_queued,
                             pending_publications,
                             turn_publisher: &turn_publisher,
+                            session_id: &*session_id,
                             idle_wake: *idle_wake,
                             completion_tx: &*completion_tx,
                             pending_skill_preps: &mut *pending_skill_preps,
@@ -7023,6 +7078,7 @@ impl ActorState {
                                 pending_queued,
                                 pending_publications,
                                 turn_publisher: &turn_publisher,
+                                session_id: &*session_id,
                                 idle_wake: *idle_wake,
                                 completion_tx: &*completion_tx,
                                 pending_skill_preps: &mut *pending_skill_preps,
@@ -7218,6 +7274,7 @@ struct ActiveTurns<'a> {
     pending_queued: &'a mut HashMap<String, PendingTurn>,
     pending_publications: &'a mut Publications,
     turn_publisher: &'a Publisher,
+    session_id: &'a str,
     idle_wake: IdleWake,
     completion_tx: &'a mpsc::Sender<ActorCommand>,
     pending_skill_preps: &'a mut usize,
@@ -7922,14 +7979,22 @@ impl ActiveTurns<'_> {
                 let result = if let Err(error) = self.require_space(1) {
                     Err(error)
                 } else {
-                    self.session.agent.set_reasoning_effort(effort);
-                    if let Some(journal) = &self.session.journal {
-                        let _ = journal
-                            .record_settings(None, self.session.mode, effort)
-                            .await;
+                    match commit_reasoning_effort(self.session, effort).await {
+                        Ok(()) => {
+                            self.enqueue_transition(SessionTransition::ReasoningEffortChanged {
+                                effort,
+                            });
+                            publish_watches(
+                                self.session,
+                                self.queue,
+                                self.watches,
+                                self.publisher.epoch(),
+                                self.session_id,
+                            );
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
                     }
-                    self.enqueue_transition(SessionTransition::ReasoningEffortChanged { effort });
-                    Ok(())
                 };
                 reply(response, result);
             }

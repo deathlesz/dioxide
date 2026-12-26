@@ -306,6 +306,30 @@ fn text_reply(text: &str) -> Reply {
     Reply::sse(vec![body.into_bytes()])
 }
 
+fn reasoning_reply(reasoning: &str, text: &str) -> Reply {
+    let reasoning = json!({
+        "id": "gen-1",
+        "choices": [{ "index": 0, "delta": { "reasoning_content": reasoning } }]
+    });
+    let delta = json!({
+        "id": "gen-1",
+        "choices": [{ "index": 0, "delta": { "content": text } }]
+    });
+    let finish = json!({
+        "id": "gen-1",
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+    });
+    let body = format!(
+        "{}{}{}{}",
+        sse_frame(&reasoning.to_string()),
+        sse_frame(&delta.to_string()),
+        sse_frame(&finish.to_string()),
+        sse_frame("[DONE]")
+    );
+
+    Reply::sse(vec![body.into_bytes()])
+}
+
 async fn initial_session_id(events: &mut SessionEvents) -> String {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1355,6 +1379,183 @@ fn startup_skill_discovery_does_not_block_a_tokio_worker() {
         "open succeeds after discovery: {:?}",
         opened.err()
     );
+}
+
+#[tokio::test]
+async fn effort_journal_failure_preserves_idle_state() {
+    check_effort_journal_failure(false).await;
+}
+
+#[tokio::test]
+async fn effort_journal_failure_preserves_active_state() {
+    check_effort_journal_failure(true).await;
+}
+
+async fn check_effort_journal_failure(active: bool) {
+    use dx_core::provider::ReasoningEffort;
+
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![text_reply("reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: false }))
+        .await
+        .expect("open succeeds");
+    let id = SessionId::parse(&initial_session_id(&mut events).await).unwrap();
+    wait_for_discovery_settled(&handle).await;
+    let mut context = handle.watch_context();
+    let ticket = if active {
+        let ticket = handle
+            .submit(Prompt::new("first"))
+            .await
+            .expect("turn admitted");
+        tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+            .await
+            .expect("request arrives");
+        Some(ticket)
+    } else {
+        None
+    };
+
+    handle
+        .set_reasoning_effort(ReasoningEffort::Low)
+        .await
+        .expect("effort recorded");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        context.wait_for(|snapshot| snapshot.value.reasoning_effort == ReasoningEffort::Low),
+    )
+    .await
+    .expect("context watcher publishes the committed effort")
+    .expect("context watcher stays open");
+
+    let before = fixture.journal_bytes(&id);
+    handle
+        .fail_next_journal_write()
+        .await
+        .expect("failure injected");
+    let error = handle
+        .set_reasoning_effort(ReasoningEffort::High)
+        .await
+        .expect_err("the journal rejects the effort record");
+    assert!(
+        error.to_string().contains("cannot record reasoning effort"),
+        "{error}"
+    );
+    assert_eq!(fixture.journal_bytes(&id), before);
+    assert_eq!(
+        context.borrow().value.reasoning_effort,
+        ReasoningEffort::Low,
+        "a failed effort write must not change the watcher"
+    );
+
+    if let Some(ticket) = ticket {
+        gate.notify_one();
+        let _ = collect_turn(ticket, &mut events, &mut Vec::new()).await;
+    }
+
+    assert_eq!(
+        handle
+            .observe_state()
+            .await
+            .expect("state observed")
+            .reasoning_effort,
+        ReasoningEffort::Low
+    );
+    assert_eq!(
+        load_read_only(&fixture.paths, &id)
+            .expect("journal loads")
+            .reasoning_effort,
+        ReasoningEffort::Low
+    );
+}
+
+#[tokio::test]
+async fn model_with_two_warnings_requires_four_publications() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: false });
+    options.remember_model = true;
+    let (handle, mut events) = super::actor::open_with_capacity(options, 1)
+        .await
+        .expect("open succeeds");
+    let id = SessionId::parse(&initial_session_id(&mut events).await).unwrap();
+    initial_empty_history(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    std::fs::create_dir(crate::last_model::path(&fixture.paths))
+        .expect("unwritable remembered-model destination");
+
+    for mode in [Mode::Plan, Mode::Coding].into_iter().cycle() {
+        match handle.set_mode(mode).await {
+            Ok(()) => {}
+            Err(SessionError::Busy(_)) => break,
+            Err(error) => panic!("unexpected mode error: {error}"),
+        }
+    }
+    for _ in 0..3 {
+        let _ = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("event drains")
+            .expect("event stream stays open");
+        let _ = handle.observe_state().await.expect("flush completes");
+    }
+
+    let before = fixture.journal_bytes(&id);
+    let pin = crate::model_select::ModelPin::parse("litellm:vendor/missing").unwrap();
+    let error = handle
+        .set_model(pin.clone())
+        .await
+        .expect_err("three free slots cannot hold two warnings and two transitions");
+    assert!(matches!(error, SessionError::Busy(_)), "{error:?}");
+    assert_eq!(fixture.journal_bytes(&id), before);
+    assert_eq!(
+        handle.observe_state().await.expect("state observed").model,
+        "vendor/model-a",
+        "a rejected model selection must not install the model"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("one event drains")
+        .expect("event stream stays open");
+    let _ = handle.observe_state().await.expect("flush completes");
+    handle
+        .set_model(pin)
+        .await
+        .expect("four free slots hold the warnings and transitions");
+
+    let mut warnings = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while warnings.len() < 2 {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = record.kind
+                && let AgentEvent::Warning { message } = event.as_ref()
+            {
+                warnings.push(message.clone());
+            }
+        }
+    })
+    .await
+    .expect("both model warnings reach the stream");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("not found in the model catalog")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("cannot remember the selected model")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        handle.observe_state().await.expect("state observed").model,
+        "vendor/missing"
+    );
+    drop(handle);
+    drop(events);
 }
 
 #[tokio::test]
