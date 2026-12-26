@@ -1347,6 +1347,22 @@ struct RegistryInner {
     /// so a second nonempty pause cannot outrun the single reserved publication
     /// obligation before that announcement is published.
     work_admission_paused: bool,
+    /// Nonzero while a compaction pass holds member wakes for release after it.
+    wake_hold_depth: usize,
+    /// Wake requests accepted while held, in arrival order.
+    held_wakes: VecDeque<(AgentId, BufferedInput)>,
+}
+
+/// Keeps member wakes buffered until a compaction pass finishes.
+#[derive(Debug)]
+pub struct WakeHold {
+    registry: AgentRegistry,
+}
+
+impl Drop for WakeHold {
+    fn drop(&mut self) {
+        self.registry.end_wake_hold();
+    }
 }
 
 /// Session-wide tracking of members.
@@ -1545,6 +1561,52 @@ impl AgentRegistry {
     /// Reopen member admission after a cancellation's pause cursor drains.
     pub fn release_work_admission(&self) {
         self.lock_inner().work_admission_paused = false;
+        self.flush_held_wakes();
+    }
+
+    /// Buffer member wakes until the returned hold is dropped.
+    pub fn hold_wakes(&self) -> WakeHold {
+        self.lock_inner().wake_hold_depth += 1;
+
+        WakeHold {
+            registry: self.clone(),
+        }
+    }
+
+    fn end_wake_hold(&self) {
+        let remaining = {
+            let mut inner = self.lock_inner();
+            inner.wake_hold_depth = inner.wake_hold_depth.saturating_sub(1);
+            inner.wake_hold_depth
+        };
+
+        if remaining == 0 {
+            self.flush_held_wakes();
+        }
+    }
+
+    /// Release held wakes and queued member work once no hold or pause blocks them.
+    fn flush_held_wakes(&self) {
+        loop {
+            let next = {
+                let mut inner = self.lock_inner();
+
+                if inner.wake_hold_depth > 0 || inner.work_admission_paused {
+                    return;
+                }
+
+                Self::drain_wake_queue(&self.limits, &mut inner);
+                inner.held_wakes.pop_front()
+            };
+
+            let Some((id, input)) = next else {
+                break;
+            };
+
+            let _ = self.wake_with(&id, input);
+        }
+
+        self.bump();
     }
 
     /// Whether a cancellation pause announcement is still holding new member
@@ -1848,6 +1910,10 @@ impl AgentRegistry {
     /// Start eligible members in wake order. A cancelled turn still owns its
     /// steering queue, so leave its next wake in place until the report arrives.
     fn drain_wake_queue(limits: &AgentLimits, inner: &mut RegistryInner) {
+        if inner.wake_hold_depth > 0 {
+            return;
+        }
+
         while Self::working_count(inner) < limits.max_concurrent {
             let next = inner.wake_queue.iter().position(|id| {
                 !inner
@@ -2019,6 +2085,11 @@ impl AgentRegistry {
                 ChildStatus::Failed => {
                     return Err(format!("`{id}` failed; it cannot be woken"));
                 }
+                _ if inner.wake_hold_depth > 0 => {
+                    inner.held_wakes.push_back((id.clone(), input));
+
+                    return Ok(WakeOutcome::Queued);
+                }
                 ChildStatus::Working => {
                     // A working member takes the input mid-turn: the live turn
                     // drains the same steering queue the root's `Ctrl-Q` uses at
@@ -2143,6 +2214,7 @@ impl AgentRegistry {
             return notice;
         }
 
+        let wake_held = inner.wake_hold_depth > 0;
         let RegistryInner {
             children,
             wake_queue,
@@ -2165,7 +2237,7 @@ impl AgentRegistry {
         // A fresh wake accepted after publication belongs to the next turn.
         // Only now can it compete for a slot. Preserve its token and inbox
         // even if the old report says Paused. A failed member loop exits.
-        if std::mem::take(&mut entry.settling_cancellation) && entry.queued {
+        if std::mem::take(&mut entry.settling_cancellation) && entry.queued && !wake_held {
             if status != ChildStatus::Failed {
                 Self::drain_wake_queue(&self.limits, &mut inner);
                 drop(inner);
@@ -2212,7 +2284,24 @@ impl AgentRegistry {
             entry.inbox.extend(steered);
         }
 
-        if !inner.work_admission_paused {
+        if !inner.work_admission_paused && wake_held {
+            if status == ChildStatus::Sleeping {
+                let queued_now = inner.children.get_mut(&id).is_some_and(|entry| {
+                    if entry.inbox.is_empty() || entry.queued {
+                        return false;
+                    }
+
+                    entry.queued = true;
+                    entry.turn_cancel = Some(entry.lifetime.child_token());
+
+                    true
+                });
+
+                if queued_now {
+                    inner.wake_queue.push_front(id.clone());
+                }
+            }
+        } else if !inner.work_admission_paused {
             if status == ChildStatus::Sleeping {
                 let buffered = inner.children.get_mut(&id).and_then(Self::take_input);
 
@@ -3667,6 +3756,59 @@ mod tests {
         registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
 
         assert_eq!(launcher.turn("a1").0, "first");
+    }
+
+    #[test]
+    fn held_wakes_wait_for_release_and_keep_their_order() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+        let parent = AgentId::root();
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        assert_eq!(launcher.turn("a1").0, "first");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        let hold = registry.hold_wakes();
+        assert_eq!(
+            registry.wake(&id, "second".to_owned()),
+            Ok(WakeOutcome::Queued)
+        );
+        assert_eq!(
+            registry.wake(&id, "third".to_owned()),
+            Ok(WakeOutcome::Queued)
+        );
+        assert!(
+            launcher.next("a1").is_none(),
+            "a held wake must not start while the hold is active"
+        );
+
+        drop(hold);
+        assert_eq!(launcher.turn("a1").0, "second");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a1").0, "third");
+    }
+
+    #[test]
+    fn held_turn_end_waits_to_start_queued_member_work() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 1,
+            max_spawns_per_turn: 16,
+        });
+        let parent = AgentId::root();
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "second")).expect("a2");
+        assert_eq!(launcher.turn("a1").0, "first");
+
+        let hold = registry.hold_wakes();
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert!(
+            launcher.next("a2").is_none(),
+            "queued member work must wait for the hold"
+        );
+
+        drop(hold);
+        assert_eq!(launcher.turn("a2").0, "second");
     }
 
     fn single_slot_during_cancelled_report() -> (AgentRegistry, FakeLauncher) {

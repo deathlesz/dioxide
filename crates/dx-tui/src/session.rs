@@ -274,13 +274,14 @@ fn start_next_ordered(
     ordered_in_flight: &mut Option<BoxFuture<'static, CommandOutcome>>,
     max_image_encoded_bytes: usize,
     clipboard: &Arc<dyn ClipboardImageSource>,
-) {
+) -> Option<bool> {
     if ordered_in_flight.is_some() {
-        return;
+        return None;
     }
     let Some(next) = ordered.pop_front() else {
-        return;
+        return None;
     };
+    let compaction = matches!(next.command, TuiCommand::Compact);
     *ordered_in_flight = Some(dispatch(
         Arc::clone(handle),
         next.command,
@@ -288,6 +289,7 @@ fn start_next_ordered(
         Arc::clone(clipboard),
         next.epoch,
     ));
+    Some(compaction)
 }
 
 /// Shared cancellation ordering between the outer control loop and the adapter
@@ -355,6 +357,7 @@ struct CommandAdmission<'a> {
     event_tx: &'a mpsc::Sender<UiEvent>,
     control: &'a SignalControl,
     skills_generation: &'a mut u64,
+    ordered_compaction: &'a mut bool,
 }
 
 impl CommandAdmission<'_> {
@@ -410,13 +413,15 @@ impl CommandAdmission<'_> {
                 command,
                 epoch: epoch_number,
             });
-            start_next_ordered(
+            if let Some(compaction) = start_next_ordered(
                 self.handle,
                 self.ordered,
                 self.ordered_in_flight,
                 self.max_image_encoded_bytes,
                 self.clipboard,
-            );
+            ) {
+                *self.ordered_compaction = compaction;
+            }
         } else {
             self.in_flight.push(dispatch(
                 Arc::clone(self.handle),
@@ -429,18 +434,26 @@ impl CommandAdmission<'_> {
         false
     }
 
-    fn queue_signal_cancel(&mut self, epoch_number: u64) {
+    async fn signal_cancel(&mut self, epoch_number: u64) {
+        if *self.ordered_compaction {
+            // A compaction dispatch awaits the summary and blocks the ordered
+            // queue, so bypass it with the same direct cancellation Esc uses.
+            let _ = self.handle.cancel().await;
+            return;
+        }
         self.ordered.push_back(QueuedCommand {
             command: TuiCommand::Cancel,
             epoch: epoch_number,
         });
-        start_next_ordered(
+        if let Some(compaction) = start_next_ordered(
             self.handle,
             self.ordered,
             self.ordered_in_flight,
             self.max_image_encoded_bytes,
             self.clipboard,
-        );
+        ) {
+            *self.ordered_compaction = compaction;
+        }
     }
 }
 
@@ -574,6 +587,7 @@ async fn run(
         FuturesUnordered::new();
     let mut ordered = VecDeque::new();
     let mut ordered_in_flight: Option<BoxFuture<'static, CommandOutcome>> = None;
+    let mut ordered_compaction = false;
     let mut epoch_number = 1u64;
     let mut pending_cancel_drain = false;
     let mut seen_cancel = crate::bridge::TerminalSignals::default();
@@ -637,6 +651,7 @@ async fn run(
                 event_tx: &event_tx,
                 control: &control,
                 skills_generation: &mut skills_generation,
+                ordered_compaction: &mut ordered_compaction,
             };
             let mut quit = false;
             while let Ok(command) = command_rx.try_recv() {
@@ -648,7 +663,7 @@ async fn run(
             if quit {
                 break;
             }
-            admission.queue_signal_cancel(epoch_number);
+            admission.signal_cancel(epoch_number).await;
             continue;
         }
         tokio::select! {
@@ -728,6 +743,7 @@ async fn run(
                     .await
             }, if ordered_in_flight.is_some() => {
                 ordered_in_flight = None;
+                ordered_compaction = false;
                 let current_mcp = watches.mcp.borrow().value.clone();
                 apply_outcome(
                     outcome,
@@ -746,13 +762,15 @@ async fn run(
                     },
                 )
                 .await;
-                start_next_ordered(
+                if let Some(compaction) = start_next_ordered(
                     &handle,
                     &mut ordered,
                     &mut ordered_in_flight,
                     max_image_encoded_bytes,
                     &clipboard,
-                );
+                ) {
+                    ordered_compaction = compaction;
+                }
             }
 
             command = command_rx.recv() => {
@@ -767,6 +785,7 @@ async fn run(
                     event_tx: &event_tx,
                     control: &control,
                     skills_generation: &mut skills_generation,
+                    ordered_compaction: &mut ordered_compaction,
                 };
                 if admission.accept(command, epoch_number).await {
                     break;

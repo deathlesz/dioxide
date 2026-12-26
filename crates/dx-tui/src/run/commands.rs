@@ -169,9 +169,7 @@ fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
 }
 
 fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
-    if state.busy {
-        state.refuse("finish the current turn before compacting");
-    } else if state.header.model.trim().is_empty() {
+    if state.header.model.trim().is_empty() {
         let message = state.no_model_message();
         state.refuse(message);
     } else {
@@ -835,21 +833,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_is_refused_while_a_turn_is_running() {
+    fn compact_is_sent_while_a_turn_is_running() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
 
         state.busy = true;
         run_command(&mut state, &commands, "/compact");
 
-        assert!(received.try_recv().is_err(), "a compaction was requested");
-        assert!(
-            state
-                .status
-                .contains("finish the current turn before compacting"),
-            "{}",
-            state.status
-        );
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact)));
+        assert!(state.status.contains("compact"), "{}", state.status);
     }
 
     #[test]

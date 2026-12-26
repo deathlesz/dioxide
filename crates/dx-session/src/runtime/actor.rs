@@ -850,6 +850,8 @@ struct ActorState {
     validated_queued_skill: Option<String>,
     deferred_skill_finishes: VecDeque<Box<SkillPreparedCompletion>>,
     deferred_ordered: VecDeque<DeferredOrderedCommand>,
+    pending_compaction: Option<PendingCompaction>,
+    deferred_for_compaction: VecDeque<ActorCommand>,
     completion_tx: mpsc::Sender<ActorCommand>,
     completion_rx: mpsc::Receiver<ActorCommand>,
     command_rx: mpsc::Receiver<ActorCommand>,
@@ -870,6 +872,14 @@ struct DeferredOrderedCommand {
     command: ActorCommand,
 }
 
+/// One `/compact` request waiting for the active turn to settle before it runs.
+struct PendingCompaction {
+    reply: oneshot::Sender<Result<(), SessionError>>,
+    hold: dx_core::CompactionHold,
+    wake_hold: Option<dx_core::subagent::WakeHold>,
+    cancel: CancellationToken,
+}
+
 fn is_ordered_command(command: &ActorCommand) -> bool {
     matches!(
         command,
@@ -879,6 +889,24 @@ fn is_ordered_command(command: &ActorCommand) -> bool {
             | ActorCommand::Dequeue { .. }
             | ActorCommand::ActivateSkill { .. }
             | ActorCommand::LoadSkill { .. }
+    )
+}
+
+/// Commands whose input or wake delivery must wait for a compaction pass to end.
+fn deferred_during_compaction(command: &ActorCommand) -> bool {
+    matches!(
+        command,
+        ActorCommand::Submit { .. }
+            | ActorCommand::Steer { .. }
+            | ActorCommand::Queue { .. }
+            | ActorCommand::Dequeue { .. }
+            | ActorCommand::MessageMember { .. }
+            | ActorCommand::Swarm { .. }
+            | ActorCommand::ActivateSkill { .. }
+            | ActorCommand::LoadSkill { .. }
+            | ActorCommand::NewSession { .. }
+            | ActorCommand::SkillPrepared { .. }
+            | ActorCommand::QueuedSkillValidated { .. }
     )
 }
 
@@ -2407,6 +2435,8 @@ pub(super) async fn open_with_capacity(
         validated_queued_skill: None,
         deferred_skill_finishes: VecDeque::new(),
         deferred_ordered: VecDeque::new(),
+        pending_compaction: None,
+        deferred_for_compaction: VecDeque::new(),
         completion_tx,
         completion_rx,
         command_rx,
@@ -2423,6 +2453,13 @@ async fn run_actor(mut state: ActorState) {
     loop {
         if state.session_cancel.is_cancelled() || state.command_rx.is_closed() {
             break;
+        }
+
+        if !state.session.agent.compaction_status().is_active()
+            && !state.deferred_for_compaction.is_empty()
+        {
+            state.flush_compaction_deferred().await;
+            continue;
         }
 
         while let Some(completion) = state.deferred_skill_finishes.pop_front() {
@@ -2705,6 +2742,7 @@ impl ActorState {
     async fn cleanup(&mut self) -> TerminalResult {
         self.shutdown.begin_shutdown();
         self.fail_deferred_ordered(|| SessionError::Closed);
+        self.fail_compaction_work(|| SessionError::Closed);
         fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
         let pending_pause = self.shutdown.take_pending_pause();
         self.pending_publications.clear();
@@ -4364,6 +4402,16 @@ impl ActorState {
         }
     }
 
+    fn fail_compaction_work(&mut self, error: impl Fn() -> SessionError) {
+        if let Some(pending) = self.pending_compaction.take() {
+            let _ = pending.reply.send(Err(error()));
+        }
+
+        while let Some(command) = self.deferred_for_compaction.pop_front() {
+            reject_ordered_command(command, error());
+        }
+    }
+
     fn reset_session_inputs(
         &mut self,
         queued: Vec<QueuedInput>,
@@ -4371,6 +4419,7 @@ impl ActorState {
         attachments: Vec<ImageInput>,
     ) {
         self.fail_deferred_ordered(stale_pending_command);
+        self.fail_compaction_work(stale_pending_command);
         self.superseded_skill_preps = self
             .superseded_skill_preps
             .saturating_add(self.pending_skill_preps);
@@ -4668,7 +4717,12 @@ impl ActorState {
         Ok(())
     }
 
-    async fn compact_context(&mut self) -> Result<(), SessionError> {
+    async fn compact_context(&mut self, cancel: CancellationToken) -> Result<(), SessionError> {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Busy(
+                "compaction was cancelled; the context was kept".into(),
+            ));
+        }
         if !session_has_model(&self.session) {
             return Err(SessionError::InvalidInput(
                 self.no_model_message("compacting context"),
@@ -4692,8 +4746,12 @@ impl ActorState {
         self.warming.stop_active().await;
         // Re-point the compactor at the current pinned route and persist billing settings.
         self.session.record_turn_route().await?;
+        if cancel.is_cancelled() {
+            return Err(SessionError::Busy(
+                "compaction was cancelled; the context was kept".into(),
+            ));
+        }
 
-        let cancel = self.session_cancel.clone();
         let emitter = self
             .publisher
             .scoped(self.publisher.epoch(), None, Origin::Root)
@@ -5028,7 +5086,9 @@ impl ActorState {
                 reply(response, result);
             }
             ActorCommand::Compact { reply: response } => {
-                let result = self.compact_context().await;
+                let cancel = self.shutdown.begin_compaction();
+                let result = self.compact_context(cancel).await;
+                self.shutdown.finish_compaction();
                 if result.is_ok() {
                     self.shutdown.rearm();
                 }
@@ -6533,6 +6593,30 @@ impl ActorState {
             self.enqueue_warning(error.to_string());
         }
         self.shutdown.finish_turn(turn_id);
+        self.run_pending_compaction().await;
+    }
+
+    /// Run a `/compact` that arrived while a turn was active after that turn settled.
+    async fn run_pending_compaction(&mut self) {
+        if let Some(pending) = self.pending_compaction.take() {
+            let result = self.compact_context(pending.cancel).await;
+            self.shutdown.finish_compaction();
+            if result.is_ok() {
+                self.shutdown.rearm();
+            }
+            drop(pending.hold);
+            drop(pending.wake_hold);
+            let _ = pending.reply.send(result);
+        }
+    }
+
+    async fn flush_compaction_deferred(&mut self) {
+        while !self.session.agent.compaction_status().is_active() {
+            let Some(command) = self.deferred_for_compaction.pop_front() else {
+                break;
+            };
+            self.handle_idle_command(command).await;
+        }
     }
 
     async fn mcp_action_command(
@@ -6746,6 +6830,8 @@ impl ActorState {
             validated_queued_skill,
             deferred_skill_finishes,
             deferred_ordered,
+            pending_compaction,
+            deferred_for_compaction,
             command_rx,
             ..
         } = self;
@@ -6842,6 +6928,8 @@ impl ActorState {
                 validated_queued_skill: &mut *validated_queued_skill,
                 deferred_skill_finishes: &mut *deferred_skill_finishes,
                 deferred_ordered: &mut *deferred_ordered,
+                pending_compaction: &mut *pending_compaction,
+                deferred_for_compaction: &mut *deferred_for_compaction,
             };
             active.flush_deferred().await;
         }
@@ -6987,11 +7075,13 @@ impl ActorState {
                             validated_queued_skill: &mut *validated_queued_skill,
                             deferred_skill_finishes: &mut *deferred_skill_finishes,
                             deferred_ordered: &mut *deferred_ordered,
+                            pending_compaction: &mut *pending_compaction,
+                            deferred_for_compaction: &mut *deferred_for_compaction,
                         }
                         .handle(command)
                         .await;
                     }
-                    ActiveEvent::Finished(_) => {
+                    ActiveEvent::Finished(_) | ActiveEvent::CompactionIdle => {
                         unreachable!("the agent is not polled during the publication barrier")
                     }
                 }
@@ -7056,6 +7146,16 @@ impl ActorState {
                                 command = command_rx.recv() => command,
                             }
                         };
+                        let compaction_status = session.agent.compaction_status();
+                        let waiting_for_compaction =
+                            compaction_status.is_active() && !deferred_for_compaction.is_empty();
+                        let compaction = async {
+                            if waiting_for_compaction {
+                                compaction_status.wait_idle().await;
+                            } else {
+                                std::future::pending::<()>().await
+                            }
+                        };
 
                         select_active_step(
                             &mut run,
@@ -7065,6 +7165,7 @@ impl ActorState {
                             pause_changed,
                             commands,
                             watch,
+                            compaction,
                         )
                         .await
                     };
@@ -7115,6 +7216,43 @@ impl ActorState {
                                 }
                             }
                         }
+                        ActiveEvent::CompactionIdle => {
+                            ActiveTurns {
+                                session: &*session,
+                                shutdown: &*session_shutdown,
+                                queue,
+                                attachments,
+                                paths,
+                                project_root,
+                                btw,
+                                limits,
+                                progress_control,
+                                auth_generation: *auth_generation,
+                                discovery,
+                                boundary,
+                                reported_journal_failure,
+                                publisher,
+                                watches,
+                                next_turn,
+                                pending_queued,
+                                pending_publications,
+                                turn_publisher: &turn_publisher,
+                                session_id: &*session_id,
+                                idle_wake: *idle_wake,
+                                completion_tx: &*completion_tx,
+                                pending_skill_preps: &mut *pending_skill_preps,
+                                superseded_skill_preps: &mut *superseded_skill_preps,
+                                pending_queued_skill_validation:
+                                    &mut *pending_queued_skill_validation,
+                                validated_queued_skill: &mut *validated_queued_skill,
+                                deferred_skill_finishes: &mut *deferred_skill_finishes,
+                                deferred_ordered: &mut *deferred_ordered,
+                                pending_compaction: &mut *pending_compaction,
+                                deferred_for_compaction: &mut *deferred_for_compaction,
+                            }
+                            .flush_compaction_deferred()
+                            .await;
+                        }
                         ActiveEvent::Command(Some(command)) => {
                             ActiveTurns {
                                 session: &*session,
@@ -7146,6 +7284,8 @@ impl ActorState {
                                 validated_queued_skill: &mut *validated_queued_skill,
                                 deferred_skill_finishes: &mut *deferred_skill_finishes,
                                 deferred_ordered: &mut *deferred_ordered,
+                                pending_compaction: &mut *pending_compaction,
+                                deferred_for_compaction: &mut *deferred_for_compaction,
                             }
                             .handle(command)
                             .await;
@@ -7277,13 +7417,14 @@ enum ActiveEvent {
     Command(Option<ActorCommand>),
     Shutdown,
     TurnCancelled,
+    CompactionIdle,
 }
 
 /// Select one active-turn step with completion priority over commands.
 ///
 /// Kept as one function used by the actor loop so the ready/ready ordering is
 /// tested on the production selector rather than a parallel implementation.
-async fn select_active_step<Run, Publication, Exit, Pause, Command, Watch>(
+async fn select_active_step<Run, Publication, Exit, Pause, Command, Watch, Compaction>(
     run: &mut std::pin::Pin<&mut Run>,
     shutdown: impl std::future::Future<Output = ()>,
     publication: Publication,
@@ -7291,6 +7432,7 @@ async fn select_active_step<Run, Publication, Exit, Pause, Command, Watch>(
     pause: Pause,
     command: Command,
     watches: Watch,
+    compaction: Compaction,
 ) -> ActiveEvent
 where
     Run: std::future::Future<Output = Result<dx_core::agent::TurnOutcome, dx_core::AgentError>>,
@@ -7299,6 +7441,7 @@ where
     Pause: std::future::Future<Output = ()>,
     Command: std::future::Future<Output = Option<ActorCommand>>,
     Watch: std::future::Future<Output = ()>,
+    Compaction: std::future::Future<Output = ()>,
 {
     tokio::select! {
         biased;
@@ -7309,6 +7452,7 @@ where
         () = pause => ActiveEvent::Pause,
         command = command => ActiveEvent::Command(command),
         () = watches => ActiveEvent::Watch,
+        () = compaction => ActiveEvent::CompactionIdle,
     }
 }
 
@@ -7341,6 +7485,8 @@ struct ActiveTurns<'a> {
     validated_queued_skill: &'a mut Option<String>,
     deferred_skill_finishes: &'a mut VecDeque<Box<SkillPreparedCompletion>>,
     deferred_ordered: &'a mut VecDeque<DeferredOrderedCommand>,
+    pending_compaction: &'a mut Option<PendingCompaction>,
+    deferred_for_compaction: &'a mut VecDeque<ActorCommand>,
 }
 
 impl ActiveTurns<'_> {
@@ -7659,6 +7805,12 @@ impl ActiveTurns<'_> {
     }
 
     async fn handle(&mut self, command: ActorCommand) {
+        if deferred_during_compaction(&command)
+            && self.session.agent.compaction_status().is_active()
+        {
+            self.deferred_for_compaction.push_back(command);
+            return;
+        }
         if is_ordered_command(&command)
             && (self.ordered_input_blocked() || !self.deferred_ordered.is_empty())
         {
@@ -7670,6 +7822,15 @@ impl ActiveTurns<'_> {
             self.handle_ready(command).await;
         }
         self.flush_deferred().await;
+    }
+
+    async fn flush_compaction_deferred(&mut self) {
+        while !self.session.agent.compaction_status().is_active() {
+            let Some(command) = self.deferred_for_compaction.pop_front() else {
+                break;
+            };
+            self.handle(command).await;
+        }
     }
 
     async fn flush_deferred(&mut self) {
@@ -7930,10 +8091,27 @@ impl ActiveTurns<'_> {
                 reply(response, result);
             }
             ActorCommand::Compact { reply: response } => {
-                let result = self.require_space(1).map(|()| {
-                    self.enqueue_warning("finish the current turn before compacting".to_owned());
-                });
-                reply(response, result);
+                if self.pending_compaction.is_some() {
+                    reply(
+                        response,
+                        Err(SessionError::Busy("a compaction is already pending".into())),
+                    );
+                } else {
+                    // Use the same root-turn cancellation as an explicit Cancel.
+                    let cancel = self.shutdown.begin_compaction_after_cancel();
+                    let hold = self.session.agent.compaction_status().hold();
+                    let wake_hold = self
+                        .session
+                        .agents
+                        .as_ref()
+                        .map(|agents| agents.registry.hold_wakes());
+                    *self.pending_compaction = Some(PendingCompaction {
+                        reply: response,
+                        hold,
+                        wake_hold,
+                        cancel,
+                    });
+                }
             }
             ActorCommand::Handoff { reply: response } => {
                 let result = self.require_space(1).map(|()| {
@@ -9464,6 +9642,7 @@ mod tests {
             >(),
             std::future::pending::<()>(),
             command_rx.recv(),
+            std::future::pending::<()>(),
             std::future::pending::<()>(),
         )
         .await;

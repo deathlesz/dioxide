@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::compaction::{
-    CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor,
+    CompactionAccounting, CompactionError, CompactionOutput, CompactionStatus, ContextCompactor,
 };
 use crate::content::Content;
 use crate::context::{
@@ -36,7 +36,7 @@ use crate::provider::{
     CachePolicy, FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort,
     ReasoningProfile,
 };
-use crate::subagent::AgentId;
+use crate::subagent::{AgentId, AgentRegistry};
 use crate::tool::{
     Availability, Tool, ToolCall, ToolContext, ToolError, ToolRegistry, ToolResult, ToolSpec,
     ToolStatus,
@@ -425,6 +425,8 @@ pub struct Agent {
     journal: Arc<dyn AgentJournal>,
     metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
+    compaction_status: Arc<CompactionStatus>,
+    wake_registry: Option<AgentRegistry>,
     projection: Mutex<Option<Projection>>,
     /// Provider-reported request size for the newest assistant message.
     usage_baseline: Mutex<Option<UsageBaseline>>,
@@ -813,6 +815,8 @@ impl Agent {
             journal: Arc::new(NullJournal),
             metrics_sink: None,
             compactor: None,
+            compaction_status: Arc::new(CompactionStatus::new()),
+            wake_registry: None,
             projection: None,
             reasoning: (ReasoningEffort::Default, ReasoningProfile::unknown()),
         }
@@ -1094,6 +1098,16 @@ impl Agent {
 
     pub fn set_compactor(&mut self, compactor: Arc<dyn ContextCompactor>) {
         self.compactor = Some(compactor);
+    }
+
+    /// Shared state reporting whether this agent is running a compaction pass.
+    pub fn compaction_status(&self) -> Arc<CompactionStatus> {
+        Arc::clone(&self.compaction_status)
+    }
+
+    /// Whether a compaction pass is in flight for this agent.
+    pub fn is_compacting(&self) -> bool {
+        self.compaction_status.is_active()
     }
 
     pub fn set_projection(&self, projection: Option<Projection>) {
@@ -3006,6 +3020,8 @@ impl Agent {
             return Ok(CompactionOutcome::NothingToCompact);
         };
         let cut_index = covered + cut.cut;
+        let _compaction = self.compaction_status.hold();
+        let _wake_hold = self.wake_registry.as_ref().map(AgentRegistry::hold_wakes);
 
         events
             .send(AgentEvent::CompactionStarted {
@@ -3445,6 +3461,8 @@ pub struct AgentBuilder {
     journal: Arc<dyn AgentJournal>,
     metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
+    compaction_status: Arc<CompactionStatus>,
+    wake_registry: Option<AgentRegistry>,
     projection: Option<Projection>,
     reasoning: (ReasoningEffort, ReasoningProfile),
 }
@@ -3478,6 +3496,18 @@ impl AgentBuilder {
     /// Install the compactor used at step boundaries.
     pub fn compactor(mut self, compactor: Arc<dyn ContextCompactor>) -> Self {
         self.compactor = Some(compactor);
+        self
+    }
+
+    /// Share the compaction lifecycle status with the session runtime.
+    pub fn compaction_status(mut self, status: Arc<CompactionStatus>) -> Self {
+        self.compaction_status = status;
+        self
+    }
+
+    /// Hold member wakes while this agent compacts.
+    pub fn wake_registry(mut self, registry: AgentRegistry) -> Self {
+        self.wake_registry = Some(registry);
         self
     }
 
@@ -3516,6 +3546,8 @@ impl AgentBuilder {
             journal: self.journal,
             metrics_sink: self.metrics_sink,
             compactor: self.compactor,
+            compaction_status: self.compaction_status,
+            wake_registry: self.wake_registry,
             projection: Mutex::new(self.projection),
             usage_baseline: Mutex::new(None),
             steering: Steering::default(),

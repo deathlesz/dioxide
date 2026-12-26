@@ -47,7 +47,10 @@ pub use board::{
     Addressee, BOARD_NOTICE_POST_BYTES, Board, Mentioned, Post, Recipients, mentions,
     resolve_mentions,
 };
-pub use compaction::{CompactionAccounting, CompactionError, CompactionOutput, ContextCompactor};
+pub use compaction::{
+    CompactionAccounting, CompactionError, CompactionHold, CompactionOutput, CompactionStatus,
+    ContextCompactor,
+};
 pub use content::{Content, ImageInput};
 pub use context::{
     COMPACTION_KEEP_RECENT_TOKENS, COMPACTION_RESERVE_TOKENS, CompactionCut, ContextBudget,

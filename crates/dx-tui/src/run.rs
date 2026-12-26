@@ -437,7 +437,7 @@ async fn run_interface<S: Screen>(
         // The frame deadline replaces the old 33 ms streaming-only throttle and
         // the 16 ms blocking poll: content-driven redraws are coalesced here,
         // and the loop sleeps until the next one instead of spinning.
-        if dirty && (urgent || !state.busy || last_draw.elapsed() >= FRAME_INTERVAL) {
+        if dirty && (urgent || !state.busy_indicator() || last_draw.elapsed() >= FRAME_INTERVAL) {
             screen.draw(&mut state, &mut layout)?;
             last_draw = Instant::now();
             dirty = false;
@@ -833,11 +833,11 @@ fn frame_deadline(state: &AppState, dirty: bool, last_draw: Instant) -> Option<I
 
     let clock = has_working_member(state).then(|| last_draw + LIVE_CLOCK_TICK);
 
-    if !state.busy {
+    if !state.busy_indicator() {
         return clock;
     }
 
-    match next_tick(state.turn.started) {
+    match next_tick(state.busy_started()) {
         Some(tick) => Some(clock.map_or(tick, |clock| tick.min(clock))),
         None => clock,
     }

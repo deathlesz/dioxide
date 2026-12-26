@@ -992,6 +992,7 @@ impl AppState {
             }
             AgentEvent::Error { message } => {
                 self.flush_streaming();
+                self.turn.compacting = None;
                 self.abandon_awaiting_turn();
                 self.transcript.push_row(Entry::Error(message), None);
                 self.set_status("error".to_owned());
@@ -1013,6 +1014,7 @@ impl AppState {
                 self.set_status("input required".to_owned());
             }
             AgentEvent::Warning { message } => {
+                self.turn.compacting = None;
                 self.transcript
                     .push_row(Entry::Info(format!("warning: {message}")), None);
                 self.set_status("warning".to_owned());
@@ -1021,6 +1023,7 @@ impl AppState {
                 estimated_tokens,
                 context_limit,
             } => {
+                self.turn.compacting = Some(Instant::now());
                 self.set_status(format!(
                     "compacting context ({}/{} tokens)",
                     crate::ui::format_tokens(Some(estimated_tokens)),
@@ -1031,6 +1034,7 @@ impl AppState {
                 covered_messages,
                 summary_chars,
             } => {
+                self.turn.compacting = None;
                 self.transcript.push_row(
                     Entry::Info(format!(
                         "compacted {covered_messages} messages into a {summary_chars}-character summary"
@@ -1038,6 +1042,7 @@ impl AppState {
                     None,
                 );
                 self.usage.reset_context();
+                self.set_status("context compacted".to_owned());
             }
             AgentEvent::PlanPresented { .. } => {
                 // The tool result already rendered the plan. TurnFinished
@@ -1435,6 +1440,7 @@ impl AppState {
         self.turn.pending_draft = None;
         self.turn.pending_skills.clear();
         self.turn.started = None;
+        self.turn.compacting = None;
         self.dismiss_plan_choice();
         self.reset_login_session();
         self.discard_prefill();
@@ -6184,6 +6190,89 @@ mod tests {
                 if text == "compacted 4 messages into a 120-character summary"
         )));
         assert_eq!(state.usage.context_used, None);
+        assert_eq!(state.status, "context compacted");
+    }
+
+    #[test]
+    fn manual_and_automatic_compaction_show_the_compacting_busy_line() {
+        let mut state = state();
+
+        state.apply_event(AgentEvent::CompactionStarted {
+            estimated_tokens: 50_000,
+            context_limit: 128_000,
+        });
+        let manual = state.view().busy.expect("manual compaction busy line");
+        assert!(manual.compacting);
+        assert!(manual.started.is_some());
+        assert!(state.compacting() && state.busy_indicator() && !state.busy);
+        assert!(state.spinner_anchor().is_some());
+
+        state.apply_event(AgentEvent::CompactionFinished {
+            covered_messages: 4,
+            summary_chars: 120,
+        });
+        assert!(state.view().busy.is_none());
+        assert!(!state.busy_indicator());
+
+        // Automatic compaction replaces the running turn's verb until it ends.
+        state.apply_event(AgentEvent::TurnStarted { turn: 1 });
+        state.apply_event(AgentEvent::CompactionStarted {
+            estimated_tokens: 50_000,
+            context_limit: 128_000,
+        });
+        assert!(
+            state
+                .view()
+                .busy
+                .expect("automatic compaction line")
+                .compacting
+        );
+        state.apply_event(AgentEvent::CompactionFinished {
+            covered_messages: 4,
+            summary_chars: 120,
+        });
+        let turn = state.view().busy.expect("the turn still runs");
+        assert!(!turn.compacting);
+        assert!(state.busy && !state.compacting());
+    }
+
+    #[test]
+    fn compaction_loader_clears_on_failure_cancel_and_session_reset() {
+        for clear in [
+            AgentEvent::Warning {
+                message: "context summary failed".to_owned(),
+            },
+            AgentEvent::Error {
+                message: "compaction failed".to_owned(),
+            },
+            AgentEvent::TurnFinished {
+                turn: 1,
+                reason: TurnFinishReason::Cancelled,
+            },
+        ] {
+            let mut state = state();
+            state.apply_event(AgentEvent::CompactionStarted {
+                estimated_tokens: 50_000,
+                context_limit: 128_000,
+            });
+            assert!(state.compacting());
+            state.apply_event(clear.clone());
+            assert!(!state.compacting(), "{clear:?}");
+            if !matches!(clear, AgentEvent::TurnFinished { .. }) {
+                assert!(state.view().busy.is_none(), "{clear:?}");
+            }
+        }
+
+        let mut state = state();
+        state.apply_event(AgentEvent::CompactionStarted {
+            estimated_tokens: 50_000,
+            context_limit: 128_000,
+        });
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+        assert!(!state.compacting());
+        assert!(state.view().busy.is_none());
     }
 
     fn mcp_row(

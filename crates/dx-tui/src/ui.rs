@@ -37,7 +37,8 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     };
     // The member view draws no busy line of its own: its footer carries the
     // back action.
-    let busy_spacing = u16::from(state.busy && state.member.is_none() && !state.detached());
+    let busy_spacing =
+        u16::from(state.busy_indicator() && state.member.is_none() && !state.detached());
     let jump_height = u16::from(state.detached() || history_loading);
     let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
     if state.help && menu_open {
@@ -3511,7 +3512,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::raw(FOCUS_FOOTER_HINT).width()
     } else if member {
         "esc back".len()
-    } else if state.busy {
+    } else if state.busy_indicator() {
         "esc interrupt".len()
     } else {
         Span::raw(&location).width()
@@ -3527,7 +3528,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     // action would be clipped on a narrow screen. The compact footer keeps a
     // context figure only when its whole value fits; a shortened fragment is
     // worse than no usage at all.
-    if (rewind_hint || focus_hint || member || state.busy)
+    if (rewind_hint || focus_hint || member || state.busy_indicator())
         && (left_width as usize) < required_status_width
     {
         let budget = width.saturating_sub(required_status_width.min(width.saturating_sub(1)) + 1);
@@ -3612,7 +3613,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
             spans.push(Span::styled(hint, dim));
         }
         Line::from(spans)
-    } else if state.busy {
+    } else if state.busy_indicator() {
         let full = navigation.map(|hint| format!("esc interrupt · {hint}"));
         let show_navigation = full.as_deref().is_some_and(nav_fits);
         let mut spans = vec![

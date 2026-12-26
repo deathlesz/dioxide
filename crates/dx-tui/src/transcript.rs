@@ -4951,7 +4951,11 @@ fn busy_line(turn: BusyTurn, spinner_phase: usize, theme: &Theme, width: usize) 
         .map(|started| started.elapsed())
         .unwrap_or_default();
     let frame = crate::spinner::frame(spinner_phase);
-    let verb = crate::spinner::verb(turn.seed, crate::spinner::verb_bucket(elapsed));
+    let verb = if turn.compacting {
+        "Compacting"
+    } else {
+        crate::spinner::verb(turn.seed, crate::spinner::verb_bucket(elapsed))
+    };
     let label = format!("{frame} {verb}…");
     let elapsed_text = crate::spinner::format_elapsed(elapsed);
     let wide = format!("{label} · {elapsed_text}");
@@ -6266,6 +6270,7 @@ mod tests {
         let turn = BusyTurn {
             started: state.turn.started,
             seed: state.turn.seed,
+            compacting: false,
         };
         let phase = state.turn.spinner_phase;
         let wide = busy_line(turn, phase, &state.theme, 80).to_string();
@@ -6285,6 +6290,22 @@ mod tests {
 
         assert!(narrow.chars().count() <= 8, "{narrow:?}");
         assert!(!narrow.contains("0s"), "{narrow:?}");
+    }
+
+    #[test]
+    fn compacting_busy_line_uses_the_fixed_label() {
+        let mut state = state(Vec::new());
+        state.turn.compacting = Some(Instant::now());
+
+        let turn = BusyTurn {
+            started: state.turn.compacting,
+            seed: state.turn.seed,
+            compacting: true,
+        };
+        let wide = busy_line(turn, 0, &state.theme, 80).to_string();
+
+        assert!(wide.contains("| Compacting…"), "{wide}");
+        assert!(wide.contains(" · 0s"), "{wide}");
     }
 
     fn tool(body: &str, status: &str) -> Entry {

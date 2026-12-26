@@ -611,7 +611,8 @@ impl AppState {
     /// this clock.
     pub(crate) fn spinner_anchor(&self) -> Option<Instant> {
         self.turn
-            .started
+            .compacting
+            .or(self.turn.started)
             .or_else(|| self.member.as_ref().and_then(|member| member.working_since))
     }
 
@@ -829,15 +830,26 @@ pub struct BusyTurn {
     pub started: Option<Instant>,
     /// Chooses the verb, so it does not change on every frame.
     pub seed: u64,
+    /// Renders the fixed Compacting label instead of a rotating verb.
+    pub compacting: bool,
 }
 
 impl AppState {
     /// The session transcript's render inputs.
     pub fn view(&mut self) -> TranscriptView<'_> {
-        let busy = self.busy.then_some(BusyTurn {
-            started: self.turn.started,
-            seed: self.turn.seed,
-        });
+        let busy = if let Some(started) = self.turn.compacting {
+            Some(BusyTurn {
+                started: Some(started),
+                seed: self.turn.seed,
+                compacting: true,
+            })
+        } else {
+            self.busy.then_some(BusyTurn {
+                started: self.turn.started,
+                seed: self.turn.seed,
+                compacting: false,
+            })
+        };
         let highlighted = self.rewind_highlight();
         let focus_accent = crate::ui::composer_tint(self);
         let view = ViewKey::root(self.session_epoch);

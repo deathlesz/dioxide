@@ -682,6 +682,8 @@ pub(crate) async fn build(
         None
     };
 
+    let compaction_status = Arc::new(dx_core::CompactionStatus::new());
+    let wake_registry = children.agents.as_ref().map(|state| state.registry.clone());
     let agent = assemble_agent(AgentParts {
         provider: Arc::clone(&provider),
         tools: Arc::clone(&base_tools),
@@ -693,6 +695,8 @@ pub(crate) async fn build(
         settings,
         routing: Arc::clone(&routing),
         route_cell: Arc::clone(&route_cell),
+        compaction_status,
+        wake_registry,
     });
 
     let session = Session {
@@ -912,6 +916,8 @@ struct AgentParts<'a> {
     settings: &'a Settings,
     routing: Arc<RoutingProvider>,
     route_cell: RouteCell,
+    compaction_status: Arc<dx_core::CompactionStatus>,
+    wake_registry: Option<dx_core::AgentRegistry>,
 }
 
 /// Build the root agent with its journal, compactor, and profile already wired.
@@ -927,6 +933,8 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
         settings,
         routing,
         route_cell,
+        compaction_status,
+        wake_registry,
     } = parts;
 
     // Configuration alone can narrow the levels before any catalog arrives, so
@@ -944,7 +952,7 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
     compactor.set_session_id(journal.as_ref().map(|journal| journal.id().to_string()));
     let metrics_sink = journal.as_ref().map(|journal| journal.metrics_sink());
 
-    Agent::builder(provider, tools, Policy::new(mode), config, context)
+    let mut builder = Agent::builder(provider, tools, Policy::new(mode), config, context)
         .codemode(
             Arc::new(crate::codemode::ProcessRunner),
             settings.codemode_timeout,
@@ -954,7 +962,13 @@ fn assemble_agent(parts: AgentParts<'_>) -> Agent {
         .journal(journal.map(|journal| journal as Arc<dyn dx_core::journal::AgentJournal>))
         .metrics_sink(metrics_sink)
         .compactor(compactor)
-        .build()
+        .compaction_status(compaction_status);
+
+    if let Some(registry) = wake_registry {
+        builder = builder.wake_registry(registry);
+    }
+
+    builder.build()
 }
 
 /// Fetch the provider catalog with a metadata-only deadline.

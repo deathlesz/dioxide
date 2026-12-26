@@ -1488,11 +1488,15 @@ async fn manual_compaction_compacts_and_persists_without_starting_a_turn() {
 }
 
 #[tokio::test]
-async fn manual_compaction_refuses_while_a_turn_is_running() {
-    let gate = Arc::new(Notify::new());
-    let server = TestServer::start(vec![text_reply("done").with_gate(Arc::clone(&gate))]).await;
+async fn manual_compaction_cancels_the_active_turn_before_compacting() {
+    let active_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("active reply").with_gate(Arc::clone(&active_gate)),
+        text_reply("summary after cancel"),
+    ])
+    .await;
     let fixture = Fixture::new();
-    let id = create_journal(&fixture, vec![user_record("first prompt")]).await;
+    let id = create_journal(&fixture, large_turn_records(10)).await;
     let mut settings = fixture.settings(server.base_url(), Mode::Coding);
     settings.context_limit = Some(128_000);
     let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
@@ -1501,23 +1505,59 @@ async fn manual_compaction_refuses_while_a_turn_is_running() {
     wait_for_discovery_settled(&handle).await;
     let _ = until_history(&mut events).await;
 
-    let ticket = handle.submit(Prompt::new("work")).await.expect("submit");
+    let ticket = handle
+        .submit(Prompt::new("active prompt"))
+        .await
+        .expect("submit");
     wait_for_turn_started(&mut events).await;
     server.wait_for_requests(1).await;
-    handle.compact().await.expect("active compact is warned");
-    until_warning(&mut events, "finish the current turn before compacting").await;
-    handle.cancel().await.expect("cancel");
-    gate.notify_one();
-    let _ = tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+
+    handle.compact().await.expect("active compaction completes");
+    active_gate.notify_one();
+    let finished = tokio::time::timeout(Duration::from_secs(5), ticket.finish())
         .await
         .expect("cancelled turn settles");
+    assert!(
+        matches!(
+            finished,
+            Err(SessionError::Agent(dx_core::AgentError::Cancelled))
+        ),
+        "{finished:?}"
+    );
+
+    let observed = until_compaction_finished(&mut events).await;
+    let cancelled_at = observed
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: dx_core::TurnFinishReason::Cancelled,
+                    ..
+                }
+            )
+        })
+        .expect("cancelled turn finished");
+    let compact_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::CompactionStarted { .. }))
+        .expect("compaction started");
+    assert!(
+        cancelled_at < compact_at,
+        "compaction started before the cancelled turn finished: {observed:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "active request then summary request"
+    );
     handle.shutdown().await.expect("shutdown");
 
-    let raw = String::from_utf8(fixture.journal_bytes(&id)).unwrap();
-    assert!(!raw.contains("\"kind\":\"compaction\""), "{raw}");
     let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
-    assert!(loaded.projection.is_none());
-    assert_eq!(server.requests().len(), 1, "compaction sent no request");
+    assert_eq!(
+        loaded.projection.expect("projection").summary,
+        "summary after cancel"
+    );
 }
 
 #[tokio::test]
@@ -1694,6 +1734,577 @@ async fn manual_compaction_failure_reports_and_keeps_projection() {
         raw.contains("\"kind\":\"compaction\",\"summary\":\"existing summary\""),
         "{raw}"
     );
+}
+
+#[tokio::test]
+async fn manual_compaction_cancellation_keeps_context_and_releases_the_pass() {
+    let summary_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("never used").with_gate(Arc::clone(&summary_gate)),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let compact = handle.compact();
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+
+    handle.cancel().await.expect("cancel the compaction");
+    summary_gate.notify_one();
+    let error = compact
+        .await
+        .expect_err("a cancelled compaction reports its failure");
+    assert!(
+        error.to_string().contains("compaction was cancelled"),
+        "{error}"
+    );
+    handle.shutdown().await.expect("shutdown");
+
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert!(loaded.projection.is_none());
+    assert_eq!(loaded.conversation.messages().len(), 20);
+}
+
+#[tokio::test]
+async fn notices_wait_for_manual_compaction_and_release_in_order() {
+    use dx_core::subagent::{AgentId, AgentNotice, AgentReport, ChildStatus};
+
+    let fixture = Fixture::new();
+    let pidfile = fixture.temp.path().join("compact-notice.pid");
+    let summary_gate = Arc::new(Notify::new());
+    let command = format!(
+        "echo $$ > '{}'; printf bg-done; exec sleep 300",
+        pidfile.display()
+    );
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-bg",
+            "bash",
+            &json!({ "command": command, "background": true }),
+        ),
+        text_reply("summary during notice test").with_gate(Arc::clone(&summary_gate)),
+        text_reply("notice reply"),
+    ])
+    .await;
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = true;
+    settings.notify_on_exit = true;
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let started = handle
+        .submit(Prompt::new("start managed process"))
+        .await
+        .expect("submit");
+    let mut received = Vec::new();
+    collect_turn(started, &mut events, &mut received)
+        .await
+        .expect("initial turn completes");
+    let pid = wait_for_pid(&pidfile).await;
+
+    let mut process_exits = handle.process_exits.resubscribe();
+    let compact = handle.compact();
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(2) => {}
+    }
+
+    handle
+        .root_notices
+        .as_ref()
+        .expect("agents enabled")
+        .push(AgentNotice {
+            report: AgentReport {
+                agent: AgentId::new("worker"),
+                role: "worker".to_owned(),
+                status: ChildStatus::Sleeping,
+                summary: "agent report during compaction".to_owned(),
+                steps: 1,
+                usage: Default::default(),
+                worktree: None,
+                elapsed_ms: 1,
+            },
+        });
+    assert!(
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .expect("kill")
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(5), process_exits.recv())
+        .await
+        .expect("exit broadcast")
+        .expect("managed process exits");
+    assert_eq!(
+        handle.root_notices.as_ref().expect("agents enabled").len(),
+        1,
+        "the agent notice stayed queued while compaction ran"
+    );
+
+    summary_gate.notify_one();
+    compact.await.expect("compaction succeeds");
+
+    let mut observed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+
+            if let EventKind::Agent { event, .. } = record.kind {
+                let event = *event;
+                let finished = matches!(event, AgentEvent::TurnFinished { turn: 2, .. });
+
+                observed.push(event);
+
+                if finished {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the wake turn finishes after compaction");
+
+    let compact_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::CompactionFinished { .. }))
+        .expect("compaction finished");
+    let agent_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::AgentNoticeDelivered { .. }))
+        .expect("agent notice delivered");
+    let process_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ProcessNoticeDelivered { .. }))
+        .expect("process notice delivered");
+    let wake_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::TurnStarted { turn: 2 }))
+        .expect("wake turn started");
+    assert!(
+        compact_at < agent_at
+            && agent_at < process_at
+            && agent_at < wake_at
+            && compact_at < process_at,
+        "notices or wake work escaped before compaction: {observed:?}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let wake = body_text(&requests[2].body);
+    assert!(wake.contains("agent report during compaction"), "{wake}");
+    assert!(wake.contains("bg-done"), "{wake}");
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn automatic_compaction_defers_queued_followups_until_it_finishes() {
+    let summary_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("summary during automatic").with_gate(Arc::clone(&summary_gate)),
+        text_reply("turn reply"),
+        text_reply("queued reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    settings.max_steps = Some(1);
+    settings.compaction.threshold_percent = Some(1);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id)))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let ticket = handle
+        .submit(Prompt::new("active prompt"))
+        .await
+        .expect("submit");
+    wait_for_turn_started(&mut events).await;
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("automatic compaction request arrives");
+
+    let mut queue = Box::pin(handle.queue("queued follow-up".to_owned()));
+    assert!(
+        futures_util::poll!(queue.as_mut()).is_pending(),
+        "queue admission completed during compaction"
+    );
+    handle
+        .processes_snapshot()
+        .await
+        .expect("snapshot is processed during compaction");
+    assert!(
+        futures_util::poll!(queue.as_mut()).is_pending(),
+        "the queued follow-up was admitted before compaction finished"
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    summary_gate.notify_one();
+    queue
+        .await
+        .expect("the queued follow-up is accepted after compaction");
+
+    let mut records = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut finished = 0;
+        while finished < 2 {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            {
+                finished += 1;
+            }
+            records.push(record);
+        }
+    })
+    .await
+    .expect("the active and queued turns finish");
+
+    let compact_at = records
+        .iter()
+        .position(|record| {
+            matches!(
+                record.kind,
+                EventKind::Agent { ref event, .. }
+                    if matches!(event.as_ref(), AgentEvent::CompactionFinished { .. })
+            )
+        })
+        .expect("automatic compaction finished");
+    let queue_at = records
+        .iter()
+        .position(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Transition(SessionTransition::QueueUpdated { items, .. })
+                    if items.iter().any(|item| item == "queued follow-up")
+            )
+        })
+        .expect("queued follow-up announced");
+    assert!(
+        compact_at < queue_at,
+        "the queued follow-up was announced before compaction finished"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(body_text(&requests[2].body).contains("queued follow-up"));
+    drop(ticket);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn automatic_compaction_defers_member_wakeups_until_it_finishes() {
+    use dx_core::subagent::ChildStatus;
+
+    let summary_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("summary during member wait").with_gate(Arc::clone(&summary_gate)),
+        text_reply("active reply"),
+        text_reply("member reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("journal created");
+    let id = journal.id().clone();
+    for record in large_turn_records(10) {
+        journal.append(record).await.expect("message recorded");
+    }
+    let mut member = restored_member_request("a1");
+    member.session_id = id.as_str().to_owned();
+    journal
+        .append(JournalRecord::MemberAdded {
+            request: Box::new(member),
+        })
+        .await
+        .expect("member restored");
+    journal
+        .append(JournalRecord::MemberState {
+            agent: "a1".to_owned(),
+            status: ChildStatus::Sleeping,
+        })
+        .await
+        .expect("member sleeping");
+    journal.sync().await.expect("journal synced");
+    drop(journal);
+
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    settings.max_steps = Some(1);
+    settings.compaction.threshold_percent = Some(1);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id)))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let ticket = handle
+        .submit(Prompt::new("active prompt"))
+        .await
+        .expect("submit");
+    wait_for_turn_started(&mut events).await;
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("automatic compaction request arrives");
+
+    let mut wake = Box::pin(handle.message_member("a1".to_owned(), "wake now".to_owned()));
+    assert!(futures_util::poll!(wake.as_mut()).is_pending());
+    handle
+        .processes_snapshot()
+        .await
+        .expect("snapshot is processed during compaction");
+    assert!(
+        futures_util::poll!(wake.as_mut()).is_pending(),
+        "the member wake completed before compaction finished"
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    summary_gate.notify_one();
+    wake.await
+        .expect("member message admitted after compaction");
+
+    let mut observed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut active_finished = false;
+        let mut member_finished = false;
+        while !active_finished || !member_finished {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = record.kind {
+                let event = *event;
+                match &event {
+                    AgentEvent::TurnFinished { .. } if !active_finished => {
+                        active_finished = true;
+                    }
+                    AgentEvent::AgentFinished { agent, .. } if agent == "a1" => {
+                        member_finished = true;
+                    }
+                    _ => {}
+                }
+                observed.push(event);
+            }
+        }
+    })
+    .await
+    .expect("the active turn and woken member finish");
+
+    let compact_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::CompactionFinished { .. }))
+        .expect("compaction finished");
+    let member_at = observed
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::AgentEvent { agent, .. } if agent == "a1"
+            )
+        })
+        .expect("member started after release");
+    assert!(
+        compact_at < member_at,
+        "member work started before compaction finished: {observed:?}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(body_text(&requests[2].body).contains("wake now"));
+    drop(ticket);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn failed_manual_compaction_releases_deferred_followups() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        Reply::status(400, r#"{"error":{"message":"summary rejected"}}"#)
+            .with_gate(Arc::clone(&gate)),
+        text_reply("follow-up reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id)))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let compact = handle.compact();
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+    let mut queue = Box::pin(handle.queue("after failure".to_owned()));
+    assert!(futures_util::poll!(queue.as_mut()).is_pending());
+
+    gate.notify_one();
+    let error = compact
+        .await
+        .expect_err("a failed compaction reports its failure");
+    assert!(
+        error.to_string().contains("context compaction failed"),
+        "{error}"
+    );
+    queue
+        .await
+        .expect("the queued follow-up is admitted after the failure");
+
+    let mut records = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let finished = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            records.push(record);
+            if finished {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the queued follow-up runs after the failed compaction");
+
+    let compact_at = records
+        .iter()
+        .position(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::CompactionStarted { .. })
+            )
+        })
+        .expect("compaction started");
+    let queue_at = records
+        .iter()
+        .position(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Transition(SessionTransition::QueueUpdated { items, .. })
+                    if items.iter().any(|item| item == "after failure")
+            )
+        })
+        .expect("queued follow-up announced");
+    assert!(
+        compact_at < queue_at,
+        "the follow-up was announced before compaction ended"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(body_text(&requests[1].body).contains("after failure"));
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cancelled_manual_compaction_releases_pending_notices_after_cancel() {
+    use dx_core::subagent::{AgentId, AgentNotice, AgentReport, ChildStatus};
+
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("never used").with_gate(Arc::clone(&gate)),
+        text_reply("explicit reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let compact = handle.compact();
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+    handle
+        .root_notices
+        .as_ref()
+        .expect("agents enabled")
+        .push(AgentNotice {
+            report: AgentReport {
+                agent: AgentId::new("worker"),
+                role: "worker".to_owned(),
+                status: ChildStatus::Sleeping,
+                summary: "pending after cancel".to_owned(),
+                steps: 1,
+                usage: Default::default(),
+                worktree: None,
+                elapsed_ms: 1,
+            },
+        });
+
+    handle.cancel().await.expect("cancel the compaction");
+    gate.notify_one();
+    let error = compact
+        .await
+        .expect_err("a cancelled compaction reports its failure");
+    assert!(
+        error.to_string().contains("compaction was cancelled"),
+        "{error}"
+    );
+
+    let ticket = handle
+        .submit(Prompt::new("explicit prompt"))
+        .await
+        .expect("submit after cancellation");
+    let mut received = Vec::new();
+    collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("explicit turn completes");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let body = body_text(&requests[1].body);
+    let notice = body
+        .find("pending after cancel")
+        .expect("notice delivered after cancellation");
+    let prompt = body.find("explicit prompt").expect("prompt in request");
+    assert!(
+        notice < prompt,
+        "notice precedes the explicit prompt: {body}"
+    );
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert!(loaded.projection.is_none());
+    handle.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

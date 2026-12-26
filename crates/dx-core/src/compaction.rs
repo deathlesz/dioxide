@@ -5,8 +5,10 @@
 //! chunk succeeded.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::ContextBudget;
@@ -19,6 +21,64 @@ pub struct CompactionOutput {
     pub chunks: u32,
     /// True when a chunk or the final summary was shortened to fit the window.
     pub truncated: bool,
+}
+
+/// Whether a compaction pass is in flight.
+///
+/// A shared status lets every agent and notification path tell when a pass owns
+/// the session, so new wakes and notices can wait until it finishes.
+#[derive(Debug, Default)]
+pub struct CompactionStatus {
+    active: AtomicUsize,
+    idle: Notify,
+}
+
+/// Keeps a [`CompactionStatus`] active until dropped.
+#[derive(Debug)]
+pub struct CompactionHold {
+    status: Arc<CompactionStatus>,
+}
+
+impl CompactionStatus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0
+    }
+
+    /// Mark a compaction pass active until the returned hold is dropped.
+    pub fn hold(self: &Arc<Self>) -> CompactionHold {
+        self.active.fetch_add(1, Ordering::SeqCst);
+
+        CompactionHold {
+            status: Arc::clone(self),
+        }
+    }
+
+    /// Wait until every active compaction hold has been released.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !self.is_active() {
+                return;
+            }
+
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CompactionHold {
+    fn drop(&mut self) {
+        if self.status.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.status.idle.notify_waiters();
+        }
+    }
 }
 
 /// The accounting hooks a compaction reports through as it runs.
@@ -134,4 +194,42 @@ pub trait ContextCompactor: Send + Sync {
         accounting: &dyn CompactionAccounting,
         cancel: &CancellationToken,
     ) -> Result<CompactionOutput, CompactionError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn compaction_status_stays_active_until_every_hold_drops() {
+        let status = Arc::new(CompactionStatus::new());
+
+        assert!(!status.is_active());
+
+        let first = status.hold();
+        let second = status.hold();
+
+        assert!(status.is_active());
+        let waiting = tokio::spawn({
+            let status = Arc::clone(&status);
+            async move { status.wait_idle().await }
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        drop(first);
+        assert!(status.is_active());
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the release wakes idle waiters")
+            .expect("waiter task joins");
+        assert!(!status.is_active());
+    }
 }

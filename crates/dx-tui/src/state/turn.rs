@@ -23,6 +23,8 @@ pub(crate) struct TurnDisplay {
 pub(crate) struct TurnState {
     /// When the current turn started, for the busy line.
     pub(crate) started: Option<Instant>,
+    /// When the current compaction pass started, for its busy line.
+    pub(crate) compacting: Option<Instant>,
     /// Stable busy-line verb seed for this turn.
     pub(crate) seed: u64,
     /// Index of the rotating busy frame.
@@ -59,6 +61,7 @@ impl AppState {
         self.turn.awaiting = false;
         self.turn.pending_draft = None;
         self.turn.started = Some(Instant::now());
+        self.turn.compacting = None;
         self.turn.display = Some(TurnDisplay {
             mode: self.header.mode,
             model: self.header.model.clone(),
@@ -418,6 +421,7 @@ impl AppState {
     /// guessing.
     pub(super) fn finish_turn(&mut self, reason: TurnFinishReason) -> Option<Entry> {
         self.busy = false;
+        self.turn.compacting = None;
         self.turn.awaiting = false;
         self.turn.pending_draft = None;
 
@@ -460,5 +464,20 @@ impl AppState {
             self.turn.pending_draft = None;
             self.busy = false;
         }
+    }
+
+    /// Whether a compaction pass is currently displayed as running.
+    pub(crate) fn compacting(&self) -> bool {
+        self.turn.compacting.is_some()
+    }
+
+    /// Whether the root draws the busy line and its interrupt controls.
+    pub(crate) fn busy_indicator(&self) -> bool {
+        self.busy || self.compacting()
+    }
+
+    /// The clock the busy line animates from, compaction taking precedence.
+    pub(crate) fn busy_started(&self) -> Option<Instant> {
+        self.turn.compacting.or(self.turn.started)
     }
 }

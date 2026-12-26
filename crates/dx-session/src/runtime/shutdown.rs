@@ -68,6 +68,8 @@ struct ActiveTurn {
 struct CancelState {
     shutting_down: bool,
     active: Option<ActiveTurn>,
+    /// The manual compaction pass in flight, if any.
+    compaction: Option<CancellationToken>,
     /// Automatic wake suppression until a successful qualifying explicit
     /// operation re-arms it. An idle `cancel()` leaves this untouched.
     suppressed: bool,
@@ -228,6 +230,7 @@ impl SessionShutdown {
             state: Mutex::new(CancelState {
                 shutting_down: false,
                 active: None,
+                compaction: None,
                 suppressed: false,
                 pending_pause: None,
             }),
@@ -336,6 +339,29 @@ impl SessionShutdown {
         }
     }
 
+    /// Install a fresh token for one manual compaction pass.
+    pub(crate) fn begin_compaction(&self) -> CancellationToken {
+        let mut state = self.state_lock();
+        let cancel = self.lifetime.child_token();
+        state.compaction = Some(cancel.clone());
+        cancel
+    }
+
+    /// Cancel the active root turn like Esc and install a compaction token for
+    /// the pass that will run after that turn settles.
+    pub(crate) fn begin_compaction_after_cancel(&self) -> CancellationToken {
+        let mut state = self.state_lock();
+        Self::cancel_locked(&mut state);
+        let cancel = self.lifetime.child_token();
+        state.compaction = Some(cancel.clone());
+        cancel
+    }
+
+    /// Clear the active manual compaction token once its pass has ended.
+    pub(crate) fn finish_compaction(&self) {
+        self.state_lock().compaction = None;
+    }
+
     /// Re-arm automatic wake after a successful qualifying explicit operation:
     /// accepted submit/steer/queue input (including discovery-deferred queue
     /// acceptance), a successful resume, and any `Ok` set-mode or set-model
@@ -352,18 +378,28 @@ impl SessionShutdown {
         self.state_lock().suppressed
     }
 
+    /// Cancel whichever root work is active: the turn or a manual compaction.
+    fn cancel_locked(state: &mut CancelState) -> bool {
+        let mut cancelled = false;
+        if let Some(active) = state.active.as_ref() {
+            active.cancel.cancel();
+            state.suppressed = true;
+            cancelled = true;
+        }
+        if let Some(compaction) = state.compaction.as_ref() {
+            compaction.cancel();
+            state.suppressed = true;
+            cancelled = true;
+        }
+        cancelled
+    }
+
     /// Cancel the root turn captured at this linearization point. An idle
     /// session is a no-op so an older cancellation never reaches a later turn.
     /// Returns whether a live turn was cancelled.
     pub(crate) fn cancel_active(&self) -> bool {
         let mut state = self.state_lock();
-        if let Some(active) = state.active.as_ref() {
-            active.cancel.cancel();
-            state.suppressed = true;
-            true
-        } else {
-            false
-        }
+        Self::cancel_locked(&mut state)
     }
 
     /// Atomically capture the active root, record cancellation intent, and
@@ -376,9 +412,7 @@ impl SessionShutdown {
             return CancelAllRequest::Terminal;
         }
 
-        if let Some(active) = state.active.as_ref() {
-            active.cancel.cancel();
-        }
+        Self::cancel_locked(&mut state);
         state.suppressed = true;
 
         let batch = match &state.pending_pause {

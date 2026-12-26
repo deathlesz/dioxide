@@ -303,7 +303,7 @@ pub(super) fn handle_key(
             state.set_status("reasoning level".to_owned());
         }
         KeyCode::Char('c') if control => {
-            if state.busy {
+            if state.busy_indicator() {
                 // Ctrl-C is the one interrupt that also stops the members: Esc
                 // stops the coordinator's own turn and leaves them running.
                 let _ = commands.send(TuiCommand::CancelAll);
@@ -363,7 +363,7 @@ pub(super) fn handle_key(
                 state.set_status("focus exited".to_owned());
             } else if state.member.is_some() && state.input().is_empty() {
                 state.back(commands);
-            } else if state.busy {
+            } else if state.busy_indicator() {
                 // Esc interrupts the coordinator's own turn only: the members
                 // keep working, and Ctrl-C is how they are stopped with it.
                 let _ = commands.send(TuiCommand::Cancel);
@@ -419,7 +419,7 @@ fn handle_rewind_key(
         // user is never left inside a mode they cannot type out of.
         state.exit_rewind();
 
-        if state.busy {
+        if state.busy_indicator() {
             let _ = commands.send(TuiCommand::CancelAll);
             state.set_status("cancelling…".to_owned());
         } else {
@@ -4193,6 +4193,39 @@ mod tests {
         assert!(selected.transcript.selection.is_none());
         assert!(!selected.rewind_active());
         assert!(!selected.rewind.esc_armed);
+    }
+
+    #[test]
+    fn escape_and_ctrl_c_interrupt_the_compacting_loader() {
+        let mut escape = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        escape.apply_event(dx_core::event::AgentEvent::CompactionStarted {
+            estimated_tokens: 50_000,
+            context_limit: 128_000,
+        });
+
+        press(&mut escape, &commands, KeyCode::Esc);
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Cancel)));
+        assert_eq!(escape.status, "cancelling…");
+
+        let mut ctrl_c = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        ctrl_c.apply_event(dx_core::event::AgentEvent::CompactionStarted {
+            estimated_tokens: 50_000,
+            context_limit: 128_000,
+        });
+
+        press_with(
+            &mut ctrl_c,
+            &commands,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        );
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::CancelAll)));
+        assert!(!ctrl_c.should_quit);
+        assert_eq!(ctrl_c.status, "cancelling…");
     }
 
     #[test]
