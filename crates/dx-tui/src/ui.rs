@@ -3648,7 +3648,15 @@ fn cursor_offset_at(input: &str, cursor: usize, inner_width: usize) -> (usize, u
 
     for (index, character) in input.chars().enumerate() {
         if index == cursor {
-            break;
+            let wrapped = if character == '\n' {
+                column == width
+            } else {
+                let mut probe = column;
+
+                crate::edit::wrap_advance(&mut probe, character, width)
+            };
+
+            return if wrapped { (row + 1, 0) } else { (row, column) };
         }
 
         if character == '\n' {
@@ -3697,7 +3705,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_wrapping_is_linear_and_agrees_with_the_cursor_row() {
+    fn composer_wrapping_agrees_with_the_cursor_row_at_the_end() {
         let input = "x".repeat(8_000);
         let wrapped = composer_lines(&input, 20);
 
@@ -3750,6 +3758,7 @@ mod tests {
         assert_eq!(cursor_offset("abcdefghij", 5), (2, 0));
         assert_eq!(cursor_offset("a\nb", 10), (1, 1));
         assert_eq!(cursor_offset("測a\n次", 3), (1, 2));
+        assert_eq!(cursor_offset_at("ab界c", 2, 3), (1, 0));
         assert_eq!(composer_lines("測試a", 3), ["測", "試a"]);
     }
 

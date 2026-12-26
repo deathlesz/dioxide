@@ -432,20 +432,28 @@ impl Editor {
         }
 
         let total = text.chars().count();
-        let anchors = self
-            .attachments
-            .iter()
-            .map(|token| (token.clone(), self.typed_offset(token).min(total)))
-            .collect::<Vec<_>>();
+        let mut anchors = Vec::with_capacity(self.attachments.len());
+        let mut hidden = 0;
+
+        for token in &self.attachments {
+            let length = token.end - token.start;
+            let anchor = token.start.saturating_sub(hidden).min(total);
+
+            anchors.push((token.clone(), anchor));
+            hidden += length;
+        }
+
         let mut rebuilt = String::with_capacity(text.len());
         let mut attachments = Vec::with_capacity(anchors.len());
         let mut chars = text.chars();
+        let mut typed_written = 0;
         let mut written = 0;
 
         for (mut token, anchor) in anchors {
-            while written < anchor {
+            while typed_written < anchor {
                 if let Some(character) = chars.next() {
                     rebuilt.push(character);
+                    typed_written += 1;
                     written += 1;
                 }
             }
@@ -465,19 +473,6 @@ impl Editor {
         self.cursor = rebuilt.chars().count();
         self.text = rebuilt;
         self.attachments = attachments;
-    }
-
-    /// Typed characters before a token, used to keep its place across a
-    /// replacement of the text.
-    fn typed_offset(&self, token: &DraftAttachment) -> usize {
-        let hidden = self
-            .attachments
-            .iter()
-            .filter(|other| other.start < token.start)
-            .map(|other| other.end - other.start)
-            .sum::<usize>();
-
-        token.start - hidden
     }
 
     /// Byte offset of a character index.
@@ -689,27 +684,24 @@ impl Editor {
         let relative_cursor = cursor.saturating_sub(line_start).min(total);
         let mut column = 0;
         let mut row_start = 0;
+        let mut chars = self.text.chars().skip(line_start).take(total).peekable();
 
-        for (index, character) in self.text.chars().skip(line_start).take(total).enumerate() {
-            if index == relative_cursor {
-                break;
-            }
-
+        for (index, character) in chars.by_ref().take(relative_cursor).enumerate() {
             if wrap_advance(&mut column, character, width) {
                 row_start = index;
             }
         }
 
-        if column == width && relative_cursor < total {
-            row_start = relative_cursor;
-            column = 0;
+        if let Some(&next) = chars.peek() {
+            let mut probe = column;
+
+            if wrap_advance(&mut probe, next, width) {
+                row_start = relative_cursor;
+                column = 0;
+            }
         }
 
-        let row_end = self
-            .text
-            .chars()
-            .skip(line_start + relative_cursor)
-            .take(total - relative_cursor)
+        let row_end = chars
             .enumerate()
             .find_map(|(offset, character)| {
                 wrap_advance(&mut column, character, width).then_some(relative_cursor + offset)
@@ -1081,13 +1073,19 @@ mod tests {
         let mut wide = editor("測試a");
         wide.set_cursor(1);
         wide.line_end_at(3);
-        assert_eq!(wide.cursor(), 1, "the caret after 測 is still on row one");
+        assert_eq!(wide.cursor(), 3);
         wide.set_cursor(1);
         wide.line_start_at(3);
-        assert_eq!(wide.cursor(), 0);
+        assert_eq!(wide.cursor(), 1);
         wide.set_cursor(2);
         wide.line_start_at(3);
         assert_eq!(wide.cursor(), 1);
+
+        let mut mixed = editor("ab界c");
+        mixed.line_start_at(3);
+        assert_eq!(mixed.cursor(), 2);
+        mixed.line_end_at(3);
+        assert_eq!(mixed.cursor(), 4);
 
         // Real newlines keep separate rows and bounds.
         let mut multiline = editor("aaaa\nbbbbbbbbbb\ncccc");
@@ -1117,6 +1115,22 @@ mod tests {
         assert_eq!(editor.cursor(), 12, "the column is measured after clamping");
         editor.move_up();
         assert_eq!(editor.cursor(), 9);
+    }
+
+    #[test]
+    fn replacing_text_keeps_separated_attachments_at_typed_offsets() {
+        let mut draft = editor("é");
+        draft.insert_attachment("one");
+        draft.insert_str("界b");
+        draft.insert_attachment("two");
+        draft.insert_str("c");
+
+        draft.set_text("界xyé");
+        assert_eq!(draft.as_str(), "界[image #1]xy[image #2]é");
+        assert_eq!(draft.typed_text(), "界xyé");
+        draft.set_text("αβ");
+        assert_eq!(draft.as_str(), "α[image #1]β[image #2]");
+        assert_eq!(draft.typed_text(), "αβ");
     }
 
     #[test]
