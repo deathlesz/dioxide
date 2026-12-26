@@ -20,6 +20,9 @@ env:
   CARGO_TERM_COLOR: always
   # The workspace's rust-version; the Dockerfile's builder image matches it.
   RUST_TOOLCHAIN: 1.90.0
+  # Host Bubblewrap tests must run here; the Nix builder cannot create
+  # namespaces, so they skip in the `nix` job.
+  DX_SANDBOX_TESTS: required
 
 jobs:
   prepare:
@@ -52,13 +55,100 @@ jobs:
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
-  ci:
-    name: CI
-    uses: ./.github/workflows/ci.yml
+  cargo:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, which
+      # Bubblewrap needs for the planning sandbox.
+      - name: Install Bubblewrap and musl tools, and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap musl-tools binutils
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / true
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only the default branch writes the cache, so PRs cannot evict it.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Installer regression checks
+        run: sh tests/install.sh
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Build static codemode fixtures
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          target=x86_64-unknown-linux-musl
+
+          cargo build --locked --profile fast --package dx-codemode-worker \
+            --target "$target" --bin dx-codemode-worker --example sandbox_probe
+
+          dir="$PWD/target/$target/fast"
+          for binary in "$dir/dx-codemode-worker" "$dir/examples/sandbox_probe"; do
+            headers=$(LC_ALL=C readelf -hlWd "$binary")
+            grep -q 'Machine:.*X86-64' <<< "$headers"
+            if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then exit 1; fi
+          done
+
+          echo "DX_TEST_CODEMODE_WORKER=$dir/dx-codemode-worker" >> "$GITHUB_ENV"
+          echo "DX_TEST_CODEMODE_PROBE=$dir/examples/sandbox_probe" >> "$GITHUB_ENV"
+
+      - name: Tests
+        run: cargo test --profile fast --workspace --locked
+
+  nix:
+    name: nix flake check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      # The runner image's preinstalled SDKs leave too little disk for the
+      # dependency derivations.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # The Nix store lives in the GitHub Actions cache. The key changes with
+      # any Nix file or lockfile; a miss restores the newest older store, so a
+      # source-only edit rebuilds just the workspace derivations.
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', 'flake.lock', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          gc-max-store-size-linux: 6G
+          save: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Flake check
+        run: nix flake check --print-build-logs
 
   build:
     name: Build ${{ matrix.target }}
-    needs: [prepare, ci]
+    needs: [prepare, cargo, nix]
 
     strategy:
       fail-fast: true

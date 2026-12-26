@@ -4,7 +4,7 @@ name: Docker
 # then merges the two into one multi-arch image at ghcr.io/<owner>/<repo>:
 #
 #   push to master   -> :latest
-#   tag vX.Y.Z       -> :X.Y.Z, :X.Y, :latest (pre-releases get only :X.Y.Z-rc.N)
+#   tag vX.Y.Z       -> :X.Y.Z
 #   pull request     -> built, never pushed
 #
 # Layers are cached in the GitHub Actions cache, one scope per architecture, so
@@ -127,10 +127,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
 
       - name: Create manifest list
         working-directory: digests
@@ -142,5 +143,5 @@ jobs:
 
       - name: Inspect
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+          TAG: ${{ steps.meta.outputs.version || 'latest' }}
+        run: docker buildx imagetools inspect "$IMAGE:$TAG"
