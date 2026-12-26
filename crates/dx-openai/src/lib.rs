@@ -29,8 +29,9 @@ pub use dx_http::{client, sse};
 pub use dx_http::test_support;
 
 pub use error::{
-    bounded_error_body, check_response, check_response_with, in_band_error, parse_retry_after,
-    stalled, summarize, transport_error,
+    bounded_error_body, check_response, check_response_with, check_response_with_secret,
+    in_band_error, in_band_error_with_secret, parse_retry_after, redact, redact_error, stalled,
+    summarize, transport_error,
 };
 pub use messages::{message_values, request_body};
 pub use pump::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, pump_stream};

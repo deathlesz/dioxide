@@ -100,6 +100,10 @@ pub struct OpenOptions {
     pub target: OpenTarget,
     pub explicit_model: bool,
     pub explicit_mode: bool,
+    /// Write the TUI's remembered model on every applied selection and fall
+    /// back to it when no model is configured. Headless runs set `false`, so
+    /// they never read or write `$XDG_STATE_HOME/dx/last_model.json`.
+    pub remember_model: bool,
     pub capabilities: Capabilities,
     pub services: Services,
 }
@@ -221,6 +225,25 @@ pub(crate) async fn prepare_journal(
             })
         }
         OpenTarget::New { lazy } => {
+            // TUI start precedence: an explicit selection (CLI / DX_MODEL /
+            // provider.model) already sits in `settings.model` and wins. With
+            // none, the TUI falls back to its remembered pin if the pin's
+            // route is authenticated; headless runs never read the file.
+            if options.remember_model
+                && !options.explicit_model
+                && options
+                    .settings
+                    .model
+                    .as_deref()
+                    .is_none_or(|model| model.trim().is_empty())
+                && let Some(pin) = crate::last_model::load_authenticated(
+                    &options.paths,
+                    &options.services.auth_sources,
+                )
+            {
+                options.settings.model = Some(pin.to_string());
+            }
+
             if *lazy {
                 // The terminal interface writes nothing until the user does
                 // something, so an unused session leaves no directory behind.

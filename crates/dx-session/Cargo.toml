@@ -17,6 +17,7 @@ dx-chatgpt.workspace = true
 dx-openai.workspace = true
 dx-http.workspace = true
 dx-opencode.workspace = true
+dx-litellm.workspace = true
 dx-tools.workspace = true
 dx-sandbox.workspace = true
 dx-codemode-protocol.workspace = true

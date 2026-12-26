@@ -259,6 +259,8 @@ fn finish(
                     unit: LimitUnit::Percent,
                     used_percent: Some(w.percent_used),
                     remaining_percent: Some(100 - w.percent_used),
+                    amount_used: None,
+                    amount_limit: None,
                     status: if w.limited {
                         LimitStatus::RateLimited
                     } else {
@@ -279,6 +281,8 @@ fn finish(
                     unit: LimitUnit::Percent,
                     used_percent: Some(window.percent_used),
                     remaining_percent: Some(100u8.saturating_sub(window.percent_used)),
+                    amount_used: None,
+                    amount_limit: None,
                     status: match window.status {
                         dx_opencode::UsageWindowStatus::Ok => LimitStatus::Ok,
                         dx_opencode::UsageWindowStatus::RateLimited => LimitStatus::RateLimited,
@@ -300,6 +304,12 @@ fn finish(
                 (LimitsView::Available { windows }, None)
             }
         }
+        FetchOutcome::Limits(RouteLimits::Litellm(info)) => (
+            LimitsView::Available {
+                windows: vec![litellm_budget_window(info, fetched_at)],
+            },
+            None,
+        ),
         FetchOutcome::Limits(RouteLimits::Unavailable(reason)) => (
             LimitsView::Unavailable {
                 reason: reason.to_owned(),
@@ -388,6 +398,65 @@ async fn metrics_limits_close_racing_a_429_preserves_only_the_cooldown() {
     controller.shutdown();
 }
 
+/// Build the single budget window a LiteLLM key read renders.
+///
+/// A positive `max_budget` with a parseable `spend` yields a partially
+/// filled percentage window; a null or zero cap (or an unparseable amount)
+/// yields the uncapped form: spend shown as text with no fill.
+fn litellm_budget_window(info: dx_litellm::KeyInfo, fetched_at: u64) -> LimitWindow {
+    let spend_text = info
+        .spend
+        .map(|spend| spend.trim().to_owned())
+        .filter(|spend| !spend.is_empty());
+    let max_text = info
+        .max_budget
+        .map(|budget| budget.trim().to_owned())
+        .filter(|budget| !budget.is_empty());
+    let spend = spend_text
+        .as_deref()
+        .and_then(dx_core::usage::Decimal::parse);
+    let max = max_text
+        .as_deref()
+        .and_then(dx_core::usage::Decimal::parse)
+        .filter(|max| !max.is_zero() && *max > dx_core::usage::Decimal::zero());
+
+    let (used_percent, remaining_percent, status) = match (spend, max) {
+        (Some(spend), Some(max)) => {
+            // Compare the exact amounts: 99.5 of 100 renders as a full bar but
+            // is not rate limited. Rounding is for the displayed percent only.
+            let percent = (spend_to_f64(spend) / spend_to_f64(max) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            (
+                Some(percent),
+                Some(100u8.saturating_sub(percent)),
+                if spend >= max {
+                    LimitStatus::RateLimited
+                } else {
+                    LimitStatus::Ok
+                },
+            )
+        }
+        _ => (None, None, LimitStatus::Ok),
+    };
+
+    LimitWindow {
+        name: "Budget".to_owned(),
+        unit: LimitUnit::Usd,
+        used_percent,
+        remaining_percent,
+        amount_used: spend_text,
+        amount_limit: max_text.filter(|_| max.is_some()),
+        status,
+        reset_at: info.budget_reset_at,
+        fetched_at,
+    }
+}
+
+fn spend_to_f64(amount: dx_core::usage::Decimal) -> f64 {
+    amount.render().parse::<f64>().unwrap_or(0.0)
+}
+
 /// Map a provider failure onto a fixed panel message with no response body or
 /// raw provider text.
 fn failed_view(route: Route, error: ProviderError) -> (LimitsView, Option<Instant>) {
@@ -432,7 +501,7 @@ fn failed_view(route: Route, error: ProviderError) -> (LimitsView, Option<Instan
             },
             None,
         ),
-        ProviderError::Upstream { status: 403, .. } => (
+        ProviderError::Upstream { status: 403, .. } if route != Route::Litellm => (
             LimitsView::Failed {
                 message: format!("{label} usage limits require an active subscription"),
             },
@@ -719,4 +788,114 @@ async fn metrics_limits_stale_completion_cannot_acquire_a_new_epoch() {
         receiver.borrow()
     );
     controller.shutdown();
+}
+
+#[cfg(test)]
+mod litellm_tests {
+    use super::litellm_budget_window;
+    use crate::runtime::subscriptions::{LimitStatus, LimitUnit, LimitWindow, LimitsView};
+    use dx_litellm::KeyInfo;
+
+    fn info(spend: Option<&str>, max_budget: Option<&str>) -> KeyInfo {
+        KeyInfo {
+            spend: spend.map(str::to_owned),
+            max_budget: max_budget.map(str::to_owned),
+            budget_reset_at: Some(1_750_000_000),
+        }
+    }
+
+    #[test]
+    fn a_capped_budget_renders_a_partially_filled_usd_bar() {
+        let window = litellm_budget_window(info(Some("2.5"), Some("10")), 7);
+
+        assert_eq!(
+            window,
+            LimitWindow {
+                name: "Budget".to_owned(),
+                unit: LimitUnit::Usd,
+                used_percent: Some(25),
+                remaining_percent: Some(75),
+                amount_used: Some("2.5".to_owned()),
+                amount_limit: Some("10".to_owned()),
+                status: LimitStatus::Ok,
+                reset_at: Some(1_750_000_000),
+                fetched_at: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn spend_over_budget_clamps_the_bar_at_full_and_rate_limited() {
+        let window = litellm_budget_window(info(Some("12.5"), Some("10")), 7);
+
+        assert_eq!(window.used_percent, Some(100));
+        assert_eq!(window.remaining_percent, Some(0));
+        assert_eq!(window.status, LimitStatus::RateLimited);
+        assert_eq!(window.amount_used.as_deref(), Some("12.5"));
+        assert_eq!(window.amount_limit.as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn a_near_budget_spend_rounds_the_bar_but_stays_ok() {
+        let window = litellm_budget_window(info(Some("99.5"), Some("100")), 7);
+
+        assert_eq!(window.used_percent, Some(100));
+        assert_eq!(window.remaining_percent, Some(0));
+        assert_eq!(window.status, LimitStatus::Ok);
+        assert_eq!(window.amount_used.as_deref(), Some("99.5"));
+        assert_eq!(window.amount_limit.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn exactly_spending_the_budget_is_rate_limited() {
+        let window = litellm_budget_window(info(Some("100"), Some("100")), 7);
+
+        assert_eq!(window.used_percent, Some(100));
+        assert_eq!(window.status, LimitStatus::RateLimited);
+    }
+
+    #[test]
+    fn a_null_or_zero_max_budget_renders_uncapped_with_spend_only() {
+        for max_budget in [None, Some("0"), Some("0.0")] {
+            let window = litellm_budget_window(info(Some("1.25"), max_budget), 7);
+
+            assert_eq!(window.name, "Budget");
+            assert_eq!(window.unit, LimitUnit::Usd);
+            assert_eq!(window.used_percent, None, "{max_budget:?}");
+            assert_eq!(window.remaining_percent, None, "{max_budget:?}");
+            assert_eq!(window.amount_used.as_deref(), Some("1.25"));
+            assert_eq!(window.amount_limit, None, "{max_budget:?}");
+            assert_eq!(window.status, LimitStatus::Ok);
+            assert_eq!(window.reset_at, Some(1_750_000_000));
+        }
+    }
+
+    #[test]
+    fn missing_spend_keeps_the_budget_text_without_a_bar() {
+        let window = litellm_budget_window(info(None, Some("10")), 7);
+
+        assert_eq!(window.used_percent, None);
+        assert_eq!(window.remaining_percent, None);
+        assert_eq!(window.amount_used, None);
+        assert_eq!(window.amount_limit.as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn a_key_info_failure_uses_the_fixed_usage_limits_message() {
+        let (view, _) = super::failed_view(
+            crate::providers::Route::Litellm,
+            dx_core::error::ProviderError::Upstream {
+                status: 500,
+                message: "LiteLLM key info request failed".to_owned(),
+                retry_after_ms: None,
+            },
+        );
+
+        match view {
+            LimitsView::Failed { message } => {
+                assert_eq!(message, "LiteLLM usage limits request failed (HTTP 500)");
+            }
+            other => panic!("unexpected view: {other:?}"),
+        }
+    }
 }

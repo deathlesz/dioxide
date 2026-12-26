@@ -42,7 +42,7 @@ use completion::Completions;
 use discovery::Discovery;
 use gates::SessionGates;
 use history::PromptHistory;
-pub use login::{Login, LoginModal};
+pub use login::{LitellmLoginStage, Login, LoginModal};
 pub use member::MemberView;
 pub use mention::{ComposerRoute, PromptRoute, route_composer, route_prompt};
 pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
@@ -3768,12 +3768,15 @@ mod tests {
             openrouter: AuthKind::Environment,
             opencode_go: AuthKind::Environment,
             chatgpt: AuthKind::Environment,
+            litellm: AuthKind::Environment,
+            ..Default::default()
         };
 
         match field {
             "openrouter" => auth.openrouter = AuthKind::Stored,
             "opencode-go" => auth.opencode_go = AuthKind::Stored,
             "chatgpt" => auth.chatgpt = AuthKind::Stored,
+            "litellm" => auth.litellm = AuthKind::Stored,
             other => unreachable!("no such field: {other}"),
         }
 
@@ -3789,6 +3792,7 @@ mod tests {
             ("opencode-go", "opencode_go"),
             ("opencode-go", " OpenCode_Go "),
             ("chatgpt", "ChatGPT"),
+            ("litellm", "LiteLLM"),
         ] {
             assert_eq!(
                 only(field).for_provider(typed),

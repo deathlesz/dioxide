@@ -3,7 +3,8 @@
 # Writes the system layer: `/etc/xdg/dx/config.toml` plus one link per pinned
 # skill under `/etc/xdg/dx/skills`. dx reads the system layer when
 # `XDG_CONFIG_DIRS` is unset or includes `/etc/xdg`. Credentials are never
-# written; dx reads `OPENROUTER_API_KEY` and `OPENCODE_GO_API_KEY` from the environment.
+# written; dx reads `LITELLM_API_KEY`, `OPENROUTER_API_KEY` and
+# `OPENCODE_GO_API_KEY` from the environment.
 { self }:
 {
   config,

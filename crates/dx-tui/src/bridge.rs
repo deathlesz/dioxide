@@ -47,6 +47,13 @@ pub enum TuiCommand {
         provider: &'static str,
         key: Secret,
     },
+    /// Save the LiteLLM API key and, when given, its normalized gateway URL.
+    ///
+    /// A `None` URL keeps the gateway URL already saved.
+    SaveLitellm {
+        url: Option<String>,
+        key: Secret,
+    },
     ChatGptLogin,
     ChatGptOpenBrowser,
     ChatGptPaste(Secret),
@@ -374,6 +381,13 @@ impl AuthKindExt for AuthKind {
 pub trait AuthSnapshotExt {
     fn for_provider(&self, provider: &str) -> AuthKind;
     fn any_connected(&self) -> bool;
+    /// The canonical LiteLLM gateway URL the session last published, or the
+    /// built-in default before the first snapshot arrives.
+    fn effective_litellm_endpoint(&self) -> String;
+    /// Whether `LITELLM_BASE_URL` overrides the saved or configured gateway.
+    fn litellm_env_override(&self) -> bool;
+    /// The canonical gateway URL saved in `auth.json`, when one is stored.
+    fn saved_litellm_url(&self) -> Option<&str>;
 }
 impl AuthSnapshotExt for AuthSnapshot {
     /// The source for one provider id, resolving the names a user may type.
@@ -382,6 +396,7 @@ impl AuthSnapshotExt for AuthSnapshot {
     /// is what this panel has always done for provenance it cannot place.
     fn for_provider(&self, provider: &str) -> AuthKind {
         match route::resolve(provider) {
+            Some(route::LITELLM) => self.litellm,
             Some(route::CHATGPT) => self.chatgpt,
             Some(route::OPENCODE_GO) => self.opencode_go,
             _ => self.openrouter,
@@ -390,9 +405,28 @@ impl AuthSnapshotExt for AuthSnapshot {
 
     /// Whether any provider has a credential.
     fn any_connected(&self) -> bool {
-        [self.openrouter, self.opencode_go, self.chatgpt]
-            .into_iter()
-            .any(|kind| kind != AuthKind::Missing)
+        [
+            self.openrouter,
+            self.opencode_go,
+            self.chatgpt,
+            self.litellm,
+        ]
+        .into_iter()
+        .any(|kind| kind != AuthKind::Missing)
+    }
+
+    fn effective_litellm_endpoint(&self) -> String {
+        self.litellm_endpoint
+            .clone()
+            .unwrap_or_else(|| dx_litellm::DEFAULT_BASE_URL.to_owned())
+    }
+
+    fn litellm_env_override(&self) -> bool {
+        self.litellm_endpoint_from_env
+    }
+
+    fn saved_litellm_url(&self) -> Option<&str> {
+        self.litellm_saved_url.as_deref()
     }
 }
 

@@ -6,8 +6,8 @@
 #
 # `scope = "system"` omits the settings dx refuses to read from system
 # configuration: only user configuration, the environment, or an explicitly
-# selected file may select the provider endpoint, widen the skill roots, or
-# change when automatic compaction starts.
+# selected file may widen the skill roots or change when automatic compaction
+# starts.
 {
   lib,
   scope,
@@ -120,20 +120,20 @@ in
         provider = {
           model = optional types.str ''
             Default model pin in `route:model-id` form, for the
-            `openrouter`, `opencode-go`, or `chatgpt` route, e.g.
+            `litellm`, `openrouter`, `opencode-go`, or `chatgpt` route, e.g.
             `chatgpt:<id>`.
-            A model can also come from `--model` or `DX_MODEL`. When neither
-            is set, the terminal interface starts on its built-in default model
-            and a headless run refuses to start.
+            A model can also come from the global `--model` flag or `DX_MODEL`.
+            When neither is set, the terminal interface remembers the last
+            selected model and otherwise starts without one; a new headless run
+            refuses to start, and a resume uses the session's saved pin.
           '';
           catalog_timeout_ms = optional types.ints.positive ''
             Deadline for the model catalog request, in milliseconds.
           '';
-        }
-        // optionalAttrs (!isSystem) {
-          base_url = optional types.str ''
-            OpenRouter endpoint. dx ignores this from system configuration, so
-            the option is only offered in the user scope.
+          litellm_base_url = optional types.str ''
+            LiteLLM gateway base URL, default `http://localhost:4000/v1`. The
+            `LITELLM_BASE_URL` environment variable and a URL saved by
+            `dx login litellm` take precedence.
           '';
         };
 
@@ -373,11 +373,11 @@ in
     description = ''
       Non-secret settings written to dx's `config.toml`. Unset options are not
       written at all, so lower-priority configuration layers keep their values.
-      Credentials are never written: set `OPENROUTER_API_KEY` or
-      `OPENCODE_GO_API_KEY` in the environment instead, save a key with
-      `dx login openrouter` / `dx login opencode-go`, sign in to ChatGPT with
-      `dx login chatgpt`, or use `/login openrouter` / `/login opencode-go`
-      in the dashboard.
+      Credentials are never written: set `LITELLM_API_KEY`,
+      `OPENROUTER_API_KEY` or `OPENCODE_GO_API_KEY` in the environment instead,
+      save a key with `dx login litellm` / `dx login openrouter` /
+      `dx login opencode-go`, sign in to ChatGPT with `dx login chatgpt`, or
+      use `/login` in the dashboard.
     '';
   };
 }

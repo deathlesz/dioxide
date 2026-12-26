@@ -16,7 +16,7 @@ use crate::state::StatePaths;
 pub const AUTH_FILE: &str = "auth.json";
 
 /// The provider ids `auth.json` keys its slots by, as routing defines them.
-pub use crate::providers::{OPENCODE_GO, OPENROUTER};
+pub use crate::providers::{LITELLM, OPENCODE_GO, OPENROUTER};
 
 const AUTH_VERSION: u32 = 1;
 
@@ -33,19 +33,12 @@ pub enum AuthSource {
 }
 
 /// The credential in effect for one provider.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The key is a [`Secret`], so its `Debug` never reveals it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Auth {
-    pub key: Option<String>,
+    pub key: Option<Secret>,
     pub source: AuthSource,
-}
-
-impl std::fmt::Debug for Auth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Auth")
-            .field("key", &self.key.as_ref().map(|_| "***"))
-            .field("source", &self.source)
-            .finish()
-    }
 }
 
 /// The on-disk document. Deliberately not `Debug`: it holds the raw keys.
@@ -61,6 +54,17 @@ struct AuthFile {
     opencode_go: Option<ProviderAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chatgpt: Option<ChatGptRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    litellm: Option<LitellmAuth>,
+}
+
+/// The LiteLLM slot: an API key and an optional remembered gateway URL in the
+/// canonical `<root>/v1` form.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct LitellmAuth {
+    api_key: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -220,6 +224,194 @@ impl AuthFile {
             _ => None,
         }
     }
+
+    fn litellm_key(&self) -> Option<Secret> {
+        self.litellm
+            .as_ref()
+            .map(|slot| slot.api_key.clone())
+            .filter(|key| !key.expose().trim().is_empty())
+    }
+}
+
+/// The LiteLLM credential state stored in one `auth.json` document, as read
+/// under a single read or returned from under the write lock.
+///
+/// `base_url` is the canonical `<root>/v1` form when present. The key is a
+/// [`Secret`], so its derived `Debug` never reveals it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiteLlmStored {
+    pub key: Option<Secret>,
+    pub base_url: Option<String>,
+}
+
+/// The effective LiteLLM key and endpoint resolved together from one
+/// `auth.json` read: the key and the saved URL always come from the same
+/// document revision. The key is a [`Secret`], so its derived `Debug` never
+/// reveals it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiteLlmCredentials {
+    /// The active key: a non-empty environment key beats a stored key.
+    pub key: Option<Secret>,
+    pub key_source: AuthSource,
+    /// The canonical effective `<root>/v1` endpoint:
+    /// `LITELLM_BASE_URL` > saved URL > fallback.
+    pub url: String,
+    /// Whether `LITELLM_BASE_URL` supplied `url`.
+    pub url_from_env: bool,
+    /// The canonical URL saved in `auth.json` (whether or not it is in effect).
+    pub stored_url: Option<String>,
+}
+
+impl LiteLlmStored {
+    /// Whether the stored key is non-empty after trimming.
+    fn key(&self) -> Option<&str> {
+        self.key
+            .as_ref()
+            .map(Secret::expose)
+            .filter(|key| !key.trim().is_empty())
+    }
+}
+
+/// Apply environment overrides and the config fallback to one stored snapshot.
+///
+/// This is pure so the same precedence applies to the startup read, the save
+/// result, and the post-logout state without touching the document again.
+pub fn effective_litellm_credentials(
+    stored: LiteLlmStored,
+    env_key: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: &str,
+) -> Result<LiteLlmCredentials, String> {
+    let env_key = env_key.filter(|key| !key.trim().is_empty());
+    let (key, key_source) = match (env_key, stored.key()) {
+        (Some(key), _) => (Some(Secret::new(key)), AuthSource::Environment),
+        (None, Some(_)) => (stored.key.clone(), AuthSource::Stored),
+        (None, None) => (None, AuthSource::Missing),
+    };
+    let env_url = env_url.map(str::trim).filter(|url| !url.is_empty());
+    let saved = stored
+        .base_url
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    let (url, url_from_env) = match (env_url, saved.as_deref()) {
+        (Some(env_url), _) => (
+            dx_litellm::url::LiteLlmUrl::parse(env_url)
+                .map(|url| url.canonical())
+                .map_err(|error| format!("LITELLM_BASE_URL: {error}"))?,
+            true,
+        ),
+        (None, Some(saved)) => (
+            dx_litellm::url::LiteLlmUrl::parse(saved)
+                .map(|url| url.canonical())
+                .map_err(|error| {
+                    format!(
+                        "invalid saved LiteLLM URL in auth.json: {error}; re-save it with `dx \
+                         login litellm --url <URL>`"
+                    )
+                })?,
+            false,
+        ),
+        (None, None) => (fallback_url.to_owned(), false),
+    };
+
+    Ok(LiteLlmCredentials {
+        key,
+        key_source,
+        url,
+        url_from_env,
+        stored_url: saved,
+    })
+}
+
+/// Resolve the LiteLLM key and endpoint from one consistent `auth.json` read.
+///
+/// Precedence: `LITELLM_API_KEY` > stored key, and `LITELLM_BASE_URL` > saved
+/// URL > `fallback_url`. Invalid URLs are reported without echoing the input
+/// (a saved URL may carry credentials in userinfo or a query string).
+pub fn resolve_litellm_credentials(
+    paths: &StatePaths,
+    env_key: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: &str,
+) -> Result<LiteLlmCredentials, String> {
+    let stored = stored_litellm(&path(paths)).map_err(|error| error.to_string())?;
+
+    effective_litellm_credentials(stored, env_key, env_url, fallback_url)
+}
+
+/// Read the whole LiteLLM slot from one document read, canonicalizing its URL.
+fn stored_litellm(file: &Path) -> Result<LiteLlmStored, AuthError> {
+    stored_litellm_from(file, read_document(file)?.as_ref())
+}
+
+/// Read the committed LiteLLM slot (key and optional canonical URL) so a caller
+/// can restore it when a later step of the same update fails.
+pub fn stored_litellm_slot(path: &Path) -> Result<LiteLlmStored, AuthError> {
+    stored_litellm(path)
+}
+
+/// Write the LiteLLM slot back exactly as `stored` describes, replacing whatever
+/// is on disk.
+///
+/// Used to roll back a live update whose endpoint installation failed after the
+/// credential was saved, so `auth.json` and the running session never disagree.
+pub fn restore_litellm(path: &Path, stored: &LiteLlmStored) -> Result<(), AuthError> {
+    let _lock = lock_document(path)?;
+    let mut file = read_document(path)?.unwrap_or_default();
+
+    file.version = AUTH_VERSION;
+    file.litellm = stored.key.as_ref().map(|key| LitellmAuth {
+        api_key: key.clone(),
+        base_url: stored.base_url.clone(),
+    });
+
+    write_document(path, &file)
+}
+
+fn stored_litellm_from(
+    file: &Path,
+    document: Option<&AuthFile>,
+) -> Result<LiteLlmStored, AuthError> {
+    let Some(slot) = document.and_then(|file| file.litellm.as_ref()) else {
+        return Ok(LiteLlmStored::default());
+    };
+    let key = Some(slot.api_key.clone()).filter(|key| !key.expose().trim().is_empty());
+    let base_url = match slot.base_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(
+            dx_litellm::url::LiteLlmUrl::parse(raw)
+                .map(|url| url.canonical())
+                .map_err(|error| {
+                    // The rejected URL is never echoed: it may carry
+                    // credentials in userinfo or a query string.
+                    AuthError::InvalidUrl(format!(
+                        "invalid saved LiteLLM URL in {}: {error}; re-save it with `dx login \
+                         litellm --url <URL>`",
+                        file.display()
+                    ))
+                })?,
+        ),
+        _ => None,
+    };
+
+    Ok(LiteLlmStored { key, base_url })
+}
+
+/// Read the stored LiteLLM gateway URL, if one was saved by `/login` or
+/// `dx login litellm --url`.
+pub fn stored_litellm_base_url(path: &Path) -> Result<Option<String>, AuthError> {
+    Ok(stored_litellm(path)?.base_url)
+}
+
+/// Resolve the LiteLLM endpoint after `config::resolve`: the saved `auth.json`
+/// URL wins over the resolved config-or-default fallback, and both are
+/// validated into canonical `<root>/v1` form.
+///
+/// An invalid saved URL is reported rather than skipped, so a user can repair
+/// it with `dx login litellm --url <URL>` instead of silently talking to
+/// another endpoint. The rejected URL is never echoed: it may carry
+/// credentials in userinfo or a query string.
+pub fn resolve_litellm_base_url(paths: &StatePaths, fallback: &str) -> Result<String, String> {
+    resolve_litellm_credentials(paths, None, None, fallback).map(|credentials| credentials.url)
 }
 
 /// Canonicalize a provider name for credential storage, or `None` when it names
@@ -237,6 +429,7 @@ pub fn environment_variables(provider: &str) -> Option<&'static [&'static str]> 
     match normalize(provider)? {
         OPENROUTER => Some(&["OPENROUTER_API_KEY"]),
         OPENCODE_GO => Some(&["OPENCODE_GO_API_KEY"]),
+        LITELLM => Some(&["LITELLM_API_KEY"]),
         _ => None,
     }
 }
@@ -249,14 +442,14 @@ pub fn environment_variables(provider: &str) -> Option<&'static [&'static str]> 
 pub const RESERVED_CREDENTIAL_VARIABLES: &[&str] = dx_core::CREDENTIAL_VARIABLES;
 
 /// The provider's environment credential in force, with the name it came from.
-pub fn environment_credential(provider: &str) -> Option<(&'static str, String)> {
+pub fn environment_credential(provider: &str) -> Option<(&'static str, Secret)> {
     environment_variables(provider)?
         .iter()
         .find_map(|variable| {
             std::env::var(variable)
                 .ok()
                 .filter(|value| !value.trim().is_empty())
-                .map(|value| (*variable, value))
+                .map(|value| (*variable, Secret::new(value)))
         })
 }
 
@@ -291,8 +484,11 @@ pub enum AuthError {
     #[error("ChatGPT sign-in was superseded by another login or logout")]
     Superseded,
 
-    #[error("unknown provider `{0}`; use openrouter, opencode-go, or chatgpt")]
+    #[error("unknown provider `{0}`; use openrouter, opencode-go, chatgpt, or litellm")]
     UnknownProvider(String),
+
+    #[error("invalid LiteLLM URL: {0}")]
+    InvalidUrl(String),
 
     #[error("cannot read the API key from the terminal")]
     Terminal,
@@ -346,7 +542,7 @@ pub fn resolve(
     }
     if let Some(key) = environment.filter(|key| !key.trim().is_empty()) {
         return Ok(Auth {
-            key: Some(key.to_owned()),
+            key: Some(Secret::new(key)),
             source: AuthSource::Environment,
         });
     }
@@ -364,7 +560,7 @@ pub fn resolve(
 }
 
 /// Read the stored key for one provider, if any.
-pub fn stored_key(path: &Path, provider: &str) -> Result<Option<String>, AuthError> {
+pub fn stored_key(path: &Path, provider: &str) -> Result<Option<Secret>, AuthError> {
     let normalized = normalize(provider)
         .ok_or_else(|| AuthError::UnknownProvider(provider.trim().to_owned()))?;
     let file = read_document(path)?;
@@ -372,10 +568,14 @@ pub fn stored_key(path: &Path, provider: &str) -> Result<Option<String>, AuthErr
         return Ok(None);
     };
 
+    if normalized == LITELLM {
+        return Ok(file.litellm_key());
+    }
+
     Ok(file
         .stored(normalized)
-        .map(|stored| stored.api_key.expose().to_owned())
-        .filter(|key| !key.trim().is_empty()))
+        .map(|stored| stored.api_key.clone())
+        .filter(|key| !key.expose().trim().is_empty()))
 }
 
 /// Read and validate the document, or `None` when the file does not exist.
@@ -421,6 +621,16 @@ pub fn save(path: &Path, provider: &str, api_key: &str) -> Result<(), AuthError>
 
     file.version = AUTH_VERSION;
 
+    if normalize(provider) == Some(LITELLM) {
+        let existing_url = file.litellm.take().and_then(|slot| slot.base_url);
+        file.litellm = Some(LitellmAuth {
+            api_key: Secret::new(api_key),
+            base_url: existing_url,
+        });
+
+        return write_document(path, &file);
+    }
+
     let Some(slot) = file.slot(provider) else {
         return Err(AuthError::UnknownProvider(provider.trim().to_owned()));
     };
@@ -430,6 +640,96 @@ pub fn save(path: &Path, provider: &str, api_key: &str) -> Result<(), AuthError>
     });
 
     write_document(path, &file)
+}
+
+/// Save the LiteLLM key and, when given, its normalized gateway URL.
+///
+/// A `None` URL keeps whatever URL is already stored (or stores nothing when
+/// none is), matching a blank answer at the URL prompt. A `Some` URL is
+/// validated and stored in canonical `<root>/v1` form beside the key. Returns
+/// the committed key and URL from under the same document lock, so a caller
+/// never has to re-read the file to learn what was written.
+pub fn save_litellm(
+    path: &Path,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<LiteLlmStored, AuthError> {
+    let normalized = match base_url {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            dx_litellm::url::LiteLlmUrl::parse(raw)
+                .map(|url| url.canonical())
+                .map_err(|error| AuthError::InvalidUrl(error.to_string()))?,
+        ),
+        _ => None,
+    };
+    let _lock = lock_document(path)?;
+    let mut file = read_document(path)?.unwrap_or_default();
+
+    file.version = AUTH_VERSION;
+
+    let existing_url = file.litellm.take().and_then(|slot| slot.base_url);
+    let committed_url = normalized.or(existing_url);
+    file.litellm = Some(LitellmAuth {
+        api_key: Secret::new(api_key),
+        base_url: committed_url,
+    });
+    let committed = stored_litellm_from(path, Some(&file))?;
+
+    write_document(path, &file)?;
+
+    Ok(committed)
+}
+
+/// Save the LiteLLM key and optional gateway URL under one lock and return the
+/// effective credentials built from the committed document and the environment.
+pub fn save_litellm_credentials(
+    paths: &StatePaths,
+    api_key: &str,
+    base_url: Option<&str>,
+    env_key: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: &str,
+) -> Result<LiteLlmCredentials, String> {
+    let committed = save_litellm(&path(paths), api_key, base_url).map_err(|e| e.to_string())?;
+
+    effective_litellm_credentials(committed, env_key, env_url, fallback_url)
+}
+
+/// Remove the LiteLLM key and saved URL under the document lock and return the
+/// effective credentials that remain (only environment overrides and the
+/// config-or-default fallback).
+pub fn remove_litellm_credentials(
+    paths: &StatePaths,
+    env_key: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: &str,
+) -> Result<LiteLlmCredentials, String> {
+    let file = path(paths);
+    let lock = lock_document(&file).map_err(|e| e.to_string())?;
+    remove_locked(&file, LITELLM, &lock).map_err(|e| e.to_string())?;
+    drop(lock);
+
+    effective_litellm_credentials(LiteLlmStored::default(), env_key, env_url, fallback_url)
+}
+
+/// Remove the LiteLLM key and saved URL asynchronously and return the
+/// effective credentials that remain.
+pub async fn remove_litellm_credentials_async(
+    paths: &StatePaths,
+    env_key: Option<&str>,
+    env_url: Option<&str>,
+    fallback_url: &str,
+) -> Result<LiteLlmCredentials, String> {
+    let file = path(paths);
+    let lock = lock_document_async(&file)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || remove_locked(&file, LITELLM, &lock))
+        .await
+        .map_err(|_| "credentials worker stopped".to_owned())?
+        .map_err(|e| e.to_string())?;
+
+    effective_litellm_credentials(LiteLlmStored::default(), env_key, env_url, fallback_url)
 }
 
 /// Remove one provider's stored key, leaving any other providers untouched.
@@ -463,6 +763,14 @@ fn remove_locked(path: &Path, provider: &str, _lock: &DocumentLock) -> Result<()
     let Some(mut file) = read_document(path)? else {
         return Ok(());
     };
+
+    if normalize(provider) == Some(LITELLM) {
+        if file.litellm.take().is_none() {
+            return Ok(());
+        }
+
+        return write_document(path, &file);
+    }
 
     let Some(slot) = file.slot(provider) else {
         return Err(AuthError::UnknownProvider(provider.trim().to_owned()));
@@ -549,7 +857,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        AuthError, AuthSource, OPENCODE_GO, OPENROUTER, path, remove, resolve, save, stored_key,
+        AuthError, AuthSource, LITELLM, OPENCODE_GO, OPENROUTER, path, remove, resolve, save,
+        stored_key,
     };
     use crate::config::EnvSource;
     use crate::state::StatePaths;
@@ -596,7 +905,10 @@ mod tests {
         save(&file, OPENROUTER, "sk-or-stored").expect("save");
 
         assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
+            stored_key(&file, OPENROUTER)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("sk-or-stored")
         );
 
@@ -621,7 +933,10 @@ mod tests {
         save(&file, OPENROUTER, "second").expect("save");
 
         assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
+            stored_key(&file, OPENROUTER)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("second")
         );
         assert!(!file.with_extension("json.tmp").exists());
@@ -637,21 +952,21 @@ mod tests {
         assert_eq!(
             resolve(&paths, OPENROUTER, Some("sk-or-env")).expect("resolve"),
             super::Auth {
-                key: Some("sk-or-env".to_owned()),
+                key: Some(dx_core::Secret::new("sk-or-env")),
                 source: AuthSource::Environment,
             }
         );
         assert_eq!(
             resolve(&paths, OPENROUTER, None).expect("resolve"),
             super::Auth {
-                key: Some("sk-or-stored".to_owned()),
+                key: Some(dx_core::Secret::new("sk-or-stored")),
                 source: AuthSource::Stored,
             }
         );
         assert_eq!(
             resolve(&paths, OPENROUTER, Some("  ")).expect("resolve"),
             super::Auth {
-                key: Some("sk-or-stored".to_owned()),
+                key: Some(dx_core::Secret::new("sk-or-stored")),
                 source: AuthSource::Stored,
             }
         );
@@ -667,7 +982,7 @@ mod tests {
         assert_eq!(
             resolve(&paths, OPENCODE_GO, Some("oc_sk_env")).expect("resolve"),
             super::Auth {
-                key: Some("oc_sk_env".to_owned()),
+                key: Some(dx_core::Secret::new("oc_sk_env")),
                 source: AuthSource::Environment,
             }
         );
@@ -675,7 +990,7 @@ mod tests {
         assert_eq!(
             resolve(&paths, OPENCODE_GO, None).expect("resolve"),
             super::Auth {
-                key: Some("oc_sk_stored".to_owned()),
+                key: Some(dx_core::Secret::new("oc_sk_stored")),
                 source: AuthSource::Stored,
             }
         );
@@ -728,7 +1043,10 @@ mod tests {
         // malformed file, and the key itself must be gone.
         assert_eq!(stored_key(&file, OPENROUTER).expect("read"), None);
         assert_eq!(
-            stored_key(&file, OPENCODE_GO).expect("read").as_deref(),
+            stored_key(&file, OPENCODE_GO)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("oc_sk_stored")
         );
         assert!(file.exists());
@@ -761,7 +1079,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
+            stored_key(&file, OPENROUTER)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("sk-or-old")
         );
         assert_eq!(stored_key(&file, OPENCODE_GO).expect("read"), None);
@@ -770,11 +1091,17 @@ mod tests {
         save(&file, OPENCODE_GO, "oc_sk_new").expect("save");
 
         assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
+            stored_key(&file, OPENROUTER)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("sk-or-old")
         );
         assert_eq!(
-            stored_key(&file, OPENCODE_GO).expect("read").as_deref(),
+            stored_key(&file, OPENCODE_GO)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("oc_sk_new")
         );
     }
@@ -787,6 +1114,8 @@ mod tests {
             ("opencode", Some(OPENCODE_GO)),
             ("opencode_go", Some(OPENCODE_GO)),
             (" opencode-go ", Some(OPENCODE_GO)),
+            ("litellm", Some(LITELLM)),
+            (" LiteLLM ", Some(LITELLM)),
             ("chatgpt", None),
             ("anthropic", None),
         ] {
@@ -816,6 +1145,7 @@ mod tests {
         for route in [
             crate::providers::Route::OpenRouter,
             crate::providers::Route::OpencodeGo,
+            crate::providers::Route::Litellm,
         ] {
             for variable in super::environment_variables(route.id()).expect("known route") {
                 assert!(
@@ -836,6 +1166,229 @@ mod tests {
         let auth = resolve(&paths(&dir), OPENROUTER, Some("sk-or-secret")).expect("resolve");
 
         assert!(!format!("{auth:?}").contains("sk-or-secret"));
+    }
+
+    #[test]
+    fn a_litellm_key_and_url_round_trip_and_normalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let file = path(&paths);
+
+        super::save_litellm(&file, "sk-litellm-secret", Some("gateway.local:4000/")).expect("save");
+
+        assert_eq!(
+            stored_key(&file, LITELLM)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("sk-litellm-secret")
+        );
+        assert_eq!(
+            super::stored_litellm_base_url(&file)
+                .expect("url")
+                .as_deref(),
+            Some("http://gateway.local:4000/v1")
+        );
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn saving_a_litellm_key_alone_keeps_the_stored_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&paths(&dir));
+
+        super::save_litellm(&file, "first", Some("https://gw.example.com/proxy/")).expect("save");
+        save(&file, LITELLM, "second").expect("save key only");
+
+        assert_eq!(
+            stored_key(&file, LITELLM)
+                .unwrap()
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("second")
+        );
+        assert_eq!(
+            super::stored_litellm_base_url(&file).unwrap().as_deref(),
+            Some("https://gw.example.com/proxy/v1")
+        );
+
+        super::save_litellm(&file, "third", None).expect("blank keeps url");
+
+        assert_eq!(
+            stored_key(&file, LITELLM)
+                .unwrap()
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("third")
+        );
+        assert_eq!(
+            super::stored_litellm_base_url(&file).unwrap().as_deref(),
+            Some("https://gw.example.com/proxy/v1")
+        );
+    }
+
+    #[test]
+    fn an_invalid_litellm_url_is_refused_without_touching_other_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&paths(&dir));
+
+        save(&file, OPENROUTER, "sk-or-stored").expect("save");
+        let error = super::save_litellm(&file, "key", Some("http://user:pw@gw.example.com"))
+            .expect_err("userinfo rejected");
+
+        assert!(matches!(error, AuthError::InvalidUrl(_)), "{error}");
+        assert!(!error.to_string().contains("pw"), "{error}");
+        assert_eq!(stored_key(&file, LITELLM).unwrap(), None);
+        assert_eq!(
+            stored_key(&file, OPENROUTER)
+                .unwrap()
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("sk-or-stored")
+        );
+    }
+
+    #[test]
+    fn removing_litellm_clears_both_key_and_url_and_leaves_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&paths(&dir));
+
+        save(&file, OPENROUTER, "sk-or-stored").expect("save");
+        super::save_litellm(&file, "sk-litellm", Some("http://localhost:4000")).expect("save");
+        remove(&file, LITELLM).expect("remove");
+
+        assert_eq!(stored_key(&file, LITELLM).unwrap(), None);
+        assert_eq!(super::stored_litellm_base_url(&file).unwrap(), None);
+        assert_eq!(
+            stored_key(&file, OPENROUTER)
+                .unwrap()
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("sk-or-stored")
+        );
+        let document = std::fs::read_to_string(&file).unwrap();
+        assert!(!document.contains("sk-litellm"), "{document}");
+        assert!(!document.contains("localhost:4000"), "{document}");
+    }
+
+    #[test]
+    fn resolve_litellm_base_url_prefers_the_saved_url_and_reports_invalid_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let file = path(&paths);
+        let fallback = "http://localhost:4000/v1";
+
+        assert_eq!(
+            super::resolve_litellm_base_url(&paths, fallback).unwrap(),
+            fallback
+        );
+        super::save_litellm(&file, "key", Some("https://gw.example.com")).expect("save");
+        assert_eq!(
+            super::resolve_litellm_base_url(&paths, fallback).unwrap(),
+            "https://gw.example.com/v1"
+        );
+
+        // A corrupted saved URL is an error naming the auth file, not a silent fallback.
+        crate::state::ensure_private_dir(&paths.root).unwrap();
+        std::fs::write(
+            &file,
+            "{\n  \"version\": 1,\n  \"litellm\": {\n    \"api_key\": \"key\",\n    \"base_url\": \"not a url\"\n  }\n}\n",
+        )
+        .unwrap();
+        let error = super::resolve_litellm_base_url(&paths, fallback).expect_err("invalid");
+
+        assert!(error.contains("auth.json"), "{error}");
+        assert!(error.contains("dx login litellm --url"), "{error}");
+    }
+
+    #[test]
+    fn a_saved_slot_can_be_restored_after_a_failed_live_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let file = path(&paths);
+
+        super::save_litellm(&file, "sk-old", Some("https://old.example.com")).expect("save");
+        let previous = super::stored_litellm_slot(&file).expect("read the committed slot");
+        assert_eq!(
+            previous.key.as_ref().map(dx_core::Secret::expose),
+            Some("sk-old")
+        );
+        assert_eq!(
+            previous.base_url.as_deref(),
+            Some("https://old.example.com/v1")
+        );
+
+        // A later save replaces the slot; restoring the snapshot turns it back.
+        super::save_litellm(&file, "sk-new", Some("https://new.example.com")).expect("save");
+        super::restore_litellm(&file, &previous).expect("restore");
+
+        assert_eq!(
+            stored_key(&file, LITELLM)
+                .unwrap()
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("sk-old")
+        );
+        assert_eq!(
+            super::stored_litellm_base_url(&file).unwrap().as_deref(),
+            Some("https://old.example.com/v1")
+        );
+    }
+
+    #[test]
+    fn an_invalid_saved_url_never_echoes_a_secret_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let file = path(&paths);
+        let canary = "CANARY-URL-SECRET-0123456789";
+
+        crate::state::ensure_private_dir(&paths.root).unwrap();
+        for saved in [
+            format!("http://user:{canary}@gw.example.com/v1"),
+            format!("https://gw.example.com/v1?api_key={canary}"),
+        ] {
+            std::fs::write(
+                &file,
+                format!(
+                    "{{\"version\": 1, \"litellm\": {{\"api_key\": \"key\", \"base_url\": \"{saved}\"}}}}"
+                ),
+            )
+            .unwrap();
+            let error =
+                super::resolve_litellm_credentials(&paths, None, None, "http://localhost:4000/v1")
+                    .expect_err("invalid saved url");
+            let message = error.to_string();
+
+            assert!(!message.contains(canary), "secret leaked: {message}");
+            assert!(
+                message.contains(&file.display().to_string()),
+                "the message names the credentials file: {message}"
+            );
+            assert!(message.contains("dx login litellm --url"), "{message}");
+        }
+    }
+
+    #[test]
+    fn litellm_credentials_debug_output_redacts_the_key() {
+        let canary = "sk-litellm-CANARY-KEY-0123456789";
+        let stored = super::LiteLlmStored {
+            key: Some(dx_core::Secret::new(canary)),
+            base_url: Some("https://gw.example.com/v1".to_owned()),
+        };
+        let credentials = super::effective_litellm_credentials(
+            stored.clone(),
+            None,
+            None,
+            "http://localhost:4000/v1",
+        )
+        .expect("credentials");
+
+        assert!(!format!("{stored:?}").contains(canary));
+        assert!(!format!("{credentials:?}").contains(canary));
+        assert!(format!("{credentials:?}").contains("https://gw.example.com/v1"));
     }
 
     /// A ChatGPT refresh holds the document lock across network I/O, so `/logout`
@@ -881,7 +1434,10 @@ mod tests {
 
         // The refused logout left the document exactly as it was.
         assert_eq!(
-            stored_key(&file, OPENROUTER).expect("read").as_deref(),
+            stored_key(&file, OPENROUTER)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("sk-or-stored")
         );
 
@@ -895,7 +1451,10 @@ mod tests {
         // Only the named provider's key is gone; the other stays in a readable file.
         assert_eq!(stored_key(&file, OPENROUTER).expect("read"), None);
         assert_eq!(
-            stored_key(&file, OPENCODE_GO).expect("read").as_deref(),
+            stored_key(&file, OPENCODE_GO)
+                .expect("read")
+                .as_ref()
+                .map(dx_core::Secret::expose),
             Some("oc_sk_stored")
         );
         assert_eq!(

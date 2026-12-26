@@ -20,6 +20,7 @@ mod history;
 mod images;
 pub mod instructions;
 mod landing;
+pub(crate) mod last_model;
 mod listing;
 mod metrics;
 pub mod model_select;
@@ -41,6 +42,7 @@ mod worktrees;
 pub use compose::sandbox_available;
 pub use listing::{SessionRow, session_rows};
 pub use metrics::load_snapshot;
+pub use model_select::ModelPin;
 pub use runtime::{
     Capabilities, IdleWake, OpenOptions, OpenTarget, Prompt, ResumeRestrictions, Services,
     SessionError, SessionEvents, SessionHandle, StartupInfo, TurnTicket, open,
@@ -54,6 +56,7 @@ pub struct AuthSources {
     pub openrouter: auth::AuthSource,
     pub opencode_go: auth::AuthSource,
     pub chatgpt: auth::AuthSource,
+    pub litellm: auth::AuthSource,
 }
 
 #[cfg(test)]

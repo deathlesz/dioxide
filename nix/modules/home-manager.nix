@@ -2,7 +2,8 @@
 #
 # Writes the user layer: `$XDG_CONFIG_HOME/dx/config.toml` and one link per
 # pinned skill under `$XDG_CONFIG_HOME/dx/skills`. Credentials are never
-# written; dx reads `OPENROUTER_API_KEY` and `OPENCODE_GO_API_KEY` from the environment.
+# written; dx reads `LITELLM_API_KEY`, `OPENROUTER_API_KEY` and
+# `OPENCODE_GO_API_KEY` from the environment.
 { self }:
 {
   config,

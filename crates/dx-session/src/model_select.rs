@@ -88,8 +88,8 @@ impl ModelPin {
     pub fn from_pair(provider: &str, model: &str) -> Result<Self, String> {
         let route = Route::from_id(provider).ok_or_else(|| {
             format!(
-                "unsupported billing route `{provider}`; use openrouter, opencode-go, or \
-                 chatgpt in route:model-id form"
+                "unsupported billing route `{provider}`; use openrouter, opencode-go, \
+                 chatgpt, or litellm in route:model-id form"
             )
         })?;
         if model.trim().is_empty() {
@@ -256,6 +256,8 @@ mod tests {
             ("OpenCode_Go", Some(Route::OpencodeGo)),
             ("chatgpt", Some(Route::ChatGpt)),
             ("ChatGPT", Some(Route::ChatGpt)),
+            ("litellm", Some(Route::Litellm)),
+            ("LiteLLM", Some(Route::Litellm)),
             ("openai", None),
             ("opencode go", None),
             ("", None),
@@ -270,6 +272,7 @@ mod tests {
         for (typed, expected) in [
             ("openrouter", Some(Route::OpenRouter)),
             ("opencode", Some(Route::OpencodeGo)),
+            ("litellm", Some(Route::Litellm)),
             ("chatgpt", None),
             ("ChatGPT", None),
         ] {
@@ -296,7 +299,7 @@ mod tests {
         let error = ModelPin::parse("unknown:model").expect_err("unknown route");
 
         assert!(
-            error.contains("openrouter, opencode-go, or chatgpt"),
+            error.contains("openrouter, opencode-go, chatgpt, or litellm"),
             "{error}"
         );
 

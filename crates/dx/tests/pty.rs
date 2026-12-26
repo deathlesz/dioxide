@@ -11,11 +11,6 @@ use support::{FakeServer, Reply, text_stream, text_stream_with_usage, tool_strea
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
-/// Mirrors `config::DEFAULT_MODEL` in the binary crate, which an integration
-/// test cannot import. The terminal interface starts on this id when nothing
-/// configured a model.
-const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
-
 /// Everything the child needs: an isolated home, a project root with a config
 /// file pointing at the fake provider, and the provider credentials.
 struct TuiFixture {
@@ -31,7 +26,7 @@ impl TuiFixture {
     fn new(server: &FakeServer) -> Self {
         Self::with_config(
             server,
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
         )
     }
 
@@ -64,6 +59,7 @@ impl TuiFixture {
     fn command_without_key(&self) -> CommandBuilder {
         let mut command = self.command();
 
+        command.env_remove("LITELLM_API_KEY");
         command.env_remove("OPENROUTER_API_KEY");
         command.env_remove("OPENCODE_GO_API_KEY");
         command.env_remove("OPENAI_API_KEY");
@@ -102,8 +98,8 @@ impl TuiFixture {
                 "XDG_CONFIG_DIRS",
                 self.home.path().join("xdg").display().to_string(),
             ),
-            ("OPENROUTER_API_KEY", "test-key".to_owned()),
-            ("DX_BASE_URL", self.base_url.clone()),
+            ("LITELLM_API_KEY", "test-key".to_owned()),
+            ("LITELLM_BASE_URL", self.base_url.clone()),
             ("DX_LOG", "off".to_owned()),
             ("TERM", "xterm-256color".to_owned()),
             ("DX_IMAGE_PROTOCOL", "halfblocks".to_owned()),
@@ -147,6 +143,9 @@ impl TuiFixture {
         "KITTY_WINDOW_ID",
         "DX_MODEL",
         "DX_MODE",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "OPENAI_API_KEY",
     ];
 
     fn command(&self) -> CommandBuilder {
@@ -1031,7 +1030,7 @@ impl GatedMcp {
 
     fn config(&self) -> String {
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"{}\", \"{}\"]\npass_env = [\"DX_FAKE_METHOD_LOG\"]\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[mcp.servers.fake]\ncommand = [\"{}\", \"{}\", \"{}\", \"{}\"]\npass_env = [\"DX_FAKE_METHOD_LOG\"]\n",
             bash_on_path(),
             mcp_server_script().display(),
             self.mode,
@@ -1064,7 +1063,7 @@ impl GatedMcp {
 fn with_gated_mcp(server: &FakeServer) -> (TuiFixture, GatedMcp) {
     let fixture = TuiFixture::with_config(
         server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     );
     let gated = GatedMcp::new(&fixture);
 
@@ -1240,7 +1239,7 @@ async fn a_new_session_reports_mcp_servers_stopped_and_withdraws_their_tools() {
     .await;
     let fixture = TuiFixture::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     );
     let mcp = GatedMcp::ungated(&fixture);
 
@@ -1319,7 +1318,7 @@ async fn an_unreachable_mcp_server_does_not_block_the_first_frame() {
     let server = FakeServer::start(vec![Reply::body(text_stream("without mcp"))]).await;
     let fixture = TuiFixture::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[mcp.servers.broken]\ncommand = [\"/nonexistent/dx-test-mcp\"]\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[mcp.servers.broken]\ncommand = [\"/nonexistent/dx-test-mcp\"]\n",
     );
     let command = fixture.command();
 
@@ -1387,18 +1386,55 @@ async fn quitting_while_mcp_is_pending_exits_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_without_a_configured_model_uses_the_built_in_default() {
+async fn a_session_without_a_configured_model_starts_model_less_and_remembers_the_selection() {
+    use std::os::unix::fs::PermissionsExt;
+
     let server = FakeServer::start(vec![Reply::body(text_stream("answered"))]).await;
     let fixture = TuiFixture::with_config(&server, "");
     let mut session = Session::start(&fixture);
 
-    assert!(session.wait_for_ready(Duration::from_secs(20)));
-
-    // Nothing configured a model, so the header already carries the built-in
-    // default and no `/model` step is needed before the first prompt.
     assert!(
-        session.wait_for_visible("deepseek/deepseek-v4.1-flash-1017", Duration::from_secs(20)),
-        "the header never showed the built-in default model: {:?}",
+        session.wait_for_ready(Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    // Nothing configured a model and nothing was remembered, so the interface
+    // starts model-less and the footer shows the empty selection.
+    assert!(
+        session.wait_for_visible("no model", Duration::from_secs(20)),
+        "the model-less start never reached the footer: {:?}",
+        session.screen
+    );
+
+    // Submitting without a model names the two ways to pick one.
+    session.send(b"hello\r");
+
+    assert!(
+        session.wait_for("no model selected", Duration::from_secs(20)),
+        "a prompt without a model ran instead of explaining: {:?}",
+        session.screen
+    );
+    assert!(server.requests().is_empty());
+
+    // Clear the retained draft (Enter without a model keeps it), then pick
+    // the catalog model; the selection is applied and remembered.
+    session.send(b"\x15");
+    session.send(b"/model\r");
+    assert!(
+        session.wait_for("vendor/test-model", Duration::from_secs(20)),
+        "the picker never showed the discovered model: {:?}",
+        session.screen
+    );
+    session.send(b"\r");
+    assert!(
+        session.wait_for_gone("model picker", Duration::from_secs(20)),
+        "the picker never closed: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("vendor/test-model", Duration::from_secs(20)),
+        "the selected model never reached the footer: {:?}",
         session.screen
     );
 
@@ -1406,7 +1442,7 @@ async fn a_session_without_a_configured_model_uses_the_built_in_default() {
 
     assert!(
         session.wait_for("answered", Duration::from_secs(20)),
-        "the prompt never ran with the built-in default model: {:?}",
+        "the prompt never ran after selecting a model: {:?}",
         session.screen
     );
 
@@ -1415,26 +1451,119 @@ async fn a_session_without_a_configured_model_uses_the_built_in_default() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(
         requests[0].body["model"],
-        serde_json::json!("deepseek/deepseek-v4.1-flash-1017")
+        serde_json::json!("vendor/test-model")
     );
 
     let (success, _screen) = session.quit();
 
     assert!(success);
+
+    let remembered = std::fs::read_to_string(fixture.home.path().join("state/dx/last_model.json"))
+        .expect("the TUI remembered the applied model");
+    assert!(
+        remembered.contains("litellm:vendor/test-model"),
+        "{remembered}"
+    );
+    assert_eq!(
+        std::fs::metadata(fixture.home.path().join("state/dx/last_model.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // A second model-less start in the same state directory reuses the
+    // remembered, authenticated model.
+    let mut again = Session::start(&fixture);
+    assert!(again.wait_for_ready(Duration::from_secs(20)));
+    assert!(
+        again.wait_for_visible("vendor/test-model", Duration::from_secs(20)),
+        "the remembered model was not selected at startup: {:?}",
+        again.screen
+    );
+    assert!(again.quit().0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_queued_follow_up_runs_with_the_default_model() {
+async fn tui_model_flag_outranks_the_remembered_model_and_provider_config() {
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("flag answer")),
+        Reply::body(text_stream("configured answer")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let remembered = fixture.home.path().join("state/dx/last_model.json");
+
+    std::fs::create_dir_all(remembered.parent().unwrap()).unwrap();
+    std::fs::write(
+        &remembered,
+        r#"{"version":1,"model":"litellm:vendor/remembered-model"}"#,
+    )
+    .unwrap();
+
+    // The global --model flag wins over the remembered pin even though the
+    // project config names another model.
+    let mut command = fixture.command();
+    command.arg("--model");
+    command.arg("litellm:vendor/flag-model");
+
+    let mut session = Session::start_command(command);
+
+    assert!(
+        session.wait_for_visible("vendor/flag-model", Duration::from_secs(20)),
+        "the --model pin never reached the footer: {:?}",
+        session.screen
+    );
+    session.send(b"hello\r");
+    assert!(
+        session.wait_for("flag answer", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    let requests = server.requests();
+
+    assert_eq!(
+        requests[0].body["model"],
+        serde_json::json!("vendor/flag-model")
+    );
+    assert!(session.quit().0);
+
+    // Without the flag the configured project model still wins over the
+    // remembered pin.
+    let mut configured = Session::start(&fixture);
+    assert!(
+        configured.wait_for_visible("vendor/test-model", Duration::from_secs(20)),
+        "the configured model was not selected: {:?}",
+        configured.screen
+    );
+    configured.send(b"hello\r");
+    assert!(
+        configured.wait_for("configured answer", Duration::from_secs(20)),
+        "{:?}",
+        configured.screen
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests[1].body["model"],
+        serde_json::json!("vendor/test-model")
+    );
+    assert!(configured.quit().0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_follow_up_runs_with_the_configured_model() {
     // The catalog is gated so the follow-up is queued while metadata is still
     // pending; it must then drain at the boundary without a `/model` step.
     let gate = Arc::new(Notify::new());
     let models = serde_json::json!({ "data": [{ "id": "vendor/test-model" }] }).to_string();
     let server = FakeServer::start_with_models_reply(
-        vec![Reply::body(text_stream("queued after default"))],
+        vec![Reply::body(text_stream("queued after configured"))],
         Reply::json(models).with_gate(Arc::clone(&gate)),
     )
     .await;
-    let fixture = TuiFixture::with_config(&server, "");
+    let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
@@ -1455,8 +1584,8 @@ async fn a_queued_follow_up_runs_with_the_default_model() {
     gate.notify_one();
 
     assert!(
-        session.wait_for("queued after default", Duration::from_secs(20)),
-        "the queued prompt never ran with the default model: {:?}",
+        session.wait_for("queued after configured", Duration::from_secs(20)),
+        "the queued prompt never ran with the configured model: {:?}",
         session.screen
     );
 
@@ -1465,7 +1594,7 @@ async fn a_queued_follow_up_runs_with_the_default_model() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(
         requests[0].body["model"],
-        serde_json::json!("deepseek/deepseek-v4.1-flash-1017")
+        serde_json::json!("vendor/test-model")
     );
 
     let (success, _screen) = session.quit();
@@ -1513,13 +1642,15 @@ async fn a_catalog_failure_warns_and_still_runs_the_prompt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_startup_warning_never_reaches_the_composer() {
-    // Nothing configured a model, so the interface starts on the built-in
-    // default, which this catalog does not list. The driver both pushes the
-    // unresolved-model warning to the transcript and logs it. The log must not
-    // reach stderr: in the alternate screen that is the composer itself.
+    // A configured model this catalog does not list makes the driver both push
+    // the unresolved-model warning to the transcript and log it. The log must
+    // not reach stderr: in the alternate screen that is the composer itself.
     let models = serde_json::json!({ "data": [{ "id": "vendor/test-model" }] }).to_string();
     let server = FakeServer::start_with_models_reply(vec![], Reply::json(models)).await;
-    let fixture = TuiFixture::with_config(&server, "[provider]\n");
+    let fixture = TuiFixture::with_config(
+        &server,
+        "[provider]\nmodel = \"litellm:vendor/unlisted-model\"\n",
+    );
     let mut command = fixture.command();
 
     command.env("DX_LOG", "warn");
@@ -1625,7 +1756,7 @@ async fn a_catalog_timeout_warns_and_still_runs_the_prompt() {
 
     std::fs::write(
         fixture.project.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\ncatalog_timeout_ms = 500\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\ncatalog_timeout_ms = 500\n",
     )
     .expect("write config");
 
@@ -1916,7 +2047,11 @@ async fn a_keystroke_burst_written_at_once_keeps_its_tail() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classified_provider_errors_render_one_safe_route_labeled_row() {
-    let server = FakeServer::start(vec![Reply::status(402, r#"{"error":{"message":"private-provider-body","metadata":{"limit_source":"openrouter_credits"}}}"#)]).await;
+    let server = FakeServer::start(vec![Reply::status(
+        429,
+        r#"{"error":{"message":"private-provider-body","type":"budget_exceeded"}}"#,
+    )])
+    .await;
     let fixture = TuiFixture::new(&server);
     let mut session = Session::start(&fixture);
 
@@ -1925,7 +2060,7 @@ async fn classified_provider_errors_render_one_safe_route_labeled_row() {
     assert!(session.wait_for("Credits exhausted", Duration::from_secs(20)));
     let text = session.text();
     assert_eq!(text.matches("Credits exhausted").count(), 1, "{text}");
-    assert!(text.contains("Credits exhausted · openrouter"), "{text}");
+    assert!(text.contains("Credits exhausted · litellm"), "{text}");
     assert!(!session.screen.contains("private-provider-body"));
     let (success, _) = session.quit();
     assert!(success);
@@ -2252,17 +2387,29 @@ async fn config_trust_tui_uses_the_trusted_endpoint() {
     let trusted = FakeServer::start(vec![Reply::body(text_stream("trusted answer"))]).await;
     let untrusted = FakeServer::start(vec![Reply::body(text_stream("untrusted answer"))]).await;
     let fixture = TuiFixture::new(&trusted).untrusted();
+    let user = fixture.home.path().join("config/dx");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"{}\"\n",
+            trusted.base_url()
+        ),
+    )
+    .unwrap();
 
     std::fs::write(
         fixture.project.path().join(".dx/config.toml"),
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"{}\"\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"{}\"\n",
             untrusted.base_url()
         ),
     )
     .expect("write project config");
 
-    let mut session = Session::start(&fixture);
+    let mut command = fixture.command();
+    command.env_remove("LITELLM_BASE_URL");
+    let mut session = Session::start_command(command);
 
     // The project selects an endpoint, so it needs a trust decision. Continuing
     // without project configuration is the behavior this test has always
@@ -2656,7 +2803,7 @@ async fn the_reasoning_picker_shows_the_levels_the_model_advertises() {
         "{:?}",
         session.screen
     );
-    session.send(b"/model openrouter:vendor/narrow-model\r");
+    session.send(b"/model litellm:vendor/narrow-model\r");
 
     assert!(
         session.wait_for(" · high", Duration::from_secs(20)),
@@ -3006,10 +3153,11 @@ async fn the_picker_is_available_before_a_model_is_configured() {
         "the TUI did not start without a model: {:?}",
         session.screen
     );
-    // A model is present before the picker selection: the built-in default.
+    // No model is selected yet: the footer says so instead of a built-in
+    // default.
     assert!(
-        session.wait_for_visible(DEFAULT_MODEL, Duration::from_secs(20)),
-        "the built-in default never reached the footer: {:?}",
+        session.wait_for_visible("no model", Duration::from_secs(20)),
+        "the model-less footer never appeared: {:?}",
         session.screen
     );
     session.send(b"/model\r");
@@ -3024,7 +3172,7 @@ async fn the_picker_is_available_before_a_model_is_configured() {
         "the picker never showed the discovered model: {:?}",
         session.screen
     );
-    // The unlisted default stays active in the footer, not in the catalog picker.
+    // Selecting the discovered model is what makes a prompt runnable.
     session.send(b"\r");
 
     // The picker closes immediately, but the footer model is updated by the
@@ -3211,7 +3359,7 @@ async fn an_explicit_pin_sends_its_raw_model_id() {
 
     std::fs::write(
         fixture.project.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
 
@@ -3274,7 +3422,7 @@ async fn switching_models_updates_the_output_budget() {
     assert!(session.wait_for_ready(Duration::from_secs(20)));
     session.send(b"first\r");
     assert!(session.wait_for("first answer", Duration::from_secs(20)));
-    session.send(b"/model openrouter:vendor/small-model\r");
+    session.send(b"/model litellm:vendor/small-model\r");
 
     wait_for_journal(&fixture, "\"model\":\"vendor/small-model\"").await;
     session.send(b"second\r");
@@ -3575,7 +3723,7 @@ async fn an_invalid_resume_pin_keeps_the_current_dashboard_session() {
         .join(&id)
         .join("journal.jsonl");
     let bytes = std::fs::read_to_string(&journal).unwrap();
-    let invalid = bytes.replace(r#""provider":"openrouter""#, r#""provider":"unsupported""#);
+    let invalid = bytes.replace(r#""provider":"litellm""#, r#""provider":"unsupported""#);
     std::fs::write(&journal, &invalid).unwrap();
 
     let mut current = Session::start(&fixture);
@@ -3726,7 +3874,7 @@ async fn switching_to_a_text_only_model_rejects_images() {
     session.send(b"first\r");
     assert!(session.wait_for("first answer", Duration::from_secs(20)));
     wait_for_journal(&fixture, "first answer").await;
-    session.send(b"/model openrouter:vendor/text-only\r");
+    session.send(b"/model litellm:vendor/text-only\r");
     wait_for_journal(&fixture, "vendor/text-only").await;
     session.send(format!("/attach {}\r", image.display()).as_bytes());
 
@@ -4105,7 +4253,11 @@ async fn chatgpt_sign_in_masks_paste_and_cancel_does_not_start_a_turn() {
 async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
     use std::os::unix::fs::PermissionsExt;
 
-    for (provider, label) in [("openrouter", "OpenRouter"), ("opencode-go", "OpenCode Go")] {
+    for (provider, label) in [
+        ("openrouter", "OpenRouter"),
+        ("opencode-go", "OpenCode Go"),
+        ("litellm", "LiteLLM"),
+    ] {
         let server = FakeServer::start(vec![]).await;
         let fixture = TuiFixture::new(&server);
         let auth = fixture.home.path().join("state/dx/auth.json");
@@ -4129,6 +4281,23 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
         command.arg(provider);
 
         let mut session = Session::start_command(command);
+
+        if provider == "litellm" {
+            // The URL prompt comes first; a blank answer keeps the effective
+            // URL (the fixture's LITELLM_BASE_URL) and stores nothing new.
+            assert!(
+                session.wait_for("LiteLLM URL [", Duration::from_secs(20)),
+                "{}",
+                session.text()
+            );
+            assert!(
+                session.wait_for(&server.litellm_base_url(), Duration::from_secs(20)),
+                "{}",
+                session.text()
+            );
+            session.send(b"\r");
+        }
+
         let prompt = format!("API key for {label} (hidden):");
 
         assert!(
@@ -4158,6 +4327,12 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
             document.contains("other-route-key"),
             "saving one route's key leaves the others: {document}"
         );
+        if provider == "litellm" {
+            assert!(
+                !document.contains("base_url"),
+                "a blank URL answer stores no URL: {document}"
+            );
+        }
         assert_eq!(
             std::fs::metadata(&auth)
                 .expect("metadata")
@@ -4174,8 +4349,110 @@ async fn cli_login_saves_a_masked_key_for_every_api_key_route() {
             "{}",
             session.screen
         );
+        if provider == "litellm" {
+            assert!(
+                session.screen.contains(&server.litellm_base_url()),
+                "the confirmation never named the effective endpoint: {}",
+                session.screen
+            );
+        }
         assert!(server.requests().is_empty(), "login contacts no provider");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_login_and_logout_litellm_prompt_for_the_url_then_the_masked_key() {
+    use serde_json::json;
+
+    let server = FakeServer::start(vec![]).await;
+    let fixture = TuiFixture::new(&server);
+    let auth = fixture.home.path().join("state/dx/auth.json");
+    let mut session = Session::start_command(fixture.command_without_key());
+
+    assert!(
+        session.wait_for_ready(Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    session.send(b"/login litellm\r");
+    assert!(
+        session.wait_for("Sign in to LiteLLM", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for("Gateway URL:", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    // The hint shows the current effective URL from LITELLM_BASE_URL.
+    assert!(
+        session.wait_for(&server.litellm_base_url(), Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+
+    // An invalid URL is refused in place and does not advance to the key.
+    session.send(b"user:pass@bad url\r");
+    assert!(
+        session.wait_for("Gateway URL:", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for("Sign in to LiteLLM", Duration::from_secs(20)),
+        "the prompt closed on an invalid URL: {:?}",
+        session.screen
+    );
+    session.send(&[0x7f; "user:pass@bad url".len()]);
+    session.send(b"gateway.example:4000/\r");
+
+    assert!(
+        session.wait_for("API key (hidden):", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for("http://gateway.example:4000/v1", Duration::from_secs(20)),
+        "the normalized URL was not shown at the key step: {:?}",
+        session.screen
+    );
+    session.send(b"litellm-tui-secret\r");
+    assert!(
+        session.wait_for_gone("API key (hidden):", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    assert!(!session.screen.contains("litellm-tui-secret"));
+
+    // Wait for the save to land, since the modal closes before the write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let document = loop {
+        if let Ok(text) = std::fs::read_to_string(&auth)
+            && text.contains("litellm-tui-secret")
+        {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "the key was not saved");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(parsed["litellm"]["api_key"], json!("litellm-tui-secret"));
+    assert_eq!(
+        parsed["litellm"]["base_url"],
+        json!("http://gateway.example:4000/v1")
+    );
+
+    // Logout removes the saved key and URL together. Wait for the file since
+    // the command is asynchronous and an earlier catalog warning already
+    // contains the "not connected" wording.
+    session.send(b"/logout litellm\r");
+    wait_for_litellm_logout(&mut session, &auth);
+    let (success, screen) = session.quit();
+    assert!(success);
+    assert!(!screen.contains("litellm-tui-secret"));
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4272,23 +4549,44 @@ async fn a_saved_legacy_key_still_connects_and_can_be_removed() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        r#"{"version":1,"openrouter":{"api_key":"saved-router-key"}}"#,
+        r#"{"version":1,"litellm":{"api_key":"saved-gateway-key"}}"#,
     )
     .unwrap();
     let mut session = Session::start_command(fixture.command_without_key());
     wait_for_models_requests(&server, 1).await;
     assert_eq!(
         server.models_authorizations().last(),
-        Some(&Some("Bearer saved-router-key".into()))
+        Some(&Some("Bearer saved-gateway-key".into()))
     );
-    session.send(b"/logout openrouter\r");
-    assert!(session.wait_for("not connected; run /login", Duration::from_secs(20)));
-    let document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(document.get("openrouter").is_none());
+    session.send(b"/logout litellm\r");
+    // Wait for the file to lose the slot while draining the pty so the UI
+    // thread is never blocked writing frames.
+    wait_for_litellm_logout(&mut session, &path);
     let (success, screen) = session.quit();
     assert!(success);
-    assert!(!screen.contains("saved-router-key"));
+    assert!(!screen.contains("saved-gateway-key"));
+}
+
+/// Wait until `/logout litellm` removes the saved slot, draining terminal
+/// output meanwhile so the interface never blocks on the pty.
+fn wait_for_litellm_logout(session: &mut Session, auth: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if let Ok(bytes) = std::fs::read(auth)
+            && let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && document.get("litellm").is_none()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "logout kept the saved slot");
+        match session.receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(chunk) => session.feed(&chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    panic!("logout kept the saved slot");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4316,11 +4614,11 @@ async fn logout_with_an_environment_key_keeps_the_session_connected() {
     let mut session = Session::start(&fixture);
 
     assert!(session.wait_for_ready(Duration::from_secs(20)));
-    session.send(b"/logout openrouter\r");
+    session.send(b"/logout litellm\r");
 
     assert!(
         session.wait_for(
-            "OPENROUTER_API_KEY is set, so the session stays connected",
+            "LITELLM_API_KEY is set, so the session stays connected",
             Duration::from_secs(20)
         ),
         "{:?}",
@@ -4444,7 +4742,7 @@ async fn a_retired_theme_setting_is_ignored() {
 
     std::fs::write(
         fixture.project.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n[ui]\ntheme = \"ansi\"\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n[ui]\ntheme = \"ansi\"\n",
     )
     .expect("write config");
 
@@ -5404,7 +5702,7 @@ async fn notify_on_exit_false_waits_for_the_next_prompt() {
     .await;
     let fixture = TuiFixture::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n[shell]\nnotify_on_exit = false\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n[shell]\nnotify_on_exit = false\n",
     );
     let mut session = Session::start(&fixture);
 
@@ -7068,7 +7366,7 @@ async fn wake_on_finish_false_delivers_the_report_with_the_next_prompt() {
     .await;
     let fixture = TuiFixture::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nwake_on_finish = false\n",
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents]\nwake_on_finish = false\n",
     );
     let mut session = Session::start(&fixture);
 
@@ -7203,7 +7501,7 @@ async fn the_spawn_budget_resets_at_the_next_turn() {
     .await;
     let fixture = TuiFixture::with_config(
         &server,
-        "[provider]\nmodel = \"openrouter:vendor/test-model\"\n\n[agents]\nmax_spawns_per_turn = 1\n\
+        "[provider]\nmodel = \"litellm:vendor/test-model\"\n\n[agents]\nmax_spawns_per_turn = 1\n\
          wake_on_finish = false\n",
     );
     let mut session = Session::start(&fixture);
@@ -7315,7 +7613,7 @@ async fn an_attachment_moves_from_the_composer_into_the_submitted_transcript() {
 /// fail to reach the provider, which is how the test proves the project layer
 /// was applied rather than silently ignored.
 fn untrusted_project_config() -> &'static str {
-    "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"http://127.0.0.1:1\"\n"
+    "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"http://127.0.0.1:1\"\n"
 }
 
 fn trust_path(fixture: &TuiFixture) -> std::path::PathBuf {
@@ -7340,7 +7638,7 @@ async fn the_trust_prompt_lists_what_the_project_wants() {
         // The panel renders the question body, so the heading must be in it.
         "Trust this project?",
         "wants to:",
-        "provider.base_url",
+        "provider.litellm_base_url",
         "Trust this project",
         "Continue without project configuration",
         "Do not start the session",
@@ -7388,7 +7686,7 @@ async fn compact_startup_trust_shows_safe_actions() {
     );
     let screen = session.text();
     for label in [
-        "provider.base_url",
+        "provider.litellm_base_url",
         "1. Trust this project",
         "2. Continue without project",
         "3. Exit",
@@ -7579,7 +7877,7 @@ async fn approval_applies_the_project_snapshot_presented_at_the_prompt() {
     let replacement = FakeServer::start(vec![Reply::body(text_stream("replacement answer"))]).await;
     let config = |server: &FakeServer| {
         format!(
-            "[provider]\nmodel = \"openrouter:vendor/test-model\"\nbase_url = \"{}\"\n",
+            "[provider]\nmodel = \"litellm:vendor/test-model\"\nlitellm_base_url = \"{}\"\n",
             server.base_url()
         )
     };
@@ -7591,7 +7889,7 @@ async fn approval_applies_the_project_snapshot_presented_at_the_prompt() {
 
     let start = || {
         let mut command = fixture.command();
-        command.env_remove("DX_BASE_URL");
+        command.env_remove("LITELLM_BASE_URL");
         Session::start_command(command)
     };
     let mut session = start();

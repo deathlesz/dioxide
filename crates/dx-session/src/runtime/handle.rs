@@ -469,6 +469,16 @@ impl SessionHandle {
         .await
     }
 
+    /// Save the LiteLLM API key and, when given, its normalized gateway URL.
+    ///
+    /// A `None` URL keeps any stored URL (so a blank answer at the URL prompt
+    /// saves nothing new). The live routing provider is reinstalled against
+    /// the effective endpoint and the auth snapshot is republished.
+    pub async fn save_litellm(&self, url: Option<String>, key: Secret) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::SaveLitellm { url, key, reply })
+            .await
+    }
+
     pub async fn chatgpt_login(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::ChatGptLogin { reply })
             .await

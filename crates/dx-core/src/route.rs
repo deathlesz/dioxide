@@ -16,8 +16,11 @@ pub const OPENCODE_GO: &str = "opencode-go";
 /// Provider id of the ChatGPT subscription route.
 pub const CHATGPT: &str = "chatgpt";
 
+/// Provider id of the LiteLLM gateway route.
+pub const LITELLM: &str = "litellm";
+
 /// Every route id.
-pub const ALL: [&str; 3] = [OPENROUTER, OPENCODE_GO, CHATGPT];
+pub const ALL: [&str; 4] = [OPENROUTER, OPENCODE_GO, CHATGPT, LITELLM];
 
 /// Spellings a user may type for a route whose canonical id differs.
 ///
@@ -33,6 +36,7 @@ pub fn display_name(id: &str) -> &str {
         OPENROUTER => "OpenRouter",
         OPENCODE_GO => "OpenCode Go",
         CHATGPT => "ChatGPT",
+        LITELLM => "LiteLLM",
         other => other,
     }
 }
@@ -66,6 +70,7 @@ mod tests {
             (OPENROUTER, "OpenRouter"),
             (OPENCODE_GO, "OpenCode Go"),
             (CHATGPT, "ChatGPT"),
+            (LITELLM, "LiteLLM"),
             ("custom", "custom"),
         ] {
             assert_eq!(display_name(id), expected, "{id}");
@@ -84,6 +89,8 @@ mod tests {
             ("OpenCode_Go", Some(OPENCODE_GO)),
             ("chatgpt", Some(CHATGPT)),
             ("ChatGPT", Some(CHATGPT)),
+            ("litellm", Some(LITELLM)),
+            ("  LiteLLM  ", Some(LITELLM)),
             ("openai", None),
             ("opencode go", None),
             ("", None),
