@@ -1397,6 +1397,10 @@ impl FileConfig {
             keys.push("agents.max_spawns_per_turn".to_owned());
         }
 
+        if raises(self.agents.enabled, None, true) {
+            keys.push("agents.enabled".to_owned());
+        }
+
         if raises(self.agents.wake_on_finish, None, true) {
             keys.push("agents.wake_on_finish".to_owned());
         }
@@ -1631,6 +1635,17 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agents.max_spawns_per_turn = None;
+    }
+
+    if raises(agents.enabled, baseline.agents.enabled, true) {
+        warnings.push(format!(
+            "ignoring `agents.enabled` from {} configuration {}: untrusted configuration \
+             may turn child agents off but not on; trust the project or enable them in user \
+             configuration",
+            kind.description(),
+            path.display()
+        ));
+        agents.enabled = None;
     }
 
     if raises(agents.wake_on_finish, baseline.agents.wake_on_finish, true) {
@@ -3232,19 +3247,37 @@ mod tests {
     }
 
     #[test]
-    fn an_untrusted_layer_cannot_re_enable_wake_on_finish() {
+    fn an_untrusted_layer_cannot_re_enable_agents_or_wake_on_finish() {
         use super::ProjectTrust::Trusted;
 
         let fixture = Fixture::new();
         let paths = fixture.paths();
 
-        fixture.write(&paths.user, "[agents]\nwake_on_finish = false\n");
-        fixture.write(&paths.project, "[agents]\nwake_on_finish = true\n");
+        fixture.write(
+            &paths.user,
+            "[agents]\nenabled = false\nwake_on_finish = false\n",
+        );
+        fixture.write(
+            &paths.project,
+            "[agents]\nenabled = true\nwake_on_finish = true\n",
+        );
 
         let restricted = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false)
             .expect("settings");
 
+        assert!(
+            !restricted.agents.enabled,
+            "the user turned child agents off"
+        );
         assert!(!restricted.agents.wake_on_finish, "the user turned it off");
+        assert!(
+            restricted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("agents.enabled")),
+            "{:?}",
+            restricted.warnings
+        );
         assert!(
             restricted
                 .warnings
@@ -3263,7 +3296,22 @@ mod tests {
         )
         .expect("settings");
 
+        assert!(trusted.agents.enabled);
         assert!(trusted.agents.wake_on_finish);
+
+        fixture.write(&paths.user, "[agents]\nenabled = true\n");
+        fixture.write(&paths.project, "[agents]\nenabled = false\n");
+        let restricted = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), false)
+            .expect("settings");
+        assert!(!restricted.agents.enabled);
+        assert!(
+            !restricted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("agents.enabled")),
+            "the project may turn child agents off: {:?}",
+            restricted.warnings
+        );
     }
 
     #[test]
