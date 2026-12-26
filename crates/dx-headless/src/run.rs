@@ -14,7 +14,6 @@ use dx_core::agent::TurnOutcome;
 use tokio::sync::{oneshot, watch};
 #[cfg(test)]
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::output::{OutputWriter, SendOutcome, WRITER_SHUTDOWN_TIMEOUT, WriterStatus, WriterStop};
@@ -118,7 +117,6 @@ async fn pump_loop(
 ) -> PumpResult {
     let mut delivered_seq = 0_u64;
     let mut tail_deadline = *tail.borrow_and_update();
-    let cancel = CancellationToken::new();
 
     let outcome = loop {
         tokio::select! {
@@ -141,8 +139,7 @@ async fn pump_loop(
                     event: *event,
                 };
 
-                match send_public(&writer, sequenced, &mut tail, &mut tail_deadline, &cancel).await
-                {
+                match send_public(&writer, sequenced, &mut tail, &mut tail_deadline).await {
                     PumpSend::Queued => {}
                     PumpSend::Closed => break PumpOutcome::WriterClosed,
                     PumpSend::Stalled => break PumpOutcome::TailStalled,
@@ -163,15 +160,14 @@ async fn send_public(
     event: SequencedEvent,
     tail: &mut watch::Receiver<Option<tokio::time::Instant>>,
     tail_deadline: &mut Option<tokio::time::Instant>,
-    cancel: &CancellationToken,
 ) -> PumpSend {
+    let send = writer.send(event);
+    tokio::pin!(send);
+
     loop {
         if tail_deadline.is_none() {
             *tail_deadline = *tail.borrow_and_update();
         }
-
-        let send = writer.send(event.clone(), cancel);
-        tokio::pin!(send);
 
         match *tail_deadline {
             Some(deadline) => {
@@ -186,7 +182,7 @@ async fn send_public(
                     outcome = &mut send => return pump_send(outcome),
                     changed = tail.changed() => {
                         if changed.is_err() { return PumpSend::Closed; }
-                            *tail_deadline = *tail.borrow_and_update();
+                        *tail_deadline = *tail.borrow_and_update();
                     }
                 }
             }
@@ -198,7 +194,6 @@ fn pump_send(outcome: SendOutcome) -> PumpSend {
     match outcome {
         SendOutcome::Queued => PumpSend::Queued,
         SendOutcome::Closed => PumpSend::Closed,
-        SendOutcome::Cancelled => PumpSend::Stalled,
     }
 }
 
@@ -431,6 +426,12 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
 
     let pump_result = pump_result.expect("the pump loop stops with a result");
 
+    let write_error = pump_write_error(pump_result).or(write_error);
+    headless_exit_code(turn_outcome, setup_error, write_error, termination)
+}
+
+fn pump_write_error(pump_result: PumpResult) -> Option<i32> {
+    let mut write_error = None;
     match pump_result.outcome {
         PumpOutcome::TailStalled => {
             eprintln!("dx: warning: output stopped draining; the end of this run was not written");
@@ -454,12 +455,17 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
                 write_error = Some(exit::FAILURE);
             }
         }
-        WriterStop::Abandoned => eprintln!(
-            "dx: warning: the output writer is still stalled; exiting without waiting for it"
-        ),
+        WriterStop::Abandoned => {
+            eprintln!(
+                "dx: warning: the output writer is still stalled; exiting without waiting for it"
+            );
+            if write_error.is_none() {
+                write_error = Some(exit::FAILURE);
+            }
+        }
     }
 
-    headless_exit_code(turn_outcome, setup_error, write_error, termination)
+    write_error
 }
 
 async fn setup_and_turn(
@@ -870,6 +876,36 @@ mod pump_tests {
             .await
             .expect("pump releases receiver");
         drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_after_eof_fails_the_run() {
+        let (gate, blocked) = std::sync::mpsc::channel::<()>();
+        let (started, watching) = oneshot::channel();
+        let (publisher, session_events) = event_stream(2);
+        let writer = OutputWriter::spawn(
+            OutputFormat::Json,
+            Stalled {
+                started: Some(started),
+                gate: blocked,
+            },
+        )
+        .unwrap();
+        let mut pump = RunningPump::spawn(session_events, writer);
+        spawn_producer(publisher, events(1), Arc::new(AtomicUsize::new(0)))
+            .await
+            .unwrap();
+        watching.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), pump.wait())
+            .await
+            .unwrap();
+        drop(gate);
+        assert!(matches!(result.outcome, PumpOutcome::Eof));
+        assert!(matches!(result.writer_stop, WriterStop::Abandoned));
+        assert_eq!(
+            headless_exit_code(None, None, pump_write_error(result), None),
+            exit::FAILURE
+        );
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@ use std::time::Duration;
 use dx_core::tool::ToolStatus;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 
 use crate::OutputFormat;
 use crate::text::{terminal_safe, terminal_safe_line};
@@ -66,8 +65,6 @@ pub(crate) enum WriterStatus {
 pub enum SendOutcome {
     /// The writer thread will print the event.
     Queued,
-    /// Cancellation won while the queue was full; the event was dropped.
-    Cancelled,
     /// The writer thread stopped, so the event cannot be printed.
     Closed,
 }
@@ -125,24 +122,10 @@ impl OutputWriter {
     }
 
     /// Hand one event to the writer thread.
-    ///
-    /// Cancellation wins over a full queue: the wait for room is abandoned as
-    /// soon as `cancel` fires, so a stalled reader can never keep the turn loop
-    /// from noticing Ctrl-C.
-    pub async fn send(&self, event: SequencedEvent, cancel: &CancellationToken) -> SendOutcome {
-        if cancel.is_cancelled() {
-            return SendOutcome::Cancelled;
-        }
-
-        tokio::select! {
-            _ = cancel.cancelled() => SendOutcome::Cancelled,
-            queued = self.events.send(event) => {
-                if queued.is_ok() {
-                    SendOutcome::Queued
-                } else {
-                    SendOutcome::Closed
-                }
-            }
+    pub async fn send(&self, event: SequencedEvent) -> SendOutcome {
+        match self.events.send(event).await {
+            Ok(()) => SendOutcome::Queued,
+            Err(_) => SendOutcome::Closed,
         }
     }
 
@@ -741,11 +724,10 @@ mod writer_tests {
 
             let recorded = Recorder::default();
             let output = OutputWriter::spawn(format, recorded.clone()).expect("a writer thread");
-            let cancel = CancellationToken::new();
 
             for queued in &events {
                 assert_eq!(
-                    output.send(queued.clone(), &cancel).await,
+                    output.send(queued.clone()).await,
                     SendOutcome::Queued,
                     "{format:?}"
                 );
@@ -761,7 +743,7 @@ mod writer_tests {
     }
 
     #[tokio::test]
-    async fn cancellation_pre_empts_a_stalled_writer() {
+    async fn shutting_down_abandons_a_stalled_writer() {
         let (gate, blocked) = std::sync::mpsc::channel::<()>();
         let (started, watching) = tokio::sync::oneshot::channel();
         let output = OutputWriter::spawn(
@@ -772,33 +754,15 @@ mod writer_tests {
             },
         )
         .expect("a writer thread");
-        let cancel = CancellationToken::new();
 
-        assert_eq!(output.send(event(1), &cancel).await, SendOutcome::Queued);
+        assert_eq!(output.send(event(1)).await, SendOutcome::Queued);
         watching.await.expect("the writer reaches its first flush");
 
         // The writer holds one event and the queue holds the rest, so the next
         // send has nowhere to go until the writer makes progress.
         for seq in 2..=OUTPUT_QUEUE_DEPTH as u64 + 1 {
-            assert_eq!(output.send(event(seq), &cancel).await, SendOutcome::Queued);
+            assert_eq!(output.send(event(seq)).await, SendOutcome::Queued);
         }
-
-        let interrupt = tokio::spawn({
-            let cancel = cancel.clone();
-
-            async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                cancel.cancel();
-            }
-        });
-
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(2), output.send(event(1_000), &cancel))
-                .await
-                .expect("cancellation must release a send waiting on a stalled writer");
-
-        assert_eq!(outcome, SendOutcome::Cancelled);
-        interrupt.await.expect("the interrupting task finishes");
 
         // Shutdown gives up on the stalled writer instead of waiting forever.
         let stop = tokio::time::timeout(Duration::from_secs(5), output.shutdown())
@@ -813,11 +777,10 @@ mod writer_tests {
     #[tokio::test]
     async fn a_broken_writer_closes_the_queue_and_reports_its_error() {
         let output = OutputWriter::spawn(OutputFormat::Json, Broken).expect("a writer thread");
-        let cancel = CancellationToken::new();
 
         let closed = tokio::time::timeout(Duration::from_secs(2), async {
             for seq in 1..=1_000 {
-                if output.send(event(seq), &cancel).await == SendOutcome::Closed {
+                if output.send(event(seq)).await == SendOutcome::Closed {
                     return;
                 }
 
