@@ -544,7 +544,7 @@ impl Board {
                     // The close is the same door `q` and `esc` are, so a filter
                     // and a scroll do not outlive it.
                     self.close();
-                    state.close_member();
+                    state.navigate_root();
 
                     return;
                 }
@@ -607,6 +607,7 @@ mod tests {
             group: None,
             role: "worker".to_owned(),
             model: "vendor/model".to_owned(),
+            context_limit: None,
             turns: 2,
             queued,
             status,
@@ -1056,7 +1057,8 @@ mod tests {
         assert_eq!(state.input(), "", "opening a member prefilled the composer");
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::OpenMember { agent }) if agent == "a2"
+            Ok(TuiCommand::OpenMember { view, .. })
+                if view.agent.as_deref() == Some("a2")
         ));
     }
 
@@ -1075,7 +1077,7 @@ mod tests {
         let swarm = state.swarm.as_ref().expect("the history");
         assert_eq!(
             swarm.header(),
-            "swarm audit · finished · 3 posts · $1.00 / $5.00"
+            "swarm · finished · 3 posts · $1.00 of $5.00"
         );
         assert_eq!(
             state.board.post_index(&state.board.posts(swarm)),
@@ -1139,5 +1141,27 @@ mod tests {
             state.board.filter.is_empty(),
             "the filter outlived the board"
         );
+    }
+    #[test]
+    fn coordinator_row_returns_root_from_deep_member_stack() {
+        let mut state = swarm_state();
+        let (commands, _received) = crate::bridge::command_channel();
+
+        state.show_member("a1", &commands);
+        state.show_member("a2", &commands);
+        assert_eq!(
+            state.member.as_ref().map(|member| member.agent.as_str()),
+            Some("a2")
+        );
+        open_board(&mut state);
+        press(&mut state, &commands, KeyCode::Tab);
+        press(&mut state, &commands, KeyCode::Char('g'));
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(
+            state.member.is_none(),
+            "coordinator row reopened a previous member instead of root"
+        );
+        assert!(!state.board.open, "board stayed open after coordinator");
     }
 }

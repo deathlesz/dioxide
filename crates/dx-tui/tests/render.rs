@@ -1,10 +1,13 @@
 use std::path::PathBuf;
 
 use dx_core::event::{AgentEvent, ProcessState};
+use dx_core::metrics::{
+    Coverage, Performance, SCHEMA_VERSION, UsageScope, UsageSnapshotV1, UsageTotalsV1,
+};
 use dx_core::tool::ToolStatus;
 use dx_core::usage::{Decimal, Total};
 use dx_core::{ChildStatus, TaskState, TurnFinishReason};
-use dx_tui::bridge::UiControl;
+use dx_tui::bridge::{TuiCommand, UiControl};
 use dx_tui::state::{AppState, Entry, Header};
 use dx_tui::ui::{TranscriptLayout, render};
 use ratatui::Terminal;
@@ -92,32 +95,10 @@ fn a_full_busy_transcript_leaves_one_row_above_the_idle_chrome() {
 }
 
 #[test]
-fn the_sidebar_and_composer_have_a_page_colored_gap() {
-    let mut app = state();
-    let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 110, 24);
-    for x in 78..80 {
-        for y in 17..24 {
-            assert_eq!(Some(buffer.cell((x, y)).unwrap().bg), app.theme.bg);
-            assert_eq!(buffer.cell((x, y)).unwrap().symbol(), " ");
-        }
-    }
-    assert_eq!(buffer.cell((80, 18)).unwrap().bg, app.theme.raised);
-    assert_eq!(buffer.cell((77, 17)).unwrap().bg, app.theme.raised);
-    assert_eq!(buffer.cell((77, 21)).unwrap().symbol(), "▀");
-    assert_eq!(buffer.cell((77, 22)).unwrap().symbol(), "s");
-    assert!(row_text(&buffer, 22).contains("? commands"));
-    assert!(row_text(&buffer, 23).trim().is_empty());
-
-    let narrow = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 109, 24);
-    assert_eq!(narrow.cell((106, 17)).unwrap().bg, app.theme.raised);
-    assert_eq!(Some(narrow.cell((108, 17)).unwrap().bg), app.theme.bg);
-}
-
-#[test]
 fn tool_cards_composer_footer_and_jump_share_horizontal_bounds() {
-    for (width, sidebar_visible) in [(120, true), (120, false), (50, true)] {
+    for width in [120_u16, 110, 50] {
         let mut app = state();
-        app.sidebar_visible = sidebar_visible;
+        app.transcript.expanded = true;
         app.set_input("draft text");
         app.apply_event(AgentEvent::ToolCallStarted {
             parent_call_id: None,
@@ -135,6 +116,7 @@ fn tool_cards_composer_footer_and_jump_share_horizontal_bounds() {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
         app.transcript
             .entries
@@ -155,11 +137,11 @@ fn tool_cards_composer_footer_and_jump_share_horizontal_bounds() {
                 .find(|&x| buffer.cell((x, y)).unwrap().symbol() == symbol)
                 .unwrap_or_else(|| panic!("missing {symbol:?}: {}", row_text(&buffer, y)))
         };
-        let card = row_with("$ printf sample");
+        let card = row_with("✓ Ran printf sample");
         let draft = row_with("draft text");
         let footer = row_with("/work/project/sub (main)");
         let left = symbol_column(card, "┃");
-        let context = format!("width={width}, sidebar_visible={sidebar_visible}");
+        let context = format!("width={width}");
         assert_eq!(symbol_column(draft, "┃"), left, "composer: {context}");
         assert_eq!(symbol_column(footer, "/"), left, "footer: {context}");
 
@@ -314,35 +296,47 @@ fn a_measured_inline_result_expands_at_the_label_column() {
         placement: Default::default(),
         images: vec![],
         truncated: false,
+        facts: None,
     }];
     let collapsed = draw(&mut app, 80, 24);
     assert_eq!(
         collapsed.lines().next().unwrap().trim_end(),
-        "     ✓ Read notes.txt · 1.3s"
+        "     ✓ Read 1 file"
     );
     assert!(!collapsed.contains("one detail"));
     app.toggle_expanded();
+    let expanded = draw(&mut app, 80, 24);
+    assert_eq!(
+        expanded.lines().next().unwrap().trim_end(),
+        "  ┃  ✓ Read notes.txt"
+    );
     assert!(
-        draw(&mut app, 80, 24)
+        expanded
             .lines()
             .nth(1)
             .unwrap()
-            .starts_with("       one detail")
+            .starts_with("  ┃    one detail")
     );
     app.toggle_expanded();
     if let Entry::Tool { status, .. } = &mut app.transcript.entries[0] {
         *status = "error".into();
     }
+    let collapsed = draw(&mut app, 80, 24);
+    assert_eq!(
+        collapsed.lines().next().unwrap().trim_end(),
+        "     ✗ Read 1 file"
+    );
+    app.toggle_expanded();
     let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 80, 24);
-    assert!(row_text(&buffer, 0).starts_with("     ✗ Read notes.txt"));
+    assert!(row_text(&buffer, 0).starts_with("  ┃  ✗ Read notes.txt"));
     assert_eq!(buffer.cell((5, 0)).unwrap().fg, app.theme.error);
-    assert_eq!(buffer.cell((7, 0)).unwrap().fg, app.theme.error);
-    assert!(row_text(&buffer, 1).starts_with("       one detail"));
+    assert!(row_text(&buffer, 1).starts_with("  ┃    one detail"));
 }
 
 #[test]
 fn captured_shell_text_is_clean_and_dim() {
     let mut app = state();
+    app.transcript.expanded = true;
     app.transcript.entries = vec![Entry::Tool {
         call_id: "shell".into(),
         name: "bash".into(),
@@ -354,12 +348,16 @@ fn captured_shell_text_is_clean_and_dim() {
         placement: Default::default(),
         images: vec![],
         truncated: true,
+        facts: None,
     }];
     let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 80, 24);
-    assert!(row_text(&buffer, 1).starts_with("  ┃  $ printf green"));
-    assert_eq!(row_text(&buffer, 2).trim_end(), "  ┃  green");
-    assert_eq!(buffer.cell((5, 2)).unwrap().fg, app.theme.dim);
-    assert!(row_text(&buffer, 3).starts_with("  ┃  (capture truncated)"));
+    assert!(row_text(&buffer, 0).starts_with("  ┃  ✓ Ran printf green"));
+    assert_eq!(row_text(&buffer, 1).trim_end(), "  ┃    green");
+    assert_eq!(
+        buffer.cell((7, 1)).unwrap().fg,
+        ratatui::style::Color::Green
+    );
+    assert!(row_text(&buffer, 2).starts_with("  ┃    (capture truncated)"));
 }
 
 #[test]
@@ -431,9 +429,7 @@ fn a_turn_summary_reports_duration_and_rate_only_when_available() {
 }
 
 #[test]
-fn sidebar_has_grouped_usage_and_footer_sheds_secondary_details() {
-    use ratatui::style::Modifier;
-
+fn footer_sheds_secondary_details_at_compact_widths() {
     let mut app = state();
     app.catalog.context_limit = Some(925_000);
     app.usage.input_tokens = Total::from(35_000);
@@ -441,27 +437,10 @@ fn sidebar_has_grouped_usage_and_footer_sheds_secondary_details() {
     app.usage.context_used = Some(37_040);
     app.usage.cache_hit_rate = Some(0.82);
     app.usage.cost_usd = Total::from(Decimal::parse("0.28").expect("decimal"));
-    let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 110, 24);
-    for (row, expected) in [
-        (1, "New session"),
-        (3, "Context"),
-        (4, "37,040 tokens"),
-        (5, "4% used"),
-        (6, "$0.28 spent"),
-        (8, "Tasks (0)"),
-    ] {
-        assert!(row_text(&buffer, row).contains(expected));
-    }
-    assert_eq!(buffer.cell((80, 0)).unwrap().bg, app.theme.raised);
-    assert_eq!(Some(buffer.cell((79, 0)).unwrap().bg), app.theme.bg);
-    assert!(
-        buffer
-            .cell((81, 1))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD)
-    );
-    assert!(row_text(&buffer, 22).contains("$0.28 · ? commands"));
+
+    let wide = draw(&mut app, 110, 24);
+    let wide_footer = wide.trim_end().lines().last().unwrap();
+    assert!(wide_footer.contains("$0.28 · ? commands"), "{wide_footer}");
 
     app.header.branch = Some("long-branch-name".into());
     let screen = draw(&mut app, 60, 24);
@@ -473,51 +452,7 @@ fn sidebar_has_grouped_usage_and_footer_sheds_secondary_details() {
     );
     assert!(screen.lines().nth_back(2).unwrap().starts_with("  ╹"));
     app.usage.cost_usd = Total::default();
-    assert!(!draw(&mut app, 110, 24).contains("spent"));
-}
-
-#[test]
-fn sidebar_keeps_tasks_in_the_conversation_layout_only_at_wide_and_tall_sizes() {
-    let mut app = state();
-    app.agents.tasks = (0..40)
-        .map(|i| dx_tui::bridge::TaskView {
-            id: i.to_string(),
-            title: format!("Task {i} 測試"),
-            state: if i == 0 {
-                TaskState::Completed
-            } else {
-                TaskState::Pending
-            },
-            blocked: false,
-            deps: Vec::new(),
-        })
-        .collect();
-
-    for (width, height, expected) in [
-        (110, 20, true),
-        (109, 20, false),
-        (110, 19, false),
-        (1, 1, false),
-        (110, 20, true),
-    ] {
-        let screen = draw(&mut app, width, height);
-        if expected {
-            assert!(screen.contains("○ 1 Task 1 測"), "{screen}");
-            assert!(!screen.contains("Task 0"), "{screen}");
-            assert!(screen.contains(" more"), "{screen}");
-        }
-        assert_eq!(
-            app.transcript.area.width,
-            width - if expected { 30 } else { 0 }
-        );
-    }
-
-    app.sidebar_visible = false;
-    for width in [110, 70, 110] {
-        let screen = draw(&mut app, width, 20);
-        assert_eq!(app.transcript.area.width, width);
-        assert!(!screen.contains("pending · Task"), "{screen}");
-    }
+    assert!(!draw(&mut app, 110, 24).contains("$0.28"));
 }
 
 #[test]
@@ -608,7 +543,7 @@ fn the_usage_line_names_totals_cache_cost_and_context() {
             .lines()
             .last()
             .unwrap()
-            .contains("↑143k ↓1.7k CH60.4% 144.7k (14.5%) $0.003 · ? commands"),
+            .contains("↑143k (R86k W14k) ↓1.7k CH60.4% 144.7k (14.5%) <$0.01 · ? commands"),
         "{screen}"
     );
     assert!(!screen.contains("reasoning 500"), "{screen}");
@@ -701,18 +636,6 @@ fn a_partial_usage_total_is_marked_in_the_footer() {
 }
 
 #[test]
-fn the_sidebar_marks_a_partial_cost() {
-    let mut app = state();
-
-    record_usage(&mut app, 0, Some(1), Some(1), Some("0.25"));
-    record_usage(&mut app, 1, Some(1), Some(1), Some("n/a"));
-
-    let screen = draw(&mut app, 110, 24);
-
-    assert!(screen.contains("$0.25+ spent"), "{screen}");
-}
-
-#[test]
 fn agent_state_never_appears_in_the_footer() {
     let mut app = state();
 
@@ -769,6 +692,9 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
             call_id: None,
             running: false,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }],
     });
 
@@ -963,6 +889,7 @@ fn renders_tool_headers_with_status_titles_and_output() {
         truncated: true,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let screen = draw(&mut app, 100, 30);
@@ -995,11 +922,15 @@ fn a_recall_card_shows_the_query_and_no_model_wrapper() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("✓ Recall \"steering recall\""), "{screen}");
+    assert!(
+        screen.contains("✓ Searched \"steering recall\""),
+        "{screen}"
+    );
     assert!(!screen.contains("<recall"), "{screen}");
     assert!(!screen.contains("matching messages"), "{screen}");
 
@@ -1031,13 +962,14 @@ fn long_tool_output_collapses_and_ctrl_o_expands_it() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let collapsed = draw(&mut app, 100, 30);
 
-    assert!(collapsed.contains("FINAL-TOOL-LINE"), "{collapsed}");
-    assert!(collapsed.contains("(192 earlier lines)"), "{collapsed}");
+    assert!(collapsed.contains("✓ Ran 1 command"), "{collapsed}");
     assert!(!collapsed.contains("FIRST-TOOL-LINE"), "{collapsed}");
+    assert!(!collapsed.contains("FINAL-TOOL-LINE"), "{collapsed}");
 
     app.toggle_expanded();
 
@@ -1058,6 +990,7 @@ fn long_tool_output_collapses_and_ctrl_o_expands_it() {
 #[test]
 fn a_failed_bash_result_shows_the_error_glyph_and_every_line() {
     let mut app = state();
+    app.transcript.expanded = true;
     let body = std::iter::once("[exit code 1, 0.2s]".to_owned())
         .chain((1..=30).map(|line| format!("error line {line}")))
         .collect::<Vec<_>>()
@@ -1073,6 +1006,15 @@ fn a_failed_bash_result_shows_the_error_glyph_and_every_line() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: Some(dx_core::tool::ToolDisplayFacts {
+            shell: Some(Box::new(dx_core::tool::ShellFacts {
+                exit_code: Some(1),
+                signal: None,
+                timed_out: false,
+                cancelled: false,
+            })),
+            ..dx_core::tool::ToolDisplayFacts::default()
+        }),
     });
 
     let screen = draw(&mut app, 100, 41);
@@ -1113,6 +1055,7 @@ fn a_long_bash_command_wraps_in_the_card_header() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let screen = draw(&mut app, 60, 20);
@@ -1121,7 +1064,7 @@ fn a_long_bash_command_wraps_in_the_card_header() {
         .split_whitespace()
         .collect::<String>();
 
-    assert!(screen.contains("$ cargo test"), "{screen}");
+    assert!(screen.contains("✓ Ran cargo test"), "{screen}");
     assert!(squeezed.contains("--all-features"), "{screen}");
     assert!(squeezed.contains("--nocapture"), "{screen}");
     assert!(!screen.contains('…'), "{screen}");
@@ -1130,6 +1073,7 @@ fn a_long_bash_command_wraps_in_the_card_header() {
 #[test]
 fn a_denied_tool_result_renders_in_full_and_is_not_collapsed() {
     let mut app = state();
+    app.transcript.expanded = true;
     let body = (1..=50)
         .map(|line| format!("denied line {line}"))
         .collect::<Vec<_>>()
@@ -1145,6 +1089,7 @@ fn a_denied_tool_result_renders_in_full_and_is_not_collapsed() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     app.transcript.scroll = usize::MAX;
@@ -1195,6 +1140,7 @@ fn a_long_tool_result_fits_a_narrow_terminal_viewport() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let screen = draw(&mut app, 40, 18);
@@ -1293,9 +1239,11 @@ fn the_palette_shows_navigation_and_commands() {
     app.help = true;
     let screen = draw(&mut app, 100, 36);
 
-    assert!(screen.contains("Command palette"), "{screen}");
+    assert!(screen.contains("Commands"), "{screen}");
     assert!(screen.contains("Search:"), "{screen}");
-    assert!(screen.contains("Esc close"), "{screen}");
+    assert!(screen.contains("esc"), "{screen}");
+    assert!(!screen.contains("Command palette"), "{screen}");
+    assert!(!screen.contains("Esc close"), "{screen}");
     assert!(screen.contains("/reasoning"), "{screen}");
 }
 
@@ -1346,6 +1294,8 @@ fn pending_steering_renders_as_unsent_input_above_follow_ups() {
         source: dx_core::event::UserMessageSource::Steered,
         images: Vec::new(),
         delivery_id: None,
+        skill: None,
+        skill_truncated: false,
     });
 
     let delivered = draw(&mut app, 100, 30);
@@ -1416,7 +1366,7 @@ fn completion_popup_lists_matching_commands_above_the_composer() {
     assert!(screen.contains("/reasoning"), "{screen}");
     assert!(screen.contains("/resume"), "{screen}");
     assert!(screen.contains("Tab complete"), "{screen}");
-    assert!(screen.contains("Enter runs typed command"), "{screen}");
+    assert!(screen.contains("Enter activate"), "{screen}");
 }
 
 #[test]
@@ -1429,6 +1379,85 @@ fn a_rejected_command_keeps_a_visible_usage_row() {
 }
 
 #[test]
+fn cleared_skill_completion_renders_unselected_and_arrows_advance() {
+    use dx_tui::bridge::{SkillView, SkillsSnapshot};
+
+    fn skill(name: &str) -> SkillView {
+        SkillView {
+            name: name.to_owned(),
+            description: format!("{name} skill."),
+            source: "user".to_owned(),
+            commit: None,
+            accepts_value: false,
+        }
+    }
+
+    fn cleared_state() -> AppState {
+        let mut app = state();
+        app.apply_skills(SkillsSnapshot {
+            loaded: true,
+            epoch: 1,
+            target: None,
+            generation: 1,
+            skills: vec![skill("review"), skill("alpha"), skill("release")],
+        });
+        app.set_input("/skill:");
+        assert_eq!(
+            app.selected_completion().map(|row| row.label()),
+            Some("/skill:review".to_owned())
+        );
+        app.apply_skills(SkillsSnapshot {
+            loaded: true,
+            epoch: 1,
+            target: None,
+            generation: 2,
+            skills: vec![skill("alpha"), skill("release")],
+        });
+        assert!(app.selected_completion().is_none());
+
+        app
+    }
+
+    // A removed chosen skill leaves every remaining row visibly unselected,
+    // matching the cleared state that blocks Enter and Tab.
+    let mut app = cleared_state();
+    assert!(!app.complete_selected());
+    assert_eq!(app.input(), "/skill:");
+    let buffer = draw_buffer(&mut app, 100, 30);
+    let screen = screen_text(&buffer);
+    for name in ["/skill:alpha", "/skill:release"] {
+        let y = row_containing(&buffer, name);
+        let row = row_text(&buffer, y);
+        assert!(!row.contains('>'), "cleared row looked selected: {row:?}");
+        assert!(
+            !(0..buffer.area.width).any(|x| {
+                buffer
+                    .cell((x, y))
+                    .is_some_and(|cell| cell.bg == app.theme.element)
+            }),
+            "cleared row kept selection background: {row:?}\n{screen}"
+        );
+    }
+
+    // The first Down selects the first visible row instead of skipping it.
+    let mut down = cleared_state();
+    down.move_completion(true);
+    assert_eq!(
+        down.selected_completion().map(|row| row.label()),
+        Some("/skill:alpha".to_owned())
+    );
+
+    // The first Up selects the last visible row, matching how arrow recovery
+    // behaves when a palette selection disappears.
+    let mut up = cleared_state();
+    up.move_completion(false);
+    assert_eq!(
+        up.selected_completion().map(|row| row.label()),
+        Some("/skill:release".to_owned())
+    );
+}
+
+#[test]
 fn completion_rows_show_their_argument_hint() {
     let mut app = state();
 
@@ -1438,7 +1467,7 @@ fn completion_rows_show_their_argument_hint() {
     let screen = draw(&mut app, 100, 30);
 
     assert!(screen.contains("<level>"), "{screen}");
-    assert!(screen.contains("<session-id>"), "{screen}");
+    assert!(screen.contains("[session-id]"), "{screen}");
 
     app.set_input("/reasoning ".to_owned());
     app.refresh_completions();
@@ -1463,12 +1492,18 @@ fn the_login_modal_masks_the_chatgpt_callback() {
         screen.contains("https://auth.openai.com/example"),
         "{screen}"
     );
-    assert!(screen.contains("Callback (hidden): •"), "{screen}");
+    assert!(screen.contains("ChatGPT"), "{screen}");
+    assert!(screen.contains("Callback URL"), "{screen}");
+    assert!(screen.contains('•'), "{screen}");
+    assert!(screen.contains("ctrl+o open browser"), "{screen}");
+    assert!(!screen.contains("Callback (hidden):"), "{screen}");
+    assert!(!screen.contains("Continue with"), "{screen}");
+    assert!(!screen.contains("SSH:"), "{screen}");
     assert!(!screen.contains("private-callback"), "{screen}");
 }
 
 #[test]
-fn the_api_key_modal_names_the_provider_and_its_credential_source() {
+fn the_api_key_modal_names_the_provider_without_credential_status() {
     let mut app = state();
 
     app.set_auth(dx_tui::AuthSnapshot {
@@ -1483,14 +1518,19 @@ fn the_api_key_modal_names_the_provider_and_its_credential_source() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("Sign in to OpenCode Go"), "{screen}");
-    assert!(screen.contains("Credential: environment"), "{screen}");
-    assert!(screen.contains("API key (hidden): •"), "{screen}");
+    assert!(screen.contains("OpenCode Go"), "{screen}");
+    assert!(screen.contains("API key"), "{screen}");
+    assert!(screen.contains('•'), "{screen}");
+    assert!(!screen.contains("API key (hidden):"), "{screen}");
+    assert!(!screen.contains("Credential:"), "{screen}");
+    assert!(!screen.contains("environment"), "{screen}");
+    assert!(!screen.contains("Sign in to"), "{screen}");
+    assert!(!screen.contains("Enter: save"), "{screen}");
     assert!(!screen.contains("typed-go-key"), "{screen}");
 }
 
 #[test]
-fn the_litellm_login_modal_shows_the_url_step_with_its_hint_and_error() {
+fn the_litellm_login_modal_shows_the_url_step_and_error() {
     let mut app = state();
     app.set_auth(dx_tui::AuthSnapshot {
         litellm: dx_tui::AuthKind::Stored,
@@ -1508,25 +1548,23 @@ fn the_litellm_login_modal_shows_the_url_step_with_its_hint_and_error() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("Sign in to LiteLLM"), "{screen}");
-    assert!(screen.contains("Gateway URL: not a url"), "{screen}");
-    assert!(
-        screen.contains("Effective URL: http://configured.example:4000/v1"),
-        "{screen}"
-    );
-    assert!(
-        screen.contains("Saved URL in auth.json: http://saved.example:4000/v1"),
-        "{screen}"
-    );
+    assert!(screen.contains("LiteLLM"), "{screen}");
+    assert!(screen.contains("Gateway URL"), "{screen}");
+    assert!(screen.contains("not a url"), "{screen}");
+    assert!(!screen.contains("Gateway URL: not a url"), "{screen}");
+    assert!(!screen.contains("Sign in to"), "{screen}");
+    assert!(!screen.contains("Enter: next"), "{screen}");
+    assert!(!screen.contains("Effective URL:"), "{screen}");
+    assert!(!screen.contains("Saved URL in auth.json:"), "{screen}");
     assert!(screen.contains("invalid LiteLLM URL"), "{screen}");
     assert!(
-        screen.contains("Leave blank to keep the current URL."),
-        "{screen}"
+        !screen.contains("Leave blank to keep the current URL."),
+        "the obsolete blank-URL notice came back: {screen}"
     );
 }
 
 #[test]
-fn the_litellm_login_url_step_warns_that_an_env_override_wins() {
+fn the_litellm_login_url_step_hides_env_precedence_notices() {
     let mut app = state();
     app.set_auth(dx_tui::AuthSnapshot {
         litellm: dx_tui::AuthKind::Environment,
@@ -1544,22 +1582,17 @@ fn the_litellm_login_url_step_warns_that_an_env_override_wins() {
 
     let screen = draw(&mut app, 120, 40);
 
-    assert!(
-        screen.contains("Effective URL: http://env.example:4000/v1"),
-        "{screen}"
-    );
-    assert!(
-        screen.contains("LITELLM_BASE_URL overrides the saved or typed URL."),
-        "{screen}"
-    );
-    assert!(
-        screen.contains("keeps the active gateway at http://env.example:4000/v1"),
-        "{screen}"
-    );
+    assert!(screen.contains("http://typed.example:4000/v1"), "{screen}");
+    assert!(!screen.contains("Effective URL:"), "{screen}");
+    assert!(!screen.contains("Saved URL in auth.json:"), "{screen}");
+    assert!(!screen.contains("LITELLM_BASE_URL"), "{screen}");
+    assert!(!screen.contains("env.example"), "{screen}");
+    assert!(!screen.contains("Credential:"), "{screen}");
+    assert!(!screen.contains("environment"), "{screen}");
 }
 
 #[test]
-fn the_litellm_login_key_step_masks_the_key_and_names_the_gateway() {
+fn the_litellm_login_key_step_masks_the_key_without_credential_notices() {
     let mut app = state();
     app.set_auth(dx_tui::AuthSnapshot {
         litellm: dx_tui::AuthKind::Stored,
@@ -1577,21 +1610,21 @@ fn the_litellm_login_key_step_masks_the_key_and_names_the_gateway() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("Sign in to LiteLLM"), "{screen}");
-    assert!(
-        screen.contains("Gateway: http://gateway.example:4000/v1 (will be saved)"),
-        "{screen}"
-    );
-    assert!(
-        screen.contains("Credential: stored in auth.json"),
-        "{screen}"
-    );
-    assert!(screen.contains("API key (hidden): •"), "{screen}");
+    assert!(screen.contains("LiteLLM"), "{screen}");
+    assert!(screen.contains("API key"), "{screen}");
+    assert!(screen.contains('•'), "{screen}");
+    assert!(!screen.contains("API key (hidden):"), "{screen}");
+    assert!(!screen.contains("Gateway:"), "{screen}");
+    assert!(!screen.contains("gateway.example"), "{screen}");
+    assert!(!screen.contains("Sign in to"), "{screen}");
+    assert!(!screen.contains("Enter: save"), "{screen}");
+    assert!(!screen.contains("Credential:"), "{screen}");
+    assert!(!screen.contains("stored in auth.json"), "{screen}");
     assert!(!screen.contains("sk-litellm-secret"), "{screen}");
 }
 
 #[test]
-fn the_litellm_login_key_step_names_the_env_gateway_when_overridden() {
+fn the_litellm_login_key_step_hides_the_env_gateway_notice() {
     let mut app = state();
     app.set_auth(dx_tui::AuthSnapshot {
         litellm: dx_tui::AuthKind::Environment,
@@ -1609,14 +1642,226 @@ fn the_litellm_login_key_step_names_the_env_gateway_when_overridden() {
 
     let screen = draw(&mut app, 140, 40);
 
+    assert!(screen.contains("API key"), "{screen}");
+    assert!(!screen.contains("Gateway:"), "{screen}");
+    assert!(!screen.contains("env.example"), "{screen}");
+    assert!(!screen.contains("typed.example"), "{screen}");
+    assert!(!screen.contains("LITELLM_BASE_URL"), "{screen}");
+    assert!(!screen.contains("Credential:"), "{screen}");
+    assert!(!screen.contains("sk-litellm-secret"), "{screen}");
+}
+
+#[test]
+fn login_layout_uses_provider_names_only_and_labels_above_fields() {
+    // API key: provider title, label above the masked field, no old notices.
+    let mut app = state();
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new("typed-go-key"),
+        api_key_provider: Some("opencode-go"),
+        ..Default::default()
+    });
+    let screen = draw(&mut app, 80, 20);
+    let lines = screen.lines().collect::<Vec<_>>();
+    let label = lines
+        .iter()
+        .position(|line| line.contains("API key"))
+        .expect("label shown");
+    let field = lines
+        .iter()
+        .position(|line| line.contains('•'))
+        .expect("masked field shown");
+    assert!(label < field, "label is not above field:\n{screen}");
+    for removed in [
+        "Credential:",
+        "environment",
+        "Enter: save",
+        "Sign in to",
+        "SSH:",
+        "API key (hidden):",
+    ] {
+        assert!(!screen.contains(removed), "{removed} in {screen}");
+    }
+    assert!(!screen.contains("typed-go-key"), "{screen}");
+
+    // LiteLLM URL: label above the visible input, validation error kept.
+    let mut app = state();
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Url),
+        litellm_url_input: "not-a-url".to_owned(),
+        litellm_error: Some("invalid LiteLLM URL: enter a gateway URL".to_owned()),
+        ..Default::default()
+    });
+    let screen = draw(&mut app, 80, 20);
+    let lines = screen.lines().collect::<Vec<_>>();
+    let label = lines
+        .iter()
+        .position(|line| line.contains("Gateway URL"))
+        .expect("label shown");
+    let input = lines
+        .iter()
+        .position(|line| line.contains("not-a-url"))
+        .expect("input shown");
+    assert!(label < input, "label is not above input:\n{screen}");
+    assert!(screen.contains("invalid LiteLLM URL"), "{screen}");
+    for removed in [
+        "Effective URL:",
+        "LITELLM_BASE_URL",
+        "Credential:",
+        "SSH:",
+        "Enter:",
+    ] {
+        assert!(!screen.contains(removed), "{removed} in {screen}");
+    }
+
+    // LiteLLM key: provider title, label above masked key, no status/env.
+    let mut app = state();
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new("sk-litellm-secret"),
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Key),
+        litellm_url: Some("http://gateway.example/v1".to_owned()),
+        ..Default::default()
+    });
+    let screen = draw(&mut app, 80, 20);
+    let lines = screen.lines().collect::<Vec<_>>();
+    let label = lines
+        .iter()
+        .position(|line| line.contains("API key"))
+        .expect("label shown");
+    let field = lines
+        .iter()
+        .position(|line| line.contains('•'))
+        .expect("masked field shown");
+    assert!(label < field, "label is not above field:\n{screen}");
+    for removed in [
+        "Gateway:",
+        "Credential:",
+        "LITELLM_BASE_URL",
+        "sk-litellm-secret",
+    ] {
+        assert!(!screen.contains(removed), "{removed} in {screen}");
+    }
+
+    // Provider picker: the four provider names alone, without old suffixes.
+    let mut app = state();
+    app.open_login_picker();
+    let picker = draw(&mut app, 80, 20);
+    for name in ["LiteLLM", "OpenRouter", "OpenCode Go", "ChatGPT"] {
+        assert!(picker.contains(name), "{name} missing from {picker}");
+    }
+    for removed in ["Sign in", "API key", "sign-in", "endpoint +"] {
+        assert!(!picker.contains(removed), "{removed} in {picker}");
+    }
+}
+
+#[test]
+fn login_layout_wraps_and_scrolls_long_chatgpt_url() {
+    let url = format!(
+        "https://auth.openai.com/api/accounts/authorize?client_id=demo&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code&state={}&tail=TAILMARKER",
+        "abcdefghijklmnopqrstuvwxyz0123456789".repeat(3)
+    );
+    let callback_secret = "private-callback-secret";
+    let mut app = state();
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new(callback_secret),
+        authorization_url: Some(dx_core::Secret::new(url.clone())),
+        ..Default::default()
+    });
+
+    // A 30x8 terminal still keeps the field, the footer action and a scrolling
+    // URL region; every wrapped character is reachable.
+    let first = draw(&mut app, 30, 8);
+    assert!(first.contains("ChatGPT"), "{first}");
+    assert!(first.contains("Callback URL"), "{first}");
+    assert!(first.contains("ctrl+o open browser"), "{first}");
+    assert!(first.contains('•'), "{first}");
+    assert!(!first.contains(callback_secret), "{first}");
+    let lines = first.lines().collect::<Vec<_>>();
+    let field = lines
+        .iter()
+        .position(|line| line.contains('•'))
+        .expect("masked callback visible");
+    let footer = lines
+        .iter()
+        .position(|line| line.contains("ctrl+o open browser"))
+        .expect("action visible");
+    assert!(field < footer, "footer is below the field:\n{first}");
+
+    let wrapped = dx_tui::ui::composer_lines(&url, 27);
     assert!(
-        screen.contains("Gateway: http://env.example:4000/v1 (LITELLM_BASE_URL;"),
-        "{screen}"
+        wrapped.len() > 2,
+        "the synthetic URL must wrap: {wrapped:?}"
+    );
+    let mut seen = String::new();
+    for (scroll, line) in wrapped.iter().enumerate() {
+        if let Some(modal) = app.login.modal.as_mut() {
+            modal.url_scroll = scroll;
+        }
+        let screen = draw(&mut app, 30, 8);
+        assert!(screen.contains("Callback URL"), "{screen}");
+        assert!(screen.contains("ctrl+o open browser"), "{screen}");
+        assert!(screen.contains('•'), "{screen}");
+        assert!(!screen.contains(callback_secret), "{screen}");
+        assert!(!screen.to_ascii_lowercase().contains("ssh:"), "{screen}");
+        assert!(
+            screen.contains(line),
+            "scroll {scroll} did not show {line:?}:\n{screen}"
+        );
+        seen.push_str(line);
+    }
+    assert_eq!(
+        app.login
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.authorization_url.as_ref())
+            .map(dx_core::Secret::expose),
+        Some(url.as_str()),
+        "wrapping must not mutate the authorization URL"
     );
     assert!(
-        screen.contains("LITELLM_BASE_URL overrides the saved URL."),
-        "{screen}"
+        app.login
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.buffer.expose() == callback_secret),
+        "scrolling must not lose the callback input"
     );
+    assert_eq!(
+        seen, url,
+        "the scrolled URL pieces did not reproduce the full authorization URL"
+    );
+    assert!(
+        seen.ends_with("&tail=TAILMARKER"),
+        "the scrolled URL lost its exact tail: {seen:?}"
+    );
+    // The final scroll position reaches the tail.
+    let mut modal = app.login.modal.take().unwrap();
+    modal.url_scroll = wrapped.len();
+    app.login.modal = Some(modal);
+    let tail = draw(&mut app, 30, 8);
+    let penultimate = &wrapped[wrapped.len() - 2];
+    let last = wrapped.last().expect("wrapped URL lines");
+    let tail_lines = tail.lines().collect::<Vec<_>>();
+    let penultimate_row = tail_lines
+        .iter()
+        .position(|line| line.contains(penultimate.as_str()))
+        .unwrap_or_else(|| panic!("tail did not reach {penultimate:?}:\n{tail}"));
+    assert!(
+        tail_lines
+            .get(penultimate_row + 1)
+            .is_some_and(|line| line.contains(last.as_str())),
+        "tail did not reach the exact last URL line {last:?}:\n{tail}"
+    );
+
+    // Secrets and URLs stay out of Debug, transcript entries and prompt history.
+    let debug = format!("{:?}", app.login.modal);
+    for secret in [callback_secret, "TAILMARKER", "authorize"] {
+        assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+    }
+    let transcript = format!("{:?}", app.transcript.entries);
+    assert!(!transcript.contains(callback_secret), "{transcript}");
+    assert!(!transcript.contains("TAILMARKER"), "{transcript}");
+    assert_eq!(app.history_ring_len(), 0);
 }
 
 #[test]
@@ -1645,7 +1890,7 @@ fn the_reasoning_picker_lists_only_the_models_levels() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("reasoning level"), "{screen}");
+    assert!(screen.contains("Reasoning"), "{screen}");
     assert!(screen.contains("> low"), "{screen}");
     assert!(screen.contains("high"), "{screen}");
     assert!(
@@ -1667,7 +1912,7 @@ fn the_reasoning_picker_marks_unsupported_models() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("reasoning level"), "{screen}");
+    assert!(screen.contains("Reasoning"), "{screen}");
     assert!(screen.contains("off"), "{screen}");
     assert!(
         !screen.contains("high"),
@@ -1847,10 +2092,10 @@ fn a_single_select_preview_sits_beside_the_options() {
     }));
 
     // The panel is as wide as the composer, so the terminal widths that put the
-    // panel's inner width either side of the preview threshold are 135 and 134
-    // (the sidebar takes 30 columns and the inset takes 4: CARD_GUTTER plus
-    // TRANSCRIPT_RIGHT_INSET).
-    let wide = draw(&mut app, 135, 30);
+    // panel's inner width either side of the preview threshold are 105 and 104
+    // (the inset takes 4: CARD_GUTTER plus TRANSCRIPT_RIGHT_INSET, and the
+    // panel rail takes one more column).
+    let wide = draw(&mut app, 105, 30);
     let preview_row = wide.lines().find(|line| line.contains("Preview")).unwrap();
     assert!(
         preview_row
@@ -1863,7 +2108,7 @@ fn a_single_select_preview_sits_beside_the_options() {
     assert!(wide.contains("the option details"), "{wide}");
     assert!(wide.contains('┃'), "{wide}");
 
-    let narrow = draw(&mut app, 134, 30);
+    let narrow = draw(&mut app, 104, 30);
 
     assert!(!narrow.contains("Preview"), "{narrow}");
     assert!(narrow.contains("┃Which file?"), "{narrow}");
@@ -2182,15 +2427,13 @@ fn the_model_picker_filters_and_reports_an_empty_result() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("model picker"), "{screen}");
+    assert!(screen.contains("Model"), "{screen}");
     assert!(screen.contains("Search: lrg"), "{screen}");
     assert!(screen.contains("vendor/large"), "{screen}");
     assert!(!screen.contains("vendor/small"), "{screen}");
-    assert!(screen.contains("type to filter"), "{screen}");
-    assert!(
-        screen.contains("Enter apply next turn") && screen.contains("Esc close"),
-        "{screen}"
-    );
+    assert!(screen.contains("esc"), "{screen}");
+    assert!(!screen.contains("type to filter"), "{screen}");
+    assert!(!screen.contains("Esc close"), "{screen}");
 
     let mut empty = state();
 
@@ -2227,22 +2470,28 @@ fn the_session_picker_lists_titles_ages_and_orders_by_recency() {
 
     assert!(screen.contains("resume session"), "{screen}");
     assert!(screen.contains("Search: ▏"), "{screen}");
-    assert!(screen.contains("session-fresh"), "{screen}");
-    assert!(screen.contains("session-stale"), "{screen}");
     assert!(screen.contains("older work"), "{screen}");
     assert!(screen.contains("newer work"), "{screen}");
     assert!(screen.contains("just started"), "{screen}");
     assert!(screen.contains("left running"), "{screen}");
     assert!(screen.contains("just now"), "{screen}");
     assert!(screen.contains("2h"), "{screen}");
+    for id in [
+        "session-fresh",
+        "session-stale",
+        "session-recent",
+        "session-older",
+        "session-1",
+    ] {
+        assert!(!screen.contains(id), "session id {id} leaked: {screen}");
+    }
     assert!(
-        !screen.contains("session-1  current session"),
+        !screen.contains("current session"),
         "the open session is not offered: {screen}"
     );
-    assert!(
-        screen.contains("type to filter · ↑↓ choose · Enter resume · Esc close"),
-        "{screen}"
-    );
+    assert!(screen.contains("esc"), "{screen}");
+    assert!(!screen.contains("Esc close"), "{screen}");
+    assert!(!screen.contains("type to filter"), "{screen}");
 
     let ids = app
         .session_picker_rows()
@@ -2458,73 +2707,6 @@ fn a_fresh_state_draws_the_mode_label_at_a_narrow_width() {
 }
 
 #[test]
-fn the_sidebar_lists_task_states_in_open_then_completed_order() {
-    let mut app = state();
-
-    for (id, title, task_state) in [
-        ("task-1", "Set up the toolchain", TaskState::Completed),
-        ("task-2", "Write the first tests", TaskState::Completed),
-        ("task-3", "Generate seed data", TaskState::InProgress),
-        ("task-4", "Write the reports", TaskState::Pending),
-    ] {
-        app.apply_event(AgentEvent::TaskChanged {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            state: task_state,
-            blocked: false,
-        });
-    }
-
-    let screen = draw(&mut app, 110, 34);
-    let active = screen
-        .find("● task-3 Generate seed data")
-        .expect("active task");
-    let pending = screen
-        .find("○ task-4 Write the reports")
-        .expect("pending task");
-    let completed = screen.find("✓ task-1 Set up").expect("completed task");
-
-    assert!(active < pending && pending < completed, "{screen}");
-    assert!(
-        !screen.contains("in progress") && !screen.contains("pending ·"),
-        "the sidebar shows an icon instead of the state word: {screen}"
-    );
-}
-
-/// Every task state has one glyph, and a blocked task says so by itself.
-#[test]
-fn the_sidebar_draws_one_icon_per_task_state() {
-    let mut app = state();
-
-    for (id, title, task_state, blocked) in [
-        ("task-1", "Read the schema", TaskState::Pending, false),
-        ("task-2", "Write the parser", TaskState::InProgress, false),
-        ("task-3", "Ship it", TaskState::Completed, false),
-        ("task-4", "Rewrite the lexer", TaskState::Cancelled, false),
-        ("task-5", "Wait on the parser", TaskState::Pending, true),
-    ] {
-        app.apply_event(AgentEvent::TaskChanged {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            state: task_state,
-            blocked,
-        });
-    }
-
-    let screen = draw(&mut app, 110, 40);
-
-    for expected in [
-        "○ task-1 Read the schema",
-        "● task-2 Write the parser",
-        "✓ task-3 Ship it",
-        "✗ task-4 Rewrite the lexer",
-        "⊘ task-5 Wait on the parser",
-    ] {
-        assert!(screen.contains(expected), "{expected} missing: {screen}");
-    }
-}
-
-#[test]
 fn narrow_layout_keeps_task_titles_out_of_the_composer() {
     let mut app = state();
 
@@ -2564,6 +2746,7 @@ fn an_agent_tool_card_shows_the_prompt_it_was_given() {
         truncated: false,
         process_id: None,
         images: Vec::new(),
+        facts: None,
     });
 
     let screen = draw(&mut app, 110, 30);
@@ -2671,6 +2854,7 @@ fn a_tool_card_that_returned_an_image_shows_its_caption_under_the_body() {
             32,
             bytes,
         )],
+        facts: None,
     });
 
     // A 48x32 preview needs more rows than a 30-line screen has, so the card
@@ -2744,6 +2928,7 @@ fn expanding_a_card_with_an_image_keeps_the_preview_attached() {
             24,
             bytes,
         )],
+        facts: None,
     });
 
     let mut layout = TranscriptLayout::default();
@@ -2929,12 +3114,16 @@ fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
                 dx_core::codemode::AuditCall {
                     pending: true,
                     parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                    turn: 0,
+                    parent_occurrence: 0,
                     call: pending_call,
                     result: pending_result,
                 },
                 dx_core::codemode::AuditCall {
                     pending: false,
                     parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                    turn: 0,
+                    parent_occurrence: 0,
                     call: done_call,
                     result: done_result,
                 },
@@ -2949,6 +3138,9 @@ fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
             call_id: Some("call-codemode".to_owned()),
             running: true,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }],
     });
 
@@ -2966,21 +3158,25 @@ fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
     let screen = draw(&mut app, 120, 30);
 
     assert!(
-        screen.contains("Run JavaScript"),
+        screen.contains("– codemode"),
         "the unresolved call keeps its row: {screen}"
-    );
-    assert!(
-        screen.contains("Nested calls · Ctrl-O to expand"),
-        "the script keeps its nested audit: {screen}"
     );
 
     app.transcript.expanded = true;
 
     let expanded = draw(&mut app, 120, 30);
 
-    assert!(expanded.contains("read_file: pending"), "{expanded}");
-    assert!(expanded.contains("edit_file: ok"), "{expanded}");
-    assert!(expanded.contains("result: applied"), "{expanded}");
+    assert!(
+        expanded.contains("Interrupted codemode script"),
+        "{expanded}"
+    );
+    assert!(!expanded.contains("Ran codemode script"), "{expanded}");
+    assert!(
+        expanded.contains("Script · JavaScript · 1 line"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("Reading a.txt"), "{expanded}");
+    assert!(expanded.contains("Edited b.txt"), "{expanded}");
 }
 
 /// A journal-restored notice, as the resume path sees it.
@@ -3008,6 +3204,9 @@ fn resumed_notice() -> dx_core::event::HistoryEntry {
         call_id: None,
         running: false,
         delivery_id: None,
+        identity: dx_core::event::HistoryIdentity::default(),
+        facts: None,
+        skill: None,
     }
 }
 
@@ -3048,6 +3247,9 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             },
             resumed_notice(),
             dx_core::event::HistoryEntry {
@@ -3062,6 +3264,9 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             },
         ],
     });
@@ -3104,13 +3309,12 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
 
 #[test]
 fn the_side_panel_shares_the_composer_horizontal_bounds() {
-    for (width, sidebar_visible) in [(120, true), (120, false), (60, false)] {
+    for width in [120_u16, 60] {
         let mut app = state();
-        app.sidebar_visible = sidebar_visible;
         app.set_input("draft text");
         app.queue.items = vec!["follow up".to_owned()];
 
-        let context = format!("width={width}, sidebar_visible={sidebar_visible}");
+        let context = format!("width={width}");
         let row_with = |buffer: &ratatui::buffer::Buffer, text: &str| {
             (0..buffer.area.height)
                 .find(|&y| row_text(buffer, y).contains(text))
@@ -3123,8 +3327,8 @@ fn the_side_panel_shares_the_composer_horizontal_bounds() {
         };
         let id = app.open_btw("is the composer aligned?");
 
-        // Measure the composer band from the chrome it draws, so the sidebar
-        // case checks the panel's own right inset instead of the terminal's.
+        // Measure the composer band from the chrome it draws, so the panel's
+        // own right inset is checked instead of the terminal's.
         let probe = draw_buffer(&mut app, width, 30);
         let draft = row_with(&probe, "draft text");
         let rail = symbol_column(&probe, draft, "┃");
@@ -3315,7 +3519,9 @@ fn the_palette_keeps_its_closing_hint_in_short_terminals() {
     app.help = true;
     let screen = draw(&mut app, 100, 8);
 
-    assert!(screen.contains("Esc close"), "{screen}");
+    assert!(screen.contains("Commands"), "{screen}");
+    assert!(screen.contains("esc"), "{screen}");
+    assert!(!screen.contains("Esc close"), "{screen}");
     assert!(screen.contains("/model"), "{screen}");
 }
 
@@ -3435,7 +3641,7 @@ fn working_member(app: &mut AppState) {
 }
 
 #[test]
-fn a_live_swarm_takes_the_row_under_the_composer() {
+fn a_live_swarm_has_no_roster_or_swarm_row_under_the_composer() {
     let mut app = state();
 
     swarm_state(&mut app);
@@ -3443,19 +3649,18 @@ fn a_live_swarm_takes_the_row_under_the_composer() {
 
     let screen = draw(&mut app, 110, 24);
 
-    // The row names the swarm and counts its posts; the posts themselves belong
-    // to the drawer the row points at.
-    assert!(
-        screen.contains("swarm audit · 2 posts · ↓ board"),
-        "{screen}"
-    );
+    // The roster and swarm rows are gone; real member progress still reaches
+    // the status notice, while the posts belong to the drawer.
+    assert!(!screen.contains("swarm · 2 posts · ↓ board"), "{screen}");
+    assert!(!screen.contains("swarm · "), "{screen}");
+    assert!(!screen.contains("↓ board"), "{screen}");
+    assert!(!screen.contains("swarm audit"), "{screen}");
     assert!(!screen.contains("the parser compiles"), "{screen}");
-    assert!(screen.contains("@a1 · "), "{screen}");
-    assert!(screen.contains("· Bash"), "{screen}");
-    // One row per working member, and a member with no call yet is thinking.
-    assert!(screen.contains("@a2 · "), "{screen}");
-    assert!(screen.contains("· thinking"), "{screen}");
-    assert!(!screen.contains("agent working"), "{screen}");
+    assert!(!screen.contains("@a1 · "), "{screen}");
+    assert!(!screen.contains("@a2 · "), "{screen}");
+    assert!(!screen.contains("· Bash"), "{screen}");
+    assert!(!screen.contains("· thinking"), "{screen}");
+    assert!(screen.contains("2 agents working"), "{screen}");
 }
 
 #[test]
@@ -3471,70 +3676,27 @@ fn a_usage_error_stays_visible_during_a_live_swarm() {
 
     assert!(screen.contains("usage: /agents"), "{screen}");
     assert!(
-        screen.contains("swarm audit · "),
-        "the swarm row was dropped: {screen}"
+        !screen.contains("swarm · "),
+        "the removed swarm row returned: {screen}"
     );
+    assert!(!screen.contains("swarm audit"), "{screen}");
 }
 
 #[test]
-fn a_narrow_status_row_is_elided() {
+fn a_narrow_terminal_keeps_the_swarm_out_of_the_status_row() {
     let mut app = state();
 
     swarm_state(&mut app);
 
     let screen = draw(&mut app, 24, 24);
 
-    assert!(
-        screen
-            .lines()
-            .any(|row| row.contains("swarm aud… · ↓ board")),
-        "the status row must retain both the swarm label and the board key: {screen}"
-    );
-}
-
-/// The transcript's last line is the conversation; the sorted rows under it are
-/// chrome, so exactly one blank row separates them.
-fn assert_one_blank_row_above(screen: &str, marker: &str) {
-    let rows: Vec<_> = screen.lines().collect();
-    let row = rows
-        .iter()
-        .position(|row| row.contains(marker))
-        .unwrap_or_else(|| panic!("no {marker:?} row: {screen}"));
-
-    assert!(row > 0, "{marker:?} is the first row: {screen}");
-    assert!(
-        rows[row - 1].trim().is_empty(),
-        "no blank row above {marker:?}: {screen}"
-    );
-    assert!(
-        !rows[row - 2].trim().is_empty(),
-        "two blank rows above {marker:?}: {screen}"
-    );
+    assert!(!screen.contains("swarm ·"), "{screen}");
+    assert!(!screen.contains("swarm audit"), "{screen}");
+    assert!(!screen.contains("↓ board"), "{screen}");
 }
 
 #[test]
-fn one_blank_row_separates_the_transcript_from_the_swarm_row() {
-    for busy in [false, true] {
-        let mut app = state();
-
-        app.transcript.entries = (0..30)
-            .map(|i| Entry::Assistant(format!("answer {i}")))
-            .collect();
-        swarm_state(&mut app);
-        working_member(&mut app);
-
-        if busy {
-            app.apply_event(AgentEvent::TurnStarted { turn: 1 });
-        }
-
-        let screen = draw(&mut app, 80, 24);
-
-        assert_one_blank_row_above(&screen, "swarm audit ·");
-    }
-}
-
-#[test]
-fn one_blank_row_separates_the_transcript_from_the_member_banner() {
+fn the_transcript_needs_no_blank_row_for_a_swarm_or_banner() {
     let mut app = state();
 
     swarm_state(&mut app);
@@ -3559,15 +3721,22 @@ fn one_blank_row_separates_the_transcript_from_the_member_banner() {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             })
             .collect(),
 
         usage: Vec::new(),
+        context: Default::default(),
     });
 
     let screen = draw(&mut app, 80, 24);
 
-    assert_one_blank_row_above(&screen, "viewing @a1");
+    assert!(!screen.contains("viewing @"), "{screen}");
+    assert!(screen.contains("@a1 "), "{screen}");
+    assert!(!screen.contains("swarm · "), "{screen}");
+    assert!(!screen.contains("@a1 · "), "{screen}");
 }
 
 /// A member opened mid-call draws the running call as a live card and seeds its
@@ -3593,6 +3762,8 @@ fn a_member_view_keeps_a_running_codemode_calls_nested_audit() {
             nested_audit: vec![dx_core::codemode::AuditCall {
                 pending: false,
                 parent_call_id: dx_core::ids::CallId::new("call-codemode"),
+                turn: 0,
+                parent_occurrence: 0,
                 call: read,
                 result: read_result,
             }],
@@ -3606,15 +3777,21 @@ fn a_member_view_keeps_a_running_codemode_calls_nested_audit() {
             call_id: Some("call-codemode".to_owned()),
             running: true,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }],
         usage: Vec::new(),
+        context: Default::default(),
     });
 
+    app.toggle_expanded();
     let screen = draw(&mut app, 120, 30);
 
-    assert!(screen.contains("Run JavaScript"), "{screen}");
+    assert!(screen.contains("Running codemode script"), "{screen}");
+    assert!(screen.contains("Script · JavaScript · 1 line"), "{screen}");
     assert!(
-        screen.contains("Nested calls · Ctrl-O to expand"),
+        screen.contains("Read a.txt"),
         "the seeded audit reached the live member card: {screen}"
     );
 }
@@ -3630,7 +3807,7 @@ fn board_tabs_show_header_and_posts_first() {
     let screen = draw(&mut app, 110, 30);
 
     assert!(
-        screen.contains("swarm audit · live · 2 posts · $0.25 / $5"),
+        screen.contains("swarm · live · 2 posts · $0.25 of $5.00"),
         "{screen}"
     );
     assert!(screen.contains("Members"), "{screen}");
@@ -3646,6 +3823,201 @@ fn board_tabs_show_header_and_posts_first() {
     assert!(screen.contains("the parser compiles"), "{screen}");
 }
 
+/// Generated swarm labels stay out of the human headers and reports while the
+/// structured identifier, user posts, and real branches remain intact.
+#[test]
+fn tui_reports_omit_generated_swarm_name() {
+    let name = "audit-the-parser";
+    let mut app = state();
+
+    app.apply_event(AgentEvent::SwarmStarted {
+        name: name.to_owned(),
+        budget_usd: "5".to_owned(),
+    });
+    app.apply_event(AgentEvent::SwarmBudget {
+        name: name.to_owned(),
+        budget_usd: "5".to_owned(),
+        spent_usd: "2.17543351".to_owned(),
+        exhausted: false,
+    });
+
+    let user_post = format!("keep swarm {name} in this post");
+    app.apply_event(AgentEvent::BoardPosted {
+        swarm: name.to_owned(),
+        id: 1,
+        at_ms: 1_000,
+        from: "coordinator".to_owned(),
+        to: vec!["user".to_owned()],
+        text: user_post.clone(),
+        done: false,
+    });
+
+    assert_eq!(
+        app.swarm.as_ref().expect("the swarm").name,
+        name,
+        "the structured identifier stays"
+    );
+
+    dx_tui::open_board(&mut app);
+    let wide = draw(&mut app, 100, 30);
+    let wide_header = wide
+        .lines()
+        .find(|line| line.contains("swarm · live"))
+        .unwrap_or_else(|| panic!("no board header: {wide}"));
+
+    assert!(wide_header.contains("live"), "{wide}");
+    assert!(wide_header.contains("1 post"), "{wide}");
+    assert!(wide_header.contains("$2.18 of $5.00"), "{wide}");
+    assert!(
+        !wide_header.contains(name),
+        "header leaked generated name: {wide}"
+    );
+    assert!(
+        wide.contains(&user_post),
+        "a user post containing the name was rewritten: {wide}"
+    );
+
+    let narrow = draw(&mut app, 48, 30);
+    let narrow_header = narrow
+        .lines()
+        .find(|line| line.contains("swarm · live"))
+        .unwrap_or_else(|| panic!("no narrow board header: {narrow}"));
+
+    assert!(
+        narrow_header.contains("swarm · live · 1 post · $2.18 of $5.00"),
+        "narrow header dropped status, count, or budget: {narrow}"
+    );
+    assert!(
+        !narrow_header.contains(name),
+        "narrow header leaked generated name: {narrow}"
+    );
+
+    // The final completion report preserves member handles, status, count,
+    // budget, and the actual branch while no human line names the swarm.
+    let branch = format!("dx/s1/swarm-{name}");
+    let completion = format!(
+        "@user **Swarm finished** · 1 post · $2.18 of $5.00\n\n\
+         | member | state | branch |\n\
+         | --- | --- | --- |\n\
+         | `@worker-a` | sleeping | `dx/s1/a1` |\n\n\
+         Integration branch `{branch}` at `/state/worktrees/s1/swarm-{name}`.\n\n\
+         Nothing was merged into your branch and nothing was deleted; the members are removed \
+         and keep what they made."
+    );
+    let mut finished = state();
+
+    finished.apply_event(AgentEvent::SwarmStarted {
+        name: name.to_owned(),
+        budget_usd: "5".to_owned(),
+    });
+    finished.apply_event(AgentEvent::SwarmBudget {
+        name: name.to_owned(),
+        budget_usd: "5".to_owned(),
+        spent_usd: "2.17543351".to_owned(),
+        exhausted: false,
+    });
+    finished.apply_event(AgentEvent::BoardPosted {
+        swarm: name.to_owned(),
+        id: 2,
+        at_ms: 2_000,
+        from: "dx".to_owned(),
+        to: vec!["user".to_owned()],
+        text: completion,
+        done: true,
+    });
+
+    let rendered = draw(&mut finished, 60, 40);
+    let headline = rendered
+        .lines()
+        .find(|line| line.contains("Swarm finished"))
+        .unwrap_or_else(|| panic!("no completion headline: {rendered}"));
+
+    assert!(headline.contains("1 post"), "{rendered}");
+    assert!(headline.contains("$2.18 of $5.00"), "{rendered}");
+    assert!(!headline.contains(name), "{headline}");
+    assert!(rendered.contains("@worker-a"), "{rendered}");
+    assert!(rendered.contains("sleeping"), "{rendered}");
+    assert!(
+        rendered.contains(&branch),
+        "actual branch was dropped: {rendered}"
+    );
+}
+
+/// A resumed coordinator transcript projects the `/swarm` instruction as a
+/// safe label, while user text and real branches survive; the live card shows
+/// the task without the generated name and a session switch stays consistent.
+#[test]
+fn resumed_swarm_history_omits_generated_name() {
+    let name = "audit-the-parser";
+    let prompt = format!(
+        "Start swarm \"{name}\" for: audit the parser\n\n\
+         <swarm_start name=\"{name}\" budget_usd=\"5\">\n\
+         You coordinate swarm `{name}`.\n\
+         </swarm_start>"
+    );
+    let user_post = format!("keep swarm {name} in this post");
+    let branch = format!("dx/s1/swarm-{name}");
+    let history = |role: dx_core::event::HistoryRole, text: String| dx_core::event::HistoryEntry {
+        nested_audit: Vec::new(),
+        role,
+        text,
+        images: Vec::new(),
+        tool: None,
+        arguments: None,
+        status: None,
+        truncated: false,
+        call_id: None,
+        running: false,
+        delivery_id: None,
+        identity: dx_core::event::HistoryIdentity::default(),
+        facts: None,
+        skill: None,
+    };
+
+    let mut app = state();
+
+    app.apply_event(UiControl::SwarmCard {
+        name: name.to_owned(),
+        task: "audit the parser".to_owned(),
+    });
+    let live = draw(&mut app, 80, 30);
+
+    assert!(live.contains("audit the parser"), "{live}");
+    assert!(
+        !live.contains(name),
+        "live card leaked generated name: {live}"
+    );
+    assert!(!live.contains("Start swarm"), "{live}");
+
+    app.apply_event(UiControl::SessionChanged {
+        session_id: "session-2".to_owned(),
+    });
+    app.apply_event(UiControl::HistoryRestored {
+        entries: vec![
+            history(dx_core::event::HistoryRole::Swarm, prompt),
+            history(dx_core::event::HistoryRole::User, user_post.clone()),
+            history(
+                dx_core::event::HistoryRole::Assistant,
+                format!("Integration branch `{branch}` at `/state/trees/s1`."),
+            ),
+        ],
+    });
+
+    let resumed = draw(&mut app, 80, 30);
+
+    assert!(resumed.contains("swarm started"), "{resumed}");
+    assert!(!resumed.contains("Start swarm"), "{resumed}");
+    assert!(resumed.contains(&user_post), "user post lost: {resumed}");
+    assert!(resumed.contains(&branch), "actual branch lost: {resumed}");
+
+    let without_content = resumed.replace(&user_post, "").replace(&branch, "");
+
+    assert!(
+        !without_content.contains(name),
+        "generated swarm name leaked into the resumed transcript: {resumed}"
+    );
+}
+
 #[test]
 fn the_board_drawer_sits_under_the_composer_above_the_footer() {
     let mut app = state();
@@ -3658,11 +4030,11 @@ fn the_board_drawer_sits_under_the_composer_above_the_footer() {
     let rows = screen.lines().collect::<Vec<_>>();
     let composer = rows
         .iter()
-        .position(|row| row.contains("Coding ·"))
+        .position(|row| row.contains("Swarm (coding) ·"))
         .expect("composer identity row");
     let drawer = rows
         .iter()
-        .position(|row| row.contains("swarm audit · live"))
+        .position(|row| row.contains("swarm · live"))
         .expect("drawer header row");
     let footer = rows
         .iter()
@@ -3687,10 +4059,10 @@ fn a_short_terminal_clips_the_drawer_before_the_composer_and_footer() {
     working_member(&mut app);
     dx_tui::open_board(&mut app);
 
-    let screen = draw(&mut app, 100, 11);
+    let screen = draw(&mut app, 100, 10);
 
     assert!(
-        screen.contains("Coding ·"),
+        screen.contains("Swarm (coding) ·"),
         "the composer was clipped: {screen}"
     );
     assert!(
@@ -3698,7 +4070,7 @@ fn a_short_terminal_clips_the_drawer_before_the_composer_and_footer() {
         "the footer was clipped: {screen}"
     );
     assert!(
-        !screen.contains("swarm audit · live"),
+        !screen.contains("swarm · live"),
         "the drawer took a row from the composer or the footer: {screen}"
     );
 }
@@ -3713,7 +4085,7 @@ fn the_drawer_takes_a_third_of_the_screen_and_leaves_the_transcript_readable() {
 
     let screen = draw(&mut app, 100, 24);
 
-    assert!(screen.contains("swarm audit · live"), "{screen}");
+    assert!(screen.contains("swarm · live"), "{screen}");
     assert!(screen.contains("? commands"), "{screen}");
     assert!(
         app.transcript.area.height >= 5,
@@ -3723,7 +4095,7 @@ fn the_drawer_takes_a_third_of_the_screen_and_leaves_the_transcript_readable() {
 }
 
 #[test]
-fn a_member_view_replaces_the_transcript_behind_a_banner() {
+fn a_member_view_replaces_the_transcript_without_a_banner() {
     let mut app = state();
 
     app.push_info("the session's own line");
@@ -3750,14 +4122,19 @@ fn a_member_view_replaces_the_transcript_behind_a_banner() {
             call_id: None,
             running: false,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }],
 
         usage: Vec::new(),
+        context: Default::default(),
     });
 
     let screen = draw(&mut app, 110, 24);
 
-    assert!(screen.contains("viewing @a1 · working"), "{screen}");
+    assert!(!screen.contains("viewing @"), "{screen}");
+    assert!(screen.contains("@a1 "), "{screen}");
     assert!(screen.contains("esc back"), "{screen}");
     assert!(screen.contains("the member's own answer"), "{screen}");
     assert!(
@@ -3876,6 +4253,7 @@ fn member_usage_merges_history_and_live_once_and_never_uses_root_totals() {
             Some(10),
             Some(2),
         )],
+        context: Default::default(),
     });
 
     // One new request whose provider reported no token counts. Its cost is
@@ -3935,6 +4313,7 @@ fn member_usage_merges_history_and_live_once_and_never_uses_root_totals() {
             member_usage_record("member-1", Some("0.20"), Some(10), Some(2)),
             member_usage_record("member-2", Some("0.05"), None, None),
         ],
+        context: Default::default(),
     });
 
     assert_eq!(
@@ -4578,7 +4957,7 @@ fn usage_tabs_render_each_scope() {
     assert!(compact.contains("OpenCode Go"), "{compact}");
     app.apply_usage_limits(LimitsSnapshot {
         request_id: panel_generation,
-        route: Some("chatgpt".into()),
+        route: Some("opencode-go".into()),
         view: LimitsView::Available {
             windows: vec![dx_tui::bridge::LimitWindow {
                 name: "monthly".into(),
@@ -4595,7 +4974,7 @@ fn usage_tabs_render_each_scope() {
     });
     let monthly = draw(&mut app, 100, 40);
     assert!(
-        monthly.contains("ChatGPT")
+        monthly.contains("OpenCode Go")
             && monthly.lines().any(|l| l.contains("Monthly")
                 && l.contains("████░")
                 && l.contains("25% used")
@@ -4959,6 +5338,162 @@ fn usage_panel_failed_snapshot_renders_error_controls_and_limits() {
 }
 
 #[test]
+fn usage_panel_shows_unavailable_provider_and_local_totals() {
+    use dx_core::metrics::{ChargesBySource, ModelBreakdown, UsageTotalsV1};
+    use dx_tui::bridge::{LimitsSnapshot, LimitsView, TuiCommand};
+
+    let mut app = state();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
+
+    app.open_usage_panel(&commands);
+    let opened = drain_commands(&mut received);
+    let (panel_generation, request_generation, scope) = opened
+        .iter()
+        .find_map(|command| match command {
+            TuiCommand::UsageSnapshot {
+                panel_generation,
+                request_generation,
+                scope,
+            } => Some((*panel_generation, *request_generation, scope.clone())),
+            _ => None,
+        })
+        .expect("snapshot request");
+
+    fn totals(reported: Option<&str>, partial: bool, requests: u64) -> UsageTotalsV1 {
+        let mut charges = ChargesBySource::default();
+        if let Some(value) = reported {
+            charges
+                .reported_usd
+                .record(Some(Decimal::parse(value).expect("decimal")));
+        }
+        if partial {
+            charges.reported_usd.record(None);
+        }
+        UsageTotalsV1 {
+            logical_requests: requests,
+            charges,
+            ..UsageTotalsV1::default()
+        }
+    }
+
+    let mut snapshot = empty_snapshot(scope.clone());
+    snapshot.totals = totals(Some("0.51"), true, 3);
+    snapshot.by_model = vec![
+        ModelBreakdown {
+            route: None,
+            model: "zero-cost-model".to_owned(),
+            totals: totals(Some("0"), false, 1),
+        },
+        ModelBreakdown {
+            route: None,
+            model: "known-cost-model".to_owned(),
+            totals: totals(Some("0.51"), true, 1),
+        },
+        ModelBreakdown {
+            route: None,
+            model: "unknown-cost-model".to_owned(),
+            totals: totals(None, true, 1),
+        },
+    ];
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope,
+        result: Ok(Box::new(snapshot)),
+    });
+
+    // ChatGPT renders only the unavailable line, whatever detail or stale
+    // snapshot the provider lane carries, while local totals stay visible.
+    for view in [
+        LimitsView::Unavailable {
+            reason: "ChatGPT provider usage is not available".to_owned(),
+        },
+        LimitsView::Unavailable {
+            reason: "ChatGPT is not connected; run /login chatgpt".to_owned(),
+        },
+        LimitsView::Available {
+            windows: vec![dx_tui::bridge::LimitWindow {
+                name: "monthly".to_owned(),
+                unit: dx_tui::bridge::LimitUnit::Percent,
+                used_percent: Some(25),
+                remaining_percent: Some(75),
+                amount_used: None,
+                amount_limit: None,
+                status: dx_tui::bridge::LimitStatus::Ok,
+                reset_at: Some(1),
+                fetched_at: 0,
+            }],
+        },
+    ] {
+        app.apply_usage_limits(LimitsSnapshot {
+            request_id: panel_generation,
+            route: Some("chatgpt".to_owned()),
+            view,
+        });
+        let screen = draw(&mut app, 120, 60);
+        assert!(
+            screen.lines().any(|line| {
+                line.trim_matches(|character| character == ' ' || character == '┃')
+                    == "Provider usage unavailable"
+            }),
+            "missing exact unavailable line: {screen}"
+        );
+        assert!(
+            !screen.contains("Provider usage unavailable —")
+                && !screen.contains("ChatGPT provider usage")
+                && !screen.contains("run /login chatgpt")
+                && !screen.contains("ChatGPT"),
+            "ChatGPT detail leaked into the provider area: {screen}"
+        );
+        let reported = screen
+            .lines()
+            .find(|line| line.contains("Reported USD"))
+            .expect("local reported total");
+        assert!(reported.contains("$0.51+"), "{screen}");
+    }
+
+    // Other providers' windows still render independently of the ChatGPT
+    // unavailable state.
+    app.apply_usage_limits(LimitsSnapshot {
+        request_id: panel_generation,
+        route: Some("opencode-go".to_owned()),
+        view: LimitsView::Available {
+            windows: vec![dx_tui::bridge::LimitWindow {
+                name: "rolling".to_owned(),
+                unit: dx_tui::bridge::LimitUnit::Percent,
+                used_percent: Some(30),
+                remaining_percent: Some(70),
+                amount_used: None,
+                amount_limit: None,
+                status: dx_tui::bridge::LimitStatus::Ok,
+                reset_at: None,
+                fetched_at: 0,
+            }],
+        },
+    });
+    let other = draw(&mut app, 120, 60);
+    assert!(
+        other.contains("OpenCode Go") && other.contains("30% used"),
+        "{other}"
+    );
+
+    // Known zero, finite partial cost and unknown cost remain distinct in the
+    // model rows.
+    app.step_usage_section(true);
+    let models = draw(&mut app, 140, 60);
+    let row = |needle: &str| {
+        models
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {models}"))
+    };
+    assert!(row("zero-cost-model").contains("$0.00"), "{models}");
+    assert!(row("known-cost-model").contains("$0.51+"), "{models}");
+    let unknown = row("unknown-cost-model");
+    assert!(unknown.contains('—') && !unknown.contains('$'), "{models}");
+}
+
+#[test]
 fn usage_context_without_performance_samples() {
     use dx_tui::bridge::TuiCommand;
 
@@ -5047,6 +5582,13 @@ fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
     assert!(
         short.contains("[ ] week") && short.contains("t today"),
         "{short}"
+    );
+    let wide_hint = draw(&mut app, 100, 16);
+    assert!(
+        wide_hint.contains("[ previous week")
+            && wide_hint.contains("PgUp/PgDn page")
+            && wide_hint.contains("Esc close"),
+        "{wide_hint}"
     );
     for width in [100, 48, 32] {
         let screen = draw(&mut app, width, 60);
@@ -5212,4 +5754,2364 @@ fn a_question_overlay_draws_over_an_active_rewind_selection() {
     assert!(screen.contains("Which file?"), "{screen}");
     assert!(app.rewind_active());
     assert_eq!(app.rewind_highlight(), Some(0));
+}
+
+/// A terminal and layout kept across frames, so a repaint is compared against
+/// the same grid it actually updates instead of a fresh one.
+struct ReusedScreen {
+    terminal: Terminal<TestBackend>,
+    layout: TranscriptLayout,
+}
+
+impl ReusedScreen {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            terminal: Terminal::new(TestBackend::new(width, height)).expect("test terminal"),
+            layout: TranscriptLayout::default(),
+        }
+    }
+
+    fn draw(&mut self, app: &mut AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        self.terminal.backend_mut().resize(width, height);
+        let layout = &mut self.layout;
+
+        self.terminal
+            .draw(|frame| render(frame, app, layout))
+            .expect("draw succeeds");
+
+        self.terminal.backend().buffer().clone()
+    }
+}
+
+fn first_grid_difference(
+    reused: &ratatui::buffer::Buffer,
+    fresh: &ratatui::buffer::Buffer,
+) -> Option<String> {
+    if reused.area != fresh.area {
+        return Some(format!(
+            "grid area differs: reused {:?}, fresh {:?}",
+            reused.area, fresh.area
+        ));
+    }
+
+    for y in 0..reused.area.height {
+        let mut skip_reused = 0_u16;
+        let mut skip_fresh = 0_u16;
+
+        for x in 0..reused.area.width {
+            let hidden_reused = skip_reused > 0;
+            let hidden_fresh = skip_fresh > 0;
+            skip_reused = skip_reused.saturating_sub(1);
+            skip_fresh = skip_fresh.saturating_sub(1);
+            let (Some(left), Some(right)) = (reused.cell((x, y)), fresh.cell((x, y))) else {
+                continue;
+            };
+
+            // A wide grapheme covers the next cell on both buffers; that cell
+            // is not independently visible on the terminal.
+            if hidden_reused && hidden_fresh {
+                continue;
+            }
+            if hidden_reused != hidden_fresh {
+                return Some(format!(
+                    "wide-glyph extent differs at ({x}, {y})\n  reused hidden: {hidden_reused}\n  fresh hidden:  {hidden_fresh}\n  reused row: {:?}\n  fresh row:  {:?}",
+                    row_text(reused, y),
+                    row_text(fresh, y)
+                ));
+            }
+            if left != right {
+                return Some(format!(
+                    "first differing cell ({x}, {y})\n  reused: {left:?}\n  fresh:  {right:?}\n  reused row: {:?}\n  fresh row:  {:?}",
+                    row_text(reused, y),
+                    row_text(fresh, y)
+                ));
+            }
+
+            let width = ratatui::text::Span::raw(left.symbol()).width().clamp(1, 2) as u16;
+            skip_reused = width.saturating_sub(1);
+            skip_fresh = width.saturating_sub(1);
+        }
+    }
+
+    None
+}
+
+fn assert_grids_match(
+    reused: &ratatui::buffer::Buffer,
+    fresh: &ratatui::buffer::Buffer,
+    width: u16,
+    height: u16,
+    step: &str,
+) {
+    if let Some(difference) = first_grid_difference(reused, fresh) {
+        panic!("{step} ({width}x{height}) left residue: {difference}");
+    }
+}
+
+fn assert_reused_grid_matches_fresh(
+    screen: &mut ReusedScreen,
+    app: &mut AppState,
+    width: u16,
+    height: u16,
+    step: &str,
+) {
+    let mut fresh_app = app.clone();
+    let mut fresh_layout = TranscriptLayout::default();
+    let reused = screen.draw(app, width, height);
+    let fresh = draw_buffer_with_layout(&mut fresh_app, &mut fresh_layout, width, height);
+
+    assert_grids_match(&reused, &fresh, width, height, step);
+}
+
+/// A fresh terminal layout primed at the tail and then scrolled by `scroll_up`,
+/// so a mid-history frame is compared against the same scroll offset instead of
+/// a fresh layout that falsely clamps it to the top.
+fn fresh_scrolled_grid(
+    app: &AppState,
+    width: u16,
+    height: u16,
+    scroll_up: usize,
+) -> (ratatui::buffer::Buffer, usize, usize) {
+    let mut fresh_app = app.clone();
+    let mut fresh_layout = TranscriptLayout::default();
+    fresh_app.scroll_down(usize::MAX);
+    let _ = draw_buffer_with_layout(&mut fresh_app, &mut fresh_layout, width, height);
+    fresh_app.scroll_up(scroll_up);
+    let target = fresh_app.transcript.scroll;
+    let buffer = draw_buffer_with_layout(&mut fresh_app, &mut fresh_layout, width, height);
+
+    (buffer, target, fresh_app.transcript.scroll)
+}
+
+fn keeps_intentional_glyphs(screen: &str) -> bool {
+    screen
+        .lines()
+        .any(|row| row.contains("KEEP") && row.contains('寬') && row.contains("e\u{301} a"))
+}
+
+/// A transcript line in the five-column gutter whose run of `x` cells ends in
+/// `a` at the content column `end`.
+fn has_x_line_ending_at(buffer: &ratatui::buffer::Buffer, end: u16) -> bool {
+    (0..buffer.area.height).any(|y| {
+        (5..end).all(|x| buffer.cell((x, y)).is_some_and(|cell| cell.symbol() == "x"))
+            && buffer
+                .cell((end, y))
+                .is_some_and(|cell| cell.symbol() == "a")
+    })
+}
+
+#[test]
+fn edge_repaint_reuses_clean_grid() {
+    use dx_core::event::{HistoryEntry, HistoryRole};
+
+    let mut app = state();
+    app.transcript.entries = vec![
+        // Fits the old 83-cell content column at 120 columns with the sidebar.
+        Entry::Assistant(format!("{}a", "x".repeat(82))),
+        // Fits the 113-cell content column once the 30-column sidebar is gone.
+        Entry::Assistant(format!("{}a", "x".repeat(112))),
+        // A short line ending in `a`, then CJK and a combining mark.
+        Entry::Assistant(format!("{}a", "x".repeat(39))),
+        Entry::Assistant("KEEP 寬 e\u{301} a".to_owned()),
+    ];
+
+    let mut reused = ReusedScreen::new(120, 30);
+
+    // Wide frame with lines ending in `a` at the content edge. The 113-cell
+    // line reaches the last content cell at column 117; the 83-cell line reaches
+    // the old sidebar-threshold content edge at column 87.
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "wide line ending in a");
+    let wide_buffer = reused.terminal.backend().buffer();
+    let wide = screen_text(wide_buffer);
+    assert!(wide.contains(&format!("{}a", "x".repeat(39))), "{wide}");
+    assert!(keeps_intentional_glyphs(&wide), "{wide}");
+    assert!(
+        has_x_line_ending_at(wide_buffer, 117),
+        "the 113-cell line does not end in `a` at column 117:\n{wide}"
+    );
+    assert!(
+        has_x_line_ending_at(wide_buffer, 87),
+        "the 83-cell line does not end in `a` at column 87:\n{wide}"
+    );
+
+    // A short line replaces the long ones, clearing the old edge cells. Shrink
+    // first so the reused layout invalidates, then append the scroll rows as a
+    // genuine continuation.
+    app.transcript.entries = vec![
+        Entry::User("selected prompt".to_owned(), dx_core::policy::Mode::Coding),
+        Entry::Assistant("short".to_owned()),
+        Entry::Assistant("KEEP 寬 e\u{301} a".to_owned()),
+    ];
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "short line after long");
+    let short = screen_text(reused.terminal.backend().buffer());
+    assert!(
+        short.lines().any(|row| row.trim() == "short"),
+        "the short line was not rendered:\n{short}"
+    );
+    assert!(keeps_intentional_glyphs(&short), "{short}");
+    app.transcript
+        .entries
+        .extend((0..48).map(|index| Entry::Assistant(format!("scroll row {index}"))));
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "scroll rows appended");
+
+    // Resize across the old sidebar width and height thresholds, and back.
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 100, 30, "narrow below old width");
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 18, "short below old height");
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "back across old threshold");
+
+    app.enter_rewind();
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "selection");
+    app.exit_rewind();
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "selection cleared");
+
+    // Return to the tail before scrolling up, so the next frame is genuinely
+    // mid-history rather than clamped at the top left by rewind selection.
+    app.scroll_down(usize::MAX);
+    assert_eq!(app.transcript.scroll, 0);
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "return to tail");
+    assert!(app.transcript.max_scroll > 10);
+
+    app.scroll_up(10);
+    assert_eq!(app.transcript.scroll, 10);
+    let (fresh_scroll, fresh_target, fresh_scroll_after) = fresh_scrolled_grid(&app, 120, 30, 10);
+    assert_eq!(fresh_target, 10);
+    let reused_scroll = reused.draw(&mut app, 120, 30);
+    assert_eq!(app.transcript.scroll, fresh_scroll_after);
+    assert!(app.transcript.scroll > 0 && app.transcript.scroll < app.transcript.max_scroll);
+    assert_grids_match(&reused_scroll, &fresh_scroll, 120, 30, "scroll");
+
+    let max_scroll = app.transcript.max_scroll;
+    app.scroll_up(usize::MAX);
+    assert_eq!(app.transcript.scroll, max_scroll);
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "scroll to top");
+    assert_eq!(app.transcript.scroll, max_scroll);
+    let top = screen_text(reused.terminal.backend().buffer());
+    assert!(keeps_intentional_glyphs(&top), "{top}");
+
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new("draft-secret"),
+        api_key_provider: Some("openrouter"),
+        ..Default::default()
+    });
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "login modal shown");
+    app.login.modal = None;
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 30, "login modal dismissed");
+
+    app.scroll_down(usize::MAX);
+    app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a1".to_owned(),
+        role: "worker".to_owned(),
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+    let member = app.agents.views[0].clone();
+    app.open_member(&member);
+    app.apply_event(UiControl::MemberHistory {
+        agent: "a1".to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: vec![HistoryEntry {
+            nested_audit: Vec::new(),
+            arguments: None,
+            role: HistoryRole::Assistant,
+            images: Vec::new(),
+            text: format!("{}a\nKEEP 寬 e\u{301} a", "m".repeat(72)),
+            tool: None,
+            status: None,
+            truncated: false,
+            call_id: None,
+            running: false,
+            delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
+        }],
+        usage: Vec::new(),
+        context: Default::default(),
+    });
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 25, "member view");
+    app.close_member();
+    assert_reused_grid_matches_fresh(&mut reused, &mut app, 120, 25, "back to session");
+}
+
+#[test]
+fn sidebar_removed_from_layout_commands_and_suggestions() {
+    use dx_core::provider::ReasoningEffort;
+    use dx_tui::bridge::{TaskView, TasksSnapshot, Versioned};
+
+    assert!(
+        !dx_tui::COMMANDS.iter().any(|spec| {
+            spec.name == "/sidebar" || spec.description.to_lowercase().contains("sidebar")
+        }),
+        "the sidebar command is still registered"
+    );
+    assert!(
+        dx_tui::suggestions("/side", &[], &[], &[], &ReasoningEffort::ALL, 0).is_empty(),
+        "the removed sidebar still completes"
+    );
+
+    let tasks = vec![
+        TaskView {
+            id: "t1".to_owned(),
+            title: "SIDEBAR-SENTINEL-TASK".to_owned(),
+            state: TaskState::InProgress,
+            blocked: false,
+            deps: Vec::new(),
+        },
+        TaskView {
+            id: "t2".to_owned(),
+            title: "SIDEBAR-DONE-TASK".to_owned(),
+            state: TaskState::Completed,
+            blocked: false,
+            deps: vec!["t1".to_owned()],
+        },
+    ];
+
+    for (width, height) in [(120_u16, 40_u16), (100, 30), (80, 24)] {
+        let mut app = state();
+        app.catalog.context_limit = Some(1_000_000);
+        app.usage.context_used = Some(370_040);
+        app.usage.cost_usd = Total::from(Decimal::parse("0.50").expect("decimal"));
+        app.apply_tasks(Versioned::new(
+            0,
+            TasksSnapshot {
+                tasks: tasks.clone(),
+            },
+        ));
+        app.apply_event(AgentEvent::TaskChanged {
+            id: "t3".to_owned(),
+            title: "SIDEBAR-LIVE-TASK".to_owned(),
+            state: TaskState::Pending,
+            blocked: true,
+        });
+
+        let screen = draw(&mut app, width, height);
+        for forbidden in [
+            "Context",
+            "Tasks (",
+            "SIDEBAR-SENTINEL-TASK",
+            "SIDEBAR-DONE-TASK",
+            "SIDEBAR-LIVE-TASK",
+            "New session",
+            "% used",
+        ] {
+            assert!(
+                !screen.contains(forbidden),
+                "width={width}: {forbidden:?} appeared:\n{screen}"
+            );
+        }
+        assert_eq!(app.transcript.area.width, width, "width={width}");
+
+        // Task snapshots still reach the activity state.
+        assert_eq!(
+            app.agents
+                .tasks
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t2", "t3"]
+        );
+        assert_eq!(app.agents.tasks[1].deps, ["t1"]);
+
+        app.set_input("/side".to_owned());
+        app.refresh_completions();
+        let suggestions = draw(&mut app, width, height);
+        assert!(
+            !suggestions.contains("/sidebar")
+                && !suggestions.contains("toggle the session sidebar"),
+            "width={width}: sidebar suggestion remained:\n{suggestions}"
+        );
+
+        app.set_input(String::new());
+        app.refresh_completions();
+        app.help = true;
+        let palette = draw(&mut app, width, height);
+        assert!(
+            !palette.contains("/sidebar") && !palette.contains("toggle the session sidebar"),
+            "width={width}: sidebar palette entry remained:\n{palette}"
+        );
+    }
+}
+
+fn drawer_agent(
+    id: &str,
+    name: &str,
+    status: ChildStatus,
+    role: &str,
+) -> dx_tui::bridge::AgentView {
+    dx_tui::bridge::AgentView {
+        id: id.to_owned(),
+        name: Some(name.to_owned()),
+        group: None,
+        role: role.to_owned(),
+        model: "drawer-model".to_owned(),
+        context_limit: None,
+        turns: 1,
+        queued: false,
+        status,
+        elapsed_ms: 1_000,
+        steps: 1,
+        swarm: Some("audit".to_owned()),
+        worktree: None,
+        branch: None,
+        report: None,
+    }
+}
+
+fn drawer_process(
+    id: &str,
+    command: &str,
+    state: ProcessState,
+    exit_code: Option<i32>,
+    total_bytes: u64,
+) -> dx_tui::bridge::ProcessView {
+    dx_tui::bridge::ProcessView {
+        session_generation: 0,
+        id: id.to_owned(),
+        command: command.to_owned(),
+        state,
+        exit_code,
+        signal: None,
+        elapsed_ms: 1_000,
+        total_bytes,
+        truncated: false,
+        output_incomplete: false,
+        cleanup_error: None,
+    }
+}
+
+fn drawer_fixture() -> AppState {
+    use dx_tui::bridge::{
+        AgentsSnapshot, McpActions, McpLifecycle, McpServerRow, McpSnapshot, ProcessSnapshot,
+        TaskView, TasksSnapshot, Versioned,
+    };
+
+    let mut app = state();
+    app.apply_agents(Versioned::new(
+        0,
+        AgentsSnapshot {
+            agents: vec![
+                drawer_agent("a1", "short", ChildStatus::Working, "agent-meta-short"),
+                drawer_agent(
+                    "a2",
+                    "很長的代理名稱測試",
+                    ChildStatus::Sleeping,
+                    "agent-meta-wide",
+                ),
+                drawer_agent(
+                    "a3",
+                    "a-very-long-agent-name",
+                    ChildStatus::Paused,
+                    "agent-meta-long",
+                ),
+            ],
+        },
+    ));
+    app.apply_tasks(Versioned::new(
+        0,
+        TasksSnapshot {
+            tasks: vec![
+                TaskView {
+                    id: "t1".to_owned(),
+                    title: "Short task".to_owned(),
+                    state: TaskState::InProgress,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+                TaskView {
+                    id: "t2".to_owned(),
+                    title: "很長的任務標題測試".to_owned(),
+                    state: TaskState::Pending,
+                    blocked: true,
+                    deps: vec!["t1".to_owned()],
+                },
+                TaskView {
+                    id: "t3".to_owned(),
+                    title: "a very long task title that must elide at narrow widths".to_owned(),
+                    state: TaskState::Completed,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+                TaskView {
+                    id: "t4".to_owned(),
+                    title: "Cancelled task".to_owned(),
+                    state: TaskState::Cancelled,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+            ],
+        },
+    ));
+    app.apply_processes(Versioned::new(
+        0,
+        ProcessSnapshot::Loaded {
+            processes: vec![
+                drawer_process("p-a", "short command", ProcessState::Running, None, 0),
+                drawer_process(
+                    "p-b",
+                    "很長的命令名稱測試",
+                    ProcessState::Exited,
+                    Some(0),
+                    12_345,
+                ),
+                drawer_process(
+                    "p-c",
+                    "a-very-long-process-command",
+                    ProcessState::Signalled,
+                    None,
+                    0,
+                ),
+                drawer_process("p-d", "crashed-command", ProcessState::Failed, None, 0),
+            ],
+        },
+    ));
+    app.apply_mcp(McpSnapshot::Ready {
+        servers: vec![
+            McpServerRow {
+                name: "short-srv".to_owned(),
+                state: McpLifecycle::Stopped,
+                tools: Vec::new(),
+                detail: "stopped by user".to_owned(),
+                generation: 1,
+                actions: McpActions {
+                    stop: false,
+                    resume: true,
+                },
+            },
+            McpServerRow {
+                name: "很長的伺服器名稱測試".to_owned(),
+                state: McpLifecycle::Running,
+                tools: vec!["alpha".to_owned(), "beta".to_owned()],
+                detail: String::new(),
+                generation: 1,
+                actions: McpActions {
+                    stop: true,
+                    resume: false,
+                },
+            },
+            McpServerRow {
+                name: "stop-srv".to_owned(),
+                state: McpLifecycle::Stopping { active_calls: 0 },
+                tools: Vec::new(),
+                detail: "draining".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+            McpServerRow {
+                name: "fail-srv".to_owned(),
+                state: McpLifecycle::Failed,
+                tools: Vec::new(),
+                detail: "start timed out after 12s".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+            McpServerRow {
+                name: "skip-srv".to_owned(),
+                state: McpLifecycle::Skipped,
+                tools: Vec::new(),
+                detail: "disabled in settings".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+        ],
+    });
+    app
+}
+
+fn status_cell_column(buffer: &ratatui::buffer::Buffer, status: &str) -> usize {
+    let mut matches = Vec::new();
+
+    for y in 0..buffer.area.height {
+        let text = row_text(buffer, y);
+        if !text.contains('┃') {
+            continue;
+        }
+        let Some(byte_index) = text.find(status) else {
+            continue;
+        };
+        let mut bytes = 0;
+
+        for x in 0..buffer.area.width {
+            if bytes == byte_index {
+                matches.push((y, x as usize));
+                break;
+            }
+            let symbol = buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" ");
+            bytes += symbol.len();
+            if bytes > byte_index {
+                break;
+            }
+        }
+    }
+
+    assert_eq!(
+        matches.len(),
+        1,
+        "status {status:?} appeared {matches:?} in:\n{}",
+        screen_text(buffer)
+    );
+    matches[0].1
+}
+
+#[test]
+fn drawer_tables_share_columns_and_show_hints() {
+    use dx_core::swarm::SwarmPhase;
+    use dx_tui::DownView;
+
+    let drawers = [
+        (
+            Some(DownView::Agents),
+            &["working", "sleeping", "paused"][..],
+            &["agent-meta-short", "agent-meta-wide", "agent-meta-long"][..],
+            &["Enter open", "m steer", "Esc"][..],
+        ),
+        (
+            Some(DownView::Processes),
+            &["running", "exited", "signalled", "failed"][..],
+            &["12345 B"][..],
+            &["Enter details", "s stop", "Esc"][..],
+        ),
+        (
+            Some(DownView::Tasks),
+            &["in progress", "pending", "completed", "cancelled"][..],
+            &["after t1"][..],
+            &["Enter details", "Esc"][..],
+        ),
+        (
+            Some(DownView::Mcp),
+            &["stopped", "running", "stopping", "failed", "skipped"][..],
+            &["2 tools"][..],
+            &["Enter details", "r resume", "Esc"][..],
+        ),
+        (
+            None,
+            &["idle", "working", "sleeping", "paused"][..],
+            &["drawer-model"][..],
+            &["Enter open", "Tab", "Esc"][..],
+        ),
+    ];
+
+    for width in [80_u16, 36] {
+        let mut columns = Vec::new();
+        for (view, statuses, meta, hints) in drawers {
+            let mut app = drawer_fixture();
+            if let Some(view) = view {
+                app.open_activity(view);
+            } else {
+                app.apply_event(AgentEvent::SwarmStarted {
+                    name: "audit".to_owned(),
+                    budget_usd: "5".to_owned(),
+                });
+                let (commands, _rx) = dx_tui::bridge::command_channel();
+                dx_tui::open_board(&mut app);
+                dx_tui::Board::key(&mut app, ratatui::crossterm::event::KeyCode::Tab, &commands);
+            }
+            let buffer = draw_buffer(&mut app, width, 34);
+            let screen = screen_text(&buffer);
+            let found: Vec<_> = statuses
+                .iter()
+                .map(|status| status_cell_column(&buffer, status))
+                .collect();
+            assert!(
+                found.windows(2).all(|pair| pair[0] == pair[1]),
+                "status columns differ for {view:?} at {width}: {found:?}\n{screen}"
+            );
+            columns.push(found[0]);
+            for expected in hints {
+                assert!(
+                    screen.contains(expected),
+                    "missing hint {expected:?} at width {width}:\n{screen}"
+                );
+            }
+            if width == 80 {
+                assert!(
+                    screen.contains("Esc close"),
+                    "wide drawer hint lost Esc close:\n{screen}"
+                );
+            } else {
+                assert!(
+                    !screen.contains("1.0s"),
+                    "elapsed time survived at width 36:\n{screen}"
+                );
+                match view {
+                    Some(DownView::Processes) => assert!(
+                        screen.contains("short command") && screen.contains("crashed-command"),
+                        "narrow process drawer hid the command:\n{screen}"
+                    ),
+                    Some(DownView::Tasks) => assert!(
+                        screen.contains("Short task") && screen.contains("Cancelled task"),
+                        "narrow task drawer hid the title:\n{screen}"
+                    ),
+                    _ => {}
+                }
+            }
+            for expected in meta {
+                if width == 80 {
+                    assert!(
+                        screen.contains(expected),
+                        "missing metadata {expected:?} at width 80:\n{screen}"
+                    );
+                } else {
+                    assert!(
+                        !screen.contains(expected),
+                        "metadata {expected:?} survived at width 36:\n{screen}"
+                    );
+                }
+            }
+        }
+        assert!(
+            columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "drawers do not share the status column at {width}: {columns:?}"
+        );
+    }
+
+    // The rail follows the composer's mode color for attached drawers.
+    let theme = dx_tui::Theme::fixed();
+    for (label, mode, phase, expected) in [
+        ("coding", dx_core::policy::Mode::Coding, None, theme.accent),
+        ("plan", dx_core::policy::Mode::Plan, None, theme.warning),
+        (
+            "swarm",
+            dx_core::policy::Mode::Coding,
+            Some(SwarmPhase::Live),
+            theme.title,
+        ),
+    ] {
+        let mut app = drawer_fixture();
+        app.header.mode = mode;
+        if let Some(phase) = phase {
+            app.apply_event(AgentEvent::SwarmStarted {
+                name: "audit".to_owned(),
+                budget_usd: "5".to_owned(),
+            });
+            assert_eq!(phase, SwarmPhase::Live);
+        }
+        app.open_activity(DownView::Processes);
+        let buffer = draw_buffer(&mut app, 80, 34);
+        let y = row_containing(&buffer, "Processes");
+        let x = (0..buffer.area.width)
+            .find(|&x| buffer.cell((x, y)).is_some_and(|cell| cell.symbol() == "┃"))
+            .unwrap_or_else(|| panic!("no drawer rail for {label}:\n{}", screen_text(&buffer)));
+        assert_eq!(
+            buffer.cell((x, y)).expect("rail").fg,
+            expected,
+            "{label} drawer rail"
+        );
+    }
+}
+
+#[test]
+fn render_tasks_and_mcp_drawer_rows() {
+    use dx_tui::DownView;
+    use dx_tui::bridge::{
+        McpActions, McpLifecycle, McpServerRow, McpSnapshot, TaskView, TasksSnapshot, Versioned,
+    };
+
+    // Tasks render status and title in the list, and failed/skipped MCP servers
+    // stay safe and non-actionable in the MCP drawer.
+    let mut tasks = state();
+    tasks.apply_tasks(Versioned::new(
+        0,
+        TasksSnapshot {
+            tasks: vec![
+                TaskView {
+                    id: "t1".to_owned(),
+                    title: "Write parser".to_owned(),
+                    state: TaskState::InProgress,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+                TaskView {
+                    id: "t2".to_owned(),
+                    title: "Test rendering".to_owned(),
+                    state: TaskState::Pending,
+                    blocked: true,
+                    deps: vec!["t1".to_owned()],
+                },
+                TaskView {
+                    id: "t3".to_owned(),
+                    title: "Ship it".to_owned(),
+                    state: TaskState::Completed,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+                TaskView {
+                    id: "t4".to_owned(),
+                    title: "Drop old path".to_owned(),
+                    state: TaskState::Cancelled,
+                    blocked: false,
+                    deps: Vec::new(),
+                },
+            ],
+        },
+    ));
+    tasks.open_activity(DownView::Tasks);
+    let screen = draw(&mut tasks, 80, 30);
+    for expected in [
+        "Tasks",
+        "Write parser",
+        "in progress",
+        "Test rendering",
+        "pending",
+        "Ship it",
+        "completed",
+        "Drop old path",
+        "cancelled",
+        "#t1",
+        "after t1",
+        "Enter details",
+    ] {
+        assert!(screen.contains(expected), "missing {expected}: {screen}");
+    }
+    assert!(!screen.contains("s stop") && !screen.contains("r resume"));
+
+    let mut mcp = state();
+    mcp.apply_mcp(McpSnapshot::Pending);
+    mcp.open_activity(DownView::Mcp);
+    let pending = draw(&mut mcp, 80, 30);
+    assert!(pending.contains("starting MCP servers"), "{pending}");
+    assert!(!pending.contains("s stop") && !pending.contains("r resume"));
+
+    mcp.apply_mcp(McpSnapshot::Ready {
+        servers: Vec::new(),
+    });
+    let empty = draw(&mut mcp, 80, 30);
+    assert!(empty.contains("No MCP servers configured"), "{empty}");
+
+    mcp.apply_mcp(McpSnapshot::Ready {
+        servers: vec![
+            McpServerRow {
+                name: "skip-srv".to_owned(),
+                state: McpLifecycle::Skipped,
+                tools: Vec::new(),
+                detail: "disabled in settings".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+            McpServerRow {
+                name: "fail-srv".to_owned(),
+                state: McpLifecycle::Failed,
+                tools: Vec::new(),
+                detail: "start timed out after 12s".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+            McpServerRow {
+                name: "stop-srv".to_owned(),
+                state: McpLifecycle::Stopping { active_calls: 0 },
+                tools: vec!["drain".to_owned()],
+                detail: "draining active calls".to_owned(),
+                generation: 1,
+                actions: McpActions::default(),
+            },
+        ],
+    });
+    let screen = draw(&mut mcp, 80, 30);
+    for expected in ["skipped", "failed", "stopping", "1 tool"] {
+        assert!(screen.contains(expected), "missing {expected}: {screen}");
+    }
+    for forbidden in ["s stop", "r resume"] {
+        assert!(!screen.contains(forbidden), "{forbidden} in {screen}");
+    }
+}
+
+fn render_member_agent(
+    id: &str,
+    name: &str,
+    status: ChildStatus,
+    model: &str,
+    context_limit: Option<u64>,
+) -> dx_tui::bridge::AgentView {
+    dx_tui::bridge::AgentView {
+        id: id.to_owned(),
+        name: Some(name.to_owned()),
+        group: None,
+        role: "worker".to_owned(),
+        model: model.to_owned(),
+        context_limit,
+        turns: 1,
+        queued: false,
+        status,
+        elapsed_ms: 1_000,
+        steps: 1,
+        swarm: None,
+        worktree: None,
+        branch: None,
+        report: None,
+    }
+}
+
+fn finish_member_history(app: &mut AppState, agent: &str) {
+    app.apply_event(UiControl::MemberHistory {
+        agent: agent.to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: Vec::new(),
+        usage: Vec::new(),
+        context: Default::default(),
+    });
+}
+
+fn member_footer_usage_event(
+    agent: &str,
+    request: &str,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cost: Option<&str>,
+) -> AgentEvent {
+    AgentEvent::AgentEvent {
+        agent: agent.to_owned(),
+        event: Box::new(AgentEvent::UsageRecorded {
+            request_id: request.to_owned(),
+            model: "openrouter/member-model".to_owned(),
+            agent: agent.to_owned(),
+            kind: dx_core::event::UsageKind::Turn,
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd: cost.map(str::to_owned),
+            generation_id: None,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        }),
+    }
+}
+
+fn footer_text_from_screen(screen: &str) -> String {
+    screen
+        .trim_end()
+        .lines()
+        .last()
+        .expect("the footer row")
+        .to_owned()
+}
+
+fn first_cell_column(buffer: &ratatui::buffer::Buffer, y: u16, symbol: &str) -> Option<u16> {
+    (0..buffer.area.width).find(|&x| {
+        buffer
+            .cell((x, y))
+            .is_some_and(|cell| cell.symbol() == symbol)
+    })
+}
+
+#[test]
+fn member_footer_uses_member_limits_and_totals() {
+    let mut app = state();
+    app.catalog.context_limit = Some(1_000_000);
+    app.apply_event(AgentEvent::UsageRecorded {
+        request_id: "root-1".to_owned(),
+        model: "openrouter/test-model".to_owned(),
+        agent: "root".to_owned(),
+        kind: dx_core::event::UsageKind::Turn,
+        input_tokens: Some(143_000),
+        output_tokens: Some(1_700),
+        cost_usd: Some("0.0031".to_owned()),
+        generation_id: None,
+        cache_read_tokens: Some(86_400),
+        cache_write_tokens: Some(13_600),
+        reasoning_tokens: None,
+    });
+    let member = render_member_agent(
+        "a-ui",
+        "ui",
+        ChildStatus::Sleeping,
+        "openrouter/member-model",
+        Some(400_000),
+    );
+    app.agents.views = vec![member.clone()];
+
+    let root_footer = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert!(root_footer.contains("14.5%"), "{root_footer}");
+    assert!(root_footer.contains("CH60.4%"), "{root_footer}");
+    assert!(root_footer.contains("<\u{24}0.01"), "{root_footer}");
+    let root_compact = footer_text_from_screen(&draw(&mut app, 36, 24));
+    assert!(root_compact.contains("14.5%/1.0M"), "{root_compact}");
+    assert!(!root_compact.contains("$0.0031"), "{root_compact}");
+
+    app.open_member(&member);
+    finish_member_history(&mut app, "a-ui");
+    app.apply_event(member_footer_usage_event(
+        "a-ui",
+        "m1",
+        Some(8_000),
+        Some(10),
+        Some(4_000),
+        Some("0.20"),
+    ));
+    app.apply_event(member_footer_usage_event(
+        "a-ui",
+        "m2",
+        Some(8_000),
+        Some(10),
+        Some(4_000),
+        None,
+    ));
+
+    let member_footer = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert!(member_footer.contains("2.0%"), "{member_footer}");
+    assert!(member_footer.contains("8.0k (2.0%)"), "{member_footer}");
+    assert!(member_footer.contains("\u{2191}16k"), "{member_footer}");
+    assert!(member_footer.contains("\u{2193}20"), "{member_footer}");
+    assert!(member_footer.contains("CH50.0%"), "{member_footer}");
+    assert!(member_footer.contains("$0.20+"), "{member_footer}");
+    assert!(!member_footer.contains("14.5%"), "{member_footer}");
+    assert!(!member_footer.contains("143k"), "{member_footer}");
+    assert!(!member_footer.contains("CH60.4%"), "{member_footer}");
+    assert!(!member_footer.contains("<\u{24}0.01"), "{member_footer}");
+    let member_compact = footer_text_from_screen(&draw(&mut app, 36, 24));
+    assert!(member_compact.contains("2.0%/400k"), "{member_compact}");
+    assert!(!member_compact.contains("14.5%/1.0M"), "{member_compact}");
+
+    // Returning to the root restores its own footer byte for byte.
+    app.close_member();
+    let root_back = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert_eq!(root_back, root_footer);
+
+    // Reproject the member's own totals and prove a root update stays out.
+    app.open_member(&member);
+    finish_member_history(&mut app, "a-ui");
+    app.apply_event(member_footer_usage_event(
+        "a-ui",
+        "m1",
+        Some(8_000),
+        Some(10),
+        Some(4_000),
+        Some("0.20"),
+    ));
+    app.apply_event(member_footer_usage_event(
+        "a-ui",
+        "m2",
+        Some(8_000),
+        Some(10),
+        Some(4_000),
+        None,
+    ));
+    let reopened_footer = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert_eq!(reopened_footer, member_footer);
+    app.apply_event(AgentEvent::UsageRecorded {
+        request_id: "root-2".to_owned(),
+        model: "openrouter/test-model".to_owned(),
+        agent: "root".to_owned(),
+        kind: dx_core::event::UsageKind::Turn,
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(0),
+        cost_usd: Some("9.99".to_owned()),
+        generation_id: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+    });
+    let after_root = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert_eq!(after_root, member_footer);
+    app.close_member();
+    let root_changed = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert!(root_changed.contains("100.0%"), "{root_changed}");
+    assert!(!root_changed.contains("2.0%"), "{root_changed}");
+    assert!(!root_changed.contains("$0.20+"), "{root_changed}");
+
+    // An unknown member limit never borrows the root percentage or window.
+    let unknown = render_member_agent(
+        "a-ui",
+        "ui",
+        ChildStatus::Sleeping,
+        "openrouter/member-model",
+        None,
+    );
+    app.agents.views = vec![unknown.clone()];
+    app.open_member(&unknown);
+    finish_member_history(&mut app, "a-ui");
+    app.apply_event(member_footer_usage_event(
+        "a-ui",
+        "m1",
+        Some(8_000),
+        Some(10),
+        Some(4_000),
+        Some("0.20"),
+    ));
+    let unknown_footer = footer_text_from_screen(&draw(&mut app, 110, 24));
+    assert!(unknown_footer.contains("8.0k"), "{unknown_footer}");
+    assert!(unknown_footer.contains("CH50.0%"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("0.8%"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("2.0%"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("14.5%"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("/1.0M"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("400k"), "{unknown_footer}");
+    let unknown_compact = footer_text_from_screen(&draw(&mut app, 36, 24));
+    assert!(!unknown_compact.contains('%'), "{unknown_compact}");
+    assert!(!unknown_compact.contains("1.0M"), "{unknown_compact}");
+    assert!(!unknown_compact.contains("400k"), "{unknown_compact}");
+}
+
+#[test]
+fn member_destination_prefix_and_suggestion_alignment() {
+    use dx_core::policy::Mode;
+    use dx_tui::edit::Edit;
+
+    // A wide, non-ASCII member name: the `@name ` destination stays beside the
+    // draft as chrome, with no arrow and no padding inside the editable text.
+    let mut app = state();
+    let member = render_member_agent(
+        "a-test",
+        "\u{6d4b}\u{8bd5}",
+        ChildStatus::Sleeping,
+        "openrouter/member-model",
+        Some(400_000),
+    );
+    app.agents.views = vec![member.clone()];
+    app.open_member(&member);
+    finish_member_history(&mut app, "a-test");
+    app.set_input("hello");
+
+    let buffer = draw_buffer(&mut app, 80, 24);
+    let screen = screen_text(&buffer);
+    assert!(!screen.contains("\u{2192} @"), "{screen}");
+    assert!(!screen.contains("viewing @"), "{screen}");
+    assert_eq!(app.input(), "hello");
+    assert_eq!(
+        app.member.as_ref().expect("member view").destination(),
+        "@\u{6d4b}\u{8bd5} "
+    );
+    let composer_y = row_containing(&buffer, "hello");
+    assert_eq!(first_cell_column(&buffer, composer_y, "@"), Some(4));
+    assert_eq!(first_cell_column(&buffer, composer_y, "\u{6d4b}"), Some(5));
+    assert_eq!(first_cell_column(&buffer, composer_y, "h"), Some(10));
+
+    // Wrapping and line motion use the same measured column after the prefix.
+    app.set_input("a".repeat(30));
+    let buffer = draw_buffer(&mut app, 40, 24);
+    let first_y = row_containing(&buffer, "a");
+    assert_eq!(row_text(&buffer, first_y).matches('a').count(), 27);
+    assert_eq!(first_cell_column(&buffer, first_y, "a"), Some(10));
+    assert_eq!(row_text(&buffer, first_y + 1).matches('a').count(), 3);
+    assert_eq!(first_cell_column(&buffer, first_y + 1, "a"), Some(10));
+    app.edit_input(Edit::LineStart);
+    assert_eq!(app.input_editor().cursor(), 27);
+    app.edit_input(Edit::LineEnd);
+    assert_eq!(app.input_editor().cursor(), 30);
+
+    // Pasted wide text lands after the same prefix and wraps by cells.
+    app.clear_input();
+    app.paste_input(&"\u{6d4b}".repeat(15));
+    assert_eq!(app.input(), "\u{6d4b}".repeat(15));
+    let buffer = draw_buffer(&mut app, 40, 24);
+    let rows: Vec<u16> = (0..buffer.area.height)
+        .filter(|&y| {
+            buffer
+                .cell((10, y))
+                .is_some_and(|cell| cell.symbol() == "\u{6d4b}")
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "{}", screen_text(&buffer));
+    let pasted_in_row = |y: u16| {
+        (10..buffer.area.width)
+            .filter(|&x| {
+                buffer
+                    .cell((x, y))
+                    .is_some_and(|cell| cell.symbol() == "\u{6d4b}")
+            })
+            .count()
+    };
+    assert_eq!(pasted_in_row(rows[0]), 13);
+    assert_eq!(pasted_in_row(rows[1]), 2);
+
+    // Suggestions share the draft's measured origin, including wide glyphs.
+    app.set_input("/pl");
+    app.refresh_completions();
+    let buffer = draw_buffer(&mut app, 60, 24);
+    let composer = (0..buffer.area.height)
+        .find(|&y| {
+            let row = row_text(&buffer, y);
+            row.contains("/pl") && !row.contains("/plan")
+        })
+        .expect("composer row");
+    let suggestion = row_containing(&buffer, "/plan");
+    let draft_col = first_cell_column(&buffer, composer, "/").expect("draft slash");
+    let label_col = first_cell_column(&buffer, suggestion, "/").expect("suggestion slash");
+    assert_eq!(draft_col, label_col, "{}", screen_text(&buffer));
+    assert!(first_cell_column(&buffer, composer, "@").is_some_and(|at| at < draft_col));
+
+    // Mention completion rows share the same measured text column after the
+    // non-ASCII destination.
+    app.apply_files(dx_tui::bridge::ProjectFilesSnapshot {
+        loaded: true,
+        files: vec!["src/main.rs".to_owned()],
+    });
+    app.set_input("look at @src/ma");
+    app.refresh_completions();
+    let buffer = draw_buffer(&mut app, 80, 24);
+    let screen = screen_text(&buffer);
+    let mention_composer = row_containing(&buffer, "look at @src/ma");
+    let mention_row = row_containing(&buffer, "src/main.rs");
+    let draft_col = first_cell_column(&buffer, mention_composer, "l").expect("draft start");
+    let mention_col = first_cell_column(&buffer, mention_row, "s").expect("mention label");
+    assert_eq!(draft_col, 10, "{screen}");
+    assert_eq!(mention_col, draft_col, "{screen}");
+    assert!(
+        screen.contains("Tab complete · Enter accept · Esc dismiss"),
+        "{screen}"
+    );
+
+    // Both swarm modes show the purple swarm title on root and member views.
+    let theme = app.theme;
+    let mut swarm_app = state();
+    swarm_app.apply_event(AgentEvent::SwarmStarted {
+        name: "audit".to_owned(),
+        budget_usd: "5".to_owned(),
+    });
+    let swarm_member = render_member_agent(
+        "a-ui",
+        "ui",
+        ChildStatus::Sleeping,
+        "openrouter/member-model",
+        Some(400_000),
+    );
+    swarm_app.agents.views = vec![swarm_member.clone()];
+    for (label, mode, expected) in [
+        ("coding", Mode::Coding, "Swarm (coding)"),
+        ("plan", Mode::Plan, "Swarm (plan)"),
+    ] {
+        swarm_app.header.mode = mode;
+        swarm_app.close_member();
+        let buffer = draw_buffer(&mut swarm_app, 100, 30);
+        let y = row_containing(&buffer, expected);
+        let x = first_cell_column(&buffer, y, "S").expect("swarm title");
+        assert_eq!(buffer.cell((x, y)).unwrap().fg, theme.title, "{label}");
+        let rail = first_cell_column(&buffer, y, "\u{2503}").expect("composer rail");
+        assert_eq!(buffer.cell((rail, y)).unwrap().fg, theme.title, "{label}");
+
+        swarm_app.open_member(&swarm_member);
+        finish_member_history(&mut swarm_app, "a-ui");
+        let buffer = draw_buffer(&mut swarm_app, 100, 30);
+        let y = row_containing(&buffer, expected);
+        let x = first_cell_column(&buffer, y, "S").expect("member swarm title");
+        assert_eq!(
+            buffer.cell((x, y)).unwrap().fg,
+            theme.title,
+            "member {label}"
+        );
+    }
+
+    // Footer hints: idle path, busy interrupt, member back, and no stale nav
+    // when there is no destination. Narrow screens shed the nav hint before
+    // the required action.
+    let mut root = state();
+    let roster_agent = render_member_agent(
+        "a-ui",
+        "ui",
+        ChildStatus::Sleeping,
+        "openrouter/member-model",
+        Some(400_000),
+    );
+    root.agents.views = vec![roster_agent.clone()];
+    let idle = footer_text_from_screen(&draw(&mut root, 110, 24));
+    assert!(
+        idle.contains("/work/project/sub (main) \u{00b7} \u{2193} subagents"),
+        "{idle}"
+    );
+    root.apply_event(AgentEvent::TurnStarted { turn: 1 });
+    let busy = footer_text_from_screen(&draw(&mut root, 110, 24));
+    assert!(
+        busy.contains("esc interrupt \u{00b7} \u{2193} subagents"),
+        "{busy}"
+    );
+    assert!(!busy.contains("/work/project/sub"), "{busy}");
+    root.open_member(&roster_agent);
+    finish_member_history(&mut root, "a-ui");
+    let member_hint = footer_text_from_screen(&draw(&mut root, 110, 24));
+    assert!(
+        member_hint.contains("esc back \u{00b7} \u{2193} subagents"),
+        "{member_hint}"
+    );
+    assert!(!member_hint.contains("esc interrupt"), "{member_hint}");
+
+    let mut empty = state();
+    let empty_idle = footer_text_from_screen(&draw(&mut empty, 110, 24));
+    assert!(!empty_idle.contains("\u{2193} subagents"), "{empty_idle}");
+    assert!(
+        empty_idle.contains("/work/project/sub (main)"),
+        "{empty_idle}"
+    );
+    empty.apply_event(AgentEvent::TurnStarted { turn: 1 });
+    let empty_busy = footer_text_from_screen(&draw(&mut empty, 110, 24));
+    assert!(!empty_busy.contains("\u{2193} subagents"), "{empty_busy}");
+    assert!(empty_busy.contains("esc interrupt"), "{empty_busy}");
+
+    // Process-only sessions have no Down destination and no navigation hint;
+    // adding an agent restores both. A member without a roster entry has no
+    // picker either.
+    let mut process_only = state();
+    process_only.apply_event(UiControl::ProcessSnapshot {
+        entries: vec!["process-1 running watch".to_owned()],
+    });
+    assert!(process_only.down_view().is_none());
+    let process_footer = footer_text_from_screen(&draw(&mut process_only, 110, 24));
+    assert!(
+        !process_footer.contains("\u{2193} subagents"),
+        "{process_footer}"
+    );
+    process_only.agents.views = vec![roster_agent.clone()];
+    assert!(process_only.down_view().is_some());
+    let agent_footer = footer_text_from_screen(&draw(&mut process_only, 110, 24));
+    assert!(
+        agent_footer.contains("\u{2193} subagents"),
+        "{agent_footer}"
+    );
+
+    let mut member_only = state();
+    member_only.open_member(&roster_agent);
+    assert!(member_only.down_view().is_none());
+    let member_only_footer = footer_text_from_screen(&draw(&mut member_only, 110, 24));
+    assert!(
+        member_only_footer.contains("esc back"),
+        "{member_only_footer}"
+    );
+    assert!(
+        !member_only_footer.contains("\u{2193} subagents"),
+        "{member_only_footer}"
+    );
+
+    let mut narrow = state();
+    narrow.catalog.context_limit = Some(400_000);
+    narrow.usage.context_used = Some(8_000);
+    narrow.agents.views = vec![roster_agent.clone()];
+    narrow.apply_event(AgentEvent::TurnStarted { turn: 1 });
+    let narrow_busy = footer_text_from_screen(&draw(&mut narrow, 28, 24));
+    assert!(narrow_busy.contains("esc interrupt"), "{narrow_busy}");
+    assert!(!narrow_busy.contains("\u{2193} subagents"), "{narrow_busy}");
+    assert!(narrow_busy.contains("2.0%/400k"), "{narrow_busy}");
+    narrow.open_member(&roster_agent);
+    finish_member_history(&mut narrow, "a-ui");
+    narrow.apply_event(member_footer_usage_event(
+        "a-ui",
+        "n1",
+        Some(8_000),
+        Some(0),
+        None,
+        Some("0.20"),
+    ));
+    let narrow_member = footer_text_from_screen(&draw(&mut narrow, 28, 24));
+    assert!(narrow_member.contains("esc back"), "{narrow_member}");
+    assert!(
+        !narrow_member.contains("\u{2193} subagents"),
+        "{narrow_member}"
+    );
+    assert!(narrow_member.contains("2.0%/400k"), "{narrow_member}");
+
+    // No roster, swarm line, viewing banner, or the blank rows they reserved.
+    let mut plain = state();
+    plain.transcript.entries = (0..40)
+        .map(|index| Entry::Assistant(format!("answer {index}")))
+        .collect();
+    let _ = draw(&mut plain, 80, 24);
+    let plain_height = plain.transcript.area.height;
+
+    let mut member_app = plain.clone();
+    member_app.agents.views = vec![roster_agent.clone()];
+    member_app.open_member(&roster_agent);
+    member_app.apply_event(UiControl::MemberHistory {
+        agent: "a-ui".to_owned(),
+        session_id: "session-1".to_owned(),
+        entries: (0..40)
+            .map(|index| dx_core::event::HistoryEntry {
+                nested_audit: Vec::new(),
+                role: dx_core::event::HistoryRole::Assistant,
+                text: format!("member answer {index}"),
+                images: Vec::new(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: false,
+                call_id: None,
+                running: false,
+                delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
+            })
+            .collect(),
+        usage: Vec::new(),
+        context: Default::default(),
+    });
+    let member_screen = draw(&mut member_app, 80, 24);
+    assert!(!member_screen.contains("viewing @"), "{member_screen}");
+    assert!(!member_screen.contains("swarm \u{00b7}"), "{member_screen}");
+    assert!(!member_screen.contains("@ui \u{00b7} "), "{member_screen}");
+    assert_eq!(
+        member_app.member.as_ref().unwrap().transcript.area.height,
+        plain_height,
+        "the member view reserved banner or status rows"
+    );
+
+    let mut swarm_app = plain.clone();
+    swarm_state(&mut swarm_app);
+    swarm_app.agents.views = vec![roster_agent.clone()];
+    let swarm_screen = draw(&mut swarm_app, 80, 24);
+    assert!(!swarm_screen.contains("swarm \u{00b7} "), "{swarm_screen}");
+    assert!(!swarm_screen.contains("\u{2193} board"), "{swarm_screen}");
+    assert!(!swarm_screen.contains("@ui \u{00b7} "), "{swarm_screen}");
+    assert_eq!(
+        swarm_app.transcript.area.height, plain_height,
+        "the swarm row reserved a blank row"
+    );
+
+    let mut progress_app = plain.clone();
+    swarm_state(&mut progress_app);
+    progress_app.apply_event(AgentEvent::AgentSpawned {
+        agent: "a1".to_owned(),
+        role: "worker".to_owned(),
+        isolation: "shared".to_owned(),
+        worktree: None,
+    });
+    let progress_screen = draw(&mut progress_app, 90, 24);
+    assert!(
+        !progress_screen.contains("swarm \u{00b7} "),
+        "{progress_screen}"
+    );
+    assert!(
+        !progress_screen.contains("@a1 \u{00b7} "),
+        "{progress_screen}"
+    );
+    assert!(
+        progress_screen.contains("1 agent working"),
+        "real turn progress was removed: {progress_screen}"
+    );
+}
+
+#[test]
+fn rewind_footer_hint_never_clipped_across_widths() {
+    use dx_core::policy::Mode;
+
+    for with_usage in [false, true] {
+        // The footer shares the composer's two-column gutters, so terminal
+        // widths 44 and 64 give the footer content widths 40 and 60.
+        for width in [44_u16, 64] {
+            let mut app = state();
+            app.transcript.entries = vec![
+                Entry::User("first prompt".to_owned(), Mode::Coding),
+                Entry::Assistant("first reply".to_owned()),
+                Entry::User("second prompt".to_owned(), Mode::Coding),
+                Entry::Assistant("second reply".to_owned()),
+            ];
+            if with_usage {
+                app.catalog.context_limit = Some(1_000_000);
+                app.usage.input_tokens = Total::from(143_000);
+                app.usage.output_tokens = Total::from(1_700);
+                app.usage.cache_hit_rate = Some(0.604);
+                app.usage.context_used = Some(144_700);
+                app.usage.cost_usd = Total::from(Decimal::parse("0.31").expect("decimal"));
+            }
+            app.enter_rewind();
+
+            let footer = footer_text_from_screen(&draw(&mut app, width, 24));
+            assert!(
+                footer.contains("↑↓ choose · Enter rewind · Esc cancel"),
+                "width={width} usage={with_usage}: {footer}"
+            );
+        }
+    }
+}
+
+#[test]
+fn drawer_accents_follow_composer_tint() {
+    use dx_core::metrics::UsageScope;
+    use dx_tui::DownView;
+    use dx_tui::bridge::{CatalogSnapshot, TuiCommand, UiControl};
+    use ratatui::style::Modifier;
+
+    let theme = dx_tui::Theme::fixed();
+    let row_col_of = |buffer: &ratatui::buffer::Buffer, y: u16, needle: &str| -> u16 {
+        let row = row_text(buffer, y);
+        let byte = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?}: {row}"));
+        ratatui::text::Span::raw(&row[..byte]).width() as u16
+    };
+    let find_row = |buffer: &ratatui::buffer::Buffer, needle: &str| -> u16 {
+        (0..buffer.area.height)
+            .find(|&y| row_text(buffer, y).contains(needle))
+            .unwrap_or_else(|| panic!("no row for {needle:?}:\n{}", screen_text(buffer)))
+    };
+    let row_meter_colors =
+        |buffer: &ratatui::buffer::Buffer, y: u16| -> Vec<ratatui::style::Color> {
+            (0..buffer.area.width)
+                .filter_map(|x| {
+                    buffer
+                        .cell((x, y))
+                        .filter(|cell| ["█", "▓", "▒", "░"].contains(&cell.symbol()))
+                        .map(|cell| cell.fg)
+                })
+                .collect()
+        };
+
+    for (label, mode, swarm, expected) in [
+        ("coding", dx_core::policy::Mode::Coding, false, theme.accent),
+        ("plan", dx_core::policy::Mode::Plan, false, theme.warning),
+        ("swarm", dx_core::policy::Mode::Coding, true, theme.title),
+    ] {
+        let mut app = state();
+        app.header.mode = mode;
+        if swarm {
+            app.apply_event(AgentEvent::SwarmStarted {
+                name: "audit".to_owned(),
+                budget_usd: "5".to_owned(),
+            });
+        }
+
+        // /usage: scope tabs, section tabs, table meters, context accent,
+        // history today column.
+        let (commands, mut rx) = dx_tui::bridge::command_channel();
+        app.open_usage_panel(&commands);
+        let mut panel_generation = 0;
+        let mut request_generation = 0;
+        let mut scope = None;
+        while let Ok(command) = rx.try_recv() {
+            if let TuiCommand::UsageSnapshot {
+                panel_generation: panel,
+                request_generation: request,
+                scope: requested,
+            } = command
+            {
+                panel_generation = panel;
+                request_generation = request;
+                scope = Some(requested);
+            }
+        }
+        let scope = scope.expect("usage snapshot request");
+        app.apply_event(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+            result: Ok(Box::new(fixture_snapshot(
+                UsageScope::Session {
+                    session_id: "session-1".to_owned(),
+                },
+                14,
+                42_000,
+                "0.18",
+            ))),
+        });
+        let buffer = draw_buffer(&mut app, 160, 80);
+        let header = find_row(&buffer, "Usage");
+        let session = buffer
+            .cell((row_col_of(&buffer, header, "Session"), header))
+            .expect("session tab");
+        assert_eq!(session.fg, expected, "{label}: Session tab");
+        assert_eq!(session.bg, theme.element, "{label}: Session tab bg");
+        assert!(
+            session.modifier.contains(Modifier::BOLD),
+            "{label}: Session tab bold"
+        );
+        let all = buffer
+            .cell((row_col_of(&buffer, header, "All time"), header))
+            .expect("all time tab");
+        assert_eq!(all.fg, theme.dim, "{label}: All time inactive");
+        assert_eq!(all.bg, theme.raised, "{label}: All time bg");
+
+        let sections = find_row(&buffer, "Overview");
+        let active = buffer
+            .cell((row_col_of(&buffer, sections, "Overview"), sections))
+            .expect("overview tab");
+        assert_eq!(active.fg, expected, "{label}: Overview tab");
+        assert_eq!(active.bg, theme.element, "{label}: Overview bg");
+        assert!(
+            active.modifier.contains(Modifier::BOLD),
+            "{label}: Overview bold"
+        );
+        assert_eq!(
+            buffer
+                .cell((row_col_of(&buffer, sections, "Models"), sections))
+                .expect("models tab")
+                .fg,
+            theme.dim,
+            "{label}: Models inactive"
+        );
+
+        // Models and Agents tables carry their meter in the mode accent.
+        app.step_usage_section(true);
+        let models = draw_buffer(&mut app, 160, 80);
+        let models_tabs = find_row(&models, "Overview");
+        assert_eq!(
+            models
+                .cell((row_col_of(&models, models_tabs, "Models"), models_tabs))
+                .expect("models active")
+                .fg,
+            expected,
+            "{label}: Models tab"
+        );
+        let model_row = find_row(&models, "vendor/model-a");
+        let model_meter = row_meter_colors(&models, model_row);
+        assert!(
+            !model_meter.is_empty() && model_meter.iter().all(|&fg| fg == expected),
+            "{label}: Models meter accent on row {model_row}: {model_meter:?}\n{}",
+            screen_text(&models)
+        );
+        app.step_usage_section(true);
+        let agents = draw_buffer(&mut app, 160, 80);
+        let agents_row = find_row(&agents, "Root");
+        let agents_meter = row_meter_colors(&agents, agents_row);
+        assert!(
+            !agents_meter.is_empty() && agents_meter.iter().all(|&fg| fg == expected),
+            "{label}: Agents meter accent on row {agents_row}: {agents_meter:?}\n{}",
+            screen_text(&agents)
+        );
+
+        // Performance context bar starts with the mode accent.
+        app.step_usage_section(true); // Tools
+        app.step_usage_section(true); // Performance
+        let performance = draw_buffer(&mut app, 160, 80);
+        assert_eq!(
+            app.usage_panel_section().map(|section| section.label()),
+            Some("Performance")
+        );
+        let heading = find_row(&performance, "Context estimates");
+        let bar_row = ((heading + 1)..performance.area.height)
+            .find(|&y| {
+                row_text(&performance, y)
+                    .chars()
+                    .any(|character| ['█', '▓', '▒', '░'].contains(&character))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}: no context bar row:\n{}",
+                    screen_text(&performance)
+                )
+            });
+        let (bar_column, bar_cell) = (0..performance.area.width)
+            .find_map(|x| {
+                performance.cell((x, bar_row)).and_then(|cell| {
+                    (cell.symbol() == "█" || cell.symbol() == "▓").then_some((x, cell.clone()))
+                })
+            })
+            .unwrap_or_else(|| panic!("{label}: no leading context bar segment"));
+        assert_eq!(
+            bar_cell.fg, expected,
+            "{label}: context bar first segment at ({bar_column},{bar_row})"
+        );
+
+        // History today labels/bars use the mode accent in All-time.
+        app.step_usage_section(true); // History
+        app.toggle_usage_scope(&commands);
+        let mut all_generation = 0;
+        let mut all_scope = None;
+        while let Ok(command) = rx.try_recv() {
+            if let TuiCommand::UsageSnapshot {
+                request_generation: request,
+                scope: requested,
+                ..
+            } = command
+            {
+                all_generation = request;
+                all_scope = Some(requested);
+            }
+        }
+        let all_scope = all_scope.expect("all-time request");
+        app.apply_event(UiControl::UsageSnapshot {
+            panel_generation,
+            request_generation: all_generation,
+            scope: all_scope.clone(),
+            result: Ok(Box::new(fixture_snapshot(all_scope, 2, 200, "0.10"))),
+        });
+        let history = draw_buffer(&mut app, 160, 80);
+        let requests = find_row(&history, "Requests");
+        let today_accent = (0..history.area.width).any(|x| {
+            history
+                .cell((x, requests))
+                .is_some_and(|cell| cell.fg == expected && cell.modifier.contains(Modifier::BOLD))
+        });
+        assert!(
+            today_accent,
+            "{label}: history today accent\n{}",
+            screen_text(&history)
+        );
+
+        // Activity drawers: the selected row follows the tint.
+        let mut drawer = drawer_fixture();
+        drawer.header.mode = mode;
+        if swarm {
+            drawer.apply_event(AgentEvent::SwarmStarted {
+                name: "audit".to_owned(),
+                budget_usd: "5".to_owned(),
+            });
+        }
+        for view in [
+            DownView::Agents,
+            DownView::Processes,
+            DownView::Tasks,
+            DownView::Mcp,
+        ] {
+            drawer.open_activity(view);
+            let buffer = draw_buffer(&mut drawer, 120, 34);
+            let marker = (0..buffer.area.height).find_map(|y| {
+                (0..buffer.area.width).find_map(|x| {
+                    buffer
+                        .cell((x, y))
+                        .and_then(|cell| (cell.symbol() == "›").then_some((x, y, cell.clone())))
+                })
+            });
+            let (x, y, cell) = marker.unwrap_or_else(|| {
+                panic!(
+                    "{label}: no selected row in {view:?}:\n{}",
+                    screen_text(&buffer)
+                )
+            });
+            assert_eq!(
+                cell.fg, expected,
+                "{label}: {view:?} selected row at ({x},{y})"
+            );
+            assert_eq!(cell.bg, theme.element, "{label}: {view:?} selected row bg");
+            assert!(
+                cell.modifier.contains(Modifier::BOLD),
+                "{label}: {view:?} selected row bold"
+            );
+        }
+    }
+
+    // Board Posts/Members tabs use the swarm tint in both swarm modes.
+    for mode in [dx_core::policy::Mode::Coding, dx_core::policy::Mode::Plan] {
+        let mut app = state();
+        app.header.mode = mode;
+        app.apply_event(AgentEvent::SwarmStarted {
+            name: "audit".to_owned(),
+            budget_usd: "5".to_owned(),
+        });
+        app.apply_event(AgentEvent::BoardPosted {
+            swarm: "audit".to_owned(),
+            id: 1,
+            at_ms: 1,
+            from: "coordinator".to_owned(),
+            to: vec!["user".to_owned()],
+            text: "inspect the board".to_owned(),
+            done: false,
+        });
+        dx_tui::open_board(&mut app);
+        let buffer = draw_buffer(&mut app, 120, 40);
+        let tabs = find_row(&buffer, "Members");
+        let posts = buffer
+            .cell((row_col_of(&buffer, tabs, "Posts"), tabs))
+            .expect("posts tab");
+        assert_eq!(posts.fg, theme.title, "{mode:?}: Posts active");
+        assert_eq!(posts.bg, theme.element, "{mode:?}: Posts bg");
+        assert!(
+            posts.modifier.contains(Modifier::BOLD),
+            "{mode:?}: Posts bold"
+        );
+        let members = buffer
+            .cell((row_col_of(&buffer, tabs, "Members"), tabs))
+            .expect("members tab");
+        assert_eq!(members.fg, theme.dim, "{mode:?}: Members inactive");
+        assert_eq!(members.bg, theme.raised, "{mode:?}: Members bg");
+    }
+
+    // `/model ` suggestions follow catalog updates without a keystroke.
+    let mut app = state();
+    let models = vec![
+        dx_tui::bridge::ModelRow::new("vendor/alpha", Some("litellm".to_owned()))
+            .with_name(Some("Alpha Model".to_owned())),
+        dx_tui::bridge::ModelRow::new("vendor/beta", Some("openrouter".to_owned())),
+    ];
+    app.set_input("/model ");
+    app.apply_catalog(CatalogSnapshot::Pending);
+    assert!(!app.completion_visible(), "loading catalog offered models");
+    app.apply_catalog(CatalogSnapshot::Loaded {
+        models: models.clone(),
+    });
+    assert!(
+        app.completion_visible(),
+        "loaded catalog did not refresh an open /model completion"
+    );
+    assert_eq!(
+        app.selected_completion()
+            .map(|row| row.completed_input())
+            .as_deref(),
+        Some("/model vendor/alpha")
+    );
+
+    app.set_input("/model openrouter");
+    app.refresh_completions();
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("vendor/beta"), "{screen}");
+    assert!(!screen.contains("vendor/alpha"), "{screen}");
+    assert_eq!(
+        screen.matches("vendor/").count(),
+        1,
+        "stale row survived:\n{screen}"
+    );
+
+    // A later catalog snapshot replaces rows even while the popup is visible.
+    app.apply_catalog(CatalogSnapshot::Loaded {
+        models: vec![dx_tui::bridge::ModelRow::new(
+            "vendor/gamma",
+            Some("openrouter".to_owned()),
+        )],
+    });
+    assert_eq!(
+        app.selected_completion()
+            .map(|row| row.completed_input())
+            .as_deref(),
+        Some("/model vendor/gamma")
+    );
+    let screen = draw(&mut app, 100, 30);
+    assert!(screen.contains("vendor/gamma"), "{screen}");
+    assert!(!screen.contains("vendor/beta"), "{screen}");
+
+    // Removing the selected model falls back to the visibly selected first row.
+    app.set_input("/model ");
+    app.refresh_completions();
+    assert_eq!(
+        app.selected_completion()
+            .map(|row| row.completed_input())
+            .as_deref(),
+        Some("/model vendor/gamma")
+    );
+    app.apply_catalog(CatalogSnapshot::Loaded {
+        models: vec![dx_tui::bridge::ModelRow::new(
+            "vendor/delta",
+            Some("litellm".to_owned()),
+        )],
+    });
+    let selected = app
+        .selected_completion()
+        .expect("refreshed model selection");
+    assert_eq!(selected.completed_input(), "/model vendor/delta");
+    let screen = draw(&mut app, 100, 30);
+    let row = screen
+        .lines()
+        .find(|line| line.contains("vendor/delta"))
+        .unwrap_or_else(|| panic!("no delta row:\n{screen}"));
+    assert!(
+        row.contains('>'),
+        "selected row was not visibly marked: {row:?}"
+    );
+    assert!(!screen.contains("vendor/gamma"), "{screen}");
+}
+
+#[test]
+fn resume_and_model_suggestions_align_without_session_ids() {
+    use dx_tui::bridge::ModelRow;
+
+    fn cell_starting(buffer: &ratatui::buffer::Buffer, y: u16, starts: &[&str]) -> u16 {
+        (0..buffer.area.width)
+            .find(|&x| {
+                buffer.cell((x, y)).is_some_and(|cell| {
+                    starts.iter().any(|start| {
+                        start
+                            .chars()
+                            .next()
+                            .is_some_and(|first| cell.symbol().starts_with(first))
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no cell starting {starts:?} on row {y}: {}",
+                    row_text(buffer, y)
+                )
+            })
+    }
+
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    };
+    let now = dx_tui::now_seconds();
+    let mut app = state();
+    app.apply_sessions(dx_tui::bridge::SessionSnapshot::Loaded {
+        sessions: vec![
+            summary("session-secret-one", "Fix picker", now - 10),
+            summary("session-secret-two", "很長的標題與寬字元", now - 3 * 86_400),
+        ],
+    });
+    app.set_input("/resume ");
+    app.refresh_completions();
+    let buffer = draw_buffer(&mut app, 100, 30);
+    let screen = screen_text(&buffer);
+    assert!(screen.contains("Fix picker"), "{screen}");
+    assert!(squash(&screen).contains("很長的標題與寬字元"), "{screen}");
+    assert!(!screen.contains("session-secret"), "{screen}");
+    let resume_rows: Vec<u16> = (0..buffer.area.height)
+        .filter(|&y| {
+            let row = row_text(&buffer, y);
+            row.contains("Fix picker") || squash(&row).contains("很長的標題與寬字元")
+        })
+        .collect();
+    assert_eq!(resume_rows.len(), 2, "{screen}");
+    let description_cols: Vec<u16> = resume_rows
+        .iter()
+        .map(|&y| {
+            if row_text(&buffer, y).contains("just now") {
+                cell_starting(&buffer, y, &["just"])
+            } else {
+                cell_starting(&buffer, y, &["3d"])
+            }
+        })
+        .collect();
+    assert_eq!(
+        description_cols[0], description_cols[1],
+        "resume description columns:\n{screen}"
+    );
+
+    // /model suggestions filter by id/name/provider, align columns and keep
+    // the model id as the completed invocation.
+    app.catalog.models = vec![
+        ModelRow::new("vendor/alpha", Some("litellm".to_owned()))
+            .with_name(Some("Alpha Model".to_owned())),
+        ModelRow::new("vendor/非常長模型", Some("openrouter".to_owned()))
+            .with_name(Some("很長的顯示名稱".to_owned())),
+    ];
+    app.set_input("/model ");
+    app.refresh_completions();
+    let buffer = draw_buffer(&mut app, 110, 30);
+    let screen = screen_text(&buffer);
+    assert!(screen.contains("vendor/alpha"), "{screen}");
+    assert!(squash(&screen).contains("vendor/非常長模型"), "{screen}");
+    let model_rows: Vec<u16> = (0..buffer.area.height)
+        .filter(|&y| {
+            let row = row_text(&buffer, y);
+            row.contains("vendor/alpha") || squash(&row).contains("vendor/非常長模型")
+        })
+        .collect();
+    assert_eq!(model_rows.len(), 2, "{screen}");
+    let model_description_cols: Vec<u16> = model_rows
+        .iter()
+        .map(|&y| {
+            if row_text(&buffer, y).contains("Alpha Model") {
+                cell_starting(&buffer, y, &["Alpha"])
+            } else {
+                cell_starting(&buffer, y, &["很"])
+            }
+        })
+        .collect();
+    assert_eq!(
+        model_description_cols[0], model_description_cols[1],
+        "model description columns:\n{screen}"
+    );
+
+    app.set_input("/model openrouter");
+    app.refresh_completions();
+    let screen = draw(&mut app, 110, 30);
+    assert!(squash(&screen).contains("vendor/非常長模型"), "{screen}");
+    assert!(!screen.contains("vendor/alpha"), "{screen}");
+
+    app.set_input("/model 很長");
+    app.refresh_completions();
+    let screen = draw(&mut app, 110, 30);
+    assert!(squash(&screen).contains("vendor/非常長模型"), "{screen}");
+    assert!(!screen.contains("vendor/alpha"), "{screen}");
+
+    app.set_input("/model zzz");
+    app.refresh_completions();
+    assert!(
+        !app.completion_visible(),
+        "no-match model list stayed visible"
+    );
+
+    // A selected model row resolves to the canonical /model <id> command.
+    app.set_input("/model ");
+    app.refresh_completions();
+    let selected = app.selected_completion().expect("model row");
+    assert_eq!(selected.completed_input(), "/model vendor/alpha");
+
+    // Session picker rows likewise show only human fields and align ages.
+    app.set_input(String::new());
+    app.open_session_picker();
+    let buffer = draw_buffer(&mut app, 100, 30);
+    let screen = screen_text(&buffer);
+    assert!(screen.contains("Fix picker"), "{screen}");
+    assert!(squash(&screen).contains("很長的標題與寬字元"), "{screen}");
+    assert!(!screen.contains("session-secret"), "{screen}");
+    let picker_rows: Vec<u16> = (0..buffer.area.height)
+        .filter(|&y| {
+            let row = row_text(&buffer, y);
+            row.contains("Fix picker") || squash(&row).contains("很長的標題與寬字元")
+        })
+        .collect();
+    assert_eq!(picker_rows.len(), 2, "{screen}");
+    let picker_age_ends: Vec<u16> = picker_rows
+        .iter()
+        .map(|&y| {
+            if row_text(&buffer, y).contains("just now") {
+                cell_starting(&buffer, y, &["just"]) + 8
+            } else {
+                cell_starting(&buffer, y, &["3d"]) + 2
+            }
+        })
+        .collect();
+    assert_eq!(
+        picker_age_ends[0], picker_age_ends[1],
+        "picker age right edge:\n{screen}"
+    );
+}
+
+#[test]
+fn narrow_composer_suggestions_keep_command_labels_readable() {
+    for (input, labels) in [
+        ("/s", &["/show-reasoning", "/swarm"][..]),
+        ("/", &["/help", "/model"][..]),
+    ] {
+        let mut app = state();
+        app.set_input(input);
+        app.refresh_completions();
+        let buffer = draw_buffer(&mut app, 36, 12);
+        let screen = screen_text(&buffer);
+        let description_column = |label: &str| -> u16 {
+            assert!(
+                screen.contains(label),
+                "{input}: label {label:?} was truncated:\n{screen}"
+            );
+            let y = row_containing(&buffer, label);
+            let row = row_text(&buffer, y);
+            let start = row.find(label).expect("label on its row");
+            let end = start + label.len();
+            let offset = row[end..]
+                .find(|character: char| !character.is_whitespace())
+                .unwrap_or_else(|| panic!("{input}: no description after {label}:\n{screen}"));
+            row[..end + offset].chars().count() as u16
+        };
+        let columns: Vec<_> = labels
+            .iter()
+            .map(|label| description_column(label))
+            .collect();
+        assert!(
+            columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "{input}: descriptions are not aligned: {columns:?}\n{screen}"
+        );
+        assert!(
+            !screen.contains("/sh\u{2026}") && !screen.contains("/sw\u{2026}"),
+            "{input}: command labels were crushed:\n{screen}"
+        );
+    }
+}
+
+#[test]
+fn usage_panel_hint_names_sections_and_page_keys() {
+    let mut app = state();
+    let (commands, _received) = dx_tui::bridge::command_channel();
+    app.open_usage_panel(&commands);
+    let screen = draw(&mut app, 140, 40);
+    assert!(
+        screen.contains("Tab/\u{2190}\u{2192} section")
+            && screen.contains("PgUp/PgDn page")
+            && screen.contains("Esc close"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn member_composer_identity_uses_the_member_model() {
+    use dx_core::provider::ReasoningEffort;
+    use dx_tui::bridge::ModelRow;
+
+    let mut app = state();
+    app.catalog.model_route = Some("litellm");
+    app.reasoning.effort = ReasoningEffort::High;
+    app.catalog.models = vec![
+        ModelRow::new("openrouter/test-model", Some("litellm".into()))
+            .with_name(Some("Root Friendly".into())),
+        ModelRow::new("openrouter/member-model", Some("openrouter".into()))
+            .with_name(Some("Member Friendly".into())),
+    ];
+    let member = render_member_agent(
+        "a-member",
+        "alpha",
+        ChildStatus::Working,
+        "openrouter/member-model",
+        Some(400_000),
+    );
+    app.agents.views = vec![member.clone()];
+    app.open_member(&member);
+    finish_member_history(&mut app, "a-member");
+
+    let screen = draw(&mut app, 120, 30);
+    let identity = screen
+        .lines()
+        .find(|row| row.contains("Coding ·"))
+        .expect("member composer identity");
+    assert!(identity.contains("Member Friendly"), "{screen}");
+    for absent in ["test-model", "Root Friendly", "LiteLLM", "High"] {
+        assert!(!identity.contains(absent), "{absent} leaked: {identity}");
+    }
+
+    // A member model missing from the catalog still names itself and never
+    // borrows the coordinator's provider or reasoning effort.
+    app.catalog.models = vec![
+        ModelRow::new("openrouter/test-model", Some("litellm".into()))
+            .with_name(Some("Root Friendly".into())),
+    ];
+    let screen = draw(&mut app, 120, 30);
+    let identity = screen
+        .lines()
+        .find(|row| row.contains("Coding ·"))
+        .expect("member composer identity");
+    assert!(identity.contains("openrouter/member-model"), "{screen}");
+    for absent in ["test-model", "Root Friendly", "LiteLLM", "High"] {
+        assert!(!identity.contains(absent), "{absent} leaked: {identity}");
+    }
+}
+
+fn record_cache_usage(
+    app: &mut AppState,
+    request_id: &str,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    cost: Option<&str>,
+) {
+    app.apply_event(AgentEvent::UsageRecorded {
+        request_id: request_id.to_owned(),
+        model: "chatgpt/gpt-5-mini".to_owned(),
+        agent: "root".to_owned(),
+        kind: dx_core::event::UsageKind::Turn,
+        input_tokens: input,
+        output_tokens: output,
+        cost_usd: cost.map(str::to_owned),
+        generation_id: None,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: None,
+    });
+}
+
+fn cache_stats_footer(app: &mut AppState, width: u16) -> String {
+    draw(app, width, 24)
+        .trim_end()
+        .lines()
+        .last()
+        .expect("footer")
+        .to_owned()
+}
+
+#[test]
+fn cache_stats_footer_shows_raw_input_and_separate_read_write() {
+    let mut app = state();
+
+    app.catalog.context_limit = Some(8_000_000);
+    record_cache_usage(
+        &mut app,
+        "r1",
+        Some(3_000_000),
+        Some(1_000_000),
+        Some(2_500_000),
+        Some(500_000),
+        Some("0.31"),
+    );
+
+    let footer = cache_stats_footer(&mut app, 180);
+
+    assert!(
+        footer.contains("↑3.0M (R2.5M W500k) ↓1.0M CH83.3%"),
+        "{footer}"
+    );
+    assert!(!footer.contains("↑500k"), "input must stay raw: {footer}");
+}
+
+#[test]
+fn cache_stats_footer_marks_partial_and_omits_unknown_or_zero_fields() {
+    let mut app = state();
+
+    app.catalog.context_limit = Some(1_000_000);
+    record_cache_usage(
+        &mut app,
+        "r1",
+        Some(100),
+        Some(10),
+        Some(60),
+        Some(20),
+        None,
+    );
+    record_cache_usage(&mut app, "r2", Some(100), Some(10), None, None, None);
+    let partial = cache_stats_footer(&mut app, 180);
+
+    assert!(partial.contains("↑200 (R60+ W20+) ↓20"), "{partial}");
+
+    // Unknown cache totals stay absent; they never render as zero or `?`.
+    let mut unknown = state();
+
+    unknown.catalog.context_limit = Some(1_000_000);
+    record_cache_usage(
+        &mut unknown,
+        "r1",
+        Some(1_500_000),
+        Some(1_000),
+        None,
+        None,
+        None,
+    );
+    let unknown_footer = cache_stats_footer(&mut unknown, 180);
+
+    assert!(unknown.active_usage().cache_hit_rate.is_none());
+    assert!(unknown_footer.contains("↑1.5M"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("(R"), "{unknown_footer}");
+    assert!(!unknown_footer.contains(" W"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("R0"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("W0"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("R?"), "{unknown_footer}");
+    assert!(!unknown_footer.contains("W?"), "{unknown_footer}");
+
+    // Known zero cache readings are not positive fields and stay hidden.
+    let mut zero = state();
+
+    zero.catalog.context_limit = Some(1_000_000);
+    record_cache_usage(&mut zero, "r1", Some(100), Some(10), Some(0), Some(0), None);
+    let zero_footer = cache_stats_footer(&mut zero, 180);
+
+    assert!(zero_footer.contains("↑100"), "{zero_footer}");
+    assert!(!zero_footer.contains("(R"), "{zero_footer}");
+    assert!(!zero_footer.contains(" W"), "{zero_footer}");
+}
+
+#[test]
+fn cache_stats_footer_drops_details_before_context_and_required_hint() {
+    let mut app = state();
+
+    app.catalog.context_limit = Some(1_000_000);
+    app.busy = true;
+    record_cache_usage(
+        &mut app,
+        "r1",
+        Some(143_000),
+        Some(1_700),
+        Some(86_400),
+        Some(13_600),
+        Some("0.31"),
+    );
+
+    let wide = cache_stats_footer(&mut app, 120);
+
+    assert!(wide.contains("(R86k W14k)"), "{wide}");
+    assert!(wide.contains("CH60.4%"), "{wide}");
+
+    let narrow = cache_stats_footer(&mut app, 56);
+
+    assert!(narrow.contains("esc interrupt"), "{narrow}");
+    assert!(narrow.contains("144.7k (14.5%)"), "{narrow}");
+    assert!(!narrow.contains("(R"), "{narrow}");
+
+    let compact = cache_stats_footer(&mut app, 36);
+
+    assert!(compact.contains("esc interrupt"), "{compact}");
+    assert!(compact.contains("14.5%/1.0M"), "{compact}");
+    assert!(!compact.contains("(R"), "{compact}");
+}
+
+fn usage_snapshot(
+    cache_read: Option<Vec<Option<u64>>>,
+    cache_write: Option<Vec<Option<u64>>>,
+) -> UsageSnapshotV1 {
+    let mut totals = UsageTotalsV1 {
+        logical_requests: 2,
+        input_tokens: Total::from(120),
+        output_tokens: Total::from(30),
+        ..UsageTotalsV1::default()
+    };
+
+    for value in cache_read.unwrap_or_default() {
+        totals.cache_read_tokens.record(value);
+    }
+    for value in cache_write.unwrap_or_default() {
+        totals.cache_write_tokens.record(value);
+    }
+
+    UsageSnapshotV1 {
+        schema_version: SCHEMA_VERSION,
+        scope: UsageScope::Session {
+            session_id: "session-1".to_owned(),
+        },
+        coverage: Coverage::default(),
+        totals,
+        by_model: Vec::new(),
+        by_agent: Vec::new(),
+        by_role: Default::default(),
+        by_purpose: Vec::new(),
+        tools: Vec::new(),
+        performance: Performance::default(),
+        context_estimates: Default::default(),
+        trends: Default::default(),
+    }
+}
+
+#[test]
+fn cache_stats_panel_shows_read_and_write_rows_consistently() {
+    let mut app = state();
+    let (commands, mut received) = dx_tui::bridge::command_channel();
+
+    app.open_usage_panel(&commands);
+    let mut generations = None;
+
+    while let Ok(command) = received.try_recv() {
+        if let TuiCommand::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+        } = command
+            && matches!(scope, UsageScope::Session { .. })
+        {
+            generations = Some((panel_generation, request_generation));
+        }
+    }
+
+    let (panel_generation, request_generation) = generations.expect("snapshot request");
+    let snapshot = usage_snapshot(Some(vec![Some(5_000_000), None]), Some(vec![Some(500_000)]));
+
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope: UsageScope::Session {
+            session_id: "session-1".to_owned(),
+        },
+        result: Ok(Box::new(snapshot)),
+    });
+
+    let screen = draw(&mut app, 180, 80);
+
+    assert!(screen.contains("Cache read"), "{screen}");
+    assert!(screen.contains("5M+"), "{screen}");
+    assert!(screen.contains("Cache write"), "{screen}");
+    assert!(screen.contains("500K"), "{screen}");
+
+    // Unknown readings use the panel's unknown marker rather than zero.
+    let (commands, mut received) = dx_tui::bridge::command_channel();
+
+    app.close_usage_panel(&commands);
+    app.open_usage_panel(&commands);
+    let mut generations = None;
+
+    while let Ok(command) = received.try_recv() {
+        if let TuiCommand::UsageSnapshot {
+            panel_generation,
+            request_generation,
+            scope,
+        } = command
+            && matches!(scope, UsageScope::Session { .. })
+        {
+            generations = Some((panel_generation, request_generation));
+        }
+    }
+
+    let (panel_generation, request_generation) = generations.expect("snapshot request");
+    let snapshot = usage_snapshot(Some(vec![None]), Some(vec![None]));
+
+    app.apply_event(UiControl::UsageSnapshot {
+        panel_generation,
+        request_generation,
+        scope: UsageScope::Session {
+            session_id: "session-1".to_owned(),
+        },
+        result: Ok(Box::new(snapshot)),
+    });
+
+    let screen = draw(&mut app, 180, 80);
+    let cache_read_row = screen
+        .lines()
+        .find(|row| row.contains("Cache read"))
+        .expect("cache read row");
+    let cache_write_row = screen
+        .lines()
+        .find(|row| row.contains("Cache write"))
+        .expect("cache write row");
+
+    assert!(cache_read_row.contains('—'), "{screen}");
+    assert!(cache_write_row.contains('—'), "{screen}");
+    assert!(!cache_read_row.contains(" 0"), "{screen}");
+    assert!(!cache_write_row.contains(" 0"), "{screen}");
 }
