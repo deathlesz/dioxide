@@ -724,14 +724,13 @@ impl JournalScan {
             });
         }
 
-        let kept_calls = kept_call_ids(
-            self.messages[..keep_messages]
-                .iter()
-                .map(|entry| &entry.message),
-        );
         self.pending_reasoning.clear();
         self.messages.truncate(keep_messages);
-        self.audit.retain_parents(&kept_calls);
+        self.audit.retain_parents(
+            self.messages
+                .iter()
+                .map(|entry| (&entry.message, entry.turn)),
+        );
 
         if let Some(projection) = &self.projection
             && projection.covered_messages > keep_conversation
@@ -776,18 +775,6 @@ fn journaled_usd(value: &str) -> Decimal {
 /// `Role::Tool` message carrying their recovered results.
 fn conversation_span(message: &Message) -> usize {
     1 + usize::from(message.role == Role::Assistant && message.tool_calls().next().is_some())
-}
-
-/// Every tool-call id a kept conversation message mentions.
-fn kept_call_ids<'a>(messages: impl Iterator<Item = &'a Message>) -> HashSet<CallId> {
-    let mut ids = HashSet::new();
-
-    for message in messages {
-        ids.extend(message.tool_calls().map(|call| call.id.clone()));
-        ids.extend(message.results().map(|result| result.call_id.clone()));
-    }
-
-    ids
 }
 
 /// Rebuild a member's conversation and the summary projection it continues from.
@@ -1120,24 +1107,8 @@ impl NestedReplay {
 
     /// Keep only nested calls whose parent chain still exists in the kept
     /// conversation, rebuilding the lookup table for records that follow.
-    fn retain_parents(&mut self, kept: &HashSet<CallId>) {
-        let mut alive = kept.clone();
-        loop {
-            let before = alive.len();
-
-            for call in &self.calls {
-                if alive.contains(&call.parent_call_id) {
-                    alive.insert(call.call.id.clone());
-                }
-            }
-
-            if alive.len() == before {
-                break;
-            }
-        }
-
-        self.calls
-            .retain(|call| alive.contains(&call.parent_call_id));
+    fn retain_parents<'a>(&mut self, messages: impl Iterator<Item = (&'a Message, u64)>) {
+        crate::driver::rewind::prune_audit(&mut self.calls, messages);
         self.index.clear();
 
         for (index, call) in self.calls.iter().enumerate() {
@@ -3093,6 +3064,42 @@ mod tests {
 
         assert_eq!(audit_ids, vec!["nested-kept"]);
         assert_eq!(loaded.conversation.messages().len(), 3);
+
+        let at_turn = |record: String, turn: u64| {
+            let mut value: serde_json::Value = serde_json::from_str(&record).unwrap();
+            value["turn"] = serde_json::json!(turn);
+            value.to_string()
+        };
+        let reused = journal(&[
+            HEADER.to_owned(),
+            at_turn(user_json(2, "first"), 1),
+            at_turn(assistant_json(3, "shared", "one"), 1),
+            at_turn(dispatch(None, "shared"), 1),
+            at_turn(dispatch(Some("shared"), "nested-one"), 1),
+            at_turn(result("shared", "nested-one"), 1),
+            at_turn(user_json(4, "second"), 2),
+            at_turn(assistant_json(5, "shared", "two"), 2),
+            at_turn(dispatch(None, "shared"), 2),
+            at_turn(dispatch(Some("shared"), "nested-two"), 2),
+            at_turn(result("shared", "nested-two"), 2),
+            rewind_json(1, 2, 3, "second"),
+        ]);
+
+        let loaded = load_from_bytes(reused.as_bytes(), None).expect("reused ids rewound");
+        let audit_ids = loaded
+            .nested_audit
+            .iter()
+            .map(|call| call.call.id.as_str().to_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            audit_ids,
+            vec!["nested-one"],
+            "a reused parent id in a dropped turn must not retain its nested audit"
+        );
+        assert_eq!(loaded.nested_audit[0].turn, 1);
+        assert_eq!(loaded.nested_audit[0].parent_occurrence, 1);
+        assert_eq!(loaded.nested_audit[0].parent_call_id.as_str(), "shared");
     }
 
     #[test]
