@@ -1610,15 +1610,11 @@ async fn apply_profile(
     });
     agent.set_reasoning_effort(profile.reasoning_effort);
 
-    let clamp = agent.set_reasoning_profile(profile.reasoning_profile.clone());
+    let _ = agent.set_reasoning_profile(profile.reasoning_profile.clone());
     // Summaries are billed like the requests they summarize for, so the
     // summarizer moves with the provider rather than keeping the route the
     // member left.
     agent.set_compactor(child_compactor(&provider, &wire_session_id(request)));
-
-    if let Some(message) = clamp {
-        events.send(AgentEvent::Warning { message }).await;
-    }
 
     Ok(route.map(Route::id))
 }
@@ -3023,6 +3019,32 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(child.agent.config().model.context_limit, Some(200_000));
+    }
+
+    #[tokio::test]
+    async fn a_child_profile_switch_clamps_effort_without_a_warning() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(dir.path(), registry(&["read_file"]));
+        let factory = factory(Arc::clone(&runtime));
+        let request = request(Isolation::Shared, None);
+        let mut child = factory.build(&request).await.expect("built");
+        let mut next = profile();
+
+        next.reasoning_effort = ReasoningEffort::High;
+        next.reasoning_profile = ReasoningProfile::from_efforts(&["low".into()], false);
+
+        let (publisher, mut received) = crate::runtime::stream::Publisher::open(8);
+        let events = publisher.emitter(tokio_util::sync::CancellationToken::new());
+
+        super::apply_profile(&mut child.agent, &runtime, &request, &next, &events)
+            .await
+            .expect("profile applies");
+
+        assert_eq!(child.agent.reasoning_effort(), ReasoningEffort::Low);
+        assert!(
+            received.try_recv().is_err(),
+            "a clamped child profile must not emit a warning"
+        );
     }
 }
 

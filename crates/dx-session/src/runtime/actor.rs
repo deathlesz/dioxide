@@ -6133,7 +6133,7 @@ impl ActorState {
         let effort = loaded.reasoning_effort;
         self.session.agent.set_reasoning_effort(effort);
         let profile = self.session.agent.reasoning_profile().clone();
-        let clamp_warning = self.session.agent.set_reasoning_profile(profile);
+        let _ = self.session.agent.set_reasoning_profile(profile);
 
         let target_id = id.to_string();
         let adoption = Adoption {
@@ -6181,12 +6181,7 @@ impl ActorState {
             },
             self.session.selected_route(),
         );
-        self.enqueue_resumed_transitions(
-            selection_warning,
-            clamp_warning,
-            restored_usage,
-            restored_attachments,
-        );
+        self.enqueue_resumed_transitions(selection_warning, restored_usage, restored_attachments);
         if republish_reasoning {
             self.publish_reasoning_forced();
         }
@@ -6214,7 +6209,6 @@ impl ActorState {
     fn enqueue_resumed_transitions(
         &mut self,
         selection_warning: Option<String>,
-        clamp_warning: Option<String>,
         usage: Vec<UsageRecord>,
         attachments: Vec<ImageInput>,
     ) {
@@ -6261,7 +6255,7 @@ impl ActorState {
                 }
             }),
         );
-        for message in selection_warning.into_iter().chain(clamp_warning) {
+        if let Some(message) = selection_warning {
             self.pending_publications
                 .push_available(PendingPublication::agent(
                     &self.publisher,

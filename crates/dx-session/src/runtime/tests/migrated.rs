@@ -1426,9 +1426,10 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
     let mut saw_session = false;
     let mut model = None;
     let mut effort = None;
-    let mut clamped = false;
+    let mut queue_after_effort = false;
+    let mut warnings = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !saw_session || model.is_none() || effort.is_none() || !clamped {
+        while !saw_session || model.is_none() || effort.is_none() || !queue_after_effort {
             let record = events.recv().await.expect("event stream stays open");
             match record.kind {
                 EventKind::Transition(SessionTransition::SessionChanged { session_id })
@@ -1437,9 +1438,9 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
                     assert_eq!(record.epoch, startup_epoch + 1);
                     saw_session = true;
                 }
-                EventKind::Transition(SessionTransition::ModelChanged { model: selected, .. })
-                    if saw_session =>
-                {
+                EventKind::Transition(SessionTransition::ModelChanged {
+                    model: selected, ..
+                }) if saw_session => {
                     model = Some(selected);
                 }
                 EventKind::Transition(SessionTransition::ReasoningEffortChanged {
@@ -1447,10 +1448,15 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
                 }) if saw_session => {
                     effort = Some(selected);
                 }
-                EventKind::Agent { event, .. }
-                    if matches!(event.as_ref(), AgentEvent::Warning { message } if message.contains("does not offer reasoning level")) =>
+                EventKind::Transition(SessionTransition::QueueUpdated { .. })
+                    if saw_session && effort.is_some() =>
                 {
-                    clamped = true;
+                    queue_after_effort = true;
+                }
+                EventKind::Agent { event, .. } if saw_session => {
+                    if let AgentEvent::Warning { message } = event.as_ref() {
+                        warnings.push(message.clone());
+                    }
                 }
                 _ => {}
             }
@@ -1460,6 +1466,13 @@ async fn resume_republishes_restored_models_levels_and_advances_epoch() {
     .expect("resume publishes restored model and clamped effort");
     assert_eq!(model.as_deref(), Some("vendor/model-b"));
     assert_eq!(effort, Some(ReasoningEffort::Medium));
+    assert!(
+        warnings.iter().all(|message| {
+            !message.contains("does not advertise reasoning")
+                && !message.contains("does not offer reasoning level")
+        }),
+        "a model switch clamp must not warn: {warnings:?}"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         reasoning
             .wait_for(|snapshot| {

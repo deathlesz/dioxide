@@ -426,21 +426,22 @@ impl Session {
 
     /// Install a selection that was validated before any durable write.
     ///
-    /// Returns the capability or metadata warning the selection path
-    /// reports, without failing: every fallible decision happened in preview.
+    /// Returns the metadata warning the selection path reports, without
+    /// failing: every fallible decision happened in preview. Reasoning resets
+    /// and clamps are applied silently.
     pub(crate) fn install_model_selection(&mut self, selection: ModelSelection) -> Option<String> {
         *self
             .route_cell
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = selection.route;
 
-        let capability_warning = self.agent.set_model_profile(selection.profile);
-        let clamp_warning = self
+        let _ = self.agent.set_model_profile(selection.profile);
+        let _ = self
             .agent
             .set_reasoning_profile(selection.reasoning_profile);
         self.agent.set_reasoning_effort(selection.effective_effort);
 
-        let warning = selection.warning.or(capability_warning).or(clamp_warning);
+        let warning = selection.warning;
         self.selection_warning = warning.clone();
 
         warning
@@ -481,42 +482,21 @@ impl Session {
             supports_reasoning: resolved.supports_reasoning,
         };
 
-        let previous_effort = self.agent.reasoning_effort();
-        let mut effective_effort = previous_effort;
-        let mut warning = None;
-
+        let mut effective_effort = self.agent.reasoning_effort();
         if resolved.supports_reasoning == Some(false)
             && effective_effort != ReasoningEffort::Default
         {
             effective_effort = ReasoningEffort::Default;
-            warning = Some(format!(
-                "model `{selected_model}` does not advertise reasoning; reasoning effort was \
-                 reset to default"
-            ));
         }
+        effective_effort = resolved.reasoning_profile.clamp(effective_effort);
 
-        let clamped = resolved.reasoning_profile.clamp(effective_effort);
-        if clamped != effective_effort {
-            let clamp_warning = Some(format!(
-                "model `{selected_model}` does not offer reasoning level `{}`; using `{}`",
-                effective_effort.label(),
-                clamped.label()
-            ));
-
-            if warning.is_none() {
-                warning = clamp_warning;
-            }
-
-            effective_effort = clamped;
-        }
-
-        if warning.is_none() && catalog_missing && self.catalog == CatalogState::Loaded {
-            warning = Some(format!(
+        let warning = (catalog_missing && self.catalog == CatalogState::Loaded).then(|| {
+            format!(
                 "model `{requested}` was not found in the model catalog; using a \
                  {context_limit}-token context window. Set [agent] context_limit or use /model \
                  <route:model-id> to change it"
-            ));
-        }
+            )
+        });
 
         Ok(ModelSelection {
             model: selected_model,
@@ -1167,7 +1147,7 @@ pub(crate) mod tests {
     use dx_core::message::Conversation;
     use dx_core::policy::Mode;
     use dx_core::provider::{
-        ModelInfo, Provider, ProviderRequest, ProviderStream, ReasoningEffort,
+        ModelInfo, Provider, ProviderRequest, ProviderStream, ReasoningEffort, ReasoningProfile,
     };
 
     use super::{Session, fetch_catalog};
@@ -1914,7 +1894,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_without_reasoning_resets_the_effort_with_a_warning() {
+    async fn a_model_without_reasoning_resets_the_effort_without_a_warning() {
         let mut settings = settings();
 
         settings.reasoning_effort = ReasoningEffort::High;
@@ -1926,14 +1906,46 @@ pub(crate) mod tests {
 
         let warning = session
             .apply_catalog(Ok(catalog_of(vec![info])))
-            .expect("catalog")
-            .expect("warning");
+            .expect("catalog");
 
-        assert!(
-            warning.contains("does not advertise reasoning"),
-            "{warning}"
-        );
+        assert!(warning.is_none(), "{warning:?}");
         assert_eq!(session.agent.reasoning_effort(), ReasoningEffort::Default);
+    }
+
+    #[tokio::test]
+    async fn switching_models_resets_or_clamps_effort_without_reasoning_warnings() {
+        let mut settings = settings();
+
+        settings.reasoning_effort = ReasoningEffort::High;
+
+        let mut session = built_session(&settings).await;
+        let mut quiet = model_info_with_id("vendor/quiet");
+
+        quiet.supports_reasoning = Some(false);
+
+        let mut narrow = model_info_with_id("vendor/narrow");
+
+        narrow.reasoning = Some(ReasoningProfile::from_efforts(&["low".into()], false));
+
+        session
+            .apply_catalog(Ok(catalog_of(vec![model_info(), quiet, narrow])))
+            .expect("catalog");
+
+        let warning = session
+            .select_model("openrouter:vendor/quiet")
+            .expect("exact pin");
+
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(session.agent.reasoning_effort(), ReasoningEffort::Default);
+
+        session.agent.set_reasoning_effort(ReasoningEffort::High);
+
+        let warning = session
+            .select_model("openrouter:vendor/narrow")
+            .expect("exact pin");
+
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(session.agent.reasoning_effort(), ReasoningEffort::Low);
     }
 
     #[tokio::test]
