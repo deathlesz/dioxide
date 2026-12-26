@@ -58,7 +58,7 @@ impl Usage {
     pub fn total_tokens(&self) -> Option<u64> {
         match (self.input_tokens, self.output_tokens) {
             (None, None) => None,
-            (input, output) => Some(input.unwrap_or(0) + output.unwrap_or(0)),
+            (input, output) => Some(input.unwrap_or(0).saturating_add(output.unwrap_or(0))),
         }
     }
 
@@ -176,13 +176,17 @@ impl Decimal {
         }
 
         let mut units = digits.parse::<i128>().ok()?;
-        let fraction_len = fraction.len() as i32;
-        let shift = 18 + exponent - fraction_len;
+        let fraction_len = i32::try_from(fraction.len()).ok()?;
+        let shift = 18_i32.checked_add(exponent)?.checked_sub(fraction_len)?;
 
         if shift > 0 {
             units = units.checked_mul(10_i128.checked_pow(shift as u32)?)?;
         } else if shift < 0 {
-            let divisor = 10_i128.checked_pow((-shift) as u32)?;
+            let divisor = 10_i128.checked_pow(shift.unsigned_abs())?;
+
+            if units % divisor != 0 {
+                return None;
+            }
 
             units /= divisor;
         }
@@ -543,6 +547,20 @@ mod tests {
     }
 
     #[test]
+    fn unrepresentable_charges_are_rejected() {
+        for value in [
+            "1e2147483647",
+            "1e-2147483648",
+            "1.000000000000000000e-2147483648",
+            "1.0000000000000000001",
+            "1e-19",
+        ] {
+            assert_eq!(Decimal::parse(value), None, "{value}");
+        }
+        assert_eq!(Decimal::parse("1.0000000000000000000"), Decimal::parse("1"));
+    }
+
+    #[test]
     fn usd_text_fallback_keeps_currency_prefix() {
         for (input, expected) in [
             ("2.17543351", "$2.18"),
@@ -746,6 +764,7 @@ mod tests {
             (Some(10), None, Some(10)),
             (None, Some(5), Some(5)),
             (Some(10), Some(5), Some(15)),
+            (Some(u64::MAX), Some(1), Some(u64::MAX)),
             (Some(0), Some(0), Some(0)),
         ] {
             let usage = Usage {

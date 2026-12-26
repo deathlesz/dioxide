@@ -614,6 +614,14 @@ mod tests {
             ("abc", Err("`abc` is not a dollar amount".to_owned())),
             ("", Err("`` is not a dollar amount".to_owned())),
             ("5usd", Err("`5usd` is not a dollar amount".to_owned())),
+            (
+                "1e2147483647",
+                Err("`1e2147483647` is not a dollar amount".to_owned()),
+            ),
+            (
+                "1.0000000000000000001",
+                Err("`1.0000000000000000001` is not a dollar amount".to_owned()),
+            ),
         ];
 
         for (value, expected) in cases {

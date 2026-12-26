@@ -140,7 +140,10 @@ impl Tool for CountingTool {
         self.effect
     }
 
-    async fn execute(&self, _call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if self.name == "present_plan" && !call.arguments["plan"].is_string() {
+            return Err(ToolError::InvalidArguments("missing plan".into()));
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
 
         if !self.delay.is_zero() {
@@ -326,7 +329,7 @@ impl Tool for FlipTool {
 }
 
 /// Reports two display-only chunks before returning its real output.
-struct ProgressTool;
+struct ProgressTool(&'static str, &'static str);
 
 #[async_trait]
 impl Tool for ProgressTool {
@@ -343,8 +346,8 @@ impl Tool for ProgressTool {
     }
 
     async fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        ctx.report_progress(b"first chunk").await;
-        ctx.report_progress(b"second chunk").await;
+        ctx.report_progress(self.0.as_bytes()).await;
+        ctx.report_progress(self.1.as_bytes()).await;
 
         Ok(ToolOutput::text("final output"))
     }
@@ -1403,6 +1406,21 @@ async fn cancelled_tool_is_indeterminate_and_never_replayed() {
 }
 
 #[tokio::test]
+async fn tool_batch_presents_the_successful_plan_after_an_invalid_one() {
+    let mut harness = harness(
+        ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![
+            call("invalid", "present_plan"),
+            plan_call("valid"),
+        ])]),
+        vec![Box::new(CountingTool::new("present_plan", ToolEffect::Control, Arc::default()))],
+    );
+    harness.run().await.expect("valid plan");
+    let events = harness.drain();
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolResult{ call_id, status: ToolStatus::Error, .. } if call_id.as_str() == "invalid")));
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::PlanPresented { plan } if plan == "step one, then step two")), "{events:?}");
+}
+
+#[tokio::test]
 async fn tool_batch_duplicate_ids_are_rejected_before_dispatch() {
     let calls = Arc::new(AtomicUsize::new(0));
     let step = vec![
@@ -1493,6 +1511,15 @@ async fn tool_batch_with_a_non_tool_finish_is_rejected_before_dispatch() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(harness.conversation.messages().is_empty());
     assert!(harness.conversation.unanswered_tool_calls().is_empty());
+}
+
+#[tokio::test]
+async fn tool_batch_finish_without_calls_is_malformed() {
+    let mut harness = harness(ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![])]), vec![]);
+
+    let error = harness.run().await.expect_err("missing calls");
+    assert!(matches!(error, AgentError::Provider(ProviderError::MalformedStream(_))));
+    assert!(harness.conversation.messages().is_empty());
 }
 
 #[tokio::test]
@@ -2010,7 +2037,7 @@ async fn tool_progress_is_forwarded_with_the_call_id_and_never_replaces_the_resu
             ScriptedProvider::tool_step(vec![call("call-1", "noisy")]),
             ScriptedProvider::text_step("done"),
         ]),
-        vec![Box::new(ProgressTool)],
+        vec![Box::new(ProgressTool("first chunk", "second chunk"))],
         dx_core::Mode::Coding,
     );
     let (emitter, mut events) = bounded_channel();
@@ -2060,15 +2087,20 @@ async fn tool_progress_is_forwarded_with_the_call_id_and_never_replaces_the_resu
 
 #[tokio::test]
 async fn progress_stops_at_the_output_budget_and_announces_truncation() {
+    for (first, second, limit, expected) in [
+        ("first chunk", "second chunk", 4, "firs"),
+        ("abcé", "Z", 4, "abc"),
+        ("é", "Z", 1, ""),
+    ] {
     let mut context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
 
-    context.max_output_bytes = 4;
+    context.max_output_bytes = limit;
 
     let (emitter, mut events) = bounded_channel();
     let mut conversation = Conversation::new();
     let mut registry = ToolRegistry::new();
 
-    registry.register(ProgressTool);
+    registry.register(ProgressTool(first,second));
 
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(vec![
@@ -2099,9 +2131,10 @@ async fn progress_stops_at_the_output_budget_and_announces_truncation() {
 
     assert_eq!(
         progress,
-        vec![("firs".to_owned(), true)],
+        vec![(expected.to_owned(), true)],
         "the cap keeps the first bytes and reports the cut once"
     );
+    }
 }
 
 #[tokio::test]
@@ -5613,7 +5646,7 @@ async fn a_soft_stop_ends_the_turn_after_the_running_tool_and_before_the_next_re
 async fn warming_request_preserves_prefix_and_does_not_consume_mode_change() {
     let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
     let requests = provider.requests();
-    let mut harness = harness(provider, vec![Box::new(ProgressTool)]);
+    let mut harness = harness(provider, vec![Box::new(ProgressTool("first chunk", "second chunk"))]);
 
     harness.conversation.push_user_text("hello");
     harness.conversation.push(dx_core::Message::assistant(vec![
