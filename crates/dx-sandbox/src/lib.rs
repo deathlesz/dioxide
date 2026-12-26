@@ -537,8 +537,7 @@ fn sandbox_env(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut values = env
         .iter()
         .filter(|(name, _)| {
-            !DROP.contains(&name.as_str())
-                && !dx_core::CREDENTIAL_VARIABLES.contains(&name.as_str())
+            !DROP.contains(&name.as_str()) && !dx_core::is_credential_variable(name)
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<Vec<_>>();
@@ -887,6 +886,11 @@ mod tests {
         env.insert("OPENROUTER_API_KEY".to_owned(), "sk-or-secret".to_owned());
         env.insert("OPENAI_API_KEY".to_owned(), "sk-openai-secret".to_owned());
         env.insert("OPENCODE_GO_API_KEY".to_owned(), "oc_sk-secret".to_owned());
+        env.insert("PATH".to_owned(), "/usr/bin".to_owned());
+        env.insert(
+            "DX_CHATGPT_SAMPLE_TOKEN".to_owned(),
+            "chatgpt-secret".to_owned(),
+        );
 
         let values = sandbox_env(&env);
         let get = |name: &str| {
@@ -898,12 +902,14 @@ mod tests {
 
         assert_eq!(get("HOME"), Some("/home/u"));
         assert_eq!(get("XDG_CONFIG_HOME"), Some("/home/u/.config"));
+        assert_eq!(get("PATH"), Some("/usr/bin"));
         assert_eq!(get("TMPDIR"), Some("/tmp"));
         assert_eq!(get("TERM"), Some("dumb"));
         assert_eq!(get("SSH_AUTH_SOCK"), None);
         assert_eq!(get("OPENROUTER_API_KEY"), None);
         assert_eq!(get("OPENCODE_GO_API_KEY"), None);
         assert_eq!(get("OPENAI_API_KEY"), None);
+        assert_eq!(get("DX_CHATGPT_SAMPLE_TOKEN"), None);
     }
 
     /// A descriptor that reaches the wrapper's child without being named by the

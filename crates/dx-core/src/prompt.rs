@@ -378,6 +378,14 @@ fn push_plan_section(prompt: &mut String, tools: &ToolRegistry) {
     prompt.push_str("\n</plan_mode>");
 }
 
+/// The skills index section for one catalog, or an empty string when no
+/// skill is installed. Shared so root and member prompts render identically.
+pub fn skills_section(skills: &[SkillRef<'_>]) -> String {
+    let mut prompt = String::new();
+    push_skills_section(&mut prompt, skills);
+    prompt
+}
+
 /// List installed skills as names and short descriptions. The full text is
 /// loaded on demand, so this section stays small no matter how many skills
 /// exist. It is omitted entirely when no skill is installed.

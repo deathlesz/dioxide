@@ -129,6 +129,12 @@ pub struct AuditCall {
     /// A live view of a working member saw the intent without a result yet.
     pub pending: bool,
     pub parent_call_id: CallId,
+    /// Turn that dispatched the parent call, when replayed from a journal. Zero
+    /// for an audit call built live before any projection.
+    pub turn: u64,
+    /// Dispatch occurrence of the parent call within its turn. Zero for a live
+    /// audit call whose parent slot was not projected.
+    pub parent_occurrence: u64,
     pub call: ToolCall,
     pub result: ToolResult,
 }

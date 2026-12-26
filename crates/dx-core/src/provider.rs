@@ -105,7 +105,7 @@ impl ProviderRequest {
     }
 }
 
-/// Requested reasoning effort. `Default` sends no reasoning field at all.
+/// Requested reasoning effort. `Default` selects no explicit effort or level.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
 )]
@@ -204,7 +204,7 @@ impl ReasoningProfile {
     /// OpenRouter reports `supported_efforts` per model, so the picker can show
     /// exactly what that model accepts instead of a fixed menu. The advertised
     /// spelling `none` means "no reasoning", which dx calls `off`. dx's
-    /// `default` is always offered because it sends no reasoning field at all.
+    /// `default` is always offered and selects no explicit effort or level.
     pub fn from_efforts(efforts: &[String], mandatory: bool) -> Self {
         let mut profile = Self {
             available: vec![ReasoningEffort::Default],
@@ -240,7 +240,7 @@ impl ReasoningProfile {
 
     /// Record the provider value for one level, or `None` to hide it.
     ///
-    /// `Default` means "send nothing", so an override for it is ignored.
+    /// `Default` selects no mapped provider level, so an override for it is ignored.
     pub fn with_mapped(mut self, effort: ReasoningEffort, value: Option<String>) -> Self {
         if effort == ReasoningEffort::Default {
             return self;

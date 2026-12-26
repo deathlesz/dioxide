@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,6 +89,134 @@ pub struct ToolResult {
     /// field existed loading unchanged.
     #[serde(default)]
     pub images: Vec<ImageInput>,
+    /// Display-only file facts (paths, line ranges, counts) for the
+    /// transcript. They never enter model-facing text or provider bodies.
+    /// Older journals omit the field and decode it as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<ToolDisplayFacts>,
+}
+
+/// Inclusive one-based line range of lines a read actually returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineRange {
+    pub first_line: u32,
+    pub last_line: u32,
+}
+
+/// Display-only facts about one file a tool call touched.
+///
+/// `path` is safe to journal and display: relative to the executing agent's
+/// working directory when inside it, `~/...` when under the user's home, and an
+/// absolute path only for an external file. `identity` is the normalized key
+/// used to count files: equal spellings in one working tree share it, while
+/// different working trees stay distinct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFacts {
+    pub path: String,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_range: Option<LineRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
+}
+
+/// Display-only outcome of one shell command.
+///
+/// The transcript chooses success or failure from these typed fields instead
+/// of parsing the model-facing status line out of output text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellFacts {
+    /// Exit code when the command terminated normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Terminating signal when the command was killed by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// The command overran its deadline and was terminated.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    /// The caller stopped waiting and the command was cancelled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled: bool,
+}
+
+impl ShellFacts {
+    /// Whether the command finished without a failure outcome.
+    pub fn succeeded(&self) -> bool {
+        !self.timed_out
+            && !self.cancelled
+            && self.signal.is_none()
+            && self.exit_code.is_none_or(|code| code == 0)
+    }
+
+    /// Whether the command outcome represents a failure.
+    pub fn failed(&self) -> bool {
+        !self.succeeded()
+    }
+}
+
+/// Optional display-only facts attached to one tool result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDisplayFacts {
+    /// Safe token identifying the executing view's working directory. It is a
+    /// digest, never an absolute private root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileFacts>,
+    /// Agents a `spawn_agents` call attempted to launch, when known.
+    ///
+    /// Kept on the facts rather than inferred from rendered output so a failed
+    /// or denied count-expanded batch still reports its attempted size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
+    /// Names of the agents a `spawn_agents` batch started, in launch order.
+    ///
+    /// Used for clickable `@name` targets without reading the report text.
+    #[serde(default, skip_serializing_if = "slice_is_empty")]
+    pub agent_names: Box<[String]>,
+    /// Outcome of a shell command, when the tool ran one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<Box<ShellFacts>>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn slice_is_empty<T>(values: &[T]) -> bool {
+    values.is_empty()
+}
+
+/// Stable, non-reversible identity for a working directory used in display
+/// facts. Equal normalized paths share a token without revealing the path.
+pub fn workdir_identity(path: &Path) -> String {
+    let mut normalized = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+
+    for byte in normalized.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    format!("wd-{hash:016x}")
 }
 
 impl ToolResult {
@@ -105,12 +233,19 @@ impl ToolResult {
             content: content.into(),
             truncated,
             images: Vec::new(),
+            facts: None,
         }
     }
 
     /// Attach images the result carries for the model to see.
     pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
         self.images = images;
+        self
+    }
+
+    /// Attach display-only facts for the transcript.
+    pub fn with_facts(mut self, facts: Option<ToolDisplayFacts>) -> Self {
+        self.facts = facts;
         self
     }
 
@@ -355,10 +490,17 @@ pub struct ToolContext {
     pub progress: Option<ProgressReporter>,
     /// A caller-scoped catalog provided only to the built-in `tool_search`.
     pub search_scope: Option<crate::tool_search::SearchScope>,
+    /// Safe identity of the working directory relative paths resolve against.
+    /// The session sets it per execution view (root, shared member, isolated
+    /// worktree) so display facts never need the absolute private root.
+    pub workdir: String,
+    /// Home directory used to derive `~/` display paths; never journaled.
+    pub home_dir: Option<PathBuf>,
 }
 
 impl ToolContext {
     pub fn new(project_root: PathBuf, launch_dir: PathBuf) -> Self {
+        let workdir = workdir_identity(&launch_dir);
         Self {
             project_root,
             launch_dir,
@@ -375,7 +517,17 @@ impl ToolContext {
             max_image_encoded_bytes: crate::DEFAULT_MAX_IMAGE_ENCODED_BYTES,
             progress: None,
             search_scope: None,
+            workdir,
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
         }
+    }
+
+    /// Point this execution view at another working tree, keeping its display
+    /// identity in step with the new working directory.
+    pub fn set_working_tree(&mut self, project_root: PathBuf, launch_dir: PathBuf) {
+        self.workdir = workdir_identity(&launch_dir);
+        self.project_root = project_root;
+        self.launch_dir = launch_dir;
     }
 
     /// Report a display-only output chunk to the agent loop, if it asked.
@@ -406,6 +558,8 @@ impl fmt::Debug for ToolContext {
             .field("has_questions", &self.questions.is_some())
             .field("max_image_encoded_bytes", &self.max_image_encoded_bytes)
             .field("has_progress", &self.progress.is_some())
+            .field("workdir", &self.workdir)
+            .field("has_home_dir", &self.home_dir.is_some())
             .finish()
     }
 }
@@ -420,6 +574,9 @@ pub struct ToolOutput {
     /// The agent copies them onto the `ToolResult`, which is what the transport
     /// reads when it builds the request.
     pub images: Vec<ImageInput>,
+    /// Display-only facts (affected paths, line ranges, counts) for the
+    /// transcript. Never sent to the model or provider.
+    pub facts: Option<ToolDisplayFacts>,
 }
 
 impl ToolOutput {
@@ -429,6 +586,7 @@ impl ToolOutput {
             truncated: false,
             metadata: None,
             images: Vec::new(),
+            facts: None,
         }
     }
 
@@ -439,6 +597,11 @@ impl ToolOutput {
 
     pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
         self.images = images;
+        self
+    }
+
+    pub fn with_facts(mut self, facts: Option<ToolDisplayFacts>) -> Self {
+        self.facts = facts;
         self
     }
 }

@@ -692,6 +692,79 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn openai_reasoning_trace_assembler_preserves_deltas() {
+        let collect = |frames: Vec<serde_json::Value>| -> Vec<ProviderEvent> {
+            let mut assembler = Assembler::new();
+            let mut events = Vec::new();
+
+            for frame in frames {
+                events.extend(assembler.on_sse(&event(frame)).expect("a reasoning frame"));
+            }
+
+            events
+        };
+
+        assert_eq!(
+            collect(vec![
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"\""}}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":" "}}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"\""}}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"","reasoning_content":"","content":""}}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"content":"answer"}}]}),
+            ]),
+            vec![
+                ProviderEvent::ReasoningDelta("\"".to_owned()),
+                ProviderEvent::ReasoningDelta(" ".to_owned()),
+                ProviderEvent::ReasoningDelta("\"".to_owned()),
+                ProviderEvent::TextDelta("answer".to_owned()),
+            ],
+            "literal quotes and whitespace split across deltas must survive verbatim"
+        );
+
+        let repeated = collect(vec![
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"\" \"","content":"one"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"\" \"","content":"two"}}]}),
+        ]);
+
+        assert_eq!(
+            repeated,
+            vec![
+                ProviderEvent::ReasoningDelta("\" \"".to_owned()),
+                ProviderEvent::TextDelta("one".to_owned()),
+                ProviderEvent::ReasoningDelta("\" \"".to_owned()),
+                ProviderEvent::TextDelta("two".to_owned()),
+            ],
+            "equal thoughts on distinct messages must both reach the caller"
+        );
+
+        let meaningful = collect(vec![
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"first "}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"h\u{00e9}llo\u{2192}"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":" w\u{00f6}rld\nsecond"}}]}),
+        ]);
+        let text: String = meaningful
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ReasoningDelta(delta) => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(text, "first h\u{00e9}llo\u{2192} w\u{00f6}rld\nsecond");
+        assert_eq!(
+            collect(vec![
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":" "}}]}),
+                serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"\t\n"}}]}),
+            ]),
+            vec![
+                ProviderEvent::ReasoningDelta(" ".to_owned()),
+                ProviderEvent::ReasoningDelta("\t\n".to_owned()),
+            ],
+            "whitespace-only provider text is forwarded as received"
+        );
+    }
+
     /// OpenAI-compatible routes spell an absent array as `null` as well as by
     /// leaving it out: OpenCode Go sent `"tool_calls": null` mid-swarm. Both
     /// mean "nothing", so neither may end the turn as a malformed stream, and

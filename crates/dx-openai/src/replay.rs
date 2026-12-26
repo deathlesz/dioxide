@@ -114,7 +114,10 @@ impl ReplayGuard {
 
             let expected = &piece.text[cursor.offset..];
             let shared = common_prefix_len(expected.as_bytes(), remaining.as_bytes());
-            if shared == 0 {
+            if shared == 0
+                || !expected.is_char_boundary(shared)
+                || !remaining.is_char_boundary(shared)
+            {
                 return Err(diverged());
             }
 
@@ -262,6 +265,87 @@ mod tests {
             forward(&mut guard, ProviderEvent::TextDelta("!".to_owned())),
             Some(ProviderEvent::TextDelta("!".to_owned()))
         );
+    }
+
+    #[test]
+    fn openai_reasoning_trace_replay_guard() {
+        let mut guard = ReplayGuard::new();
+
+        guard.begin_attempt();
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("\"".to_owned())),
+            Some(ProviderEvent::ReasoningDelta("\"".to_owned()))
+        );
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta(" ".to_owned())),
+            Some(ProviderEvent::ReasoningDelta(" ".to_owned()))
+        );
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("\"".to_owned())),
+            Some(ProviderEvent::ReasoningDelta("\"".to_owned()))
+        );
+
+        guard.begin_attempt();
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("\"".to_owned())),
+            None
+        );
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta(" \"".to_owned())),
+            None
+        );
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("next".to_owned())),
+            Some(ProviderEvent::ReasoningDelta("next".to_owned()))
+        );
+
+        let mut guard = ReplayGuard::new();
+
+        guard.begin_attempt();
+        assert_eq!(
+            forward(
+                &mut guard,
+                ProviderEvent::ReasoningDelta("a\u{00e9}".to_owned())
+            ),
+            Some(ProviderEvent::ReasoningDelta("a\u{00e9}".to_owned()))
+        );
+        assert_eq!(
+            forward(
+                &mut guard,
+                ProviderEvent::ReasoningDelta("\u{2192}b".to_owned())
+            ),
+            Some(ProviderEvent::ReasoningDelta("\u{2192}b".to_owned()))
+        );
+
+        guard.begin_attempt();
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("a".to_owned())),
+            None
+        );
+        assert_eq!(
+            forward(
+                &mut guard,
+                ProviderEvent::ReasoningDelta("\u{00e9}\u{2192}".to_owned())
+            ),
+            None
+        );
+        assert_eq!(
+            forward(&mut guard, ProviderEvent::ReasoningDelta("b!".to_owned())),
+            Some(ProviderEvent::ReasoningDelta("!".to_owned()))
+        );
+
+        let mut guard = ReplayGuard::new();
+
+        guard.begin_attempt();
+        let _ = forward(
+            &mut guard,
+            ProviderEvent::ReasoningDelta("\u{00e9}".to_owned()),
+        );
+        guard.begin_attempt();
+        assert!(matches!(
+            guard.forward(ProviderEvent::ReasoningDelta("\u{00ea}".to_owned())),
+            Err(ProviderError::MalformedStream(message)) if message.contains("did not match")
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutp
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::edit::line_deltas;
 use crate::fsutil::{
     blocking, file_identity, read_text, reject_leaf_symlink, write_atomically, write_new_atomically,
 };
@@ -23,6 +24,7 @@ pub struct ApplyPatchTool;
 struct PlannedFile {
     path: String,
     resolved: PathBuf,
+    base: String,
     contents: String,
     create: bool,
 }
@@ -64,15 +66,21 @@ impl Tool for ApplyPatchTool {
 
         let launch_dir = ctx.launch_dir.clone();
         let project_root = ctx.project_root.clone();
+        let scope = paths::PathScope::from_context(ctx);
 
         // Planning reads every target and applying writes each one: all blocking
         // filesystem work, so it runs off the runtime and a cancelled call
         // reports as indeterminate instead of pinning a worker thread.
-        blocking(move || apply(&args.patch, &launch_dir, &project_root)).await
+        blocking(move || apply(&args.patch, &launch_dir, &project_root, &scope)).await
     }
 }
 
-fn apply(patch: &str, launch_dir: &Path, project_root: &Path) -> Result<ToolOutput, ToolError> {
+fn apply(
+    patch: &str,
+    launch_dir: &Path,
+    project_root: &Path,
+    scope: &paths::PathScope,
+) -> Result<ToolOutput, ToolError> {
     let options = parse_options(patch);
     let mut planned: Vec<PlannedFile> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
@@ -138,6 +146,7 @@ fn apply(patch: &str, launch_dir: &Path, project_root: &Path) -> Result<ToolOutp
     }
 
     let mut written = Vec::new();
+    let mut file_facts = Vec::with_capacity(planned.len());
 
     for file in planned {
         let result = if file.create {
@@ -158,6 +167,11 @@ fn apply(patch: &str, launch_dir: &Path, project_root: &Path) -> Result<ToolOutp
             paths::display(&file.resolved, project_root),
             file.contents.len(),
         ));
+        let (additions, deletions) = line_deltas(&file.base, &file.contents);
+        let mut facts = scope.file(&file.resolved);
+        facts.additions = Some(additions);
+        facts.deletions = Some(deletions);
+        file_facts.push(facts);
     }
 
     let summary = written
@@ -176,6 +190,7 @@ fn apply(patch: &str, launch_dir: &Path, project_root: &Path) -> Result<ToolOutp
                 .collect::<Vec<_>>(),
         })),
         images: Vec::new(),
+        facts: Some(scope.facts(file_facts)),
     })
 }
 
@@ -256,6 +271,7 @@ fn plan_file(
     Ok(PlannedFile {
         path,
         resolved,
+        base,
         contents,
         create,
     })

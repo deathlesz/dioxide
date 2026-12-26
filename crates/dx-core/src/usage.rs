@@ -142,7 +142,7 @@ pub struct Decimal {
 }
 
 impl Decimal {
-    /// One cent: the threshold below which a cost display keeps a third digit.
+    /// One cent: the threshold below which a positive cost is shown as `<$0.01`.
     pub const CENT: Self = Self { units: SCALE / 100 };
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -256,6 +256,38 @@ impl Decimal {
         }
 
         rendered
+    }
+}
+
+/// Format an exact money amount for human-facing USD display.
+///
+/// A known zero reads `$0.00`, a positive amount below one cent reads `<$0.01`,
+/// and every other amount is rounded half up to two decimals with a leading
+/// `$`. Callers keep partial markers outside this string and never feed the
+/// rounded display value back into accounting.
+pub fn format_usd(amount: Decimal) -> String {
+    if amount.is_zero() {
+        "$0.00".to_owned()
+    } else if amount > Decimal::zero() && amount < Decimal::CENT {
+        "<$0.01".to_owned()
+    } else {
+        format!("${}", amount.render_fixed(2))
+    }
+}
+
+/// Format a USD value carried as text, such as a journaled or event field.
+///
+/// Exact decimal text uses [`format_usd`]. Malformed text keeps its content
+/// with a leading `$`, without doubling one already present, so legacy or
+/// corrupt non-decimal values render as `$n/a` instead of losing the currency
+/// unit.
+pub fn format_usd_str(value: &str) -> String {
+    if let Some(amount) = Decimal::parse(value) {
+        format_usd(amount)
+    } else if value.starts_with('$') {
+        value.to_owned()
+    } else {
+        format!("${value}")
     }
 }
 
@@ -508,6 +540,51 @@ mod tests {
         assert_eq!(Decimal::parse("1.5").expect("1.5").render(), "1.5");
         assert_eq!(Decimal::parse("1e-3").expect("1e-3").render(), "0.001");
         assert!(Decimal::parse("not-money").is_none());
+    }
+
+    #[test]
+    fn usd_text_fallback_keeps_currency_prefix() {
+        for (input, expected) in [
+            ("2.17543351", "$2.18"),
+            ("0", "$0.00"),
+            ("n/a", "$n/a"),
+            ("$n/a", "$n/a"),
+            ("not-money", "$not-money"),
+        ] {
+            assert_eq!(super::format_usd_str(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn usd_formats_exact_amounts_once() {
+        for (input, expected) in [
+            ("0", "$0.00"),
+            ("0.00001", "<$0.01"),
+            ("0.0099", "<$0.01"),
+            ("0.01", "$0.01"),
+            ("2.17543351", "$2.18"),
+            ("4.999", "$5.00"),
+        ] {
+            let amount = Decimal::parse(input).expect("decimal");
+
+            assert_eq!(super::format_usd(amount), expected, "{input}");
+        }
+
+        // Two sub-cent charges sum before display, so they round once to one cent.
+        let charge = Decimal::parse("0.006").expect("charge");
+        let mut total = Total::default();
+
+        total.record(Some(charge));
+        total.record(Some(charge));
+
+        assert_eq!(
+            total.value().map(super::format_usd),
+            Some("$0.01".to_owned())
+        );
+        assert_eq!(
+            super::format_usd(Decimal::parse("0.51").expect("partial")),
+            "$0.51"
+        );
     }
 
     #[test]
