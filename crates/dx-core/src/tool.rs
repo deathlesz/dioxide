@@ -432,6 +432,7 @@ pub struct SpawnContext {
     pub reasoning_effort: ReasoningEffort,
     pub supports_images: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    pub supports_parallel_tool_calls: Option<bool>,
     /// The levels the parent's model offers, so a child that inherits the model
     /// also inherits exactly the reasoning levels that come with it.
     pub reasoning_profile: ReasoningProfile,
@@ -451,6 +452,7 @@ impl Default for SpawnContext {
             reasoning_effort: ReasoningEffort::default(),
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_profile: ReasoningProfile::unknown(),
         }
     }

@@ -184,6 +184,7 @@ mod tests {
             system: String::new(),
             messages: vec![Message::user_text("hello")].into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
@@ -222,6 +223,22 @@ mod tests {
         assert!(body.get("reasoning").is_none());
         assert!(body.get("reasoning_effort").is_none());
         assert!(!body.to_string().contains("ses_conversation"));
+    }
+
+    #[test]
+    fn the_body_omits_parallel_tool_calls_for_unknown_capability() {
+        let mut prompt = request();
+
+        prompt.tools = vec![dx_core::tool::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "reads".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }];
+
+        let body = chat_body(&prompt).unwrap();
+
+        assert!(body.get("tools").is_some());
+        assert!(body.get("parallel_tool_calls").is_none());
     }
 
     #[test]

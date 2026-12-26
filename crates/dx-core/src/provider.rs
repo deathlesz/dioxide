@@ -35,6 +35,8 @@ pub struct ProviderRequest {
     /// it.
     pub messages: Arc<Vec<Message>>,
     pub tools: Vec<ToolSpec>,
+    /// `Some(true)` confirms the model accepts top-level `parallel_tool_calls`.
+    pub supports_parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
     pub reasoning: ReasoningEffort,
     /// Provider-specific value for `reasoning` when the model maps this level
@@ -351,6 +353,8 @@ pub struct ModelInfo {
     pub supports_images: Option<bool>,
     /// `Some(false)` means the model does not advertise reasoning parameters.
     pub supports_reasoning: Option<bool>,
+    /// `Some(false)` means the model does not advertise parallel tool calls.
+    pub supports_parallel_tool_calls: Option<bool>,
     /// The reasoning levels the model offers, when a provider or configuration
     /// overrides the defaults derived from `supports_reasoning`.
     pub reasoning: Option<ReasoningProfile>,
@@ -589,6 +593,7 @@ mod measurement_tests {
             system: String::new(),
             messages: Vec::new().into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,

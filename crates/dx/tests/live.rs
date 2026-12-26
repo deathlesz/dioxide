@@ -233,6 +233,7 @@ fn request(
         system: "You are a terse test assistant. Answer in as few words as possible.".to_owned(),
         messages: Arc::new(conversation.messages().to_vec()),
         tools,
+        supports_parallel_tool_calls: None,
         max_output_tokens: Some(max_output_tokens),
         reasoning: ReasoningEffort::Default,
         reasoning_value: None,

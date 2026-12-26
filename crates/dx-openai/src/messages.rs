@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 /// Only the fields every compatible provider understands are set. A provider
 /// that asks for usage, reasoning, or anything else in its own spelling adds
 /// those fields to this body itself, so no provider's wire shape is decided
-/// here.
+/// here. `parallel_tool_calls` is included only when the request confirms the
+/// model accepts it and tools are present.
 pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     let mut messages = Vec::new();
     // Tool results arrive as one `role: "tool"` message each, and a strict
@@ -70,6 +71,10 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             .collect::<Vec<_>>();
 
         body["tools"] = json!(tools);
+
+        if request.supports_parallel_tool_calls == Some(true) {
+            body["parallel_tool_calls"] = json!(true);
+        }
     }
 
     if let Some(max_tokens) = request.max_output_tokens {
@@ -246,6 +251,7 @@ mod tests {
             system: String::new(),
             messages: vec![Message::user_text("go")].into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
@@ -331,6 +337,42 @@ mod tests {
 
         assert_eq!(body["tools"][0]["function"]["name"], json!("read_file"));
         assert_eq!(body["max_tokens"], json!(64));
+        assert!(body.get("parallel_tool_calls").is_none());
+    }
+
+    #[test]
+    fn parallel_tool_calls_is_sent_only_with_tools_and_confirmed_support() {
+        let cases = [
+            ("supported with tools", true, Some(true), true),
+            ("unsupported with tools", true, Some(false), false),
+            ("unknown with tools", true, None, false),
+            ("supported without tools", false, Some(true), false),
+        ];
+
+        for (name, has_tools, support, expected) in cases {
+            let mut prompt = request();
+
+            if has_tools {
+                prompt.tools = vec![ToolSpec {
+                    name: "read_file".to_owned(),
+                    description: "reads".to_owned(),
+                    parameters: json!({ "type": "object" }),
+                }];
+            }
+
+            prompt.supports_parallel_tool_calls = support;
+
+            let body = request_body(&prompt).unwrap();
+
+            assert_eq!(
+                body.get("parallel_tool_calls").is_some(),
+                expected,
+                "{name}: {body}"
+            );
+            if expected {
+                assert_eq!(body["parallel_tool_calls"], json!(true), "{name}");
+            }
+        }
     }
 
     #[test]

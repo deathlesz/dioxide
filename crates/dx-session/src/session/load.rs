@@ -2543,6 +2543,7 @@ mod tests {
             max_output_tokens: Some(8_192),
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_effort: dx_core::provider::ReasoningEffort::Default,
             reasoning_profile: dx_core::provider::ReasoningProfile::unknown(),
         }

@@ -108,6 +108,11 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
                 }))
                 .collect::<Vec<_>>()
         }]);
+        // The Responses API accepts this on every tools-bearing request and
+        // defaults it to true; an explicitly unsupported model still opts out.
+        if request.supports_parallel_tool_calls != Some(false) {
+            body["parallel_tool_calls"] = json!(true);
+        }
     }
     // The catalog decides which levels reach here, so the wire only ever carries
     // a level the model advertised. `default` requests an automatic summary
@@ -486,6 +491,7 @@ mod tests {
             system: SYSTEM_BASE.to_owned(),
             messages: vec![Message::user_text(USER_TEXT)].into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
@@ -609,6 +615,40 @@ mod tests {
             );
             assert_eq!(body["store"], json!(false));
             assert_eq!(body["stream"], json!(true));
+        }
+    }
+
+    #[test]
+    fn parallel_tool_calls_follows_tools_presence_and_model_opt_out() {
+        let cases = [
+            ("tools with route default", true, None, true),
+            ("tools with confirmed support", true, Some(true), true),
+            ("tools with unsupported model", true, Some(false), false),
+            ("without tools", false, Some(true), false),
+        ];
+
+        for (name, has_tools, support, expected) in cases {
+            let mut prompt = request();
+
+            prompt.supports_parallel_tool_calls = support;
+            if has_tools {
+                prompt.tools = vec![ToolSpec {
+                    name: TOOL_NAME.to_owned(),
+                    description: TOOL_DESCRIPTION.to_owned(),
+                    parameters: parameters(),
+                }];
+            }
+
+            let wire = body(&prompt).unwrap();
+
+            assert_eq!(
+                wire.get("parallel_tool_calls").is_some(),
+                expected,
+                "{name}: {wire}"
+            );
+            if expected {
+                assert_eq!(wire["parallel_tool_calls"], json!(true), "{name}");
+            }
         }
     }
 

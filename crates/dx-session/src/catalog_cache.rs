@@ -1,8 +1,8 @@
 //! Bounded, private snapshots of advisory model metadata.
 //!
-//! The snapshot carries the schema version that wrote it. Version 2 added the
-//! per-model capability fields (context window, image support, reasoning
-//! levels), so a version-1 file is a one-time miss: every route rediscovers its
+//! The snapshot carries the schema version that wrote it. Version 3 added
+//! parallel tool-call support alongside the version-2 per-model capability
+//! fields, so an older file is a one-time miss: every route rediscovers its
 //! catalog instead of starting warm on limits dx no longer trusts.
 
 use std::fs::OpenOptions;
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::providers::Route;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -143,6 +143,7 @@ mod tests {
             max_output_tokens: Some(1234),
             supports_images: Some(true),
             supports_reasoning: Some(true),
+            supports_parallel_tool_calls: Some(true),
             reasoning: Some(dx_core::provider::ReasoningProfile::from_efforts(
                 &["low".into(), "none".into()],
                 false,
@@ -203,6 +204,7 @@ mod tests {
             max_output_tokens: None,
             supports_images: Some(true),
             supports_reasoning: Some(true),
+            supports_parallel_tool_calls: Some(true),
             reasoning: Some(dx_core::provider::ReasoningProfile::from_efforts(
                 &["minimal".into(), "none".into()],
                 false,

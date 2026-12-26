@@ -130,6 +130,7 @@ mod tests {
             system: String::new(),
             messages: vec![Message::user_text("go")].into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,
@@ -146,6 +147,22 @@ mod tests {
 
         assert_eq!(body["stream_options"], json!({ "include_usage": true }));
         assert!(body.get("usage").is_none());
+    }
+
+    #[test]
+    fn the_body_omits_parallel_tool_calls_for_unknown_capability() {
+        let mut prompt = request();
+
+        prompt.tools = vec![dx_core::tool::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "reads".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }];
+
+        let body = chat_body(&prompt).unwrap();
+
+        assert!(body.get("tools").is_some());
+        assert!(body.get("parallel_tool_calls").is_none());
     }
 
     #[test]

@@ -19,6 +19,7 @@ fn request(prompt: &str) -> ProviderRequest {
         system: "be helpful".to_owned(),
         messages: conversation.messages().to_vec().into(),
         tools: Vec::new(),
+        supports_parallel_tool_calls: None,
         max_output_tokens: None,
         reasoning: ReasoningEffort::Default,
         reasoning_value: None,

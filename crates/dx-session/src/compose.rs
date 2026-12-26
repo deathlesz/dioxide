@@ -480,6 +480,7 @@ impl Session {
                 .threshold_for(Some(route.id()), &selected_model),
             supports_images: resolved.supports_images,
             supports_reasoning: resolved.supports_reasoning,
+            supports_parallel_tool_calls: resolved.supports_parallel_tool_calls,
         };
 
         let mut effective_effort = self.agent.reasoning_effort();
@@ -839,6 +840,7 @@ fn tool_context(
             reasoning_effort: settings.reasoning_effort,
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_profile: crate::model_select::reasoning_profile(
                 &[],
                 &settings.reasoning_models,
@@ -880,6 +882,7 @@ fn agent_config(
         compaction_threshold_percent: settings.compaction.threshold_for(Some(route.id()), model),
         supports_images: None,
         supports_reasoning: None,
+        supports_parallel_tool_calls: None,
     };
     config.agent_id = "root".to_owned();
     config.session_id = journal
@@ -1234,6 +1237,7 @@ pub(crate) mod tests {
             max_output_tokens: Some(4_096),
             supports_images: Some(true),
             supports_reasoning: Some(true),
+            supports_parallel_tool_calls: Some(true),
             reasoning: None,
             prompt_price: None,
             completion_price: None,
@@ -1428,6 +1432,7 @@ pub(crate) mod tests {
         assert_eq!(config.model.max_output_tokens, Some(expected_output));
         assert_eq!(config.model.supports_images, None);
         assert_eq!(config.model.supports_reasoning, None);
+        assert_eq!(config.model.supports_parallel_tool_calls, None);
         assert_eq!(session.agent.reasoning_effort(), ReasoningEffort::Default);
     }
 
@@ -1482,6 +1487,7 @@ pub(crate) mod tests {
                 reasoning_effort: ReasoningEffort::Default,
                 supports_images: None,
                 supports_reasoning: None,
+                supports_parallel_tool_calls: None,
                 reasoning_profile: Default::default(),
             },
         }
@@ -1515,6 +1521,7 @@ pub(crate) mod tests {
         assert_eq!(resolved.context_limit, 64_000);
         assert_eq!(resolved.max_output_tokens, Some(4_096));
         assert_eq!(resolved.supports_images, Some(true));
+        assert_eq!(resolved.supports_parallel_tool_calls, Some(true));
 
         // A credential change clears the catalog; the next pin must see that,
         // with the route still authenticated so the pin itself is accepted.
@@ -1593,12 +1600,14 @@ pub(crate) mod tests {
                 );
                 assert_eq!(config.model.supports_images, None);
                 assert_eq!(config.model.supports_reasoning, None);
+                assert_eq!(config.model.supports_parallel_tool_calls, None);
             } else {
                 assert!(warning.is_none(), "{warning:?}");
                 assert_eq!(config.model.context_limit, Some(64_000));
                 assert_eq!(config.model.max_output_tokens, Some(4_096));
                 assert_eq!(config.model.supports_images, Some(true));
                 assert_eq!(config.model.supports_reasoning, Some(true));
+                assert_eq!(config.model.supports_parallel_tool_calls, Some(true));
             }
         }
     }
@@ -1618,6 +1627,7 @@ pub(crate) mod tests {
         assert_eq!(config.model.max_output_tokens, Some(4_096));
         assert_eq!(config.model.supports_images, Some(true));
         assert_eq!(config.model.supports_reasoning, Some(true));
+        assert_eq!(config.model.supports_parallel_tool_calls, Some(true));
     }
 
     /// The startup pin alone decides which entry applies: the same model id on
@@ -2754,6 +2764,7 @@ mod routing_tests {
             max_output_tokens: Some(4_096),
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning: None,
             prompt_price: None,
             completion_price: None,

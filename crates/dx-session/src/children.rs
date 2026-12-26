@@ -778,6 +778,7 @@ impl ChildFactory for SessionChildFactory {
                 .compaction_threshold(&request.profile, route),
             supports_images: request.profile.supports_images,
             supports_reasoning: request.profile.supports_reasoning,
+            supports_parallel_tool_calls: request.profile.supports_parallel_tool_calls,
         };
         let failure_route = route.map(Route::id);
 
@@ -1607,6 +1608,7 @@ async fn apply_profile(
         compaction_threshold_percent: runtime.compaction_threshold(profile, route),
         supports_images: profile.supports_images,
         supports_reasoning: profile.supports_reasoning,
+        supports_parallel_tool_calls: profile.supports_parallel_tool_calls,
     });
     agent.set_reasoning_effort(profile.reasoning_effort);
 
@@ -2023,6 +2025,7 @@ pub(crate) mod tests {
             max_output_tokens: Some(8_192),
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_effort: ReasoningEffort::Default,
             reasoning_profile: ReasoningProfile::unknown(),
         }
@@ -3149,6 +3152,7 @@ mod shared_target_tests {
                 max_output_tokens: Some(8_192),
                 supports_images: None,
                 supports_reasoning: None,
+                supports_parallel_tool_calls: None,
                 reasoning_effort: ReasoningEffort::Default,
                 reasoning_profile: ReasoningProfile::unknown(),
             },

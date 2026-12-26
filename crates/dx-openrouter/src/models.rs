@@ -115,6 +115,11 @@ impl ModelEntry {
                 .iter()
                 .any(|parameter| parameter == "reasoning" || parameter == "reasoning_effort")
         });
+        let supports_parallel_tool_calls = self.supported_parameters.as_ref().map(|parameters| {
+            parameters
+                .iter()
+                .any(|parameter| parameter == "parallel_tool_calls")
+        });
         let reasoning = self
             .reasoning
             .as_ref()
@@ -147,6 +152,7 @@ impl ModelEntry {
             max_output_tokens,
             supports_images,
             supports_reasoning,
+            supports_parallel_tool_calls,
             reasoning,
             prompt_price,
             completion_price,

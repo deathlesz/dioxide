@@ -233,6 +233,7 @@ impl ModelGroupEntry {
                 .filter(|value| *value > 0),
             supports_images: self.supports_vision.and_then(LenientBool::into_bool),
             supports_reasoning: has_efforts.then_some(true),
+            supports_parallel_tool_calls: None,
             reasoning,
             prompt_price: self.input_cost_per_token.map(PriceValue::into_string),
             completion_price: self.output_cost_per_token.map(PriceValue::into_string),
@@ -451,6 +452,7 @@ impl FallbackEntry {
             max_output_tokens: None,
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning: None,
             prompt_price: None,
             completion_price: None,
@@ -648,6 +650,7 @@ mod tests {
         assert_eq!(gpt.max_output_tokens, Some(16_384));
         assert_eq!(gpt.supports_images, Some(true));
         assert_eq!(gpt.supports_reasoning, Some(true));
+        assert_eq!(gpt.supports_parallel_tool_calls, None);
         assert_eq!(gpt.prompt_price.as_deref(), Some("2.5e-6"));
         assert_eq!(gpt.completion_price.as_deref(), Some("0.00001"));
 
@@ -664,6 +667,7 @@ mod tests {
         assert_eq!(claude.max_output_tokens, None);
         assert_eq!(claude.supports_images, None);
         assert_eq!(claude.supports_reasoning, None);
+        assert_eq!(claude.supports_parallel_tool_calls, None);
         assert_eq!(claude.reasoning, None);
         assert_eq!(claude.prompt_price, None);
         assert_eq!(claude.completion_price, None);

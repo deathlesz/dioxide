@@ -1096,6 +1096,28 @@ mod tests {
     }
 
     #[test]
+    fn parallel_calls_dispatch_in_index_order_even_when_fragments_arrive_out_of_order() {
+        let calls = assemble(vec![
+            fragment(
+                Some(1),
+                Some("call_b"),
+                Some("read_file"),
+                Some("{\"path\":\"b\"}"),
+            ),
+            fragment(
+                Some(0),
+                Some("call_a"),
+                Some("read_file"),
+                Some("{\"path\":\"a\"}"),
+            ),
+        ])
+        .expect("parallel calls assemble");
+        let ids: Vec<_> = calls.iter().map(|call| call.id.as_str()).collect();
+
+        assert_eq!(ids, ["call_a", "call_b"]);
+    }
+
+    #[test]
     fn a_lone_fragment_with_neither_index_nor_id_opens_call_zero() {
         let calls = assemble(vec![fragment(None, None, Some("read_file"), Some("{}"))])
             .expect("one call is unambiguous");

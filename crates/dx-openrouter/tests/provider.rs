@@ -19,6 +19,7 @@ fn request(prompt: &str) -> ProviderRequest {
         system: "be helpful".to_owned(),
         messages: conversation.messages().to_vec().into(),
         tools: Vec::new(),
+        supports_parallel_tool_calls: None,
         max_output_tokens: None,
         reasoning: ReasoningEffort::Default,
         reasoning_value: None,
@@ -113,6 +114,14 @@ fn warnings(events: &[Result<ProviderEvent, ProviderError>]) -> Vec<&str> {
 
 fn success_chunks(text: &str) -> Vec<Vec<u8>> {
     vec![text_chunk(text), finish_chunk("stop"), done_chunk()]
+}
+
+fn read_tool() -> dx_core::tool::ToolSpec {
+    dx_core::tool::ToolSpec {
+        name: "read_file".to_owned(),
+        description: "reads".to_owned(),
+        parameters: json!({ "type": "object" }),
+    }
 }
 
 #[tokio::test]
@@ -1446,7 +1455,7 @@ async fn model_discovery_tolerates_missing_metadata() {
     let body = json!({
         "data": [
             { "id": "vendor/model-a", "name": "Model A", "context_length": 128000,
-              "supported_parameters": ["tools", "reasoning"],
+              "supported_parameters": ["tools", "reasoning", "parallel_tool_calls"],
               "pricing": { "prompt": "0.000001", "completion": 0.000002 } },
             { "id": "vendor/model-b" },
             { "id": "vendor/model-c", "supported_parameters": ["tools"] }
@@ -1461,11 +1470,14 @@ async fn model_discovery_tolerates_missing_metadata() {
     assert_eq!(models[0].id, "vendor/model-a");
     assert_eq!(models[0].context_length, Some(128_000));
     assert_eq!(models[0].supports_reasoning, Some(true));
+    assert_eq!(models[0].supports_parallel_tool_calls, Some(true));
     assert_eq!(models[0].prompt_price.as_deref(), Some("0.000001"));
     assert_eq!(models[1].id, "vendor/model-b");
     assert!(models[1].context_length.is_none());
     assert_eq!(models[1].supports_reasoning, None);
+    assert_eq!(models[1].supports_parallel_tool_calls, None);
     assert_eq!(models[2].supports_reasoning, Some(false));
+    assert_eq!(models[2].supports_parallel_tool_calls, Some(false));
 
     let recorded = server.requests();
 
@@ -1779,7 +1791,10 @@ async fn parallel_tool_calls_keep_their_index_order() {
     .await;
 
     let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
-    let events = collect(&client, request("go")).await;
+    let mut prompt = request("go");
+    prompt.tools = vec![read_tool()];
+    prompt.supports_parallel_tool_calls = Some(true);
+    let events = collect(&client, prompt).await;
 
     let names = events
         .iter()
@@ -1794,6 +1809,34 @@ async fn parallel_tool_calls_keep_their_index_order() {
     let body: Value = server.requests()[0].body.clone();
 
     assert_eq!(body["messages"][1]["content"], json!("go"));
+    assert_eq!(body["parallel_tool_calls"], json!(true));
+}
+
+#[tokio::test]
+async fn parallel_tool_calls_is_omitted_without_tools_or_confirmed_support() {
+    let cases = [
+        ("unsupported", true, Some(false)),
+        ("unknown", true, None),
+        ("no tools", false, Some(true)),
+    ];
+
+    for (name, with_tools, support) in cases {
+        let server =
+            FakeServer::start(vec![Reply::sse(vec![finish_chunk("stop"), done_chunk()])]).await;
+        let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
+        let mut prompt = request("hi");
+
+        if with_tools {
+            prompt.tools = vec![read_tool()];
+        }
+
+        prompt.supports_parallel_tool_calls = support;
+        let _ = collect(&client, prompt).await;
+
+        let body: Value = server.requests()[0].body.clone();
+
+        assert!(body.get("parallel_tool_calls").is_none(), "{name}: {body}");
+    }
 }
 
 /// A provider that accepts the request and then sends nothing must fail instead

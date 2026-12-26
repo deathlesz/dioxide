@@ -124,6 +124,7 @@ impl ContextCompactor for ModelCompactor {
                 system: SUMMARY_INSTRUCTION.to_owned(),
                 messages: messages.into(),
                 tools: Vec::new(),
+                supports_parallel_tool_calls: None,
                 max_output_tokens,
                 reasoning: ReasoningEffort::Default,
                 reasoning_value: None,

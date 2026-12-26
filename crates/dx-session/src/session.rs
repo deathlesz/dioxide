@@ -3179,6 +3179,7 @@ mod tests {
             system: String::new(),
             messages: messages.to_vec().into(),
             tools: vec![],
+            supports_parallel_tool_calls: None,
             max_output_tokens: Some(64),
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,

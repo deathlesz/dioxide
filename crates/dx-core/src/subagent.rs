@@ -512,6 +512,8 @@ pub struct ChildProfile {
     pub max_output_tokens: Option<u32>,
     pub supports_images: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    #[serde(default)]
+    pub supports_parallel_tool_calls: Option<bool>,
     /// The reasoning level the child sends, already validated against
     /// [`Self::reasoning_profile`].
     pub reasoning_effort: ReasoningEffort,
@@ -3093,6 +3095,7 @@ mod tests {
             max_output_tokens: Some(8_192),
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_effort: ReasoningEffort::Default,
             reasoning_profile: ReasoningProfile::unknown(),
         }

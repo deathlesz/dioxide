@@ -62,6 +62,7 @@ pub struct ResolvedModel {
     pub max_output_tokens: u32,
     pub supports_images: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    pub supports_parallel_tool_calls: Option<bool>,
     pub reasoning_profile: ReasoningProfile,
 }
 
@@ -169,6 +170,7 @@ impl ModelPin {
             max_output_tokens,
             supports_images: row.and_then(|row| row.supports_images),
             supports_reasoning: row.and_then(|row| row.supports_reasoning),
+            supports_parallel_tool_calls: row.and_then(|row| row.supports_parallel_tool_calls),
             reasoning_profile: reasoning_profile(
                 row.map(std::slice::from_ref).unwrap_or_default(),
                 limits.reasoning_models,

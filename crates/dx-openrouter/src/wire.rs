@@ -280,6 +280,7 @@ mod tests {
             system: String::new(),
             messages: vec![Message::user_text("go")].into(),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,

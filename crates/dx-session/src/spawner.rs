@@ -730,6 +730,7 @@ impl SessionSpawner {
             max_output_tokens,
             supports_images,
             supports_reasoning,
+            supports_parallel_tool_calls,
             reasoning_profile,
         ) = match model {
             None => (
@@ -739,6 +740,7 @@ impl SessionSpawner {
                 base.max_output_tokens,
                 base.supports_images,
                 base.supports_reasoning,
+                base.supports_parallel_tool_calls,
                 base.reasoning_profile.clone(),
             ),
             Some(raw) => {
@@ -773,6 +775,7 @@ impl SessionSpawner {
                     Some(resolved.max_output_tokens),
                     resolved.supports_images,
                     resolved.supports_reasoning,
+                    resolved.supports_parallel_tool_calls,
                     resolved.reasoning_profile,
                 )
             }
@@ -823,6 +826,7 @@ impl SessionSpawner {
             max_output_tokens,
             supports_images,
             supports_reasoning,
+            supports_parallel_tool_calls,
             reasoning_effort,
             reasoning_profile,
         })
@@ -839,6 +843,7 @@ impl SessionSpawner {
             max_output_tokens: parent.max_output_tokens,
             supports_images: parent.supports_images,
             supports_reasoning: parent.supports_reasoning,
+            supports_parallel_tool_calls: parent.supports_parallel_tool_calls,
             reasoning_effort: parent.reasoning_effort,
             reasoning_profile: parent.reasoning_profile.clone(),
         }
@@ -1877,6 +1882,7 @@ mod tests {
                 max_output_tokens: Some(8_192),
                 supports_images: None,
                 supports_reasoning: None,
+                supports_parallel_tool_calls: None,
                 reasoning_effort: ReasoningEffort::Default,
                 reasoning_profile: ReasoningProfile::unknown(),
             },
@@ -2142,6 +2148,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::High,
             supports_images: Some(false),
             supports_reasoning: Some(true),
+            supports_parallel_tool_calls: Some(true),
             reasoning_profile: ReasoningProfile::from_efforts(
                 &["low".to_owned(), "high".to_owned()],
                 false,
@@ -2178,6 +2185,7 @@ mod tests {
             max_output_tokens: maximum,
             supports_images: Some(false),
             supports_reasoning: Some(!efforts.is_empty()),
+            supports_parallel_tool_calls: Some(true),
             reasoning: (!efforts.is_empty())
                 .then(|| ReasoningProfile::from_efforts(&efforts, false)),
             prompt_price: None,
@@ -2209,6 +2217,7 @@ mod tests {
                 max_output_tokens: Some(8_192),
                 supports_images: Some(false),
                 supports_reasoning: Some(true),
+                supports_parallel_tool_calls: Some(true),
                 reasoning_effort: ReasoningEffort::High,
                 reasoning_profile: parent.reasoning_profile.clone(),
             }
@@ -2272,6 +2281,7 @@ mod tests {
         );
         assert_eq!(profile.max_output_tokens, Some(4_096));
         assert_eq!(profile.supports_images, Some(false));
+        assert_eq!(profile.supports_parallel_tool_calls, Some(true));
     }
 
     #[tokio::test]
@@ -2299,6 +2309,7 @@ mod tests {
             profile.supports_images, None,
             "capabilities come from the pinned route's row, not another's"
         );
+        assert_eq!(profile.supports_parallel_tool_calls, None);
     }
 
     #[tokio::test]
@@ -2922,6 +2933,7 @@ mod member_tests {
                 max_output_tokens: Some(1_024),
                 supports_images: None,
                 supports_reasoning: None,
+                supports_parallel_tool_calls: None,
                 reasoning_effort: ReasoningEffort::Default,
                 reasoning_profile: ReasoningProfile::unknown(),
             },

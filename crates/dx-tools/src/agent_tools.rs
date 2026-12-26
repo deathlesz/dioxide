@@ -2070,6 +2070,7 @@ mod tests {
             max_output_tokens: parent.max_output_tokens,
             supports_images: parent.supports_images,
             supports_reasoning: parent.supports_reasoning,
+            supports_parallel_tool_calls: parent.supports_parallel_tool_calls,
             reasoning_effort: parent.reasoning_effort,
             reasoning_profile: parent.reasoning_profile.clone(),
         }
@@ -2087,6 +2088,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Low,
             supports_images: Some(false),
             supports_reasoning: Some(true),
+            supports_parallel_tool_calls: Some(true),
             reasoning_profile: ReasoningProfile::from_efforts(&["low".to_owned()], false),
         };
 
@@ -2852,6 +2854,7 @@ mod tests {
         assert_eq!(request.profile.context_limit, 200_000);
         assert_eq!(request.profile.max_output_tokens, Some(32_000));
         assert_eq!(request.profile.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(request.profile.supports_parallel_tool_calls, Some(true));
         assert_eq!(
             request.profile.route, None,
             "an inheriting child is not pinned to a route"

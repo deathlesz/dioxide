@@ -851,6 +851,71 @@ mod tests {
     }
 
     #[test]
+    fn parallel_function_calls_complete_in_output_order_and_stay_in_continuation() {
+        let mut assembler = Assembler::new("gpt-5-mini");
+        let call = |id: &str, call_id: &str, path: &str| {
+            json!({
+                "type":"function_call","id":id,"call_id":call_id,
+                "namespace":"dx","name":"read_file",
+                "arguments":format!("{{\"path\":\"{path}\"}}"),
+                "status":"completed"
+            })
+        };
+        let added = |item: &Value| {
+            let mut value = item.clone();
+            value["arguments"] = json!("");
+            value
+        };
+        let first = call("fc_a", "call_a", "a");
+        let second = call("fc_b", "call_b", "b");
+        let mut events = Vec::new();
+
+        for event in [
+            json!({"type":"response.output_item.added","output_index":0,"item":added(&first)}),
+            json!({"type":"response.output_item.added","output_index":1,"item":added(&second)}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","delta":"{\"path\":\"b\"}"}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"{\"path\":\"a\"}"}),
+            // Finish index 1 before index 0: the terminal output order still
+            // decides the dispatch order of the parallel calls.
+            json!({"type":"response.output_item.done","output_index":1,"item":second}),
+            json!({"type":"response.output_item.done","output_index":0,"item":first}),
+        ] {
+            let (mut batch, done) = send(&mut assembler, &event);
+
+            assert!(!done);
+            events.append(&mut batch);
+        }
+
+        let (mut batch, done) = send(
+            &mut assembler,
+            &json!({"type":"response.completed","response":{"status":"completed","output":[first, second]}}),
+        );
+
+        assert!(done);
+        events.append(&mut batch);
+
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolCallComplete(call) => Some(call.id.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(calls, ["call_a".to_owned(), "call_b".to_owned()]);
+
+        let continuation = continuation(&events);
+        let ids: Vec<_> = continuation.payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["call_id"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(ids, ["call_a", "call_b"]);
+    }
+
+    #[test]
     fn chatgpt_continuation_terminal_preserves_done_summary() {
         let mut assembler = Assembler::new("gpt-5-mini");
         let done = json!({

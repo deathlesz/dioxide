@@ -162,6 +162,7 @@ impl ModelEntry {
             max_output_tokens,
             supports_images,
             supports_reasoning,
+            supports_parallel_tool_calls: None,
             reasoning,
             prompt_price,
             completion_price,
@@ -213,6 +214,7 @@ mod tests {
         assert_eq!(model.max_output_tokens, Some(32_768));
         assert_eq!(model.supports_images, Some(true));
         assert_eq!(model.supports_reasoning, Some(true));
+        assert_eq!(model.supports_parallel_tool_calls, None);
         assert_eq!(model.prompt_price.as_deref(), Some("6e-7"));
         assert_eq!(model.completion_price.as_deref(), Some("0.0000025"));
         assert!(
@@ -243,6 +245,7 @@ mod tests {
         assert_eq!(model.context_length, None);
         assert_eq!(model.supports_images, None);
         assert_eq!(model.supports_reasoning, None);
+        assert_eq!(model.supports_parallel_tool_calls, None);
         assert_eq!(model.prompt_price, None);
         assert_eq!(model.provider, None);
     }

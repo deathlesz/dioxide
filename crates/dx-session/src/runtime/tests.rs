@@ -4270,6 +4270,7 @@ fn restored_member_request(id: &str) -> dx_core::subagent::SpawnRequest {
             max_output_tokens: None,
             supports_images: None,
             supports_reasoning: None,
+            supports_parallel_tool_calls: None,
             reasoning_effort: Default::default(),
             reasoning_profile: Default::default(),
         },

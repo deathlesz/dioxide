@@ -448,6 +448,7 @@ mod tests {
             system: String::new(),
             messages: Arc::new(vec![Message::user_text("side question")]),
             tools: Vec::new(),
+            supports_parallel_tool_calls: None,
             max_output_tokens: None,
             reasoning: ReasoningEffort::Default,
             reasoning_value: None,

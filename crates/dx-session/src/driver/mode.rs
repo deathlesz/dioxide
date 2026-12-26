@@ -209,6 +209,7 @@ mod tests {
                     max_output_tokens: None,
                     supports_images: None,
                     supports_reasoning: None,
+                    supports_parallel_tool_calls: None,
                     reasoning_effort: ReasoningEffort::Default,
                     reasoning_profile: ReasoningProfile::unknown(),
                 },

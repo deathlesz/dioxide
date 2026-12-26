@@ -959,6 +959,29 @@ async fn reasoning_effort_is_stamped_on_every_request() {
     );
 }
 
+#[tokio::test]
+async fn parallel_tool_call_support_is_stamped_on_every_request() {
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("answer")]);
+    let requests = provider.requests();
+    let mut harness = harness(provider, Vec::new());
+
+    harness.agent.set_model_profile(AgentModelProfile {
+        model: "vendor/model".to_owned(),
+        context_limit: Some(128_000),
+        max_output_tokens: Some(4_096),
+        compaction_threshold_percent: None,
+        supports_images: None,
+        supports_reasoning: None,
+        supports_parallel_tool_calls: Some(true),
+    });
+    harness.run().await.expect("turn");
+
+    let requests = requests.lock().expect("request log");
+
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].supports_parallel_tool_calls, Some(true));
+}
+
 #[test]
 fn an_unsupported_model_resets_reasoning_with_a_warning() {
     let provider = ScriptedProvider::new(Vec::new());
@@ -977,6 +1000,7 @@ fn an_unsupported_model_resets_reasoning_with_a_warning() {
             compaction_threshold_percent: None,
             supports_images: Some(true),
             supports_reasoning: Some(false),
+            supports_parallel_tool_calls: None,
         })
         .expect("warning");
 
@@ -1003,6 +1027,7 @@ fn an_unsupported_model_resets_reasoning_with_a_warning() {
                 compaction_threshold_percent: None,
                 supports_images: Some(true),
                 supports_reasoning: Some(true),
+                supports_parallel_tool_calls: None,
             })
             .is_none()
     );
@@ -2169,6 +2194,7 @@ async fn a_switched_model_reaches_the_tool_context_at_the_next_dispatch() {
         compaction_threshold_percent: None,
         supports_images: Some(false),
         supports_reasoning: Some(true),
+        supports_parallel_tool_calls: None,
     });
 
     let first = harness.run().await.expect("first turn");
@@ -2182,6 +2208,7 @@ async fn a_switched_model_reaches_the_tool_context_at_the_next_dispatch() {
         compaction_threshold_percent: None,
         supports_images: Some(true),
         supports_reasoning: None,
+        supports_parallel_tool_calls: None,
     });
     harness.agent.set_reasoning_effort(ReasoningEffort::High);
 
@@ -3717,6 +3744,7 @@ async fn a_configured_compaction_threshold_starts_compaction_earlier() {
         compaction_threshold_percent: Some(30),
         supports_images: None,
         supports_reasoning: None,
+        supports_parallel_tool_calls: None,
     });
 
     agent

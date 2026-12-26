@@ -392,6 +392,7 @@ impl Provider for ChatGptClient {
                             modalities.iter().any(|modality| modality == "image")
                         }),
                         supports_reasoning: Some(!efforts.is_empty()),
+                        supports_parallel_tool_calls: None,
                         reasoning: Some(ReasoningProfile::from_efforts(&efforts, false)),
                         prompt_price: None,
                         completion_price: None,
@@ -532,6 +533,7 @@ mod tests {
                 description: "Read".into(),
                 parameters: json!({"type":"object"}),
             }],
+            supports_parallel_tool_calls: None,
             max_output_tokens: Some(2048),
             reasoning: ReasoningEffort::Low,
             reasoning_value: None,
@@ -625,6 +627,7 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "namespace");
         assert_eq!(body["tools"][0]["name"], "dx");
         assert_eq!(body["tools"][0]["tools"][0]["strict"], false);
+        assert_eq!(body["parallel_tool_calls"], json!(true));
         assert_eq!(body["input"][2]["call_id"], "call_openai");
         assert_eq!(body["input"][2]["call_id"], body["input"][3]["call_id"]);
         assert_ne!(body["input"][4]["call_id"], "legacy/1");

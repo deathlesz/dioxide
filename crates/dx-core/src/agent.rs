@@ -70,6 +70,7 @@ pub struct AgentModelProfile {
     pub compaction_threshold_percent: Option<u8>,
     pub supports_images: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    pub supports_parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +110,7 @@ impl AgentConfig {
                 compaction_threshold_percent: None,
                 supports_images: None,
                 supports_reasoning: None,
+                supports_parallel_tool_calls: None,
             },
             system_prompts: SystemPrompts::Fixed(system.into()),
             max_steps: None,
@@ -914,6 +916,7 @@ impl Agent {
                     .collect::<Vec<_>>(),
             ),
             tools: Vec::new(),
+            supports_parallel_tool_calls: self.config.model.supports_parallel_tool_calls,
             max_output_tokens: self.config.model.max_output_tokens,
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
@@ -958,6 +961,7 @@ impl Agent {
             system,
             messages: Arc::new(messages),
             tools,
+            supports_parallel_tool_calls: self.config.model.supports_parallel_tool_calls,
             max_output_tokens: self.config.model.max_output_tokens,
             reasoning,
             reasoning_value: self.reasoning_profile.provider_value(reasoning),
@@ -1685,6 +1689,7 @@ impl Agent {
                     system,
                     messages,
                     tools: tool_specs.clone(),
+                    supports_parallel_tool_calls: self.config.model.supports_parallel_tool_calls,
                     max_output_tokens: request_output_tokens,
                     reasoning,
                     reasoning_value: self.reasoning_profile.provider_value(reasoning),
@@ -2606,6 +2611,7 @@ impl Agent {
             reasoning_effort: self.reasoning_effort(),
             supports_images: self.config.model.supports_images,
             supports_reasoning: self.config.model.supports_reasoning,
+            supports_parallel_tool_calls: self.config.model.supports_parallel_tool_calls,
             reasoning_profile: self.reasoning_profile.clone(),
         }
     }
