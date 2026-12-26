@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use dx_core::event::AgentEvent;
+use dx_core::event::{AgentEvent, MemberFailureRecord};
 use dx_core::journal::{
     AgentJournal, CompactionRecord, JournalError, ModelAttempt, ReasoningRecord, UsageRecord,
 };
@@ -46,6 +46,8 @@ const JOURNAL_VERSION: u64 = crate::session::JOURNAL_VERSION;
 struct Line<'a, T: serde::Serialize> {
     v: u64,
     at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
     kind: &'static str,
     record: &'a T,
 }
@@ -64,6 +66,10 @@ pub struct ChildView {
     pub conversation: dx_core::message::Conversation,
     /// Every usage record the journal carries, in the order it recorded them.
     pub usage: Vec<UsageRecord>,
+    /// The display-only terminal failure record, when the member failed.
+    pub failure: Option<MemberFailureRecord>,
+    /// Journal records the snapshot actually parsed.
+    pub records: u64,
 }
 
 /// A member's journal replayed: the conversation it continues from and the
@@ -73,6 +79,8 @@ pub struct ChildResume {
     /// The latest compaction the journal committed, when the replay still holds
     /// every message it covered.
     pub projection: Option<dx_core::context::Projection>,
+    /// Highest turn the journal recorded, so new turns continue after it.
+    pub last_turn: u64,
 }
 
 /// The journal one child agent writes to.
@@ -87,6 +95,8 @@ pub struct ChildJournal {
     usage: std::sync::Arc<std::sync::Mutex<Usage>>,
     /// The swarm's spend meter, when this member belongs to a swarm.
     spend: std::sync::Mutex<Option<std::sync::Arc<dyn crate::swarm_hub::SpendTap>>>,
+    /// Agent turn subsequent records belong to, or zero between turns.
+    current_turn: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ChildJournal {
@@ -143,6 +153,7 @@ impl ChildJournal {
             ledger,
             usage: std::sync::Arc::new(std::sync::Mutex::new(Usage::default())),
             spend: std::sync::Mutex::new(None),
+            current_turn: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -200,16 +211,19 @@ impl ChildJournal {
         working: bool,
     ) -> Result<ChildView, JournalError> {
         let (path, bytes) = Self::read(session_dir, agent)?;
-        let (conversation, nested_audit, reasoning_history) =
-            crate::session::load::replay_child_journal_for_view(&bytes, working).map_err(
-                |error| JournalError::new(format!("cannot rebuild {}: {error}", path.display())),
-            )?;
+        let replay =
+            crate::session::load::replay_child_journal_for_view_with_failure(&bytes, working)
+                .map_err(|error| {
+                    JournalError::new(format!("cannot rebuild {}: {error}", path.display()))
+                })?;
 
         Ok(ChildView {
-            conversation,
-            nested_audit,
-            reasoning_history,
+            conversation: replay.conversation,
+            nested_audit: replay.audit,
+            reasoning_history: replay.reasoning,
             usage: scanned_usage(&bytes),
+            failure: replay.failure,
+            records: replay.records,
         })
     }
 
@@ -232,6 +246,7 @@ impl ChildJournal {
     fn render_record<T: serde::Serialize>(
         kind: &'static str,
         record: &T,
+        turn: Option<u64>,
     ) -> Result<Vec<u8>, JournalError> {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -240,6 +255,7 @@ impl ChildJournal {
         let mut rendered = serde_json::to_vec(&Line {
             v: JOURNAL_VERSION,
             at,
+            turn,
             kind,
             record,
         })
@@ -264,7 +280,17 @@ impl ChildJournal {
         kind: &'static str,
         record: &T,
     ) -> Result<(), JournalError> {
-        let rendered = Self::render_record(kind, record)?;
+        self.record_at(kind, record, None).await
+    }
+
+    /// Append one record with the turn metadata its envelope carries.
+    async fn record_at<T: serde::Serialize>(
+        &self,
+        kind: &'static str,
+        record: &T,
+        turn: Option<u64>,
+    ) -> Result<(), JournalError> {
+        let rendered = Self::render_record(kind, record, turn)?;
         let file = std::sync::Arc::clone(&self.file);
         let path = self.path.clone();
 
@@ -479,19 +505,77 @@ fn append_record(
         .map_err(|error| JournalError::new(format!("flush failed: {error}")))
 }
 
+impl ChildJournal {
+    /// Append one display-only terminal member failure record.
+    pub async fn record_member_failure(
+        &self,
+        failure: &MemberFailureRecord,
+    ) -> Result<(), JournalError> {
+        self.record_at(
+            "member_failure",
+            failure,
+            (failure.turn > 0).then_some(failure.turn),
+        )
+        .await
+    }
+
+    fn active_turn(&self) -> Option<u64> {
+        let turn = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
+
+        (turn > 0).then_some(turn)
+    }
+}
+
+/// Append a failure record to an existing child journal, returning `false`
+/// when no child journal exists yet.
+///
+/// The member loop only has the journal trait object, so this opens the known
+/// child-journal path itself. A missing file is the caller's signal to use the
+/// session-scoped fallback instead of creating a journal just for a failure.
+pub(crate) async fn append_member_failure(
+    session_dir: &Path,
+    agent: &str,
+    failure: &MemberFailureRecord,
+) -> Result<bool, JournalError> {
+    let path = ChildJournal::path_for(session_dir, agent);
+
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let journal = ChildJournal::new(session_dir, "", agent, None);
+
+    journal.record_member_failure(failure).await?;
+    journal.sync().await?;
+
+    Ok(true)
+}
+
 #[async_trait]
 impl AgentJournal for ChildJournal {
+    fn begin_turn(&self, turn: u64) {
+        self.current_turn
+            .store(turn, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn end_turn(&self, _turn: u64) {
+        self.current_turn
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     async fn record_message(&self, message: &Message) -> Result<(), JournalError> {
         #[derive(serde::Serialize)]
         struct Record<'a> {
             message: &'a Message,
         }
 
-        self.record("message", &Record { message }).await
+        self.record_at("message", &Record { message }, self.active_turn())
+            .await
     }
 
     async fn record_reasoning(&self, reasoning: &ReasoningRecord) -> Result<(), JournalError> {
-        self.record("reasoning", reasoning).await
+        self.record_at("reasoning", reasoning, self.active_turn())
+            .await
     }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
@@ -504,7 +588,8 @@ impl AgentJournal for ChildJournal {
             call: &'a ToolCall,
         }
 
-        self.record("dispatch", &Record { call }).await
+        self.record_at("dispatch", &Record { call }, self.active_turn())
+            .await
     }
 
     async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError> {
@@ -513,7 +598,8 @@ impl AgentJournal for ChildJournal {
             result: &'a ToolResult,
         }
 
-        self.record("tool_result", &Record { result }).await
+        self.record_at("tool_result", &Record { result }, self.active_turn())
+            .await
     }
 
     async fn record_nested_dispatch(
@@ -526,12 +612,13 @@ impl AgentJournal for ChildJournal {
             parent_call_id: &'a dx_core::CallId,
             call: &'a ToolCall,
         }
-        self.record(
+        self.record_at(
             "dispatch",
             &Record {
                 parent_call_id: parent,
                 call,
             },
+            self.active_turn(),
         )
         .await
     }
@@ -546,13 +633,14 @@ impl AgentJournal for ChildJournal {
             result: &'a ToolResult,
             arguments: &'a serde_json::Value,
         }
-        self.record(
+        self.record_at(
             "tool_result",
             &Record {
                 parent_call_id: &audit.parent_call_id,
                 result: &audit.result,
                 arguments: &audit.call.arguments,
             },
+            self.active_turn(),
         )
         .await
     }

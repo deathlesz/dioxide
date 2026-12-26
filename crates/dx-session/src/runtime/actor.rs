@@ -9,7 +9,10 @@ use std::sync::Arc;
 use dx_core::Secret;
 use dx_core::agent::ConversationSnapshot;
 use dx_core::content::ImageInput;
-use dx_core::event::{AgentEvent, EventEmitter, HistoryEntry, HistoryReasoning, UserMessageSource};
+use dx_core::event::{
+    AgentEvent, EventEmitter, HistoryEntry, MemberFailureRecord, SkillActivation, SkillInvocation,
+    UserMessageSource,
+};
 use dx_core::journal::UsageRecord;
 use dx_core::metrics::UsageScope;
 use dx_core::notice::ProcessNotice;
@@ -19,30 +22,32 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::discovery::RuntimeDiscovery;
-use super::handle::{Prompt, SessionEvents, SessionHandle, TurnTicket};
+use super::handle::{Prompt, SessionEvents, SessionHandle, SkillDelivery, TurnTicket};
 use super::open::{
     IdleWake, OpenOptions, OpenTarget, ResumeRestrictions, SessionError, compose_session,
     map_session_error, prepare_journal,
 };
 use super::processes::ProgressControl;
 use super::requests::{
-    AttachmentInput, MemberHistory, ProcessDetail, ProcessOutput, SessionSummary, SkillSummary,
-    UsageSnapshotReply, usage_event,
+    AttachmentInput, MemberHistory, MemberHistoryContext, ProcessDetail, ProcessOutput,
+    SessionSummary, SkillCatalogSnapshot, SkillSummary, UsageSnapshotReply,
+    skill_invocation_occurrence, usage_event,
 };
 use super::shutdown::{SessionShutdown, TerminalFailure, TerminalResult};
 use super::side::SideQuestions;
 use super::stream::{Origin, Publisher, STREAM_CAPACITY, SessionTransition, TurnId};
 use super::subscriptions::{
-    AgentSnapshot, AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot,
-    ReasoningSnapshot, TasksSnapshot, WatchHub,
+    AgentSnapshot, AgentsSnapshot, ChatGptLoginAttempt, ChatGptLoginSnapshot, ChatGptLoginUpdate,
+    ContextSnapshot, McpAction, ProcessesSnapshot, QueueSnapshot, ReasoningSnapshot, TasksSnapshot,
+    WatchHub,
 };
 use crate::compose::Session;
 use crate::driver::mode;
 use crate::driver::notices::{NoticeScope, deliver_pending};
 use crate::driver::{
     Adoption, Attachments, Queue, ResumePolicyError, TurnContext, Warming, WarmingOutcome,
-    bind_prepared_session, commit_prompt_message, journal_failure, prepare_turn, resume_policy,
-    session_has_model,
+    bind_prepared_session, commit_prompt_message, commit_queued_skill_message,
+    commit_skill_message, journal_failure, prepare_turn, resume_policy, session_has_model,
 };
 use crate::metrics::limits::{
     AUTH_CHANGED_REASON, LimitsController, LimitsToken, MODEL_CHANGED_REASON,
@@ -54,6 +59,7 @@ use crate::skills::SkillCatalog;
 use crate::state::StatePaths;
 use crate::usage::UsageLedger;
 use dx_tools::{ManagedProcesses, ProcessExit};
+use sha2::{Digest, Sha256};
 
 /// Bounded command slots; backpressure starts once this many requests wait.
 const COMMAND_CAPACITY: usize = 32;
@@ -146,8 +152,16 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     ActivateSkill {
-        name: String,
-        value: Option<String>,
+        epoch: u64,
+        agent: Option<String>,
+        invocation: SkillInvocation,
+        delivery: SkillDelivery,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    /// Put a skill message in the conversation for the next caller-submitted
+    /// turn without starting an idle turn on its own.
+    LoadSkill {
+        invocation: SkillInvocation,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     SetReasoningEffort {
@@ -176,6 +190,8 @@ pub(super) enum ActorCommand {
     },
     MemberHistory {
         agent: String,
+        epoch: u64,
+        open_generation: u64,
         reply: oneshot::Sender<Result<super::requests::MemberHistory, SessionError>>,
     },
     UsageSnapshot {
@@ -201,13 +217,16 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     ChatGptLogin {
+        generation: u64,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     ChatGptPaste {
+        generation: u64,
         key: dx_core::Secret,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     ChatGptCancel {
+        generation: u64,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     Logout {
@@ -218,7 +237,9 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<Vec<super::requests::SessionSummary>, SessionError>>,
     },
     Skills {
-        reply: oneshot::Sender<Result<Vec<super::requests::SkillSummary>, SessionError>>,
+        target: Option<String>,
+        generation: u64,
+        reply: oneshot::Sender<Result<SkillCatalogSnapshot, SessionError>>,
     },
     PromptHistory {
         reply: oneshot::Sender<Result<Vec<String>, SessionError>>,
@@ -249,6 +270,27 @@ pub(super) enum ActorCommand {
     },
     McpSnapshot {
         reply: oneshot::Sender<Result<super::subscriptions::McpSnapshot, SessionError>>,
+    },
+    McpAction {
+        epoch: u64,
+        server: String,
+        generation: u64,
+        action: McpAction,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    MemberHistoryReady {
+        completion: Box<MemberHistoryCompletion>,
+    },
+    SkillCatalogReady {
+        completion: Box<SkillCatalogCompletion>,
+    },
+    SkillPrepared {
+        completion: Box<SkillPreparedCompletion>,
+    },
+    QueuedSkillValidated {
+        item_id: String,
+        epoch: u64,
+        result: Result<(), String>,
     },
     #[cfg(test)]
     FailNextJournalWrite {
@@ -299,6 +341,10 @@ pub(super) enum ActorCommand {
     #[cfg(test)]
     HoldJournalWriteContaining {
         text: String,
+        reply: oneshot::Sender<Result<Arc<crate::session::WriteHold>, SessionError>>,
+    },
+    #[cfg(test)]
+    HoldJournalSyncForTest {
         reply: oneshot::Sender<Result<Arc<crate::session::WriteHold>, SessionError>>,
     },
     #[cfg(test)]
@@ -448,6 +494,8 @@ struct TurnSpec {
     images: Vec<dx_core::content::ImageInput>,
     source: UserMessageSource,
     announce: bool,
+    skill: Option<SkillInvocation>,
+    skill_truncated: bool,
     finish: Option<oneshot::Sender<Result<dx_core::agent::TurnOutcome, SessionError>>>,
 }
 
@@ -725,6 +773,14 @@ struct Boundary {
     model: Option<ModelPin>,
     mode: Option<Mode>,
     new_session: Option<(Option<Mode>, Option<String>)>,
+    mcp_actions: Vec<PendingMcpAction>,
+}
+
+struct PendingMcpAction {
+    epoch: u64,
+    server: String,
+    generation: u64,
+    action: McpAction,
 }
 
 struct ActorState {
@@ -776,12 +832,23 @@ struct ActorState {
     progress_control: ProgressControl,
     progress_task: Option<tokio::task::JoinHandle<()>>,
     pending_skill_turn: bool,
+    login_attempt: Option<ChatGptLoginAttempt>,
     login_paste: Option<mpsc::Sender<Secret>>,
     login_cancel: Option<CancellationToken>,
-    login_result: Option<oneshot::Receiver<Result<(), crate::chatgpt_auth::Error>>>,
-    login_link_active: bool,
-    deferred_login: Option<Result<(), crate::chatgpt_auth::Error>>,
+    login_result: Option<(
+        ChatGptLoginAttempt,
+        oneshot::Receiver<Result<(), crate::chatgpt_auth::Error>>,
+    )>,
+    deferred_login: Option<(ChatGptLoginAttempt, Result<(), crate::chatgpt_auth::Error>)>,
     boundary: Boundary,
+    pending_skill_preps: usize,
+    superseded_skill_preps: usize,
+    pending_queued_skill_validation: Option<String>,
+    validated_queued_skill: Option<String>,
+    deferred_skill_finishes: VecDeque<Box<SkillPreparedCompletion>>,
+    deferred_ordered: VecDeque<DeferredOrderedCommand>,
+    completion_tx: mpsc::Sender<ActorCommand>,
+    completion_rx: mpsc::Receiver<ActorCommand>,
     command_rx: mpsc::Receiver<ActorCommand>,
 }
 
@@ -790,6 +857,49 @@ struct ActorState {
 enum RetiredJournal {
     Pending(tokio::task::JoinHandle<Result<(), RetirementFailure>>),
     Failed(RetirementFailure),
+}
+
+/// An ordered input command held while an earlier skill preparation is
+/// still running. Captured epochs let session switches reject old commands
+/// instead of applying them to the replacement session.
+struct DeferredOrderedCommand {
+    epoch: u64,
+    command: ActorCommand,
+}
+
+fn is_ordered_command(command: &ActorCommand) -> bool {
+    matches!(
+        command,
+        ActorCommand::Submit { .. }
+            | ActorCommand::Steer { .. }
+            | ActorCommand::Queue { .. }
+            | ActorCommand::Dequeue { .. }
+            | ActorCommand::ActivateSkill { .. }
+            | ActorCommand::LoadSkill { .. }
+    )
+}
+
+fn reject_ordered_command(command: ActorCommand, error: SessionError) {
+    match command {
+        ActorCommand::Submit { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::Steer { reply, .. }
+        | ActorCommand::Queue { reply, .. }
+        | ActorCommand::Dequeue { reply, .. }
+        | ActorCommand::ActivateSkill { reply, .. }
+        | ActorCommand::LoadSkill { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        _ => {}
+    }
+}
+
+fn stale_pending_command() -> SessionError {
+    SessionError::InvalidInput(
+        "the session changed; this pending command belongs to an earlier session and was not applied"
+            .to_owned(),
+    )
 }
 
 struct RetirementFailure {
@@ -823,7 +933,10 @@ async fn finalize_journal(
 
 enum IdleEvent {
     Command(Option<ActorCommand>),
-    Login(Result<Result<(), crate::chatgpt_auth::Error>, oneshot::error::RecvError>),
+    Login(
+        ChatGptLoginAttempt,
+        Result<Result<(), crate::chatgpt_auth::Error>, oneshot::error::RecvError>,
+    ),
     Publication(bool),
     ProcessExit(Result<ProcessExit, broadcast::error::RecvError>),
     Watch,
@@ -846,6 +959,15 @@ fn allocate_turn_id(next: &mut u64) -> TurnId {
 
 fn publication_busy() -> SessionError {
     SessionError::Busy("the session event stream is backed up; drain events and retry".into())
+}
+
+/// The warning text for a failed sign-in, suppressing only a typed cancel.
+fn login_error_warning(error: &crate::chatgpt_auth::Error) -> Option<String> {
+    if matches!(error, crate::chatgpt_auth::Error::Cancelled) {
+        None
+    } else {
+        Some(error.to_string())
+    }
 }
 
 fn queued_pause_error(closed: bool) -> SessionError {
@@ -998,6 +1120,751 @@ async fn queue_add_journal(
     }
 }
 
+async fn queue_add_skill_journal(
+    session: &Session,
+    id: String,
+    text: String,
+    skill: Option<SkillActivation>,
+) -> Result<(), SessionError> {
+    if let Some(journal) = &session.journal {
+        journal
+            .queue_add_skill(id, text, skill)
+            .await
+            .map_err(|error| {
+                map_session_error("could not record the queued follow-up".into(), error)
+            })
+    } else {
+        Ok(())
+    }
+}
+
+/// One catalog skill prepared for a user activation before admission.
+struct PreparedSkill {
+    prompt: String,
+    activation: SkillActivation,
+    /// The member this activation is bound to; `None` is the root session.
+    target_id: Option<dx_core::subagent::AgentId>,
+}
+
+enum PendingSkillKind {
+    Enter { schedule_turn: bool },
+    Steer,
+    Queue,
+    Member,
+}
+
+struct PendingSkill {
+    epoch: u64,
+    kind: PendingSkillKind,
+    reply: oneshot::Sender<Result<(), SessionError>>,
+}
+
+pub(super) struct SkillPreparedCompletion {
+    request: PendingSkill,
+    outcome: Result<PreparedSkill, SessionError>,
+}
+
+struct PendingSkillCatalog {
+    target: String,
+    generation: u64,
+    epoch: u64,
+    reply: oneshot::Sender<Result<SkillCatalogSnapshot, SessionError>>,
+}
+
+enum SkillCatalogRead {
+    Ready(Vec<SkillSummary>),
+    Failed(SessionError),
+}
+
+pub(super) struct SkillCatalogCompletion {
+    request: PendingSkillCatalog,
+    outcome: SkillCatalogRead,
+}
+
+struct MemberHistoryReply {
+    agent: String,
+    epoch: u64,
+    open_generation: u64,
+    view_session: String,
+    fallback_key: Option<String>,
+    existing_fallback: Option<MemberFailureRecord>,
+}
+
+struct PendingMemberHistory {
+    context: MemberHistoryReply,
+    reply: oneshot::Sender<Result<MemberHistory, SessionError>>,
+}
+
+enum MemberHistoryRead {
+    Ready(MemberViewParts),
+    Unavailable(String),
+    JoinFailed,
+}
+
+pub(super) struct MemberHistoryCompletion {
+    request: PendingMemberHistory,
+    outcome: MemberHistoryRead,
+}
+
+struct SkillTaskInput {
+    target_id: Option<dx_core::subagent::AgentId>,
+    target_label: String,
+    root_skills: Option<Arc<SkillCatalog>>,
+    member_catalog: Option<(
+        crate::children::ChildRuntime,
+        dx_core::subagent::SpawnRequest,
+    )>,
+    invocation: SkillInvocation,
+    max_output_bytes: usize,
+}
+
+fn skill_task_input(
+    session: &Session,
+    target: Option<&str>,
+    invocation: SkillInvocation,
+) -> Result<SkillTaskInput, SessionError> {
+    let max_output_bytes = session.max_output_bytes;
+    match target {
+        None => Ok(SkillTaskInput {
+            target_id: None,
+            target_label: String::new(),
+            root_skills: Some(Arc::clone(&session.skills)),
+            member_catalog: None,
+            invocation,
+            max_output_bytes,
+        }),
+        Some(target) => {
+            let (id, request) = resolve_member_target(session, target)?;
+            let agents = session.agents.as_ref().ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no agent named @{target}: this session has no child agents"
+                ))
+            })?;
+
+            Ok(SkillTaskInput {
+                target_id: Some(id),
+                target_label: target.to_owned(),
+                root_skills: None,
+                member_catalog: Some((agents.runtime.clone(), request)),
+                invocation,
+                max_output_bytes,
+            })
+        }
+    }
+}
+
+fn prepare_skill_blocking(input: SkillTaskInput) -> Result<PreparedSkill, SessionError> {
+    let SkillTaskInput {
+        target_id,
+        target_label,
+        root_skills,
+        member_catalog,
+        invocation,
+        max_output_bytes,
+    } = input;
+    let invocation = SkillInvocation::new(invocation.name, invocation.value);
+    let name = invocation.name.clone();
+    let value = invocation.value.clone();
+    let member_target = target_id.is_some();
+    let prepared = (|| {
+        let (catalog, trusted_workspace) = match member_catalog {
+            Some((runtime, request)) => {
+                let resolved = crate::children::member_skill_target(&runtime, &request);
+
+                (
+                    Arc::new(crate::skills::SkillCatalog::discover(&resolved.roots)),
+                    resolved.trusted_workspace,
+                )
+            }
+            None => (
+                root_skills.expect("root target carries the session catalog"),
+                true,
+            ),
+        };
+        let source = catalog.get(&name).map(|skill| skill.source);
+        let document = catalog.load(&name).map_err(|error| {
+            if member_target && !trusted_workspace {
+                format!(
+                    "skill `{name}` is not available for @{target_label}: the target workspace is not trusted ({error})"
+                )
+            } else if member_target {
+                format!("{error} (for @{target_label})")
+            } else {
+                error
+            }
+        })?;
+        let source = source.ok_or_else(|| {
+            if member_target {
+                format!("unknown skill `{name}` for @{target_label}")
+            } else {
+                format!("unknown skill `{name}`")
+            }
+        })?;
+        let (prompt, truncated) = dx_tools::skill::format_skill(
+            &document,
+            dx_tools::SkillLoadSource::User,
+            value.as_deref(),
+            max_output_bytes,
+        )?;
+        let version = skill_version(source, &document);
+
+        Ok::<_, String>((prompt, truncated, source, version))
+    })()
+    .map_err(SessionError::InvalidInput)?;
+
+    let (prompt, truncated, source, version) = prepared;
+    let target_activation = target_id.as_ref().map(ToString::to_string);
+
+    Ok(PreparedSkill {
+        prompt,
+        activation: SkillActivation::new(
+            invocation,
+            truncated,
+            target_activation,
+            Some(source.label().to_owned()),
+            Some(version),
+        ),
+        target_id,
+    })
+}
+
+fn spawn_skill_preparation(
+    input: SkillTaskInput,
+    request: PendingSkill,
+    completion_tx: &mpsc::Sender<ActorCommand>,
+) {
+    #[cfg(test)]
+    let gate_name = input.invocation.name.clone();
+    let completion_tx = completion_tx.clone();
+    tokio::spawn(async move {
+        let task = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            skill_prep_gate::wait(&gate_name);
+            prepare_skill_blocking(input)
+        });
+        let outcome = match task.await {
+            Ok(result) => result,
+            Err(error) => Err(SessionError::Storage(format!("skill task failed: {error}"))),
+        };
+        let _ = completion_tx
+            .send(ActorCommand::SkillPrepared {
+                completion: Box::new(SkillPreparedCompletion { request, outcome }),
+            })
+            .await;
+    });
+}
+
+fn start_skill_catalog_reply(
+    session: &Session,
+    completion_tx: &mpsc::Sender<ActorCommand>,
+    epoch: u64,
+    target: Option<String>,
+    generation: u64,
+    reply: oneshot::Sender<Result<SkillCatalogSnapshot, SessionError>>,
+) {
+    let Some(target) = target else {
+        let _ = reply.send(Ok(SkillCatalogSnapshot {
+            target: None,
+            generation,
+            skills: skill_summaries(&session.skills),
+        }));
+        return;
+    };
+    let (_id, spawn_request) = match resolve_member_target(session, &target) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let Some(agents) = session.agents.as_ref() else {
+        let _ = reply.send(Err(SessionError::InvalidInput(format!(
+            "no agent named @{target}: this session has no child agents"
+        ))));
+        return;
+    };
+    let runtime = agents.runtime.clone();
+    let pending = PendingSkillCatalog {
+        target,
+        generation,
+        epoch,
+        reply,
+    };
+    let completion_tx = completion_tx.clone();
+    tokio::spawn(async move {
+        let task = tokio::task::spawn_blocking(move || {
+            let resolved = crate::children::member_skill_target(&runtime, &spawn_request);
+            let catalog = crate::skills::SkillCatalog::discover(&resolved.roots);
+            skill_summaries(&catalog)
+        });
+        let outcome = match task.await {
+            Ok(skills) => SkillCatalogRead::Ready(skills),
+            Err(error) => SkillCatalogRead::Failed(SessionError::Storage(format!(
+                "skill catalog task failed: {error}"
+            ))),
+        };
+        let _ = completion_tx
+            .send(ActorCommand::SkillCatalogReady {
+                completion: Box::new(SkillCatalogCompletion {
+                    request: pending,
+                    outcome,
+                }),
+            })
+            .await;
+    });
+}
+
+fn complete_skill_catalog(
+    session: &Session,
+    publisher: &Publisher,
+    completion: SkillCatalogCompletion,
+) {
+    let SkillCatalogCompletion { request, outcome } = completion;
+    let PendingSkillCatalog {
+        target,
+        generation,
+        epoch,
+        reply,
+    } = request;
+    let result = if epoch != publisher.epoch() {
+        Err(SessionError::Locked(
+            "the session changed before this skill catalog request".into(),
+        ))
+    } else if let Err(error) = resolve_member_target(session, &target) {
+        Err(error)
+    } else {
+        match outcome {
+            SkillCatalogRead::Ready(skills) => Ok(SkillCatalogSnapshot {
+                target: Some(target),
+                generation,
+                skills,
+            }),
+            SkillCatalogRead::Failed(error) => Err(error),
+        }
+    };
+    let _ = reply.send(result);
+}
+
+fn spawn_member_history_read(
+    session: &Session,
+    paths: &StatePaths,
+    completion_tx: &mpsc::Sender<ActorCommand>,
+    agent: String,
+    requested_epoch: u64,
+    open_generation: u64,
+    reply: oneshot::Sender<Result<MemberHistory, SessionError>>,
+) {
+    let (known, working) = member_state(session, &agent);
+    let session_id = current_recorded_session(session);
+    let view_session = session_id.clone().unwrap_or_default();
+    let fallback_key = session_id.clone();
+    let fallback = member_failure_fallback(
+        session_member_runtime(session),
+        fallback_key.as_deref(),
+        &agent,
+    );
+    let existing_fallback = fallback.clone();
+    let request = PendingMemberHistory {
+        context: MemberHistoryReply {
+            agent: agent.clone(),
+            epoch: requested_epoch,
+            open_generation,
+            view_session,
+            fallback_key,
+            existing_fallback,
+        },
+        reply,
+    };
+    let paths = paths.clone();
+    let target = agent;
+    let blocking_session = session_id;
+    let gate_generation = open_generation;
+    let completion_tx = completion_tx.clone();
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(move || {
+            let result = member_transcript_parts_with_failure(
+                &paths,
+                blocking_session.as_deref(),
+                known,
+                &target,
+                working,
+                fallback,
+            );
+            member_history_read_gate(blocking_session.as_deref(), &target, gate_generation);
+            result
+        })
+        .await;
+        let outcome = match read {
+            Ok(Ok(parts)) => MemberHistoryRead::Ready(parts),
+            Ok(Err(message)) => MemberHistoryRead::Unavailable(message),
+            Err(_) => MemberHistoryRead::JoinFailed,
+        };
+        let _ = completion_tx
+            .send(ActorCommand::MemberHistoryReady {
+                completion: Box::new(MemberHistoryCompletion { request, outcome }),
+            })
+            .await;
+    });
+}
+
+fn member_history_failure_result(
+    session: &Session,
+    publisher: &Publisher,
+    pending_publications: &mut Publications,
+    reply: MemberHistoryReply,
+) -> MemberHistory {
+    let MemberHistoryReply {
+        agent,
+        epoch,
+        open_generation,
+        view_session,
+        fallback_key,
+        existing_fallback,
+    } = reply;
+    let (record, new_failure) = member_read_failure_record(
+        session_member_runtime(session),
+        fallback_key.as_deref(),
+        &agent,
+        existing_fallback,
+    );
+    if new_failure && pending_publications.has_space(1) {
+        pending_publications.push_available(PendingPublication::agent(
+            publisher,
+            publisher.epoch(),
+            record.event(),
+        ));
+    }
+    let entries = vec![HistoryEntry::member_failure(record.message)];
+    let boundary = dx_core::event::SnapshotBoundary::from_entries(0, &entries);
+
+    MemberHistory {
+        session_id: view_session,
+        agent,
+        entries,
+        usage: Vec::new(),
+        context: MemberHistoryContext {
+            epoch,
+            open_generation,
+            boundary,
+            root_reason: None,
+        },
+    }
+}
+
+fn complete_member_history(
+    session: &Session,
+    publisher: &Publisher,
+    pending_publications: &mut Publications,
+    completion: MemberHistoryCompletion,
+) {
+    let MemberHistoryCompletion { request, outcome } = completion;
+    let PendingMemberHistory { context, reply } = request;
+    if context.epoch != publisher.epoch() {
+        let _ = reply.send(Err(SessionError::Locked(
+            "the session changed before this member history request".into(),
+        )));
+
+        return;
+    }
+
+    let result = match outcome {
+        MemberHistoryRead::Ready((entries, usage, boundary)) => {
+            publisher.record_member_skill_occurrences(
+                context.epoch,
+                &context.agent,
+                entries
+                    .iter()
+                    .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+                    .map(|entry| entry.identity.occurrence),
+            );
+            Ok(MemberHistory {
+                session_id: context.view_session,
+                agent: context.agent,
+                entries,
+                usage,
+                context: MemberHistoryContext {
+                    epoch: context.epoch,
+                    open_generation: context.open_generation,
+                    boundary,
+                    root_reason: None,
+                },
+            })
+        }
+        MemberHistoryRead::Unavailable(message) if message.starts_with("cannot show @") => Ok(
+            member_history_failure_result(session, publisher, pending_publications, context),
+        ),
+        MemberHistoryRead::Unavailable(message) => {
+            if pending_publications.has_space(1) {
+                pending_publications.push_available(PendingPublication::agent(
+                    publisher,
+                    publisher.epoch(),
+                    AgentEvent::Warning { message },
+                ));
+            }
+            Ok(MemberHistory {
+                session_id: context.view_session,
+                agent: context.agent,
+                entries: Vec::new(),
+                usage: Vec::new(),
+                context: MemberHistoryContext {
+                    epoch: context.epoch,
+                    open_generation: context.open_generation,
+                    boundary: dx_core::event::SnapshotBoundary::default(),
+                    root_reason: None,
+                },
+            })
+        }
+        MemberHistoryRead::JoinFailed => Ok(member_history_failure_result(
+            session,
+            publisher,
+            pending_publications,
+            context,
+        )),
+    };
+    let _ = reply.send(result);
+}
+
+/// Digest the authorized target source, directory and document so delivery
+/// can refuse changed content without persisting paths or bodies in metadata.
+fn skill_version(
+    source: crate::config::SkillSource,
+    document: &dx_tools::skill::SkillDocument,
+) -> String {
+    let mut hasher = Sha256::new();
+    let source = source.label();
+    let directory = document.directory.to_string_lossy();
+
+    for part in [source, document.name.as_str(), directory.as_ref()] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+
+    hasher.update((document.body.len() as u64).to_le_bytes());
+    hasher.update(document.body.as_bytes());
+
+    for file in &document.files {
+        let value = file.to_string_lossy();
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+
+    hasher.update([u8::from(document.truncated)]);
+
+    let hash = hasher.finalize();
+    let mut hex = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        use std::fmt::Write as _;
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+/// Resolve one member target id and its pinned spawn request.
+///
+/// Only a live member of this session may be targeted: a removed, failed or
+/// unknown target is refused instead of falling back to the root catalog.
+fn resolve_member_target(
+    session: &Session,
+    target: &str,
+) -> Result<(dx_core::subagent::AgentId, dx_core::subagent::SpawnRequest), SessionError> {
+    use dx_core::subagent::{AgentId, ChildStatus};
+
+    let Some(agents) = &session.agents else {
+        return Err(SessionError::InvalidInput(format!(
+            "no agent named @{target}: this session has no child agents"
+        )));
+    };
+    let exact = AgentId::new(target);
+    let snapshot = agents
+        .registry
+        .snapshots_of(std::slice::from_ref(&exact))
+        .into_iter()
+        .next();
+
+    let id = match snapshot {
+        Some(snapshot) => match snapshot.status {
+            ChildStatus::Removed => {
+                return Err(SessionError::InvalidInput(format!(
+                    "@{target} was removed; the skill was not loaded"
+                )));
+            }
+            ChildStatus::Failed => {
+                return Err(SessionError::InvalidInput(format!(
+                    "@{target} failed; the skill was not loaded"
+                )));
+            }
+            _ => exact,
+        },
+        None => {
+            let id = agents.registry.resolve_one(target).map_err(|error| {
+                SessionError::InvalidInput(format!(
+                    "no agent named @{target}; the skill was not loaded ({error})"
+                ))
+            })?;
+            let resolved = agents
+                .registry
+                .snapshots_of(std::slice::from_ref(&id))
+                .into_iter()
+                .next();
+            match resolved.map(|snapshot| snapshot.status) {
+                Some(ChildStatus::Removed) => {
+                    return Err(SessionError::InvalidInput(format!(
+                        "@{target} was removed; the skill was not loaded"
+                    )));
+                }
+                Some(ChildStatus::Failed) => {
+                    return Err(SessionError::InvalidInput(format!(
+                        "@{target} failed; the skill was not loaded"
+                    )));
+                }
+                _ => id,
+            }
+        }
+    };
+
+    let request = agents.registry.request(&id).ok_or_else(|| {
+        SessionError::InvalidInput(format!(
+            "no agent named @{target}; the skill was not loaded"
+        ))
+    })?;
+
+    Ok((id, request))
+}
+
+/// Re-check one queued skill binding off-thread against the current trusted
+/// catalog and on-disk document. Any change refuses delivery instead of running
+/// new text, and the actor keeps polling while the read is in flight.
+fn spawn_queued_skill_validation(
+    session: &Session,
+    completion_tx: &mpsc::Sender<ActorCommand>,
+    epoch: u64,
+    item_id: String,
+    activation: SkillActivation,
+) {
+    let name = activation.invocation.name.clone();
+    let target_message = activation.target.as_ref().map(|_| {
+        format!(
+            "skill `{name}` targets another agent and cannot run on root; the queued invocation was not run"
+        )
+    });
+    let skills = Arc::clone(&session.skills);
+    let expected_source = activation.source;
+    let expected_version = activation.version;
+    let completion_tx = completion_tx.clone();
+    tokio::spawn(async move {
+        let result = if let Some(message) = target_message {
+            Err(message)
+        } else {
+            let lookup = name.clone();
+            #[cfg(test)]
+            let gate_name = lookup.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                queued_skill_validation_gate::wait(&gate_name);
+                let source = skills.get(&lookup).map(|skill| skill.source);
+                let document = skills.load(&lookup)?;
+                let source = source.ok_or_else(|| format!("unknown skill `{lookup}`"))?;
+
+                Ok::<_, String>((source, skill_version(source, &document)))
+            })
+            .await;
+            let current = match read {
+                Ok(result) => result,
+                Err(error) => Err(format!("skill validation task failed: {error}")),
+            };
+            match current {
+                Ok((source, version)) => {
+                    if expected_source.as_deref() != Some(source.label())
+                        || expected_version.as_deref() != Some(version.as_str())
+                    {
+                        Err(format!(
+                            "skill `{name}` changed or its source is no longer authorized; the queued invocation was not run"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(error) => Err(format!(
+                    "skill `{name}` is no longer available ({error}); the queued invocation was not run"
+                )),
+            }
+        };
+        let _ = completion_tx
+            .send(ActorCommand::QueuedSkillValidated {
+                item_id,
+                epoch,
+                result,
+            })
+            .await;
+    });
+}
+
+fn skill_summaries(catalog: &crate::skills::SkillCatalog) -> Vec<SkillSummary> {
+    catalog
+        .skills()
+        .iter()
+        .map(|skill| SkillSummary {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            source: skill.source.label().to_owned(),
+            commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
+            accepts_value: skill.accepts_value,
+        })
+        .collect()
+}
+
+fn stale_skill_epoch() -> SessionError {
+    SessionError::InvalidInput(
+        "the session changed; this skill invocation belongs to an earlier session and was not loaded"
+            .to_owned(),
+    )
+}
+
+/// Deliver one already prepared skill to a member through the existing wake or
+/// live-steer outcomes. The registry decides idle wake versus mid-turn steer
+/// under its own lock, so one activation is delivered exactly once.
+async fn deliver_member_skill(
+    session: &Session,
+    publisher: &Publisher,
+    epoch: u64,
+    prepared: PreparedSkill,
+) -> Result<(), SessionError> {
+    if publisher.epoch() != epoch {
+        return Err(stale_skill_epoch());
+    }
+
+    let PreparedSkill {
+        prompt,
+        activation,
+        target_id,
+    } = prepared;
+    let Some(id) = target_id else {
+        return Err(SessionError::InvalidInput(
+            "a member skill activation requires a member target".to_owned(),
+        ));
+    };
+    let Some(agents) = &session.agents else {
+        return Err(SessionError::InvalidInput(format!(
+            "no agent named @{id}: this session has no child agents"
+        )));
+    };
+
+    match agents.swarm.unread_notice(&id) {
+        Some((notice, upto)) => agents
+            .registry
+            .wake_board_message_skill(&id, notice, upto, prompt, activation),
+        None => agents.registry.wake_skill(&id, prompt, activation),
+    }
+    .map_err(|error| {
+        SessionError::InvalidInput(format!(
+            "cannot deliver the skill to @{id}: {error}; the skill was not loaded"
+        ))
+    })?;
+    agents.swarm.note_swarm_moved();
+
+    Ok(())
+}
+
 /// Settle one coalesced cancel-all pause request: pause and journal members,
 /// append their announcements as an immutable cursor, then complete the
 /// claimed batch once with the operation's own result. Publication waits on
@@ -1123,6 +1990,18 @@ async fn wait_change(receiver: &mut watch::Receiver<u64>) {
     }
 }
 
+/// The context window for one member snapshot, normalized for the exact
+/// model revision the snapshot names.
+fn snapshot_context_limit(
+    registry: &dx_core::subagent::AgentRegistry,
+    snapshot: &dx_core::subagent::ChildSnapshot,
+) -> Option<u64> {
+    registry
+        .profile(&snapshot.id)
+        .filter(|profile| profile.model == snapshot.model)
+        .and_then(|profile| crate::children::normalized_context_limit(&profile))
+}
+
 /// Publish watch snapshots for domains that currently have subscribers.
 fn publish_watches(
     session: &Session,
@@ -1166,6 +2045,7 @@ fn publish_watches(
                             .registry
                             .report(&snapshot.id)
                             .map(|report| report.render());
+                        let context_limit = snapshot_context_limit(&state.registry, &snapshot);
                         AgentSnapshot {
                             id: snapshot.id.to_string(),
                             name: snapshot.name,
@@ -1174,6 +2054,7 @@ fn publish_watches(
                             status: snapshot.status,
                             queued: snapshot.queued,
                             model: snapshot.model,
+                            context_limit,
                             turns: snapshot.turns,
                             elapsed_ms: snapshot.elapsed.as_millis(),
                             steps: snapshot.steps,
@@ -1386,6 +2267,7 @@ pub(super) async fn open_with_capacity(
     let watches_for_btw = Arc::clone(&watches);
     let watches_for_limits = Arc::clone(&watches);
     let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (completion_tx, completion_rx) = mpsc::channel(COMMAND_CAPACITY);
     let warnings: Arc<[String]> = warnings.into();
     let startup = super::handle::StartupInfo {
         session_id: session_id.clone(),
@@ -1467,12 +2349,20 @@ pub(super) async fn open_with_capacity(
         progress_control,
         progress_task: Some(progress_task),
         pending_skill_turn: false,
+        login_attempt: None,
         login_paste: None,
         login_cancel: None,
         login_result: None,
-        login_link_active: false,
         deferred_login: None,
         boundary: Boundary::default(),
+        pending_skill_preps: 0,
+        superseded_skill_preps: 0,
+        pending_queued_skill_validation: None,
+        validated_queued_skill: None,
+        deferred_skill_finishes: VecDeque::new(),
+        deferred_ordered: VecDeque::new(),
+        completion_tx,
+        completion_rx,
         command_rx,
     };
     state.watches.seed_auth(state.auth_snapshot());
@@ -1489,11 +2379,15 @@ async fn run_actor(mut state: ActorState) {
             break;
         }
 
-        if let Some(outcome) = state.deferred_login.take() {
+        while let Some(completion) = state.deferred_skill_finishes.pop_front() {
+            state.handle_skill_prepared(*completion).await;
+        }
+
+        if let Some((attempt, outcome)) = state.deferred_login.take() {
             if state.pending_publications.has_space(4) {
-                state.finish_login(outcome).await;
+                state.finish_login(attempt, outcome).await;
             } else {
-                state.deferred_login = Some(outcome);
+                state.deferred_login = Some((attempt, outcome));
             }
         }
 
@@ -1510,6 +2404,8 @@ async fn run_actor(mut state: ActorState) {
         }
 
         if !state.discovery.pending()
+            && state.pending_skill_preps == 0
+            && state.pending_queued_skill_validation.is_none()
             && state.pending_skill_turn
             && session_has_model(&state.session)
             && state
@@ -1524,7 +2420,27 @@ async fn run_actor(mut state: ActorState) {
             state.pending_skill_turn = true;
         }
 
-        if !state.discovery.pending() {
+        if state.pending_skill_preps == 0
+            && state.pending_queued_skill_validation.is_none()
+            && state.validated_queued_skill.is_none()
+            && !state.deferred_ordered.is_empty()
+        {
+            let deferred = state
+                .deferred_ordered
+                .pop_front()
+                .expect("deferred command checked non-empty");
+            if deferred.epoch != state.publisher.epoch() {
+                reject_ordered_command(deferred.command, stale_pending_command());
+            } else {
+                state.handle_idle_command(deferred.command).await;
+            }
+            continue;
+        }
+
+        if !state.discovery.pending()
+            && state.pending_skill_preps == 0
+            && state.pending_queued_skill_validation.is_none()
+        {
             if let Some(spec) = state.take_queued_turn().await {
                 state.wake_pending = false;
                 state.run_turn_and_commands(spec).await;
@@ -1567,6 +2483,7 @@ async fn run_actor(mut state: ActorState) {
                 pause_rx,
                 login_result,
                 warming,
+                completion_rx,
                 ..
             } = &mut state;
             let has_pending = !pending_publications.is_empty();
@@ -1591,7 +2508,7 @@ async fn run_actor(mut state: ActorState) {
             let pause_changed = pause_rx.changed();
             let login_finished = async {
                 match login_result.as_mut() {
-                    Some(receiver) => receiver.await,
+                    Some((attempt, receiver)) => (*attempt, receiver.await),
                     None => std::future::pending().await,
                 }
             };
@@ -1610,8 +2527,9 @@ async fn run_actor(mut state: ActorState) {
                 exit = process_exits.recv() => IdleEvent::ProcessExit(exit),
                 () = discovery_changed, if has_discovery => IdleEvent::Discovery,
                 _ = pause_changed => IdleEvent::Pause,
+                completion = completion_rx.recv() => IdleEvent::Command(completion),
                 command = command_rx.recv() => IdleEvent::Command(command),
-                result = login_finished, if has_login => IdleEvent::Login(result),
+                (attempt, result) = login_finished, if has_login => IdleEvent::Login(attempt, result),
                 outcome = warming_wait, if has_warming => IdleEvent::WarmingFinished(outcome),
                 () = warming_sleep, if warming_deadline.is_some() => IdleEvent::WarmingDeadline,
                 () = watches_changed => IdleEvent::Watch,
@@ -1623,9 +2541,22 @@ async fn run_actor(mut state: ActorState) {
         };
 
         match event {
-            IdleEvent::Command(Some(command)) => state.handle_idle_command(command).await,
+            IdleEvent::Command(Some(command)) => {
+                let ordering_barrier = state.pending_skill_preps > 0
+                    || state.pending_queued_skill_validation.is_some()
+                    || state.validated_queued_skill.is_some()
+                    || !state.deferred_ordered.is_empty();
+                if is_ordered_command(&command) && ordering_barrier {
+                    state.deferred_ordered.push_back(DeferredOrderedCommand {
+                        epoch: state.publisher.epoch(),
+                        command,
+                    });
+                } else {
+                    state.handle_idle_command(command).await;
+                }
+            }
             IdleEvent::Command(None) | IdleEvent::Shutdown => break,
-            IdleEvent::Login(result) => state.receive_login_result(result).await,
+            IdleEvent::Login(attempt, result) => state.receive_login_result(attempt, result).await,
             IdleEvent::Publication(sent) => {
                 if sent {
                     if state.pending_publications.complete_front() {
@@ -1727,6 +2658,7 @@ impl ActorState {
 
     async fn cleanup(&mut self) -> TerminalResult {
         self.shutdown.begin_shutdown();
+        self.fail_deferred_ordered(|| SessionError::Closed);
         fail_pending_queued(&mut self.pending_queued, || SessionError::Closed);
         let pending_pause = self.shutdown.take_pending_pause();
         self.pending_publications.clear();
@@ -1911,14 +2843,20 @@ impl ActorState {
     async fn stop_side_services(&mut self) {
         self.btw.stop().await;
         self.limits.shutdown();
-        if let Some(cancel) = self.login_cancel.take() {
-            cancel.cancel();
+        if let Some(attempt) = self.login_attempt.take() {
+            if let Some(cancel) = self.login_cancel.take() {
+                cancel.cancel();
+            }
+            self.login_paste.take();
+            if let Some((_, result)) = self.login_result.take() {
+                let _ = result.await;
+            }
+            self.publish_login(attempt, ChatGptLoginUpdate::Cancelled);
+        } else {
+            self.login_cancel.take();
+            self.login_paste.take();
+            self.login_result.take();
         }
-        self.login_paste.take();
-        if let Some(result) = self.login_result.take() {
-            let _ = result.await;
-        }
-        self.login_link_active = false;
     }
 
     async fn stop_background_services(&mut self, failure: &mut Option<TerminalFailure>) {
@@ -2107,9 +3045,10 @@ impl ActorState {
         let before_supports = self.session.agent.supports_reasoning();
         let before_effort = self.session.agent.reasoning_effort();
         let epoch = self.publisher.epoch();
-        let (catalog_settled, warnings) = self.discovery.apply_ready(&mut self.session);
+        let (catalog_settled, warnings) =
+            self.discovery.apply_ready(&mut self.session, epoch).await;
         self.pending_publications
-            .push_warnings(&self.publisher, epoch, warnings);
+            .push_warnings(&self.publisher, epoch, warnings.into_iter());
 
         if catalog_settled {
             let model = self.session.agent.model().to_owned();
@@ -2144,13 +3083,13 @@ impl ActorState {
     }
 
     fn enqueue_warning(&mut self, message: String) {
+        self.enqueue_agent(AgentEvent::Warning { message });
+    }
+
+    fn enqueue_agent(&mut self, event: AgentEvent) {
         let epoch = self.publisher.epoch();
         self.pending_publications
-            .push_available(PendingPublication::agent(
-                &self.publisher,
-                epoch,
-                AgentEvent::Warning { message },
-            ));
+            .push_available(PendingPublication::agent(&self.publisher, epoch, event));
     }
 
     fn enqueue_transition(&mut self, transition: SessionTransition) {
@@ -2241,6 +3180,8 @@ impl ActorState {
                             images: Vec::new(),
                             source: UserMessageSource::Submitted,
                             announce: false,
+                            skill: None,
+                            skill_truncated: false,
                             finish: None,
                         },
                         cancel,
@@ -2500,27 +3441,81 @@ impl ActorState {
         Ok(())
     }
 
-    async fn start_chatgpt_login(&mut self) -> Result<(), SessionError> {
-        if self.login_result.is_some() {
-            return Ok(());
+    fn publish_login(&self, attempt: ChatGptLoginAttempt, update: ChatGptLoginUpdate) {
+        self.watches.publish_chatgpt_login(
+            attempt.epoch,
+            Some(ChatGptLoginSnapshot { attempt, update }),
+        );
+    }
+
+    /// Stop and detach the active login attempt without awaiting its task.
+    ///
+    /// Dropping the result receiver makes a late completion harmless, and the
+    /// cancellation token stops the spawned task at its biased cancel branch.
+    fn discard_login_attempt(&mut self) -> Option<ChatGptLoginAttempt> {
+        let attempt = self.login_attempt.take()?;
+        if let Some(cancel) = self.login_cancel.take() {
+            cancel.cancel();
         }
+        self.login_paste.take();
+        self.login_result.take();
+        Some(attempt)
+    }
+
+    fn cancel_chatgpt_login(&mut self, generation: u64) {
+        let Some(attempt) = self.login_attempt else {
+            return;
+        };
+        if attempt.generation != generation {
+            return;
+        }
+        self.login_attempt = None;
+        if let Some(cancel) = self.login_cancel.take() {
+            cancel.cancel();
+        }
+        self.login_paste.take();
+        self.login_result.take();
+        self.publish_login(attempt, ChatGptLoginUpdate::Cancelled);
+    }
+
+    async fn start_chatgpt_login(&mut self, generation: u64) -> Result<(), SessionError> {
         self.require_space(4)?;
+        if let Some(previous) = self.discard_login_attempt() {
+            self.publish_login(previous, ChatGptLoginUpdate::Cancelled);
+        }
+        let attempt = ChatGptLoginAttempt {
+            epoch: self.publisher.epoch(),
+            generation,
+        };
+        self.login_attempt = Some(attempt);
+        self.publish_login(attempt, ChatGptLoginUpdate::Started);
         let path = crate::auth::path(&self.paths);
         let proxy = self.session.prompt_inputs.settings.proxy.clone();
-        let attempt = crate::chatgpt_auth::begin(path.clone())
-            .await
-            .map_err(|error| SessionError::InvalidInput(error.to_string()))?;
-        let url = attempt.url.to_string();
-        self.watches.publish_chatgpt_login(Some(Secret::new(url)));
-        self.login_link_active = true;
+        let begun = crate::chatgpt_auth::begin(path.clone()).await;
+        let begun = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                if self.login_attempt == Some(attempt) {
+                    self.login_attempt = None;
+                    self.publish_login(attempt, ChatGptLoginUpdate::Result);
+                }
+
+                return Err(SessionError::InvalidInput(error.to_string()));
+            }
+        };
+        if self.login_attempt != Some(attempt) {
+            return Ok(());
+        }
+        let url = begun.url.to_string();
         let (paste, paste_rx) = mpsc::channel(1);
-        self.login_paste = Some(paste);
         let cancel = CancellationToken::new();
-        self.login_cancel = Some(cancel.clone());
         let (result_tx, result_rx) = oneshot::channel();
-        self.login_result = Some(result_rx);
+        self.login_paste = Some(paste);
+        self.login_cancel = Some(cancel.clone());
+        self.login_result = Some((attempt, result_rx));
+        self.publish_login(attempt, ChatGptLoginUpdate::Link(Secret::new(url)));
         tokio::spawn(async move {
-            let finish = attempt.finish(path, paste_rx, &proxy);
+            let finish = begun.finish(path, paste_rx, &proxy);
             tokio::pin!(finish);
             let result = tokio::select! {
                 biased;
@@ -2535,28 +3530,36 @@ impl ActorState {
 
     async fn receive_login_result(
         &mut self,
+        attempt: ChatGptLoginAttempt,
         result: Result<Result<(), crate::chatgpt_auth::Error>, oneshot::error::RecvError>,
     ) {
+        if self.login_attempt != Some(attempt) {
+            return;
+        }
         let outcome = match result {
             Ok(result) => result,
             Err(_) => Err(crate::chatgpt_auth::Error::Service(
                 "the sign-in task stopped unexpectedly".to_owned(),
             )),
         };
+        self.login_attempt = None;
         self.login_paste = None;
         self.login_cancel = None;
         self.login_result = None;
-        self.login_link_active = false;
-        self.watches.publish_chatgpt_login(None);
+        self.publish_login(attempt, ChatGptLoginUpdate::Result);
 
         if self.pending_publications.has_space(4) {
-            self.finish_login(outcome).await;
+            self.finish_login(attempt, outcome).await;
         } else {
-            self.deferred_login = Some(outcome);
+            self.deferred_login = Some((attempt, outcome));
         }
     }
 
-    async fn finish_login(&mut self, outcome: Result<(), crate::chatgpt_auth::Error>) {
+    async fn finish_login(
+        &mut self,
+        _attempt: ChatGptLoginAttempt,
+        outcome: Result<(), crate::chatgpt_auth::Error>,
+    ) {
         match outcome {
             Ok(()) => {
                 if let Err(error) = self.update_chatgpt(true).await {
@@ -2564,7 +3567,9 @@ impl ActorState {
                 }
             }
             Err(error) => {
-                self.enqueue_warning(error.to_string());
+                if let Some(warning) = login_error_warning(&error) {
+                    self.enqueue_warning(warning);
+                }
             }
         }
     }
@@ -2601,17 +3606,7 @@ impl ActorState {
     }
 
     fn current_recorded_session(&self) -> Option<String> {
-        self.session
-            .current_session
-            .lock()
-            .map(|id| id.clone())
-            .unwrap_or_else(|poison| poison.into_inner().clone())
-            .or_else(|| {
-                self.session
-                    .journal
-                    .as_ref()
-                    .map(|journal| journal.id().to_string())
-            })
+        current_recorded_session(&self.session)
     }
 
     async fn retract_pending(&mut self) -> Result<(), SessionError> {
@@ -2628,13 +3623,15 @@ impl ActorState {
         let steering = self
             .session
             .agent
-            .take_pending_steering()
+            .take_pending_steering_entries()
             .into_iter()
-            .filter(|text| !text.is_empty())
+            .filter(|entry| !entry.text.trim().is_empty())
+            .map(|entry| entry.skill.map(|skill| skill.label()).unwrap_or(entry.text))
             .collect();
         fail_pending_queued(&mut self.pending_queued, || {
             dx_core::AgentError::Cancelled.into()
         });
+        self.validated_queued_skill = None;
         let follow_ups = self.queue.drain_texts();
         self.enqueue_queue_update();
         self.enqueue_transition(SessionTransition::PendingInputRetracted {
@@ -2775,6 +3772,8 @@ impl ActorState {
                 images: Vec::new(),
                 source: UserMessageSource::Submitted,
                 announce: false,
+                skill: None,
+                skill_truncated: false,
                 finish: None,
             },
             cancel,
@@ -2782,27 +3781,134 @@ impl ActorState {
         .await;
     }
 
-    async fn activate_skill_command(
+    fn start_skill_activation(
         &mut self,
-        name: String,
-        value: Option<String>,
-    ) -> Result<(), SessionError> {
-        let value = value.filter(|value| !value.trim().is_empty());
-        let skills = Arc::clone(&self.session.skills);
-        let skill = name.clone();
-        let document = tokio::task::spawn_blocking(move || skills.load(&skill))
-            .await
-            .map_err(|error| SessionError::Storage(format!("skill task failed: {error}")))?
-            .map_err(SessionError::InvalidInput)?;
-        let (text, truncated) = dx_tools::skill::format_skill(
-            &document,
-            dx_tools::SkillLoadSource::User,
-            value.as_deref(),
-            self.session.max_output_bytes,
-        )
-        .map_err(SessionError::InvalidInput)?;
+        epoch: u64,
+        agent: Option<String>,
+        invocation: SkillInvocation,
+        delivery: SkillDelivery,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    ) {
+        if epoch != self.publisher.epoch() {
+            let _ = reply.send(Err(stale_skill_epoch()));
 
-        let required = 1 + usize::from(truncated) + usize::from(value.is_some());
+            return;
+        }
+        match agent {
+            Some(target) => {
+                if delivery == SkillDelivery::FollowUp {
+                    let _ = reply.send(Err(SessionError::InvalidInput(format!(
+                        "follow-up queue is not supported for @{target}; press Enter to send the skill"
+                    ))));
+
+                    return;
+                }
+                match skill_task_input(&self.session, Some(&target), invocation) {
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                    Ok(input) => {
+                        self.pending_skill_preps += 1;
+                        spawn_skill_preparation(
+                            input,
+                            PendingSkill {
+                                epoch,
+                                kind: PendingSkillKind::Member,
+                                reply,
+                            },
+                            &self.completion_tx,
+                        );
+                    }
+                }
+            }
+            None => match delivery {
+                SkillDelivery::Enter => {
+                    self.start_activate_skill_command(invocation, true, epoch, reply);
+                }
+                SkillDelivery::FollowUp => {
+                    self.start_queue_skill_command(invocation, epoch, reply);
+                }
+            },
+        }
+    }
+
+    fn start_activate_skill_command(
+        &mut self,
+        invocation: SkillInvocation,
+        schedule_turn: bool,
+        epoch: u64,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    ) {
+        if schedule_turn && !session_has_model(&self.session) {
+            let _ = reply.send(Err(SessionError::InvalidInput(
+                self.no_model_message("loading a skill"),
+            )));
+
+            return;
+        }
+        match skill_task_input(&self.session, None, invocation) {
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+            Ok(input) => {
+                self.pending_skill_preps += 1;
+                spawn_skill_preparation(
+                    input,
+                    PendingSkill {
+                        epoch,
+                        kind: PendingSkillKind::Enter { schedule_turn },
+                        reply,
+                    },
+                    &self.completion_tx,
+                );
+            }
+        }
+    }
+
+    fn start_queue_skill_command(
+        &mut self,
+        invocation: SkillInvocation,
+        epoch: u64,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    ) {
+        match skill_task_input(&self.session, None, invocation) {
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+            Ok(input) => {
+                self.pending_skill_preps += 1;
+                spawn_skill_preparation(
+                    input,
+                    PendingSkill {
+                        epoch,
+                        kind: PendingSkillKind::Queue,
+                        reply,
+                    },
+                    &self.completion_tx,
+                );
+            }
+        }
+    }
+
+    async fn finish_activate_skill_command(
+        &mut self,
+        prepared: PreparedSkill,
+        schedule_turn: bool,
+    ) -> Result<(), SessionError> {
+        let PreparedSkill {
+            prompt, activation, ..
+        } = prepared;
+        let name = activation.invocation.name.clone();
+        let truncated = activation.truncated;
+        let discovery_wait = self.discovery.pending_message().filter(|_| schedule_turn);
+        let required = 1
+            + usize::from(truncated)
+            + usize::from(discovery_wait.is_some())
+            + if schedule_turn {
+                TURN_PUBLICATION_RESERVE + 2
+            } else {
+                0
+            };
         self.require_space(required)?;
 
         if truncated {
@@ -2811,30 +3917,110 @@ impl ActorState {
             ));
         }
 
-        commit_prompt_message(
+        commit_skill_message(
             &mut self.session,
-            &text,
-            Vec::new(),
-            None,
-            UserMessageSource::Submitted,
+            &prompt,
+            activation.invocation.clone(),
+            truncated,
         )
         .await
         .map_err(|error| map_session_error("cannot record the skill message".into(), error))?;
+        let index = self.session.conversation.len().saturating_sub(1);
+        let occurrence = skill_invocation_occurrence(&self.session.conversation, index);
 
         self.enqueue_transition(SessionTransition::SkillLoaded {
-            name,
-            content: text,
+            invocation: activation.invocation,
+            occurrence,
+            content: prompt,
             truncated,
         });
-
-        if value.is_some() {
+        if schedule_turn {
             self.pending_skill_turn = true;
-            if let Some(message) = self.discovery.pending_message() {
+            if let Some(message) = discovery_wait {
                 self.enqueue_warning(message.to_owned());
             }
         }
 
         Ok(())
+    }
+
+    /// Add one prepared skill invocation to the ordinary follow-up queue.
+    async fn finish_queue_skill_command(
+        &mut self,
+        prepared: PreparedSkill,
+    ) -> Result<(), SessionError> {
+        let PreparedSkill {
+            prompt, activation, ..
+        } = prepared;
+        let required = 1 + usize::from(activation.truncated);
+        self.require_space(required)?;
+
+        let item_id = uuid::Uuid::new_v4().to_string();
+        queue_add_skill_journal(
+            &self.session,
+            item_id.clone(),
+            prompt.clone(),
+            Some(activation.clone()),
+        )
+        .await?;
+        let id = allocate_turn_id(&mut self.next_turn);
+        self.pending_queued.insert(
+            item_id.clone(),
+            PendingTurn {
+                id,
+                finish: None,
+                explicit: false,
+                images: Vec::new(),
+            },
+        );
+        self.queue.commit_add(QueuedInput {
+            id: item_id,
+            text: prompt,
+            skill: Some(activation.clone()),
+        });
+        if activation.truncated {
+            self.enqueue_warning(format!(
+                "skill `{}` was truncated to fit the output limit",
+                activation.invocation.name
+            ));
+        }
+        self.shutdown.rearm();
+        self.enqueue_queue_update();
+
+        Ok(())
+    }
+
+    async fn handle_skill_prepared(&mut self, completion: SkillPreparedCompletion) {
+        let SkillPreparedCompletion { request, outcome } = completion;
+        let PendingSkill { epoch, kind, reply } = request;
+        if epoch == self.publisher.epoch() {
+            self.pending_skill_preps = self.pending_skill_preps.saturating_sub(1);
+        } else {
+            self.superseded_skill_preps = self.superseded_skill_preps.saturating_sub(1);
+        }
+        if epoch != self.publisher.epoch() {
+            let _ = reply.send(Err(stale_skill_epoch()));
+
+            return;
+        }
+        let result = match outcome {
+            Err(error) => Err(error),
+            Ok(prepared) => match kind {
+                PendingSkillKind::Enter { schedule_turn } => {
+                    self.finish_activate_skill_command(prepared, schedule_turn)
+                        .await
+                }
+                PendingSkillKind::Queue => self.finish_queue_skill_command(prepared).await,
+                PendingSkillKind::Steer => self.finish_queue_skill_command(prepared).await,
+                PendingSkillKind::Member => {
+                    deliver_member_skill(&self.session, &self.publisher, epoch, prepared).await
+                }
+            },
+        };
+        if result.is_ok() {
+            self.shutdown.rearm();
+        }
+        let _ = reply.send(result);
     }
 
     async fn set_effort(&mut self, effort: ReasoningEffort) -> Result<(), SessionError> {
@@ -2930,52 +4116,28 @@ impl ActorState {
         Ok(())
     }
 
-    async fn member_history_reply(
+    fn start_member_history_reply(
         &mut self,
         agent: String,
+        requested_epoch: u64,
+        open_generation: u64,
         reply: oneshot::Sender<Result<MemberHistory, SessionError>>,
     ) {
-        let (known, working) = member_state(&self.session, &agent);
-        let session_id = self.current_recorded_session();
-        let view_session = session_id.clone().unwrap_or_default();
-        let paths = self.paths.clone();
-        let target = agent.clone();
-        let transcript = tokio::task::spawn_blocking(move || {
-            member_transcript(&paths, session_id.as_deref(), known, &target, working)
-        });
-
-        match transcript.await {
-            Ok(Ok((entries, usage))) => {
-                let _ = reply.send(Ok(MemberHistory {
-                    session_id: view_session,
-                    agent,
-                    entries,
-                    usage,
-                }));
-            }
-            Ok(Err(message)) => {
-                if self.pending_publications.has_space(1) {
-                    self.enqueue_warning(message);
-                }
-                let _ = reply.send(Ok(MemberHistory {
-                    session_id: view_session,
-                    agent,
-                    entries: Vec::new(),
-                    usage: Vec::new(),
-                }));
-            }
-            Err(error) => {
-                if self.pending_publications.has_space(1) {
-                    self.enqueue_warning(format!("cannot show @{agent}: {error}"));
-                }
-                let _ = reply.send(Ok(MemberHistory {
-                    session_id: view_session,
-                    agent,
-                    entries: Vec::new(),
-                    usage: Vec::new(),
-                }));
-            }
+        if requested_epoch != self.publisher.epoch() {
+            let _ = reply.send(Err(SessionError::Locked(
+                "the session changed before this member history request".into(),
+            )));
+            return;
         }
+        spawn_member_history_read(
+            &self.session,
+            &self.paths,
+            &self.completion_tx,
+            agent,
+            requested_epoch,
+            open_generation,
+            reply,
+        );
     }
 
     fn list_sessions_reply(
@@ -3085,22 +4247,22 @@ impl ActorState {
         self.session.agent.set_mode(mode);
         self.session.mode = mode;
         let id = pending.id().to_string();
-        self.adopt_session(
+        self.adopt_session(Adoption {
             id,
-            Arc::new(pending),
-            None,
-            dx_core::message::Conversation::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            false,
-        )
+            journal: Arc::new(pending),
+            projection: None,
+            conversation: dx_core::message::Conversation::new(),
+            nested_audit: Vec::new(),
+            reasoning_history: Vec::new(),
+            tasks: Vec::new(),
+            queued: Vec::new(),
+            queue_paused: false,
+            attachments: Vec::new(),
+            usage: Vec::new(),
+            members: Vec::new(),
+            swarm: None,
+            reasoning: false,
+        })
         .await?;
 
         if let Some(seed) = seed {
@@ -3120,11 +4282,18 @@ impl ActorState {
             self.queue.commit_add(QueuedInput {
                 id: item_id,
                 text: seed,
+                skill: None,
             });
             self.enqueue_queue_update();
         }
 
         Ok(())
+    }
+
+    fn fail_deferred_ordered(&mut self, error: impl Fn() -> SessionError) {
+        while let Some(deferred) = self.deferred_ordered.pop_front() {
+            reject_ordered_command(deferred.command, error());
+        }
     }
 
     fn reset_session_inputs(
@@ -3133,7 +4302,14 @@ impl ActorState {
         paused: bool,
         attachments: Vec<ImageInput>,
     ) {
+        self.fail_deferred_ordered(stale_pending_command);
+        self.superseded_skill_preps = self
+            .superseded_skill_preps
+            .saturating_add(self.pending_skill_preps);
+        self.pending_skill_preps = 0;
         self.pending_skill_turn = false;
+        self.pending_queued_skill_validation = None;
+        self.validated_queued_skill = None;
         self.process_notices.clear();
         self.wake_pending = false;
         self.reported_journal_failure = false;
@@ -3157,42 +4333,25 @@ impl ActorState {
         self.queue.reset(queued, paused);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn adopt_session(
-        &mut self,
-        id: String,
-        journal: Arc<SessionJournal>,
-        projection: Option<dx_core::context::Projection>,
-        conversation: dx_core::message::Conversation,
-        nested_audit: Vec<dx_core::codemode::AuditCall>,
-        reasoning_history: Vec<HistoryReasoning>,
-        tasks: Vec<dx_core::task::TaskRecord>,
-        queued: Vec<QueuedInput>,
-        queue_paused: bool,
-        attachments: Vec<ImageInput>,
-        usage: Vec<UsageRecord>,
-        members: Vec<dx_core::subagent::RestoredMember>,
-        swarm: Option<dx_core::swarm::Swarm>,
-        reasoning: bool,
-    ) -> Result<(), SessionError> {
+    async fn adopt_session(&mut self, adoption: Adoption) -> Result<(), SessionError> {
         self.require_space(12)?;
         let old_epoch = self.publisher.epoch();
-        let adoption = Adoption {
-            id: id.clone(),
-            journal,
-            projection,
-            conversation,
-            nested_audit,
-            reasoning_history,
-            tasks,
-            queued,
-            queue_paused,
-            attachments,
-            usage,
-            members,
-            swarm,
-            reasoning,
-        };
+        let last_turn = adoption
+            .conversation
+            .message_turns()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(
+                adoption
+                    .reasoning_history
+                    .iter()
+                    .map(|block| block.occurrence.turn)
+                    .max()
+                    .unwrap_or(0),
+            );
+        self.session.agent.resume_after_turn(last_turn);
         let bound = crate::driver::bind_session(&mut self.session, adoption).await;
         let republish_reasoning = bound.reasoning;
         let bound_id = bound.id;
@@ -3204,6 +4363,9 @@ impl ActorState {
 
         self.pending_publications
             .push_batch(&self.publisher, old_epoch, paused.events());
+        if let Some(attempt) = self.discard_login_attempt() {
+            self.publish_login(attempt, ChatGptLoginUpdate::Cancelled);
+        }
         self.reset_session_inputs(queued, queue_paused, attachments.clone());
         self.session_id = bound_id.clone();
         self.publisher.advance_epoch();
@@ -3429,22 +4591,22 @@ impl ActorState {
         }
         self.session.journal = None;
         self.snapshot.clear();
-        self.adopt_session(
-            target_id.to_string(),
-            Arc::new(pending),
-            prepared.projection,
-            prepared.conversation,
-            prepared.nested_audit,
-            prepared.reasoning_history,
-            Vec::new(),
-            Vec::new(),
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            false,
-        )
+        self.adopt_session(Adoption {
+            id: target_id.to_string(),
+            journal: Arc::new(pending),
+            projection: prepared.projection,
+            conversation: prepared.conversation,
+            nested_audit: prepared.nested_audit,
+            reasoning_history: prepared.reasoning_history,
+            tasks: Vec::new(),
+            queued: Vec::new(),
+            queue_paused: false,
+            attachments: Vec::new(),
+            usage: Vec::new(),
+            members: Vec::new(),
+            swarm: None,
+            reasoning: false,
+        })
         .await?;
 
         Ok(())
@@ -3483,6 +4645,8 @@ impl ActorState {
                 images: Vec::new(),
                 source: UserMessageSource::Submitted,
                 announce: true,
+                skill: None,
+                skill_truncated: false,
                 finish: None,
             }),
             Err(error) => {
@@ -3582,6 +4746,8 @@ impl ActorState {
                         images: Vec::new(),
                         source: UserMessageSource::Swarm,
                         announce: true,
+                        skill: None,
+                        skill_truncated: false,
                         finish: None,
                     })),
                     Err(error) => {
@@ -3653,9 +4819,9 @@ impl ActorState {
                     Err(error) => warnings.push(error),
                 }
             }
-            Some(swarm) => {
+            Some(_) => {
                 warnings.push(format!(
-                    "@{target} is not a member of swarm `{swarm}`; the message was delivered to \
+                    "@{target} is not a member of the active swarm; the message was delivered to \
                      the child directly"
                 ));
                 match wake_members(&agents.registry, &target, &text) {
@@ -3781,15 +4947,49 @@ impl ActorState {
                 reply(response, result);
             }
             ActorCommand::ActivateSkill {
-                name,
-                value,
+                epoch,
+                agent,
+                invocation,
+                delivery,
                 reply: response,
             } => {
-                let result = self.activate_skill_command(name, value).await;
-                if result.is_ok() {
-                    self.shutdown.rearm();
+                self.start_skill_activation(epoch, agent, invocation, delivery, response);
+            }
+            ActorCommand::LoadSkill {
+                invocation,
+                reply: response,
+            } => {
+                let epoch = self.publisher.epoch();
+                self.start_activate_skill_command(invocation, false, epoch, response);
+            }
+            ActorCommand::SkillPrepared { completion } => {
+                self.handle_skill_prepared(*completion).await;
+            }
+            ActorCommand::QueuedSkillValidated {
+                item_id,
+                epoch,
+                result,
+            } => {
+                if self.pending_queued_skill_validation.as_deref() == Some(item_id.as_str()) {
+                    self.pending_queued_skill_validation = None;
                 }
-                reply(response, result);
+                if epoch == self.publisher.epoch() {
+                    match result {
+                        Ok(()) => self.validated_queued_skill = Some(item_id),
+                        Err(message) => self.pause_for_queued_skill(message).await,
+                    }
+                }
+            }
+            ActorCommand::SkillCatalogReady { completion } => {
+                complete_skill_catalog(&self.session, &self.publisher, *completion);
+            }
+            ActorCommand::MemberHistoryReady { completion } => {
+                complete_member_history(
+                    &self.session,
+                    &self.publisher,
+                    &mut self.pending_publications,
+                    *completion,
+                );
             }
             ActorCommand::SetReasoningEffort {
                 effort,
@@ -3859,9 +5059,11 @@ impl ActorState {
             }
             ActorCommand::MemberHistory {
                 agent,
+                epoch,
+                open_generation,
                 reply: response,
             } => {
-                self.member_history_reply(agent, response).await;
+                self.start_member_history_reply(agent, epoch, open_generation, response);
             }
             ActorCommand::UsageSnapshot {
                 scope,
@@ -3905,26 +5107,35 @@ impl ActorState {
                 }
                 reply(response, result);
             }
-            ActorCommand::ChatGptLogin { reply: response } => {
-                let result = self.start_chatgpt_login().await;
+            ActorCommand::ChatGptLogin {
+                generation,
+                reply: response,
+            } => {
+                let result = self.start_chatgpt_login(generation).await;
                 if result.is_ok() {
                     self.shutdown.rearm();
                 }
                 reply(response, result);
             }
             ActorCommand::ChatGptPaste {
+                generation,
                 key,
                 reply: response,
             } => {
-                if let Some(paste) = &self.login_paste {
+                if self
+                    .login_attempt
+                    .is_some_and(|attempt| attempt.generation == generation)
+                    && let Some(paste) = &self.login_paste
+                {
                     let _ = paste.try_send(key);
                 }
                 reply(response, Ok(()));
             }
-            ActorCommand::ChatGptCancel { reply: response } => {
-                if let Some(cancel) = &self.login_cancel {
-                    cancel.cancel();
-                }
+            ActorCommand::ChatGptCancel {
+                generation,
+                reply: response,
+            } => {
+                self.cancel_chatgpt_login(generation);
                 reply(response, Ok(()));
             }
             ActorCommand::Logout {
@@ -3937,21 +5148,20 @@ impl ActorState {
             ActorCommand::ListSessions { reply: response } => {
                 self.list_sessions_reply(response);
             }
-            ActorCommand::Skills { reply: response } => {
-                let skills = self
-                    .session
-                    .skills
-                    .skills()
-                    .iter()
-                    .map(|skill| SkillSummary {
-                        name: skill.name.clone(),
-                        description: skill.description.clone(),
-                        source: skill.source.label().to_owned(),
-                        commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
-                        accepts_value: skill.accepts_value,
-                    })
-                    .collect();
-                reply(response, Ok(skills));
+            ActorCommand::Skills {
+                target,
+                generation,
+                reply: response,
+            } => {
+                let epoch = self.publisher.epoch();
+                start_skill_catalog_reply(
+                    &self.session,
+                    &self.completion_tx,
+                    epoch,
+                    target,
+                    generation,
+                    response,
+                );
             }
             ActorCommand::PromptHistory { reply: response } => {
                 self.prompt_history_reply(response);
@@ -4003,6 +5213,18 @@ impl ActorState {
             }
             ActorCommand::McpSnapshot { reply: response } => {
                 reply(response, Ok(self.discovery.mcp_snapshot()));
+            }
+            ActorCommand::McpAction {
+                epoch,
+                server,
+                generation,
+                action,
+                reply: response,
+            } => {
+                let result = self
+                    .mcp_action_command(epoch, server, generation, action)
+                    .await;
+                reply(response, result);
             }
             #[cfg(test)]
             ActorCommand::FailNextJournalWrite { reply: response } => {
@@ -4063,6 +5285,19 @@ impl ActorState {
                 if let Some(journal) = &self.session.journal {
                     let hold = journal.hold_next_write_containing_for_test(text);
                     reply(response, Ok(hold));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no journal to hold".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::HoldJournalSyncForTest { reply: response } => {
+                if let Some(journal) = &self.session.journal {
+                    reply(response, Ok(journal.hold_next_sync_for_test()));
                 } else {
                     reply(
                         response,
@@ -4335,7 +5570,11 @@ impl ActorState {
                             images,
                         },
                     );
-                    self.queue.commit_add(QueuedInput { id: item_id, text });
+                    self.queue.commit_add(QueuedInput {
+                        id: item_id,
+                        text,
+                        skill: None,
+                    });
                     self.shutdown.rearm();
                     let _ = response.send(Ok(ticket));
                     self.enqueue_warning(message);
@@ -4391,6 +5630,8 @@ impl ActorState {
                         images,
                         source: UserMessageSource::Submitted,
                         announce: true,
+                        skill: None,
+                        skill_truncated: false,
                         finish: Some(finish),
                     },
                     cancel,
@@ -4452,7 +5693,11 @@ impl ActorState {
                             images: Vec::new(),
                         },
                     );
-                    self.queue.commit_add(QueuedInput { id: item_id, text });
+                    self.queue.commit_add(QueuedInput {
+                        id: item_id,
+                        text,
+                        skill: None,
+                    });
                     self.shutdown.rearm();
                     let _ = response.send(Ok(()));
                     self.enqueue_warning(message);
@@ -4502,6 +5747,8 @@ impl ActorState {
                         images: Vec::new(),
                         source: UserMessageSource::Submitted,
                         announce: true,
+                        skill: None,
+                        skill_truncated: false,
                         finish: None,
                     },
                     cancel,
@@ -4551,7 +5798,11 @@ impl ActorState {
                         images: Vec::new(),
                     },
                 );
-                self.queue.commit_add(QueuedInput { id: item_id, text });
+                self.queue.commit_add(QueuedInput {
+                    id: item_id,
+                    text,
+                    skill: None,
+                });
                 self.shutdown.rearm();
                 let _ = response.send(Ok(()));
                 self.enqueue_queue_update();
@@ -4719,7 +5970,9 @@ impl ActorState {
         };
 
         let mode_changes = policy.mode != self.session.mode;
-        let replaces_hub = mode_changes && self.discovery.replaces_hub(&self.session);
+        let has_mcp_control = self.discovery.has_control_state();
+        let replaces_hub =
+            (mode_changes || has_mcp_control) && self.discovery.replaces_hub(&self.session);
         if mode_changes
             && let Some(message) = mode::switch_refusal(&self.session, policy.mode, replaces_hub)
         {
@@ -4820,6 +6073,7 @@ impl ActorState {
         let selection_warning = self.session.take_selection_warning();
         self.session.agent.set_mode(policy.mode);
         self.session.mode = policy.mode;
+        self.discovery.clear_mcp_overrides(&mut self.session).await;
         if replaces_hub {
             self.discovery.restart_for_mode(&self.session, policy.mode);
         }
@@ -4975,6 +6229,28 @@ impl ActorState {
         );
     }
 
+    async fn pause_for_queued_skill(&mut self, message: String) {
+        if !self.pending_publications.has_space(2) {
+            return;
+        }
+        self.queue.pause();
+        if let Some(journal) = &self.session.journal
+            && let Err(error) = journal.queue_paused(true).await
+        {
+            self.fail_queue(
+                None,
+                || queued_pause_error(false),
+                false,
+                Some(format!("cannot pause the queue: {error}")),
+            )
+            .await;
+            return;
+        }
+        fail_pending_queued(&mut self.pending_queued, || queued_pause_error(false));
+        self.enqueue_warning(message);
+        self.enqueue_queue_update();
+    }
+
     async fn take_queued_turn(&mut self) -> Option<TurnSpec> {
         if self.discovery.pending() || !session_has_model(&self.session) {
             return None;
@@ -4990,6 +6266,25 @@ impl ActorState {
                     .is_some_and(|pending| pending.explicit)
             })?
         };
+
+        if let Some(activation) = item.skill.as_ref() {
+            if !self.pending_publications.has_space(2) {
+                return None;
+            }
+            if self.validated_queued_skill.take().as_deref() != Some(item.id.as_str()) {
+                self.pending_queued_skill_validation = Some(item.id.clone());
+                spawn_queued_skill_validation(
+                    &self.session,
+                    &self.completion_tx,
+                    self.publisher.epoch(),
+                    item.id.clone(),
+                    activation.clone(),
+                );
+                return None;
+            }
+        } else {
+            self.validated_queued_skill = None;
+        }
 
         loop {
             match self.process_exits.try_recv() {
@@ -5030,15 +6325,31 @@ impl ActorState {
             return None;
         }
 
-        match commit_prompt_message(
-            &mut self.session,
-            &item.text,
-            images.clone(),
-            Some(item.id.clone()),
-            source,
-        )
-        .await
-        {
+        let committed = match item.skill.as_ref() {
+            Some(activation) => {
+                commit_queued_skill_message(
+                    &mut self.session,
+                    &item.text,
+                    images.clone(),
+                    item.id.clone(),
+                    source,
+                    activation,
+                )
+                .await
+            }
+            None => {
+                commit_prompt_message(
+                    &mut self.session,
+                    &item.text,
+                    images.clone(),
+                    Some(item.id.clone()),
+                    source,
+                )
+                .await
+            }
+        };
+
+        match committed {
             Ok(_) => {
                 self.queue.remove(&item.id);
                 let pending = self.pending_queued.remove(&item.id);
@@ -5056,6 +6367,14 @@ impl ActorState {
                     images,
                     source,
                     announce: true,
+                    skill: item
+                        .skill
+                        .as_ref()
+                        .map(|activation| activation.invocation.clone()),
+                    skill_truncated: item
+                        .skill
+                        .as_ref()
+                        .is_some_and(|activation| activation.truncated),
                     finish: pending.and_then(|pending| pending.finish),
                 })
             }
@@ -5105,6 +6424,145 @@ impl ActorState {
         self.shutdown.finish_turn(turn_id);
     }
 
+    async fn mcp_action_command(
+        &mut self,
+        epoch: u64,
+        server: String,
+        generation: u64,
+        action: McpAction,
+    ) -> Result<(), SessionError> {
+        let current = self.publisher.epoch();
+        self.discovery
+            .validate_mcp_action(&server, generation, action, epoch, current)?;
+
+        match action {
+            McpAction::Stop => {
+                let new_generation =
+                    self.discovery
+                        .mark_stopping(&self.session, &server, generation)?;
+                let draining = self.session.mcp.stop(&server);
+                let warnings = self.session.publish_mcp_tools().collect::<Vec<_>>();
+                if draining.is_none() {
+                    self.discovery.finish_stop_without_drain(
+                        &self.session,
+                        &server,
+                        new_generation,
+                    );
+                }
+                self.discovery
+                    .launch_stop(&server, epoch, new_generation, draining);
+                self.discovery.refresh_mcp_snapshot(&self.session);
+                self.watches.publish_mcp(self.discovery.mcp_snapshot());
+                if !warnings.is_empty() {
+                    if self.pending_publications.has_space(1) {
+                        self.pending_publications.push_warnings(
+                            &self.publisher,
+                            epoch,
+                            warnings.into_iter(),
+                        );
+                    } else {
+                        tracing::warn!(
+                            target: "dx::mcp",
+                            "MCP warning omitted while the publication outbox is full"
+                        );
+                    }
+                }
+            }
+            McpAction::Resume => {
+                let new_generation =
+                    self.discovery
+                        .mark_resuming(&self.session, &server, generation)?;
+                let result =
+                    self.discovery
+                        .launch_resume(&self.session, &server, new_generation, epoch);
+                if let Err(error) = &result {
+                    let message = format!("could not resume MCP server `{server}`: {error}");
+                    self.discovery.fail_resume_launch(
+                        &self.session,
+                        &server,
+                        new_generation,
+                        message,
+                    );
+                }
+                self.watches.publish_mcp(self.discovery.mcp_snapshot());
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_pending_mcp_action(&mut self, pending: PendingMcpAction) {
+        let epoch = self.publisher.epoch();
+        if pending.epoch != epoch {
+            return;
+        }
+
+        match pending.action {
+            McpAction::Stop => {
+                if !self
+                    .discovery
+                    .is_stopping_pending(&pending.server, pending.generation)
+                {
+                    return;
+                }
+                let draining = self.session.mcp.stop(&pending.server);
+                let warnings = self.session.publish_mcp_tools().collect::<Vec<_>>();
+                if draining.is_none() {
+                    self.discovery.finish_stop_without_drain(
+                        &self.session,
+                        &pending.server,
+                        pending.generation,
+                    );
+                }
+                self.discovery
+                    .launch_stop(&pending.server, epoch, pending.generation, draining);
+                self.discovery.refresh_mcp_snapshot(&self.session);
+                if !warnings.is_empty() {
+                    if self.pending_publications.has_space(1) {
+                        self.pending_publications.push_warnings(
+                            &self.publisher,
+                            epoch,
+                            warnings.into_iter(),
+                        );
+                    } else {
+                        tracing::warn!(
+                            target: "dx::mcp",
+                            "MCP warning omitted while the publication outbox is full"
+                        );
+                    }
+                }
+                self.watches.publish_mcp(self.discovery.mcp_snapshot());
+            }
+            McpAction::Resume => {
+                if !self
+                    .discovery
+                    .is_resuming_pending(&pending.server, pending.generation)
+                {
+                    return;
+                }
+                if let Err(error) = self.discovery.launch_resume(
+                    &self.session,
+                    &pending.server,
+                    pending.generation,
+                    epoch,
+                ) {
+                    let message =
+                        format!("could not resume MCP server `{}`: {error}", pending.server);
+                    self.discovery.fail_resume_launch(
+                        &self.session,
+                        &pending.server,
+                        pending.generation,
+                        message.clone(),
+                    );
+                    if self.pending_publications.has_space(1) {
+                        self.enqueue_warning(message);
+                    }
+                }
+                self.watches.publish_mcp(self.discovery.mcp_snapshot());
+            }
+        }
+    }
+
     async fn apply_boundary(&mut self) -> Result<(), SessionError> {
         if let Some(pin) = self.boundary.model.take() {
             self.warming.reset().await;
@@ -5129,6 +6587,10 @@ impl ActorState {
         }
         if let Some((mode, seed)) = self.boundary.new_session.take() {
             self.new_session_command(mode, seed).await?;
+        }
+        let actions = std::mem::take(&mut self.boundary.mcp_actions);
+        for pending in actions {
+            self.apply_pending_mcp_action(pending).await;
         }
         Ok(())
     }
@@ -5165,6 +6627,14 @@ impl ActorState {
             auth_generation,
             discovery,
             boundary,
+            completion_tx,
+            completion_rx,
+            pending_skill_preps,
+            superseded_skill_preps,
+            pending_queued_skill_validation,
+            validated_queued_skill,
+            deferred_skill_finishes,
+            deferred_ordered,
             command_rx,
             ..
         } = self;
@@ -5225,8 +6695,43 @@ impl ActorState {
                     source: spec.source,
                     images: spec.images,
                     delivery_id: None,
+                    skill: spec.skill.clone(),
+                    skill_truncated: spec.skill_truncated,
                 },
             ));
+        }
+
+        {
+            let mut active = ActiveTurns {
+                session: &*session,
+                shutdown: &*session_shutdown,
+                queue,
+                attachments,
+                paths,
+                project_root,
+                btw,
+                limits,
+                progress_control,
+                auth_generation: *auth_generation,
+                discovery,
+                boundary,
+                reported_journal_failure,
+                publisher,
+                watches,
+                next_turn,
+                pending_queued,
+                pending_publications,
+                turn_publisher: &turn_publisher,
+                idle_wake: *idle_wake,
+                completion_tx: &*completion_tx,
+                pending_skill_preps: &mut *pending_skill_preps,
+                superseded_skill_preps: &mut *superseded_skill_preps,
+                pending_queued_skill_validation: &mut *pending_queued_skill_validation,
+                validated_queued_skill: &mut *validated_queued_skill,
+                deferred_skill_finishes: &mut *deferred_skill_finishes,
+                deferred_ordered: &mut *deferred_ordered,
+            };
+            active.flush_deferred().await;
         }
 
         let mut conversation = prepared.take_conversation();
@@ -5287,6 +6792,7 @@ impl ActorState {
                         exit = process_exits.recv() => ActiveEvent::ProcessExit(exit),
                         _ = pause_changed => ActiveEvent::Pause,
                         command = command_rx.recv() => ActiveEvent::Command(command),
+                        completion = completion_rx.recv() => ActiveEvent::Command(completion),
                         () = watches_changed => ActiveEvent::Watch,
                         () = process_changed => ActiveEvent::Watch,
                         () = agent_changed => ActiveEvent::Watch,
@@ -5353,6 +6859,7 @@ impl ActorState {
                             auth_generation: *auth_generation,
                             discovery,
                             boundary,
+                            reported_journal_failure,
                             publisher,
                             watches,
                             next_turn,
@@ -5360,6 +6867,13 @@ impl ActorState {
                             pending_publications,
                             turn_publisher: &turn_publisher,
                             idle_wake: *idle_wake,
+                            completion_tx: &*completion_tx,
+                            pending_skill_preps: &mut *pending_skill_preps,
+                            superseded_skill_preps: &mut *superseded_skill_preps,
+                            pending_queued_skill_validation: &mut *pending_queued_skill_validation,
+                            validated_queued_skill: &mut *validated_queued_skill,
+                            deferred_skill_finishes: &mut *deferred_skill_finishes,
+                            deferred_ordered: &mut *deferred_ordered,
                         }
                         .handle(command)
                         .await;
@@ -5422,13 +6936,21 @@ impl ActorState {
                             }
                         };
 
+                        let commands = async {
+                            tokio::select! {
+                                biased;
+                                completion = completion_rx.recv() => completion,
+                                command = command_rx.recv() => command,
+                            }
+                        };
+
                         select_active_step(
                             &mut run,
                             session_cancel.cancelled(),
                             publication,
                             process_exit,
                             pause_changed,
-                            command_rx.recv(),
+                            commands,
                             watch,
                         )
                         .await
@@ -5494,6 +7016,7 @@ impl ActorState {
                                 auth_generation: *auth_generation,
                                 discovery,
                                 boundary,
+                                reported_journal_failure,
                                 publisher,
                                 watches,
                                 next_turn,
@@ -5501,6 +7024,14 @@ impl ActorState {
                                 pending_publications,
                                 turn_publisher: &turn_publisher,
                                 idle_wake: *idle_wake,
+                                completion_tx: &*completion_tx,
+                                pending_skill_preps: &mut *pending_skill_preps,
+                                superseded_skill_preps: &mut *superseded_skill_preps,
+                                pending_queued_skill_validation:
+                                    &mut *pending_queued_skill_validation,
+                                validated_queued_skill: &mut *validated_queued_skill,
+                                deferred_skill_finishes: &mut *deferred_skill_finishes,
+                                deferred_ordered: &mut *deferred_ordered,
                             }
                             .handle(command)
                             .await;
@@ -5680,6 +7211,7 @@ struct ActiveTurns<'a> {
     auth_generation: u64,
     discovery: &'a RuntimeDiscovery,
     boundary: &'a mut Boundary,
+    reported_journal_failure: &'a mut bool,
     publisher: &'a Publisher,
     watches: &'a WatchHub,
     next_turn: &'a mut u64,
@@ -5687,6 +7219,13 @@ struct ActiveTurns<'a> {
     pending_publications: &'a mut Publications,
     turn_publisher: &'a Publisher,
     idle_wake: IdleWake,
+    completion_tx: &'a mpsc::Sender<ActorCommand>,
+    pending_skill_preps: &'a mut usize,
+    superseded_skill_preps: &'a mut usize,
+    pending_queued_skill_validation: &'a mut Option<String>,
+    validated_queued_skill: &'a mut Option<String>,
+    deferred_skill_finishes: &'a mut VecDeque<Box<SkillPreparedCompletion>>,
+    deferred_ordered: &'a mut VecDeque<DeferredOrderedCommand>,
 }
 
 impl ActiveTurns<'_> {
@@ -5696,6 +7235,34 @@ impl ActiveTurns<'_> {
         } else {
             Err(publication_busy())
         }
+    }
+
+    fn mcp_action(
+        &mut self,
+        epoch: u64,
+        server: String,
+        generation: u64,
+        action: McpAction,
+    ) -> Result<(), SessionError> {
+        let current = self.publisher.epoch();
+        self.discovery
+            .validate_mcp_action(&server, generation, action, epoch, current)?;
+        let new_generation = match action {
+            McpAction::Stop => self
+                .discovery
+                .mark_stopping(self.session, &server, generation)?,
+            McpAction::Resume => self
+                .discovery
+                .mark_resuming(self.session, &server, generation)?,
+        };
+        self.boundary.mcp_actions.push(PendingMcpAction {
+            epoch,
+            server,
+            generation: new_generation,
+            action,
+        });
+        self.watches.publish_mcp(self.discovery.mcp_snapshot());
+        Ok(())
     }
 
     fn enqueue_transition(&mut self, transition: SessionTransition) {
@@ -5729,6 +7296,49 @@ impl ActiveTurns<'_> {
             ));
     }
 
+    async fn fail_queue(
+        &mut self,
+        current: Option<(String, SessionError)>,
+        generic: impl Fn() -> SessionError,
+        persist_pause: bool,
+        error_event: Option<String>,
+    ) {
+        QueueFailure {
+            session: self.session,
+            queue: self.queue,
+            pending_queued: self.pending_queued,
+            pending_publications: self.pending_publications,
+            publisher: self.publisher,
+            turn_publisher: Some(self.turn_publisher),
+            watches: self.watches,
+            reported_journal_failure: self.reported_journal_failure,
+        }
+        .pause_and_fail(current, generic, persist_pause, error_event)
+        .await;
+    }
+
+    async fn pause_for_queued_skill(&mut self, message: String) {
+        if !self.pending_publications.has_space(2) {
+            return;
+        }
+        self.queue.pause();
+        if let Some(journal) = &self.session.journal
+            && let Err(error) = journal.queue_paused(true).await
+        {
+            self.fail_queue(
+                None,
+                || queued_pause_error(false),
+                false,
+                Some(format!("cannot pause the queue: {error}")),
+            )
+            .await;
+            return;
+        }
+        fail_pending_queued(self.pending_queued, || queued_pause_error(false));
+        self.enqueue_warning(message);
+        self.enqueue_queue_update();
+    }
+
     fn enqueue_attachment(&mut self, image: &ImageInput) {
         let id = image.path.display().to_string();
         self.enqueue_transition(SessionTransition::AttachmentAdded {
@@ -5741,7 +7351,226 @@ impl ActiveTurns<'_> {
         });
     }
 
-    async fn handle(mut self, command: ActorCommand) {
+    fn start_skill_activation(
+        &mut self,
+        epoch: u64,
+        agent: Option<String>,
+        invocation: SkillInvocation,
+        delivery: SkillDelivery,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    ) {
+        if epoch != self.publisher.epoch() {
+            let _ = reply.send(Err(stale_skill_epoch()));
+
+            return;
+        }
+        match agent {
+            Some(target) => {
+                if delivery == SkillDelivery::FollowUp {
+                    let _ = reply.send(Err(SessionError::InvalidInput(format!(
+                        "follow-up queue is not supported for @{target}; press Enter to send the skill"
+                    ))));
+
+                    return;
+                }
+                match skill_task_input(self.session, Some(&target), invocation) {
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                    Ok(input) => {
+                        *self.pending_skill_preps += 1;
+                        spawn_skill_preparation(
+                            input,
+                            PendingSkill {
+                                epoch,
+                                kind: PendingSkillKind::Member,
+                                reply,
+                            },
+                            self.completion_tx,
+                        );
+                    }
+                }
+            }
+            None => match delivery {
+                SkillDelivery::Enter => match skill_task_input(self.session, None, invocation) {
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                    Ok(input) => {
+                        *self.pending_skill_preps += 1;
+                        spawn_skill_preparation(
+                            input,
+                            PendingSkill {
+                                epoch,
+                                kind: PendingSkillKind::Steer,
+                                reply,
+                            },
+                            self.completion_tx,
+                        );
+                    }
+                },
+                SkillDelivery::FollowUp => match skill_task_input(self.session, None, invocation) {
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                    Ok(input) => {
+                        *self.pending_skill_preps += 1;
+                        spawn_skill_preparation(
+                            input,
+                            PendingSkill {
+                                epoch,
+                                kind: PendingSkillKind::Queue,
+                                reply,
+                            },
+                            self.completion_tx,
+                        );
+                    }
+                },
+            },
+        }
+    }
+
+    fn finish_steer_skill_command(&mut self, prepared: PreparedSkill) -> Result<(), SessionError> {
+        let PreparedSkill {
+            prompt, activation, ..
+        } = prepared;
+        self.require_space(1 + usize::from(activation.truncated))?;
+
+        self.session.agent.steer_skill(prompt, activation.clone());
+        if activation.truncated {
+            self.enqueue_warning(format!(
+                "skill `{}` was truncated to fit the output limit",
+                activation.invocation.name
+            ));
+        }
+        self.shutdown.rearm();
+
+        Ok(())
+    }
+
+    async fn finish_queue_skill_command(
+        &mut self,
+        prepared: PreparedSkill,
+    ) -> Result<(), SessionError> {
+        let PreparedSkill {
+            prompt, activation, ..
+        } = prepared;
+        self.require_space(1 + usize::from(activation.truncated))?;
+
+        let item_id = uuid::Uuid::new_v4().to_string();
+        queue_add_skill_journal(
+            self.session,
+            item_id.clone(),
+            prompt.clone(),
+            Some(activation.clone()),
+        )
+        .await?;
+        let id = allocate_turn_id(self.next_turn);
+        self.pending_queued.insert(
+            item_id.clone(),
+            PendingTurn {
+                id,
+                finish: None,
+                explicit: false,
+                images: Vec::new(),
+            },
+        );
+        self.queue.commit_add(QueuedInput {
+            id: item_id,
+            text: prompt,
+            skill: Some(activation.clone()),
+        });
+        if activation.truncated {
+            self.enqueue_warning(format!(
+                "skill `{}` was truncated to fit the output limit",
+                activation.invocation.name
+            ));
+        }
+        self.shutdown.rearm();
+        self.enqueue_queue_update();
+
+        Ok(())
+    }
+
+    async fn handle_skill_prepared(&mut self, completion: SkillPreparedCompletion) {
+        let SkillPreparedCompletion { request, outcome } = completion;
+        let PendingSkill { epoch, kind, reply } = request;
+        let current_epoch = epoch == self.publisher.epoch();
+        if matches!(kind, PendingSkillKind::Enter { .. }) {
+            if !current_epoch {
+                *self.superseded_skill_preps = self.superseded_skill_preps.saturating_sub(1);
+                let _ = reply.send(Err(stale_skill_epoch()));
+            } else {
+                self.deferred_skill_finishes
+                    .push_back(Box::new(SkillPreparedCompletion {
+                        request: PendingSkill { epoch, kind, reply },
+                        outcome,
+                    }));
+            }
+
+            return;
+        }
+        if current_epoch {
+            *self.pending_skill_preps = self.pending_skill_preps.saturating_sub(1);
+        } else {
+            *self.superseded_skill_preps = self.superseded_skill_preps.saturating_sub(1);
+        }
+        if !current_epoch {
+            let _ = reply.send(Err(stale_skill_epoch()));
+
+            return;
+        }
+        let result = match outcome {
+            Err(error) => Err(error),
+            Ok(prepared) => match kind {
+                PendingSkillKind::Steer => self.finish_steer_skill_command(prepared),
+                PendingSkillKind::Queue => self.finish_queue_skill_command(prepared).await,
+                PendingSkillKind::Member => {
+                    deliver_member_skill(self.session, self.publisher, epoch, prepared).await
+                }
+                PendingSkillKind::Enter { .. } => unreachable!("handled above"),
+            },
+        };
+        if result.is_ok() {
+            self.shutdown.rearm();
+        }
+        let _ = reply.send(result);
+    }
+
+    fn ordered_input_blocked(&self) -> bool {
+        *self.pending_skill_preps > 0
+            || self.pending_queued_skill_validation.is_some()
+            || self.validated_queued_skill.is_some()
+    }
+
+    async fn handle(&mut self, command: ActorCommand) {
+        if is_ordered_command(&command)
+            && (self.ordered_input_blocked() || !self.deferred_ordered.is_empty())
+        {
+            self.deferred_ordered.push_back(DeferredOrderedCommand {
+                epoch: self.publisher.epoch(),
+                command,
+            });
+        } else {
+            self.handle_ready(command).await;
+        }
+        self.flush_deferred().await;
+    }
+
+    async fn flush_deferred(&mut self) {
+        while !self.ordered_input_blocked() {
+            let Some(deferred) = self.deferred_ordered.pop_front() else {
+                break;
+            };
+            if deferred.epoch != self.publisher.epoch() {
+                reject_ordered_command(deferred.command, stale_pending_command());
+                continue;
+            }
+            self.handle_ready(deferred.command).await;
+        }
+    }
+
+    async fn handle_ready(&mut self, command: ActorCommand) {
         match command {
             ActorCommand::FinishRun { reply: response } => {
                 reply(
@@ -5808,7 +7637,11 @@ impl ActiveTurns<'_> {
                                 images: Vec::new(),
                             },
                         );
-                        self.queue.commit_add(QueuedInput { id: item_id, text });
+                        self.queue.commit_add(QueuedInput {
+                            id: item_id,
+                            text,
+                            skill: None,
+                        });
                         self.shutdown.rearm();
                         // Acknowledge admission before publishing queue state.
                         let _ = response.send(Ok(ticket));
@@ -5885,7 +7718,11 @@ impl ActiveTurns<'_> {
                                 images: Vec::new(),
                             },
                         );
-                        self.queue.commit_add(QueuedInput { id: item_id, text });
+                        self.queue.commit_add(QueuedInput {
+                            id: item_id,
+                            text,
+                            skill: None,
+                        });
                         self.shutdown.rearm();
                         let _ = response.send(Ok(()));
                         let epoch = self.publisher.epoch();
@@ -5954,9 +7791,10 @@ impl ActiveTurns<'_> {
                 let steering = self
                     .session
                     .agent
-                    .take_pending_steering()
+                    .take_pending_steering_entries()
                     .into_iter()
-                    .filter(|text| !text.is_empty())
+                    .filter(|entry| !entry.text.trim().is_empty())
+                    .map(|entry| entry.skill.map(|skill| skill.label()).unwrap_or(entry.text))
                     .collect();
                 fail_pending_queued(self.pending_queued, || {
                     dx_core::AgentError::Cancelled.into()
@@ -6030,14 +7868,52 @@ impl ActiveTurns<'_> {
                 reply(response, result);
             }
             ActorCommand::ActivateSkill {
+                epoch,
+                agent,
+                invocation,
+                delivery,
+                reply: response,
+            } => {
+                self.start_skill_activation(epoch, agent, invocation, delivery, response);
+            }
+            ActorCommand::LoadSkill {
                 reply: response, ..
             } => {
-                let result = self.require_space(1).map(|()| {
-                    self.enqueue_warning(
+                reply(
+                    response,
+                    Err(SessionError::Busy(
                         "finish the current turn before loading a skill".to_owned(),
-                    );
-                });
-                reply(response, result);
+                    )),
+                );
+            }
+            ActorCommand::SkillPrepared { completion } => {
+                self.handle_skill_prepared(*completion).await;
+            }
+            ActorCommand::QueuedSkillValidated {
+                item_id,
+                epoch,
+                result,
+            } => {
+                if self.pending_queued_skill_validation.as_deref() == Some(item_id.as_str()) {
+                    *self.pending_queued_skill_validation = None;
+                }
+                if epoch == self.publisher.epoch() {
+                    match result {
+                        Ok(()) => *self.validated_queued_skill = Some(item_id),
+                        Err(message) => self.pause_for_queued_skill(message).await,
+                    }
+                }
+            }
+            ActorCommand::SkillCatalogReady { completion } => {
+                complete_skill_catalog(self.session, self.publisher, *completion);
+            }
+            ActorCommand::MemberHistoryReady { completion } => {
+                complete_member_history(
+                    self.session,
+                    self.publisher,
+                    self.pending_publications,
+                    *completion,
+                );
             }
             ActorCommand::SetReasoningEffort {
                 effort,
@@ -6146,59 +8022,28 @@ impl ActiveTurns<'_> {
             }
             ActorCommand::MemberHistory {
                 agent,
+                epoch: requested_epoch,
+                open_generation,
                 reply: response,
             } => {
-                let (known, working) = member_state(self.session, &agent);
-                let session_id = self
-                    .session
-                    .current_session
-                    .lock()
-                    .map(|id| id.clone())
-                    .unwrap_or_else(|poison| poison.into_inner().clone())
-                    .or_else(|| {
-                        self.session
-                            .journal
-                            .as_ref()
-                            .map(|journal| journal.id().to_string())
-                    });
-                let view_session = session_id.clone().unwrap_or_default();
-                let paths = self.paths.clone();
-                let target = agent.clone();
-                let transcript = tokio::task::spawn_blocking(move || {
-                    member_transcript(&paths, session_id.as_deref(), known, &target, working)
-                })
-                .await;
-                let result = match transcript {
-                    Ok(Ok((entries, usage))) => Ok(MemberHistory {
-                        session_id: view_session,
-                        agent,
-                        entries,
-                        usage,
-                    }),
-                    Ok(Err(message)) => {
-                        if self.pending_publications.has_space(1) {
-                            self.enqueue_warning(message);
-                        }
-                        Ok(MemberHistory {
-                            session_id: view_session,
-                            agent,
-                            entries: Vec::new(),
-                            usage: Vec::new(),
-                        })
-                    }
-                    Err(error) => {
-                        if self.pending_publications.has_space(1) {
-                            self.enqueue_warning(format!("cannot show @{agent}: {error}"));
-                        }
-                        Ok(MemberHistory {
-                            session_id: view_session,
-                            agent,
-                            entries: Vec::new(),
-                            usage: Vec::new(),
-                        })
-                    }
-                };
-                reply(response, result);
+                if requested_epoch != self.publisher.epoch() {
+                    reply(
+                        response,
+                        Err(SessionError::Locked(
+                            "the session changed before this member history request".into(),
+                        )),
+                    );
+                    return;
+                }
+                spawn_member_history_read(
+                    self.session,
+                    self.paths,
+                    self.completion_tx,
+                    agent,
+                    requested_epoch,
+                    open_generation,
+                    response,
+                );
             }
             ActorCommand::UsageSnapshot {
                 scope,
@@ -6278,7 +8123,9 @@ impl ActiveTurns<'_> {
             | ActorCommand::SaveLitellm {
                 reply: response, ..
             }
-            | ActorCommand::ChatGptLogin { reply: response }
+            | ActorCommand::ChatGptLogin {
+                reply: response, ..
+            }
             | ActorCommand::Logout {
                 reply: response, ..
             } => {
@@ -6292,7 +8139,9 @@ impl ActiveTurns<'_> {
             ActorCommand::ChatGptPaste {
                 reply: response, ..
             }
-            | ActorCommand::ChatGptCancel { reply: response } => {
+            | ActorCommand::ChatGptCancel {
+                reply: response, ..
+            } => {
                 reply(response, Ok(()));
             }
             ActorCommand::ListSessions { reply: response } => {
@@ -6323,21 +8172,20 @@ impl ActiveTurns<'_> {
                     let _ = response.send(result);
                 });
             }
-            ActorCommand::Skills { reply: response } => {
-                let skills = self
-                    .session
-                    .skills
-                    .skills()
-                    .iter()
-                    .map(|skill| SkillSummary {
-                        name: skill.name.clone(),
-                        description: skill.description.clone(),
-                        source: skill.source.label().to_owned(),
-                        commit: skill.managed.as_ref().map(|managed| managed.commit.clone()),
-                        accepts_value: skill.accepts_value,
-                    })
-                    .collect();
-                reply(response, Ok(skills));
+            ActorCommand::Skills {
+                target,
+                generation,
+                reply: response,
+            } => {
+                let epoch = self.publisher.epoch();
+                start_skill_catalog_reply(
+                    self.session,
+                    self.completion_tx,
+                    epoch,
+                    target,
+                    generation,
+                    response,
+                );
             }
             ActorCommand::PromptHistory { reply: response } => {
                 let paths = self.paths.clone();
@@ -6443,9 +8291,9 @@ impl ActiveTurns<'_> {
                                 Err(error) => warnings.push(error),
                             }
                         }
-                        Some(swarm) => {
+                        Some(_) => {
                             warnings.push(format!(
-                                "@{target} is not a member of swarm `{swarm}`; the message was \
+                                "@{target} is not a member of the active swarm; the message was \
                                  delivered to the child directly"
                             ));
                             match wake_members(&agents.registry, &target, &text) {
@@ -6480,6 +8328,16 @@ impl ActiveTurns<'_> {
             }
             ActorCommand::McpSnapshot { reply: response } => {
                 reply(response, Ok(self.discovery.mcp_snapshot()));
+            }
+            ActorCommand::McpAction {
+                epoch,
+                server,
+                generation,
+                action,
+                reply: response,
+            } => {
+                let result = self.mcp_action(epoch, server, generation, action);
+                reply(response, result);
             }
             #[cfg(test)]
             ActorCommand::FailNextJournalWrite { reply: response } => {
@@ -6553,6 +8411,19 @@ impl ActiveTurns<'_> {
                 if let Some(journal) = &self.session.journal {
                     let hold = journal.hold_next_write_containing_for_test(text);
                     reply(response, Ok(hold));
+                } else {
+                    reply(
+                        response,
+                        Err(SessionError::InvalidInput(
+                            "session has no journal to hold".into(),
+                        )),
+                    );
+                }
+            }
+            #[cfg(test)]
+            ActorCommand::HoldJournalSyncForTest { reply: response } => {
+                if let Some(journal) = &self.session.journal {
+                    reply(response, Ok(journal.hold_next_sync_for_test()));
                 } else {
                     reply(
                         response,
@@ -6666,6 +8537,20 @@ impl ActiveTurns<'_> {
     }
 }
 
+fn current_recorded_session(session: &Session) -> Option<String> {
+    session
+        .current_session
+        .lock()
+        .map(|id| id.clone())
+        .unwrap_or_else(|poison| poison.into_inner().clone())
+        .or_else(|| {
+            session
+                .journal
+                .as_ref()
+                .map(|journal| journal.id().to_string())
+        })
+}
+
 /// Whether the session knows `agent`, and whether it is inside a turn.
 fn member_state(session: &Session, agent: &str) -> (bool, bool) {
     let Some(member) = session.agents.as_ref().and_then(|state| {
@@ -6684,8 +8569,15 @@ fn member_state(session: &Session, agent: &str) -> (bool, bool) {
     )
 }
 
+#[cfg(test)]
 type MemberViewCapture = (Vec<HistoryEntry>, Vec<UsageRecord>);
+type MemberViewParts = (
+    Vec<HistoryEntry>,
+    Vec<UsageRecord>,
+    dx_core::event::SnapshotBoundary,
+);
 
+#[cfg(test)]
 fn member_transcript(
     paths: &StatePaths,
     session_id: Option<&str>,
@@ -6693,31 +8585,343 @@ fn member_transcript(
     agent: &str,
     working: bool,
 ) -> Result<MemberViewCapture, String> {
+    member_transcript_with_failure(paths, session_id, known, agent, working, None)
+}
+
+#[cfg(test)]
+fn member_transcript_with_failure(
+    paths: &StatePaths,
+    session_id: Option<&str>,
+    known: bool,
+    agent: &str,
+    working: bool,
+    fallback: Option<MemberFailureRecord>,
+) -> Result<MemberViewCapture, String> {
+    let (entries, usage, _boundary) =
+        member_transcript_parts_with_failure(paths, session_id, known, agent, working, fallback)?;
+
+    Ok((entries, usage))
+}
+
+#[cfg(test)]
+pub(crate) mod skill_prep_gate {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    struct Gate {
+        name: String,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    static GATES: OnceLock<Mutex<Vec<Arc<Gate>>>> = OnceLock::new();
+
+    /// Park the next skill preparation whose skill has this name. Names in
+    /// tests are unique per case so parallel tests cannot hold each other.
+    pub(crate) fn arm(name: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            name: name.to_owned(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        GATES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(gate);
+
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn wait(name: &str) {
+        let gate = {
+            let mut guard = GATES
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let position = guard.iter().position(|gate| gate.name == name);
+            position.map(|position| guard.remove(position))
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        if let Some(entered) = gate
+            .entered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            let _ = entered.send(());
+        }
+        let _ = gate
+            .release
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .recv_timeout(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod queued_skill_validation_gate {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    struct Gate {
+        name: String,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    static GATES: OnceLock<Mutex<Vec<Arc<Gate>>>> = OnceLock::new();
+
+    /// Park the next queued-skill validation whose skill has this name. Names
+    /// in tests are unique per case so parallel tests cannot hold each other.
+    pub(crate) fn arm(name: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            name: name.to_owned(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        GATES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(gate);
+
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn wait(name: &str) {
+        let gate = {
+            let mut guard = GATES
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let position = guard.iter().position(|gate| gate.name == name);
+            position.map(|position| guard.remove(position))
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        if let Some(entered) = gate
+            .entered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            let _ = entered.send(());
+        }
+        let _ = gate
+            .release
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .recv_timeout(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod member_history_gate {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct Gate {
+        session: Option<String>,
+        agent: String,
+        generation: u64,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    static GATES: OnceLock<Mutex<Vec<Arc<Gate>>>> = OnceLock::new();
+
+    pub(crate) fn arm(
+        session: Option<String>,
+        agent: &str,
+        generation: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(Gate {
+            session,
+            agent: agent.to_owned(),
+            generation,
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        GATES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(gate);
+
+        (entered_rx, release_tx)
+    }
+
+    pub(super) fn wait(session: Option<&str>, agent: &str, generation: u64) {
+        let gate = {
+            let mut guard = GATES
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let position = guard.iter().position(|gate| {
+                gate.session.as_deref() == session
+                    && gate.agent == agent
+                    && gate.generation == generation
+            });
+            position.map(|position| guard.remove(position))
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        if let Some(entered) = gate
+            .entered
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            let _ = entered.send(());
+        }
+        let _ = gate
+            .release
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .recv();
+    }
+}
+
+#[cfg(test)]
+fn member_history_read_gate(session: Option<&str>, agent: &str, generation: u64) {
+    member_history_gate::wait(session, agent, generation);
+}
+
+#[cfg(not(test))]
+fn member_history_read_gate(_session: Option<&str>, _agent: &str, _generation: u64) {}
+
+fn member_transcript_parts_with_failure(
+    paths: &StatePaths,
+    session_id: Option<&str>,
+    known: bool,
+    agent: &str,
+    working: bool,
+    fallback: Option<MemberFailureRecord>,
+) -> Result<MemberViewParts, String> {
     if !known {
         return Err(format!("@{agent} is not a member of this session"));
     }
 
     let Some(session_id) = session_id else {
-        return Err(format!(
-            "@{agent} has no journal: this session was never recorded"
-        ));
+        return match fallback {
+            Some(failure) => {
+                let entries = vec![HistoryEntry::member_failure(
+                    crate::children::bounded_failure_diagnostic(&failure.message),
+                )];
+                let boundary = dx_core::event::SnapshotBoundary::from_entries(0, &entries);
+
+                Ok((entries, Vec::new(), boundary))
+            }
+            None => Err(format!(
+                "@{agent} has no journal: this session was never recorded"
+            )),
+        };
     };
 
-    let view = crate::child_journal::ChildJournal::load_view(
+    let view = match crate::child_journal::ChildJournal::load_view(
         &paths.session_dir(session_id),
         agent,
         working,
-    )
-    .map_err(|error| format!("cannot show @{agent}: {error}"))?;
+    ) {
+        Ok(view) => view,
+        Err(error) => {
+            if let Some(failure) = fallback {
+                let entries = vec![HistoryEntry::member_failure(
+                    crate::children::bounded_failure_diagnostic(&failure.message),
+                )];
+                let boundary = dx_core::event::SnapshotBoundary::from_entries(0, &entries);
 
-    Ok((
-        super::requests::history_entries_with_audit(
-            &view.conversation,
-            view.nested_audit,
-            &view.reasoning_history,
-        ),
-        view.usage,
-    ))
+                return Ok((entries, Vec::new(), boundary));
+            }
+
+            return Err(format!("cannot show @{agent}: {error}"));
+        }
+    };
+    let records = view.records;
+    let failure = view.failure.or(fallback);
+    let failure_message =
+        failure.map(|failure| crate::children::bounded_failure_diagnostic(&failure.message));
+    let entries = super::requests::member_history_entries(
+        &view.conversation,
+        view.nested_audit,
+        &view.reasoning_history,
+        failure_message.as_deref(),
+    );
+    let boundary = dx_core::event::SnapshotBoundary::from_entries(records, &entries);
+
+    Ok((entries, view.usage, boundary))
+}
+
+/// The child runtime that owns a session's member fallback records.
+fn session_member_runtime(session: &Session) -> Option<&crate::children::ChildRuntime> {
+    session.agents.as_ref().map(|agents| &agents.runtime)
+}
+
+/// The session-scoped fallback failure for one member, when no child journal
+/// carries a durable failure record.
+fn member_failure_fallback(
+    runtime: Option<&crate::children::ChildRuntime>,
+    session_id: Option<&str>,
+    agent: &str,
+) -> Option<MemberFailureRecord> {
+    runtime?.member_failure(session_id.unwrap_or(""), agent)
+}
+
+/// Turn a member-journal read error into the safe terminal failure carried to
+/// both the member view and the root, reusing an existing fallback when present.
+///
+/// Returns the record and whether this call created it. A fallback already
+/// stored beside a successful journal write keeps the original detail and
+/// prevents a second root failure line when that journal later becomes
+/// unreadable.
+fn member_read_failure_record(
+    runtime: Option<&crate::children::ChildRuntime>,
+    session_id: Option<&str>,
+    agent: &str,
+    existing: Option<MemberFailureRecord>,
+) -> (MemberFailureRecord, bool) {
+    if let Some(record) = existing {
+        return (record, false);
+    }
+
+    let record = MemberFailureRecord {
+        agent: agent.to_owned(),
+        turn: 0,
+        message: crate::children::bounded_failure_diagnostic(&format!(
+            "cannot show @{agent}: the member journal could not be read"
+        )),
+        position: 0,
+        launch: false,
+    };
+
+    if let Some(runtime) = runtime {
+        let session = session_id.unwrap_or("");
+        // Atomic check-and-store: a concurrent real member failure stored
+        // while the history read was failing wins over the generic read error
+        // without being overwritten or producing a duplicate root reason.
+        if runtime.store_member_failure_if_absent(session, record.clone()) {
+            return (record, true);
+        }
+
+        return match runtime.member_failure(session, agent) {
+            Some(real) => (real, false),
+            // The entry was pruned by another session between the failed
+            // insert and this read; never publish a duplicate root failure.
+            None => (record, false),
+        };
+    }
+
+    (record, true)
 }
 
 fn wake_members(
@@ -6786,6 +8990,26 @@ mod tests {
         ActiveEvent, ActorCommand, PUBLICATION_CAPACITY, PendingPublication, Publications,
         select_active_step,
     };
+
+    #[test]
+    fn login_error_warning_suppresses_only_typed_cancellation() {
+        use crate::chatgpt_auth::Error;
+
+        assert_eq!(super::login_error_warning(&Error::Cancelled), None);
+        for error in [
+            Error::Denied,
+            Error::Deadline,
+            Error::Reconnect,
+            Error::Identity,
+            Error::Terminal,
+            Error::Service("offline".to_owned()),
+        ] {
+            assert!(
+                super::login_error_warning(&error).is_some(),
+                "a real sign-in failure was suppressed: {error}"
+            );
+        }
+    }
     use dx_core::AgentJournal;
     use dx_core::agent::{TurnFinish, TurnOutcome};
     use dx_core::event::AgentEvent;
@@ -7503,6 +9727,7 @@ mod tests {
         journal
             .record_reasoning(&dx_core::ReasoningRecord {
                 text: "first thought".to_owned(),
+                block: 0,
             })
             .await
             .unwrap();
@@ -7515,6 +9740,7 @@ mod tests {
         journal
             .record_reasoning(&dx_core::ReasoningRecord {
                 text: "second thought".to_owned(),
+                block: 0,
             })
             .await
             .unwrap();
@@ -7629,5 +9855,280 @@ mod tests {
             idle.iter().any(|entry| entry.text.contains("interrupted")),
             "an idle member's unanswered call does not say it was interrupted: {idle:?}"
         );
+    }
+    #[tokio::test]
+    async fn member_history_failure_projection_and_fallback() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::child_journal::ChildJournal::new(&dir, "session-1", "a2", None);
+        let failure = dx_core::event::MemberFailureRecord {
+            agent: "a2".to_owned(),
+            turn: 1,
+            message: "provider request timed out".to_owned(),
+            position: 4,
+            launch: false,
+        };
+
+        journal
+            .record_message(&dx_core::message::Message::user_text("check the parser"))
+            .await
+            .unwrap();
+        journal.record_member_failure(&failure).await.unwrap();
+
+        let (entries, _) =
+            super::member_transcript(&paths, Some("session-1"), true, "a2", false).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[1].role, dx_core::event::HistoryRole::Error);
+        assert_eq!(entries[1].text, "provider request timed out");
+
+        // A member with no child journal uses the session fallback when the
+        // history read runs.
+        let (fallback_entries, _) = super::member_transcript_with_failure(
+            &paths,
+            Some("session-1"),
+            true,
+            "a9",
+            false,
+            Some(failure.clone()),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                fallback_entries.as_slice(),
+                [entry]
+                    if entry.role == dx_core::event::HistoryRole::Error
+                        && entry.text == "provider request timed out"
+            ),
+            "{fallback_entries:?}"
+        );
+
+        // A corrupt journal plus a recorded fallback replays the fallback
+        // detail instead of the parse error, with no raw journal bytes.
+        let broken = crate::child_journal::ChildJournal::new(&dir, "session-1", "a3", None);
+        broken
+            .record_message(&dx_core::message::Message::user_text("check"))
+            .await
+            .unwrap();
+        let path = crate::child_journal::ChildJournal::path_for(&dir, "a3");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"RAW-JOURNAL-BYTES\n")
+            .unwrap();
+        let (recovered, _) = super::member_transcript_with_failure(
+            &paths,
+            Some("session-1"),
+            true,
+            "a3",
+            false,
+            Some(failure),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                recovered.as_slice(),
+                [entry]
+                    if entry.role == dx_core::event::HistoryRole::Error
+                        && entry.text == "provider request timed out"
+            ),
+            "{recovered:?}"
+        );
+    }
+    #[tokio::test]
+    async fn member_read_failure_stores_fallback_without_raw_bytes() {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = member_view_paths(&temp);
+        let dir = paths.session_dir("session-1");
+        let child = dir.join("agents").join("a2");
+        std::fs::create_dir_all(&child).unwrap();
+        let journal = child.join("journal.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        file.write_all(b"RAW-JOURNAL-BYTES\n").unwrap();
+
+        let error = super::member_transcript(&paths, Some("session-1"), true, "a2", false)
+            .expect_err("a corrupt journal cannot be read");
+        assert!(error.starts_with("cannot show @a2: "), "{error}");
+
+        let runtime = crate::children::tests::runtime_at(
+            &temp.path().join("runtime"),
+            dx_core::tool::ToolRegistry::new(),
+        );
+        let (record, new_failure) =
+            super::member_read_failure_record(Some(&runtime), Some("session-1"), "a2", None);
+        assert!(
+            new_failure,
+            "a fresh read failure publishes one root reason"
+        );
+        assert_eq!(
+            record.message,
+            "cannot show @a2: the member journal could not be read"
+        );
+        assert!(!record.message.contains("RAW-JOURNAL-BYTES"));
+        assert_eq!(
+            runtime
+                .member_failure("session-1", "a2")
+                .expect("fallback stored")
+                .message,
+            record.message
+        );
+
+        let fallback = runtime.member_failure("session-1", "a2");
+        let (entries, _) = super::member_transcript_with_failure(
+            &paths,
+            Some("session-1"),
+            true,
+            "a2",
+            false,
+            fallback.clone(),
+        )
+        .expect("the stored fallback survives the unreadable journal");
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [entry]
+                    if entry.role == dx_core::event::HistoryRole::Error
+                        && entry.text == "cannot show @a2: the member journal could not be read"
+            ),
+            "{entries:?}"
+        );
+
+        let (record_again, new_again) =
+            super::member_read_failure_record(Some(&runtime), Some("session-1"), "a2", fallback);
+        assert!(
+            !new_again,
+            "an existing fallback never publishes a duplicate root failure"
+        );
+        assert_eq!(record_again.message, record.message);
+
+        // A concurrent member failure stored while the read was failing must
+        // win over the generic read error: no overwrite and no new root line.
+        let real = dx_core::event::MemberFailureRecord {
+            agent: "a5".to_owned(),
+            turn: 3,
+            message: "provider returned HTTP 503".to_owned(),
+            position: 7,
+            launch: false,
+        };
+        runtime.store_member_failure("session-1", real.clone());
+        let (raced, new_raced) =
+            super::member_read_failure_record(Some(&runtime), Some("session-1"), "a5", None);
+        assert!(
+            !new_raced,
+            "a concurrent real fallback is not a new failure"
+        );
+        assert_eq!(raced, real);
+        assert_eq!(
+            runtime.member_failure("session-1", "a5"),
+            Some(real.clone()),
+            "the real fallback was overwritten by the read error"
+        );
+
+        // Atomic check-and-store semantics: absent inserts once, present
+        // preserves the existing real record and reports false.
+        let generic = dx_core::event::MemberFailureRecord {
+            agent: "a5".to_owned(),
+            turn: 0,
+            message: "cannot show @a5: the member journal could not be read".to_owned(),
+            position: 0,
+            launch: false,
+        };
+        assert!(
+            !runtime.store_member_failure_if_absent("session-1", generic.clone()),
+            "an existing real fallback must not be replaced"
+        );
+        assert_eq!(runtime.member_failure("session-1", "a5"), Some(real));
+
+        let fresh = dx_core::event::MemberFailureRecord {
+            agent: "a7".to_owned(),
+            turn: 0,
+            message: "cannot show @a7: the member journal could not be read".to_owned(),
+            position: 0,
+            launch: false,
+        };
+        assert!(runtime.store_member_failure_if_absent("session-1", fresh.clone()));
+        assert_eq!(
+            runtime.member_failure("session-1", "a7"),
+            Some(fresh.clone())
+        );
+        assert!(
+            !runtime.store_member_failure_if_absent("session-1", fresh),
+            "a second insert never overwrites the stored fallback"
+        );
+
+        // Non-UTF journal bytes still produce only the safe bounded diagnostic.
+        let invalid_paths = crate::state::StatePaths {
+            root: paths.root.clone(),
+            sessions: paths.root.join("sessions-invalid"),
+            usage: paths.root.join("usage-invalid"),
+        };
+        let invalid_dir = invalid_paths.session_dir("session-1");
+        let invalid_child = invalid_dir.join("agents").join("a2");
+        std::fs::create_dir_all(&invalid_child).unwrap();
+        std::fs::write(
+            invalid_child.join("journal.jsonl"),
+            [0xff, 0xfe, 0x00, b'\n'],
+        )
+        .unwrap();
+        let error = super::member_transcript(&invalid_paths, Some("session-1"), true, "a2", false)
+            .expect_err("non-UTF journal bytes are unreadable");
+        assert!(error.starts_with("cannot show @a2: "), "{error}");
+        let (record, new_failure) =
+            super::member_read_failure_record(Some(&runtime), Some("session-1"), "a6", None);
+        assert!(new_failure);
+        assert_eq!(
+            record.message,
+            "cannot show @a6: the member journal could not be read"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_member_model_snapshot_publishes_no_limit() {
+        let registry = dx_core::subagent::AgentRegistry::new(Default::default());
+        let turns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        registry.set_launcher(std::sync::Arc::new(RecordingMembers { turns }));
+        let mut request = spawn_request("a1", Some("worker"));
+
+        request.profile.model = "vendor/model-a".to_owned();
+        request.profile.context_limit = 400_000;
+        registry.register(request).expect("member");
+        registry.end_turn(agent_report("a1"), &dx_core::subagent::AgentId::root());
+
+        let id = dx_core::subagent::AgentId::new("a1");
+        let snapshot = registry.snapshots().pop().expect("member snapshot");
+        assert_eq!(snapshot.model, "vendor/model-a");
+        assert_eq!(
+            super::snapshot_context_limit(&registry, &snapshot),
+            Some(400_000)
+        );
+
+        // Changing the member's profile moves the limit with the new model.
+        let mut profile = registry.profile(&id).expect("profile");
+        profile.model = "vendor/model-b".to_owned();
+        profile.context_limit = 200_000;
+        registry.set_profile(&id, profile).expect("profile updates");
+        let current = registry.snapshots().pop().expect("member snapshot");
+        assert_eq!(current.model, "vendor/model-b");
+        assert_eq!(
+            super::snapshot_context_limit(&registry, &current),
+            Some(200_000)
+        );
+
+        // A snapshot still naming the previous model must not borrow the
+        // current profile's window, even though it names the same member.
+        let mut stale = current.clone();
+        stale.model = "vendor/model-a".to_owned();
+        assert_eq!(super::snapshot_context_limit(&registry, &stale), None);
     }
 }

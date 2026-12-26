@@ -6,6 +6,7 @@
 
 use dx_core::Secret;
 use dx_core::agent::TurnOutcome;
+use dx_core::event::SkillInvocation;
 use dx_core::metrics::UsageScope;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
@@ -14,15 +15,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::actor::{self, ActorCommand};
 use super::open::{OpenOptions, SessionError};
 use super::requests::{
-    AttachmentInput, MemberHistory, ProcessDetail, ProcessOutput, SessionSummary, SkillSummary,
-    UsageSnapshotReply,
+    AttachmentInput, MemberHistory, ProcessDetail, ProcessOutput, SessionSummary,
+    SkillCatalogSnapshot, UsageSnapshotReply,
 };
 use super::shutdown::{CancelAllRequest, SessionShutdown};
 use super::stream::{SessionEvent, TurnId};
 use super::subscriptions::{
-    AgentsSnapshot, AuthSnapshot, CatalogSnapshot, ContextSnapshot, LimitsSnapshot, McpSnapshot,
-    ProcessesSnapshot, QueueSnapshot, ReasoningSnapshot, SideAnswerSnapshot, TasksSnapshot,
-    Versioned, WatchHub,
+    AgentsSnapshot, AuthSnapshot, CatalogSnapshot, ChatGptLoginSnapshot, ContextSnapshot,
+    LimitsSnapshot, McpAction, McpSnapshot, ProcessesSnapshot, QueueSnapshot, ReasoningSnapshot,
+    SideAnswerSnapshot, TasksSnapshot, Versioned, WatchHub,
 };
 use crate::model_select::ModelPin;
 
@@ -39,6 +40,17 @@ pub struct StartupInfo {
     pub usage: Vec<dx_core::journal::UsageRecord>,
     /// The ordered-stream epoch this session opened at.
     pub epoch: u64,
+}
+
+/// How an explicit skill activation should reach its target session or member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillDelivery {
+    /// Enter: start an idle turn, or steer the running turn at its next
+    /// step boundary.
+    Enter,
+    /// Ctrl+Q: add one separate follow-up to the ordinary queue, where the
+    /// target supports one.
+    FollowUp,
 }
 
 /// One user prompt and its ordered attachment identities.
@@ -260,6 +272,14 @@ impl SessionHandle {
     }
 
     #[cfg(test)]
+    pub(crate) async fn hold_journal_sync_for_test(
+        &self,
+    ) -> Result<std::sync::Arc<crate::session::WriteHold>, SessionError> {
+        self.request(|reply| ActorCommand::HoldJournalSyncForTest { reply })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn inject_pressure_publication_for_test(
         &self,
         marker: impl Into<String>,
@@ -389,12 +409,29 @@ impl SessionHandle {
             .await
     }
 
+    /// Activate one skill for the session identified by `epoch` and either its
+    /// root (`agent` is `None`) or one member by id.
     pub async fn activate_skill(
         &self,
-        name: String,
-        value: Option<String>,
+        epoch: u64,
+        agent: Option<String>,
+        invocation: SkillInvocation,
+        delivery: SkillDelivery,
     ) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::ActivateSkill { name, value, reply })
+        self.request(|reply| ActorCommand::ActivateSkill {
+            epoch,
+            agent,
+            invocation,
+            delivery,
+            reply,
+        })
+        .await
+    }
+
+    /// Load a skill into the conversation for the next caller-submitted turn,
+    /// without starting an idle turn on its own.
+    pub async fn load_skill(&self, invocation: SkillInvocation) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::LoadSkill { invocation, reply })
             .await
     }
 
@@ -423,6 +460,8 @@ impl SessionHandle {
             .await
     }
 
+    /// Read one managed process's bounded output through the internal output
+    /// request; the terminal details view reads [`Self::inspect_process`].
     pub async fn process_output(&self, id: String) -> Result<ProcessOutput, SessionError> {
         self.request(|reply| ActorCommand::ProcessOutput { id, reply })
             .await
@@ -433,9 +472,19 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn member_history(&self, agent: String) -> Result<MemberHistory, SessionError> {
-        self.request(|reply| ActorCommand::MemberHistory { agent, reply })
-            .await
+    pub async fn member_history(
+        &self,
+        agent: String,
+        epoch: u64,
+        open_generation: u64,
+    ) -> Result<MemberHistory, SessionError> {
+        self.request(|reply| ActorCommand::MemberHistory {
+            agent,
+            epoch,
+            open_generation,
+            reply,
+        })
+        .await
     }
 
     pub async fn usage_snapshot(
@@ -479,18 +528,22 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn chatgpt_login(&self) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::ChatGptLogin { reply })
+    pub async fn chatgpt_login(&self, generation: u64) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptLogin { generation, reply })
             .await
     }
 
-    pub async fn chatgpt_paste(&self, key: Secret) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::ChatGptPaste { key, reply })
-            .await
+    pub async fn chatgpt_paste(&self, generation: u64, key: Secret) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptPaste {
+            generation,
+            key,
+            reply,
+        })
+        .await
     }
 
-    pub async fn chatgpt_cancel(&self) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::ChatGptCancel { reply })
+    pub async fn chatgpt_cancel(&self, generation: u64) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::ChatGptCancel { generation, reply })
             .await
     }
 
@@ -504,8 +557,17 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn skills(&self) -> Result<Vec<SkillSummary>, SessionError> {
-        self.request(|reply| ActorCommand::Skills { reply }).await
+    pub async fn skills(
+        &self,
+        target: Option<String>,
+        generation: u64,
+    ) -> Result<SkillCatalogSnapshot, SessionError> {
+        self.request(|reply| ActorCommand::Skills {
+            target,
+            generation,
+            reply,
+        })
+        .await
     }
 
     pub async fn prompt_history(&self) -> Result<Vec<String>, SessionError> {
@@ -549,6 +611,28 @@ impl SessionHandle {
     pub async fn mcp_snapshot(&self) -> Result<McpSnapshot, SessionError> {
         self.request(|reply| ActorCommand::McpSnapshot { reply })
             .await
+    }
+
+    /// Stop or resume one configured MCP server in this session generation.
+    ///
+    /// The caller captures `epoch`, the server identity and `generation` from
+    /// the published row before any asynchronous work; a stale value is
+    /// rejected without mutating server state.
+    pub async fn mcp_action(
+        &self,
+        epoch: u64,
+        server: String,
+        generation: u64,
+        action: McpAction,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::McpAction {
+            epoch,
+            server,
+            generation,
+            action,
+            reply,
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -625,7 +709,7 @@ impl SessionHandle {
         self.watches.subscribe_auth()
     }
 
-    pub fn watch_chatgpt_login(&self) -> watch::Receiver<Versioned<Option<Secret>>> {
+    pub fn watch_chatgpt_login(&self) -> watch::Receiver<Versioned<Option<ChatGptLoginSnapshot>>> {
         self.watches.subscribe_chatgpt_login()
     }
 

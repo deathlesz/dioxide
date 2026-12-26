@@ -121,6 +121,8 @@ mod tests {
         let call = |parent: &str, id: &str| dx_core::codemode::AuditCall {
             pending: false,
             parent_call_id: dx_core::CallId::from(parent.to_owned()),
+            turn: 0,
+            parent_occurrence: 0,
             call: ToolCall::new(id, "read_file", serde_json::json!({})),
             result: ToolResult::new(
                 &ToolCall::new(id, "read_file", serde_json::json!({})),

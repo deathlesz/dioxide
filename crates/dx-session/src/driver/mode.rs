@@ -17,11 +17,11 @@ use crate::compose::Session;
 /// What a loaded journal's live swarm says about the mode it may restore.
 pub(crate) enum RestoredSwarm {
     /// The root and every member recorded the same mode.
-    Locked { swarm: String, mode: Mode },
+    Locked { mode: Mode },
     /// The journal holds a root in one mode over members started in another:
     /// the breach the lock exists to prevent, written by a build that bypassed
     /// it. There is no mode that can restore it safely.
-    Inconsistent { swarm: String },
+    Inconsistent,
 }
 
 /// The mode lock a journal being opened imposes, if its swarm is live.
@@ -36,7 +36,6 @@ pub(crate) fn restored_swarm(
     members: &[RestoredMember],
 ) -> Option<RestoredSwarm> {
     let swarm = swarm.filter(|swarm| swarm.is_active())?;
-    let name = swarm.name().to_owned();
     // A removed member is history from an earlier swarm that happened to use
     // the same name: it is not running under this lock.
     let consistent = members
@@ -46,15 +45,15 @@ pub(crate) fn restored_swarm(
         .all(|member| member.request.mode == mode);
 
     if consistent {
-        Some(RestoredSwarm::Locked { swarm: name, mode })
+        Some(RestoredSwarm::Locked { mode })
     } else {
-        Some(RestoredSwarm::Inconsistent { swarm: name })
+        Some(RestoredSwarm::Inconsistent)
     }
 }
 
 /// The refusal every mode-lock path shows, so the message has one spelling.
-pub(crate) fn lock_message(swarm: &str) -> String {
-    format!("mode is locked while swarm `{swarm}` is active; `/swarm finish` first")
+pub(crate) fn lock_message() -> String {
+    "mode is locked while swarm is active; `/swarm finish` first".to_owned()
 }
 
 /// The mode `/resume` may adopt from a loaded journal, or the lock refusal.
@@ -72,15 +71,15 @@ pub(crate) fn resume_target(
 
     match restored_swarm(mode, swarm, members) {
         None => Ok(target),
-        Some(RestoredSwarm::Inconsistent { swarm }) => Err(format!(
+        Some(RestoredSwarm::Inconsistent) => Err(format!(
             "cannot resume the session: {}; its members were started in a different mode, so \
              no single mode can restore the swarm",
-            lock_message(&swarm)
+            lock_message()
         )),
-        Some(RestoredSwarm::Locked { swarm, mode }) if mode != target => Err(format!(
+        Some(RestoredSwarm::Locked { mode }) if mode != target => Err(format!(
             "cannot resume the session in {} mode: {}; the swarm runs in {} mode",
             target.label(),
-            lock_message(&swarm),
+            lock_message(),
             mode.label()
         )),
         Some(RestoredSwarm::Locked { .. }) => Ok(target),
@@ -100,18 +99,16 @@ pub(crate) fn startup_target(
 ) -> Result<Mode, String> {
     match restored_swarm(mode, swarm, members) {
         None => Ok(requested),
-        Some(RestoredSwarm::Inconsistent { swarm }) => Err(format!(
+        Some(RestoredSwarm::Inconsistent) => Err(format!(
             "cannot resume the session: {}; its members were started in a different mode",
-            lock_message(&swarm)
+            lock_message()
         )),
-        Some(RestoredSwarm::Locked { mode, .. }) if mode == requested => Ok(mode),
-        Some(RestoredSwarm::Locked {
-            mode: Mode::Plan, ..
-        }) => Ok(Mode::Plan),
-        Some(RestoredSwarm::Locked { swarm, .. }) => Err(format!(
+        Some(RestoredSwarm::Locked { mode }) if mode == requested => Ok(mode),
+        Some(RestoredSwarm::Locked { mode: Mode::Plan }) => Ok(Mode::Plan),
+        Some(RestoredSwarm::Locked { .. }) => Err(format!(
             "cannot start in plan mode: {}; the swarm's members were started in coding mode, \
              and plan is a ceiling this startup may tighten but not lift",
-            lock_message(&swarm)
+            lock_message()
         )),
     }
 }
@@ -144,8 +141,8 @@ pub(crate) fn switch_refusal(session: &Session, mode: Mode, replaces_hub: bool) 
         return None;
     }
 
-    if let Some(swarm) = active_swarm(session) {
-        Some(lock_message(&swarm))
+    if active_swarm(session).is_some() {
+        Some(lock_message())
     } else if mode == Mode::Plan && running_processes(&session.processes) {
         Some("stop the managed coding process(es), then retry entering plan mode".to_owned())
     } else if replaces_hub
@@ -259,7 +256,7 @@ mod tests {
             .expect_err("a plan session cannot adopt a coding swarm");
 
         assert!(
-            error.contains("mode is locked while swarm `audit` is active"),
+            error.contains("mode is locked while swarm is active"),
             "{error}"
         );
         assert!(error.contains("/swarm finish"), "{error}");
@@ -309,7 +306,7 @@ mod tests {
 
         assert!(matches!(
             restored_swarm(Mode::Plan, Some(&swarm), &members),
-            Some(RestoredSwarm::Inconsistent { .. })
+            Some(RestoredSwarm::Inconsistent)
         ));
         assert!(resume_target(Mode::Plan, Some(&swarm), &members, Mode::Plan).is_err());
         assert!(startup_target(Mode::Plan, Some(&swarm), &members, Mode::Plan).is_err());

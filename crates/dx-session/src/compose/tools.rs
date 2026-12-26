@@ -279,6 +279,7 @@ impl ChildInputs<'_> {
             publisher: env.publisher.clone(),
             wake: Arc::clone(&wake),
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
 
         let state = Arc::new(crate::spawner::SpawnerState {

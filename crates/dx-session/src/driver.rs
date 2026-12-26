@@ -19,7 +19,10 @@ pub(crate) use lifecycle::{
 mod lifecycle;
 pub(crate) use queue::{Attachments, Queue};
 pub(crate) use session::{ResumePolicyError, resume_policy};
-pub(crate) use turn::{TurnContext, commit_prompt_message, journal_failure, prepare_turn};
+pub(crate) use turn::{
+    TurnContext, commit_prompt_message, commit_queued_skill_message, commit_skill_message,
+    journal_failure, prepare_turn,
+};
 pub(crate) use warming::{Warming, WarmingOutcome};
 
 /// Register the notifier that wakes an idle agent when a background process

@@ -65,10 +65,10 @@ pub(crate) fn resume_policy(
 /// an I/O condition rather than a session shape. Every condition here leaves
 /// the source session active and untouched.
 pub(crate) fn fork_refusal(session: &Session, queued: bool) -> Option<String> {
-    if let Some(swarm) = mode::active_swarm(session) {
-        return Some(format!(
-            "cannot fork while swarm `{swarm}` is active; finish it with /swarm finish"
-        ));
+    if mode::active_swarm(session).is_some() {
+        return Some(
+            "cannot fork while a swarm is active; finish it with /swarm finish".to_owned(),
+        );
     }
 
     if session
@@ -105,7 +105,7 @@ pub(crate) struct ForkedSession {
     pub(crate) nested_audit: Vec<AuditCall>,
     pub(crate) reasoning_history: Vec<dx_core::event::HistoryReasoning>,
     pub(crate) projection: Option<Projection>,
-    pub(crate) records: Vec<crate::session::JournalRecord>,
+    pub(crate) records: Vec<(Option<u64>, crate::session::JournalRecord)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,7 +122,7 @@ pub(crate) fn prepare_fork(
     let mut copied = HashMap::new();
     let mut conversation = Conversation::new();
 
-    for message in source.messages() {
+    for (index, message) in source.messages().iter().enumerate() {
         let mut message = message.clone();
         rewrite_message_images(
             &mut message,
@@ -131,7 +131,7 @@ pub(crate) fn prepare_fork(
             max_encoded_bytes,
             &mut copied,
         )?;
-        conversation.push(message);
+        conversation.push_at_turn(message, source.turn_at(index));
     }
 
     let active_parents: HashSet<_> = conversation

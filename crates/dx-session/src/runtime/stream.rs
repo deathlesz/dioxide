@@ -4,6 +4,7 @@
 //! committed under the same short lock, so cancellation can never strand a
 //! number and controls cannot overtake the agent events around them.
 
+use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,8 +12,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use dx_core::error::ProviderFailure;
-use dx_core::event::{AgentEvent, EventEmitter, EventSink};
+use dx_core::event::{
+    AgentEvent, EventEmitter, EventIdentity, EventSink, HistoryRole, OccurrenceId, ScopedCallId,
+    SkillInvocation,
+};
 use dx_core::policy::Mode;
+use dx_core::subagent::ChildStatus;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +43,7 @@ impl TurnId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Root,
-    Member { agent: String },
+    Member { agent: Arc<str> },
 }
 
 /// The provider failure paired with an error event, never serialized into it.
@@ -93,7 +98,8 @@ pub enum SessionTransition {
         paused: bool,
     },
     SkillLoaded {
-        name: String,
+        invocation: SkillInvocation,
+        occurrence: OccurrenceId,
         content: String,
         truncated: bool,
     },
@@ -153,11 +159,455 @@ pub struct SessionEvent {
     pub epoch: u64,
     pub turn: Option<TurnId>,
     pub kind: EventKind,
+    /// Occurrence identity the producer stamped on a live agent event.
+    pub identity: Option<EventIdentity>,
+}
+
+/// Per-view producer state assigning stable occurrence identities.
+#[derive(Default)]
+struct ViewTracker {
+    current_turn: u64,
+    ordinals: HashMap<(u64, HistoryRole), u64>,
+    nested_ordinals: HashMap<(String, u64), u64>,
+    reasoning: Option<IdentityBlock>,
+    text: Option<IdentityBlock>,
+    active_top: HashMap<String, VecDeque<ScopedCallId>>,
+    active_nested: HashMap<(String, u64, String), VecDeque<ScopedCallId>>,
+    progress_bytes: HashMap<ScopedCallId, u64>,
+}
+
+struct IdentityBlock {
+    occurrence: OccurrenceId,
+    offset: u64,
+}
+
+#[derive(Default)]
+struct ViewTrackers {
+    root: ViewTracker,
+    members: HashMap<Arc<str>, ViewTracker>,
+}
+
+impl ViewTrackers {
+    fn root_mut(&mut self) -> &mut ViewTracker {
+        &mut self.root
+    }
+
+    fn member_mut(&mut self, agent: &str) -> &mut ViewTracker {
+        if !self.members.contains_key(agent) {
+            self.members
+                .insert(Arc::<str>::from(agent), ViewTracker::default());
+        }
+        self.members
+            .get_mut(agent)
+            .expect("member tracker was inserted")
+    }
+
+    fn observe(&mut self, origin: &Origin, event: &AgentEvent) -> EventIdentity {
+        match origin {
+            Origin::Root => self.root_mut().observe(event),
+            Origin::Member { agent } => self.member_mut(agent.as_ref()).observe(event),
+        }
+    }
+
+    fn observe_transition(&mut self, origin: &Origin, transition: &SessionTransition) {
+        match origin {
+            Origin::Root => self.root_mut().observe_transition(transition),
+            Origin::Member { agent } => self
+                .member_mut(agent.as_ref())
+                .observe_transition(transition),
+        }
+    }
+}
+
+fn forgets_member(event: &AgentEvent) -> Option<&str> {
+    match event {
+        AgentEvent::AgentFinished { agent, status, .. }
+        | AgentEvent::MemberState { agent, status, .. }
+            if matches!(status, ChildStatus::Failed | ChildStatus::Removed) =>
+        {
+            Some(agent)
+        }
+        AgentEvent::MemberRemoved { agent } => Some(agent),
+        _ => None,
+    }
+}
+
+impl ViewTracker {
+    fn next_ordinal(&mut self, role: HistoryRole) -> OccurrenceId {
+        let ordinal = self.ordinals.entry((self.current_turn, role)).or_insert(0);
+        *ordinal += 1;
+
+        OccurrenceId::new(self.current_turn, role, *ordinal)
+    }
+
+    /// Record one durable skill occurrence published as a control transition
+    /// so a later live queued skill does not reuse its ordinal.
+    fn record_skill_occurrence(&mut self, occurrence: OccurrenceId) {
+        if occurrence.role != HistoryRole::Skill {
+            return;
+        }
+        let ordinal = self
+            .ordinals
+            .entry((occurrence.turn, HistoryRole::Skill))
+            .or_insert(0);
+        *ordinal = (*ordinal).max(occurrence.ordinal);
+    }
+
+    /// Replace durable skill ordinals from a restored or rewound transcript.
+    fn replace_skill_occurrences(&mut self, occurrences: impl Iterator<Item = OccurrenceId>) {
+        self.ordinals
+            .retain(|(_, role), _| *role != HistoryRole::Skill);
+        for occurrence in occurrences {
+            self.record_skill_occurrence(occurrence);
+        }
+    }
+
+    /// Observe durable skill occurrences carried by a session transition.
+    fn observe_transition(&mut self, transition: &SessionTransition) {
+        match transition {
+            SessionTransition::SkillLoaded { occurrence, .. } => {
+                self.record_skill_occurrence(*occurrence);
+            }
+            SessionTransition::HistoryRestored { entries }
+            | SessionTransition::Rewound { entries, .. } => {
+                self.replace_skill_occurrences(
+                    entries
+                        .iter()
+                        .filter(|entry| entry.role == HistoryRole::Skill)
+                        .map(|entry| entry.identity.occurrence),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn close_reasoning(&mut self) {
+        self.reasoning = None;
+    }
+
+    fn close_blocks(&mut self) {
+        self.reasoning = None;
+        self.text = None;
+    }
+
+    fn find_parent(&self, parent: &str) -> Option<ScopedCallId> {
+        self.active_top
+            .iter()
+            .filter(|(id, _)| id.as_str() == parent)
+            .flat_map(|(_, calls)| calls.iter())
+            .last()
+            .cloned()
+    }
+
+    fn next_nested(
+        &mut self,
+        parent_call_id: &str,
+        parent_occurrence: u64,
+        call_id: &str,
+    ) -> ScopedCallId {
+        let ordinal = self
+            .nested_ordinals
+            .entry((parent_call_id.to_owned(), parent_occurrence))
+            .or_insert(0);
+        *ordinal += 1;
+
+        ScopedCallId::nested(
+            self.current_turn,
+            parent_call_id,
+            parent_occurrence,
+            call_id,
+            *ordinal,
+        )
+    }
+
+    fn find_nested(&self, call_id: &str) -> Option<ScopedCallId> {
+        self.active_nested
+            .iter()
+            .filter(|((_, _, id), _)| id == call_id)
+            .flat_map(|(_, calls)| calls.iter())
+            .last()
+            .cloned()
+    }
+
+    fn finish_nested_parent(&mut self, parent_call_id: &str, parent_occurrence: u64) {
+        self.nested_ordinals.retain(|(id, occurrence), _| {
+            !(id == parent_call_id && (*occurrence == parent_occurrence || *occurrence == 0))
+        });
+    }
+
+    fn observe(&mut self, event: &AgentEvent) -> EventIdentity {
+        match event {
+            AgentEvent::TurnStarted { turn } => {
+                self.current_turn = *turn;
+                self.close_blocks();
+                self.active_top.clear();
+                self.active_nested.clear();
+                self.nested_ordinals.clear();
+                self.progress_bytes.clear();
+
+                EventIdentity::default()
+            }
+            AgentEvent::TurnFinished { .. } => {
+                self.close_blocks();
+                self.current_turn = 0;
+                self.active_top.clear();
+                self.active_nested.clear();
+                self.nested_ordinals.clear();
+                self.progress_bytes.clear();
+
+                EventIdentity::default()
+            }
+            AgentEvent::ReasoningDelta { text } => {
+                if text.is_empty() {
+                    return match &mut self.reasoning {
+                        Some(block) => EventIdentity {
+                            occurrence: Some(block.occurrence),
+                            byte_span: Some((block.offset, block.offset)),
+                            call: None,
+                        },
+                        None => EventIdentity::default(),
+                    };
+                }
+
+                if self.reasoning.is_none() {
+                    let occurrence = self.next_ordinal(HistoryRole::Reasoning);
+                    self.reasoning = Some(IdentityBlock {
+                        occurrence,
+                        offset: 0,
+                    });
+                }
+                let block = self.reasoning.as_mut().expect("reasoning block");
+                let start = block.offset;
+                let end = start.saturating_add(text.len() as u64);
+                block.offset = end;
+
+                EventIdentity {
+                    occurrence: Some(block.occurrence),
+                    byte_span: Some((start, end)),
+                    call: None,
+                }
+            }
+            AgentEvent::TextDelta { text } => {
+                self.close_reasoning();
+
+                if text.is_empty() {
+                    return match &mut self.text {
+                        Some(block) => EventIdentity {
+                            occurrence: Some(block.occurrence),
+                            byte_span: Some((block.offset, block.offset)),
+                            call: None,
+                        },
+                        None => EventIdentity::default(),
+                    };
+                }
+
+                if self.text.is_none() {
+                    let occurrence = self.next_ordinal(HistoryRole::Assistant);
+                    self.text = Some(IdentityBlock {
+                        occurrence,
+                        offset: 0,
+                    });
+                }
+                let block = self.text.as_mut().expect("text block");
+                let start = block.offset;
+                let end = start.saturating_add(text.len() as u64);
+                block.offset = end;
+
+                EventIdentity {
+                    occurrence: Some(block.occurrence),
+                    byte_span: Some((start, end)),
+                    call: None,
+                }
+            }
+            AgentEvent::TextCompleted { .. } => {
+                self.close_reasoning();
+                let occurrence = self
+                    .text
+                    .take()
+                    .map(|block| block.occurrence)
+                    .unwrap_or_else(|| self.next_ordinal(HistoryRole::Assistant));
+
+                EventIdentity {
+                    occurrence: Some(occurrence),
+                    byte_span: None,
+                    call: None,
+                }
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                parent_call_id: None,
+                ..
+            } => {
+                self.close_blocks();
+                let occurrence = self.next_ordinal(HistoryRole::Tool);
+                let scoped =
+                    ScopedCallId::top_level(self.current_turn, call_id.clone(), occurrence.ordinal);
+                self.active_top
+                    .entry(call_id.clone())
+                    .or_default()
+                    .push_back(scoped.clone());
+
+                EventIdentity {
+                    occurrence: Some(occurrence),
+                    byte_span: None,
+                    call: Some(scoped),
+                }
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                parent_call_id: Some(parent),
+                ..
+            } => {
+                self.close_blocks();
+                let (parent_occurrence, scoped) = match self.find_parent(parent) {
+                    Some(parent_scope) => {
+                        let nested = self.next_nested(parent, parent_scope.occurrence, call_id);
+
+                        (parent_scope.occurrence, nested)
+                    }
+                    None => (0, self.next_nested(parent, 0, call_id)),
+                };
+                self.active_nested
+                    .entry((parent.clone(), parent_occurrence, call_id.clone()))
+                    .or_default()
+                    .push_back(scoped.clone());
+
+                EventIdentity {
+                    occurrence: None,
+                    byte_span: None,
+                    call: Some(scoped),
+                }
+            }
+            AgentEvent::ToolProgress { call_id, chunk, .. } => {
+                let scoped = self
+                    .active_top
+                    .get(call_id)
+                    .and_then(|calls| calls.front())
+                    .cloned()
+                    .or_else(|| self.find_nested(call_id));
+                let Some(scoped) = scoped else {
+                    return EventIdentity::default();
+                };
+                let start = *self.progress_bytes.get(&scoped).unwrap_or(&0);
+                let end = start.saturating_add(chunk.len() as u64);
+                self.progress_bytes.insert(scoped.clone(), end);
+                let occurrence = (scoped.parent_call_id.is_none())
+                    .then(|| OccurrenceId::new(scoped.turn, HistoryRole::Tool, scoped.occurrence));
+
+                EventIdentity {
+                    occurrence,
+                    byte_span: Some((start, end)),
+                    call: Some(scoped),
+                }
+            }
+            AgentEvent::ToolResult {
+                call_id,
+                parent_call_id: None,
+                ..
+            } => {
+                self.close_blocks();
+                let scoped = self
+                    .active_top
+                    .get_mut(call_id)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| {
+                        let occurrence = self.next_ordinal(HistoryRole::Tool);
+
+                        ScopedCallId::top_level(
+                            self.current_turn,
+                            call_id.clone(),
+                            occurrence.ordinal,
+                        )
+                    });
+                let occurrence =
+                    OccurrenceId::new(scoped.turn, HistoryRole::Tool, scoped.occurrence);
+                self.progress_bytes.remove(&scoped);
+                self.finish_nested_parent(call_id, scoped.occurrence);
+
+                EventIdentity {
+                    occurrence: Some(occurrence),
+                    byte_span: None,
+                    call: Some(scoped),
+                }
+            }
+            AgentEvent::ToolResult {
+                call_id,
+                parent_call_id: Some(parent),
+                ..
+            } => {
+                self.close_blocks();
+                let parent_scope = self.find_parent(parent);
+                let parent_occurrence = parent_scope
+                    .as_ref()
+                    .map(|scope| scope.occurrence)
+                    .unwrap_or(0);
+                let key = (parent.clone(), parent_occurrence, call_id.clone());
+                let scoped = self
+                    .active_nested
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| self.next_nested(parent, parent_occurrence, call_id));
+                self.progress_bytes.remove(&scoped);
+                self.finish_nested_parent(call_id, 0);
+
+                EventIdentity {
+                    occurrence: None,
+                    byte_span: None,
+                    call: Some(scoped),
+                }
+            }
+            AgentEvent::UserMessage {
+                text,
+                source,
+                skill,
+                ..
+            } => {
+                self.close_blocks();
+                let role = message_role(text, *source, skill.as_ref());
+                let occurrence = self.next_ordinal(role);
+
+                EventIdentity {
+                    occurrence: Some(occurrence),
+                    byte_span: None,
+                    call: None,
+                }
+            }
+            AgentEvent::Error { .. } | AgentEvent::MemberFailure { .. } => {
+                self.close_blocks();
+
+                EventIdentity::default()
+            }
+            _ => EventIdentity::default(),
+        }
+    }
+}
+
+fn message_role(
+    text: &str,
+    source: dx_core::event::UserMessageSource,
+    skill: Option<&SkillInvocation>,
+) -> HistoryRole {
+    if skill.is_some() {
+        HistoryRole::Skill
+    } else if source == dx_core::event::UserMessageSource::Swarm {
+        HistoryRole::Swarm
+    } else if dx_core::notice::is_notice(text) {
+        HistoryRole::Info
+    } else if source == dx_core::event::UserMessageSource::Delivered {
+        HistoryRole::Message
+    } else {
+        HistoryRole::User
+    }
 }
 
 struct Stream {
     sender: mpsc::Sender<SessionEvent>,
+    /// Serializes identity observation, sequence assignment, epoch capture and
+    /// publication so concurrent publishers cannot invert any of them. Lock
+    /// order is publication -> identities -> next_seq.
+    publish_lock: Mutex<()>,
     next_seq: Mutex<u64>,
+    identities: Mutex<HashMap<u64, ViewTrackers>>,
     /// Members currently waiting for stream capacity, for actor-level
     /// backpressure tests. Never touched in production builds.
     #[cfg(test)]
@@ -239,7 +689,9 @@ impl Publisher {
             Self {
                 stream: Arc::new(Stream {
                     sender,
+                    publish_lock: Mutex::new(()),
                     next_seq: Mutex::new(1),
+                    identities: Mutex::new(HashMap::new()),
                     #[cfg(test)]
                     member_waiting: Arc::new(AtomicUsize::new(0)),
                 }),
@@ -268,7 +720,22 @@ impl Publisher {
     pub fn advance_epoch(&self) -> u64 {
         match &self.epoch {
             EpochSource::Fixed(epoch) => *epoch,
-            EpochSource::Shared(epoch) => epoch.fetch_add(1, Ordering::SeqCst) + 1,
+            EpochSource::Shared(epoch) => {
+                let _publish = self
+                    .stream
+                    .publish_lock
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+
+                let epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut identities = self
+                    .stream
+                    .identities
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                identities.retain(|tracker_epoch, _| *tracker_epoch == epoch);
+                epoch
+            }
         }
     }
 
@@ -288,7 +755,7 @@ impl Publisher {
     }
 
     /// A publisher for one member's output over the same stream.
-    pub fn member(&self, epoch: u64, agent: impl Into<String>) -> Self {
+    pub fn member(&self, epoch: u64, agent: impl Into<Arc<str>>) -> Self {
         self.scoped(
             epoch,
             None,
@@ -299,10 +766,36 @@ impl Publisher {
     }
 
     /// A publisher for one member's output at this publisher's current epoch.
-    pub fn member_for(&self, agent: impl Into<String>) -> Self {
+    pub fn member_for(&self, agent: impl Into<Arc<str>>) -> Self {
         let epoch = self.epoch.get();
 
         self.member(epoch, agent)
+    }
+
+    /// Seed one member scope's durable skill ordinals from restored history,
+    /// so a later live skill event continues after the journaled occurrences
+    /// instead of reusing one the view already applied.
+    pub(crate) fn record_member_skill_occurrences(
+        &self,
+        epoch: u64,
+        agent: &str,
+        occurrences: impl IntoIterator<Item = OccurrenceId>,
+    ) {
+        let _publish = self
+            .stream
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut identities = self
+            .stream
+            .identities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let tracker = identities.entry(epoch).or_default().member_mut(agent);
+
+        for occurrence in occurrences {
+            tracker.record_skill_occurrence(occurrence);
+        }
     }
 
     /// Build an emitter scoped to `cancel` over this publisher.
@@ -331,6 +824,37 @@ impl Publisher {
             cancel,
         )
         .await
+    }
+
+    fn observe_event(&self, epoch: u64, event: &AgentEvent, origin: &Origin) -> EventIdentity {
+        let mut event = event;
+        while let AgentEvent::AgentEvent { event: inner, .. } = event {
+            event = inner;
+        }
+        let mut identities = self
+            .stream
+            .identities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let identity = identities.entry(epoch).or_default().observe(origin, event);
+        if let Some(agent) = forgets_member(event) {
+            for trackers in identities.values_mut() {
+                trackers.members.remove(agent);
+            }
+        }
+        identity
+    }
+
+    fn observe_transition(&self, epoch: u64, transition: &SessionTransition, origin: &Origin) {
+        let mut identities = self
+            .stream
+            .identities
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        identities
+            .entry(epoch)
+            .or_default()
+            .observe_transition(origin, transition);
     }
 
     async fn send_record(&self, kind: EventKind, cancel: &CancellationToken) -> bool {
@@ -374,20 +898,40 @@ impl Publisher {
             }
         };
 
-        let mut next = self
+        let publish = self
             .stream
-            .next_seq
+            .publish_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let seq = *next;
-        *next += 1;
+        let epoch = self.epoch.get();
+        let identity = match &kind {
+            EventKind::Agent { event, origin, .. } => {
+                Some(self.observe_event(epoch, event, origin))
+            }
+            EventKind::Transition(transition) => {
+                self.observe_transition(epoch, transition, &self.origin);
+                None
+            }
+        };
+        let seq = {
+            let mut next = self
+                .stream
+                .next_seq
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let seq = *next;
+            *next += 1;
+            seq
+        };
 
         permit.send(SessionEvent {
             seq,
-            epoch: self.epoch.get(),
+            epoch,
             turn: self.turn,
             kind,
+            identity,
         });
+        drop(publish);
         true
     }
 }
@@ -535,9 +1079,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
-        };
-        let error = AgentEvent::Error {
-            message: "turn cancelled while waiting for the model".to_owned(),
+            facts: None,
         };
         let finished = AgentEvent::TurnFinished {
             turn: 1,
@@ -546,10 +1088,6 @@ mod tests {
         assert!(
             emitter.send(cancelled_tool.clone()).await,
             "an available slot still carries the cancelled tool settlement"
-        );
-        assert!(
-            emitter.send(error.clone()).await,
-            "an available slot still carries the cancellation error"
         );
         assert!(
             emitter.send(finished.clone()).await,
@@ -561,16 +1099,15 @@ mod tests {
             first.kind,
             EventKind::Agent { event, .. } if *event == cancelled_tool
         ));
-        let second = receiver.recv().await.expect("error record");
+        let second = receiver.recv().await.expect("finished record");
         assert!(matches!(
             second.kind,
-            EventKind::Agent { event, .. } if *event == error
-        ));
-        let third = receiver.recv().await.expect("finished record");
-        assert!(matches!(
-            third.kind,
             EventKind::Agent { event, .. } if *event == finished
         ));
+        assert!(
+            receiver.try_recv().is_err(),
+            "a cancelled turn carries no synthetic error record"
+        );
     }
 
     #[tokio::test]
@@ -639,7 +1176,7 @@ mod tests {
                 event,
                 origin: Origin::Member { agent },
                 failure: None
-            } if **event == progress && agent == "a1"
+            } if **event == progress && agent.as_ref() == "a1"
         ));
     }
 
@@ -1371,5 +1908,736 @@ mod tests {
         })
         .await
         .expect("exhaustion soft-stops the working member independently of publication");
+    }
+    #[tokio::test]
+    async fn publisher_overlap_scopes_reused_call_ids_across_views() {
+        use dx_core::event::{AgentEvent, ScopedCallId};
+
+        let (publisher, mut receiver) = Publisher::open(64);
+        let cancel = CancellationToken::new();
+        let a_turn = publisher.scoped(1, None, Origin::Member { agent: "A".into() });
+        let b_view = publisher.member(1, "B");
+        let emitter = a_turn.emitter(cancel.clone());
+        let b_emitter = b_view.emitter(cancel.clone());
+
+        let started = |turn| AgentEvent::TurnStarted { turn };
+        assert!(emitter.send(started(1)).await);
+        assert!(
+            emitter
+                .send(AgentEvent::ReasoningDelta {
+                    text: "part".to_owned(),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ReasoningDelta {
+                    text: "ial".to_owned(),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::TextDelta {
+                    text: "lo".to_owned(),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::TextDelta {
+                    text: "wer".to_owned(),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "A".to_owned(),
+                    parent_call_id: None,
+                    tool: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "cargo test" }),
+                })
+                .await
+        );
+        for chunk in ["ab", "bcde"] {
+            assert!(
+                emitter
+                    .send(AgentEvent::ToolProgress {
+                        call_id: "A".to_owned(),
+                        chunk: chunk.to_owned(),
+                        truncated: false,
+                    })
+                    .await
+            );
+        }
+        assert!(
+            emitter
+                .send(AgentEvent::ToolResult {
+                    call_id: "A".to_owned(),
+                    parent_call_id: None,
+                    nested_arguments: None,
+                    tool: "bash".to_owned(),
+                    status: dx_core::ToolStatus::Ok,
+                    content: "done".to_owned(),
+                    truncated: false,
+                    process_id: None,
+                    images: Vec::new(),
+                    facts: None,
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::TurnFinished {
+                    turn: 1,
+                    reason: dx_core::TurnFinishReason::Stop,
+                })
+                .await
+        );
+        assert!(emitter.send(started(2)).await);
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "A".to_owned(),
+                    parent_call_id: None,
+                    tool: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "cargo test" }),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolResult {
+                    call_id: "A".to_owned(),
+                    parent_call_id: None,
+                    nested_arguments: None,
+                    tool: "bash".to_owned(),
+                    status: dx_core::ToolStatus::Ok,
+                    content: "new".to_owned(),
+                    truncated: false,
+                    process_id: None,
+                    images: Vec::new(),
+                    facts: None,
+                })
+                .await
+        );
+
+        // View B reuses the same provider call id in its own view.
+        assert!(b_emitter.send(started(1)).await);
+        assert!(
+            b_emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "A".to_owned(),
+                    parent_call_id: None,
+                    tool: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": "other" }),
+                })
+                .await
+        );
+
+        let mut events = Vec::new();
+        while let Ok(record) = receiver.try_recv() {
+            events.push(record);
+        }
+        assert_eq!(events.len(), 15, "{}", events.len());
+
+        let reasoning = events
+            .iter()
+            .filter_map(|record| match (&record.kind, &record.identity) {
+                (EventKind::Agent { event, .. }, Some(identity))
+                    if matches!(event.as_ref(), AgentEvent::ReasoningDelta { .. }) =>
+                {
+                    Some(identity.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reasoning.len(), 2);
+        assert_eq!(reasoning[0].occurrence, reasoning[1].occurrence);
+        assert_eq!(reasoning[0].byte_span, Some((0, 4)));
+        assert_eq!(reasoning[1].byte_span, Some((4, 7)));
+        assert_ne!(
+            reasoning[0].occurrence,
+            Some(
+                events
+                    .iter()
+                    .find_map(|record| match &record.identity {
+                        Some(identity)
+                            if matches!(
+                                &record.kind,
+                                EventKind::Agent { event, .. }
+                                    if matches!(event.as_ref(), AgentEvent::TextDelta { .. })
+                            ) =>
+                        {
+                            identity.occurrence
+                        }
+                        _ => None,
+                    })
+                    .expect("text occurrence")
+            )
+        );
+
+        let tool_identities = events
+            .iter()
+            .filter_map(|record| match (&record.kind, &record.identity) {
+                (EventKind::Agent { event, origin, .. }, Some(identity))
+                    if matches!(event.as_ref(), AgentEvent::ToolCallStarted { .. }) =>
+                {
+                    Some((origin.clone(), identity.call.clone().unwrap()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tool_identities.len(), 3, "{tool_identities:?}");
+        assert_eq!(tool_identities[0].1, ScopedCallId::top_level(1, "A", 1));
+        assert_eq!(tool_identities[1].1, ScopedCallId::top_level(2, "A", 1));
+        assert_eq!(tool_identities[2].1, ScopedCallId::top_level(1, "A", 1));
+        assert_ne!(tool_identities[0].1, tool_identities[1].1);
+        assert_eq!(tool_identities[2].0, Origin::Member { agent: "B".into() });
+        assert_eq!(tool_identities[0].0, Origin::Member { agent: "A".into() });
+
+        let progress = events
+            .iter()
+            .filter_map(|record| match (&record.kind, &record.identity) {
+                (EventKind::Agent { event, .. }, Some(identity))
+                    if matches!(event.as_ref(), AgentEvent::ToolProgress { .. }) =>
+                {
+                    Some(identity.byte_span)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(progress, vec![Some((0, 2)), Some((2, 6))]);
+    }
+    #[tokio::test]
+    async fn concurrent_publishers_keep_identity_and_sequence_order() {
+        for _round in 0..8 {
+            let (publisher, mut receiver) = Publisher::open(256);
+            let cancel = CancellationToken::new();
+            let barrier = Arc::new(tokio::sync::Barrier::new(5));
+            let mut tasks = Vec::new();
+            for task in 0..4 {
+                let publisher = publisher.clone();
+                let cancel = cancel.clone();
+                let barrier = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    let emitter = publisher.emitter(cancel);
+                    barrier.wait().await;
+                    for index in 0..16 {
+                        assert!(
+                            emitter
+                                .send(AgentEvent::TextDelta {
+                                    text: format!("{task}:{index};"),
+                                })
+                                .await
+                        );
+                    }
+                }));
+            }
+            let epoch_publisher = publisher.clone();
+            let epoch_barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                epoch_barrier.wait().await;
+                for _ in 0..16 {
+                    let _ = epoch_publisher.advance_epoch();
+                    tokio::task::yield_now().await;
+                }
+            }));
+            for task in tasks {
+                task.await.expect("publisher task");
+            }
+
+            let mut events = Vec::new();
+            while let Ok(record) = receiver.try_recv() {
+                events.push(record);
+            }
+            assert_eq!(events.len(), 64, "every event was published");
+            for (offset, record) in events.iter().enumerate() {
+                assert_eq!(record.seq, offset as u64 + 1, "sequence inverted");
+                if offset > 0 {
+                    assert!(
+                        events[offset - 1].epoch <= record.epoch,
+                        "epoch moved backwards in sequence order"
+                    );
+                }
+            }
+
+            let mut last_end = 0u64;
+            let mut last_epoch = events[0].epoch;
+            for record in &events {
+                let Some(identity) = &record.identity else {
+                    panic!("agent event has no identity");
+                };
+                let (start, end) = identity.byte_span.expect("text span");
+                if record.epoch == last_epoch {
+                    assert_eq!(
+                        start, last_end,
+                        "identity observation order inverted against sequence order"
+                    );
+                } else {
+                    assert_eq!(start, 0, "a new epoch starts a fresh occurrence");
+                    last_epoch = record.epoch;
+                }
+                last_end = end;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tracker_clears_progress_and_nested_state() {
+        let (publisher, mut receiver) = Publisher::open(64);
+        let cancel = CancellationToken::new();
+        let emitter = publisher.member(3, "a1").emitter(cancel.clone());
+
+        assert!(emitter.send(AgentEvent::TurnStarted { turn: 1 }).await);
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "parent".to_owned(),
+                    parent_call_id: None,
+                    tool: "codemode".to_owned(),
+                    arguments: serde_json::json!({}),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "nested-1".to_owned(),
+                    parent_call_id: Some("parent".to_owned()),
+                    tool: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": "a" }),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "nested-2".to_owned(),
+                    parent_call_id: Some("parent".to_owned()),
+                    tool: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": "b" }),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolProgress {
+                    call_id: "parent".to_owned(),
+                    chunk: "ab".to_owned(),
+                    truncated: false,
+                })
+                .await
+        );
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let tracker = identities
+                .get(&3)
+                .and_then(|trackers| trackers.members.get("a1"))
+                .expect("member tracker");
+            assert_eq!(tracker.nested_ordinals.len(), 1);
+            assert_eq!(
+                tracker.nested_ordinals.get(&("parent".to_owned(), 1)),
+                Some(&2)
+            );
+            assert_eq!(tracker.progress_bytes.len(), 1);
+        }
+
+        let nested_result = |call_id: &str| AgentEvent::ToolResult {
+            call_id: call_id.to_owned(),
+            parent_call_id: Some("parent".to_owned()),
+            nested_arguments: None,
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: String::new(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+            facts: None,
+        };
+        assert!(emitter.send(nested_result("nested-1")).await);
+        assert!(emitter.send(nested_result("nested-2")).await);
+        assert!(
+            emitter
+                .send(AgentEvent::ToolResult {
+                    call_id: "parent".to_owned(),
+                    parent_call_id: None,
+                    nested_arguments: None,
+                    tool: "codemode".to_owned(),
+                    status: ToolStatus::Ok,
+                    content: String::new(),
+                    truncated: false,
+                    process_id: None,
+                    images: Vec::new(),
+                    facts: None,
+                })
+                .await
+        );
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let tracker = identities
+                .get(&3)
+                .and_then(|trackers| trackers.members.get("a1"))
+                .expect("member tracker");
+            assert!(
+                tracker.nested_ordinals.is_empty(),
+                "a finished parent call must drop its nested ordinals"
+            );
+            assert!(
+                tracker.progress_bytes.is_empty(),
+                "a finished call must drop its progress byte count"
+            );
+        }
+
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "unfinished".to_owned(),
+                    parent_call_id: None,
+                    tool: "codemode".to_owned(),
+                    arguments: serde_json::json!({}),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolCallStarted {
+                    call_id: "child".to_owned(),
+                    parent_call_id: Some("unfinished".to_owned()),
+                    tool: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": "c" }),
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::ToolProgress {
+                    call_id: "unfinished".to_owned(),
+                    chunk: "cd".to_owned(),
+                    truncated: false,
+                })
+                .await
+        );
+        assert!(
+            emitter
+                .send(AgentEvent::TurnFinished {
+                    turn: 1,
+                    reason: dx_core::agent::TurnFinishReason::Stop,
+                })
+                .await
+        );
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let tracker = identities
+                .get(&3)
+                .and_then(|trackers| trackers.members.get("a1"))
+                .expect("member tracker");
+            assert!(tracker.nested_ordinals.is_empty());
+            assert!(tracker.progress_bytes.is_empty());
+            assert!(tracker.active_top.is_empty());
+            assert!(tracker.active_nested.is_empty());
+        }
+
+        let mut events = Vec::new();
+        while let Ok(record) = receiver.try_recv() {
+            events.push(record);
+        }
+        let nested_calls: Vec<_> = events
+            .iter()
+            .filter_map(|record| match (&record.kind, &record.identity) {
+                (EventKind::Agent { event, .. }, Some(identity))
+                    if matches!(
+                        event.as_ref(),
+                        AgentEvent::ToolCallStarted { call_id, parent_call_id: Some(_), .. }
+                            if call_id == "nested-2"
+                    ) =>
+                {
+                    identity.call.clone()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            nested_calls,
+            vec![ScopedCallId::nested(1, "parent", 1, "nested-2", 2)],
+            "nested identities keep their parent scope and ordinal"
+        );
+        let progress = events
+            .iter()
+            .filter_map(|record| match (&record.kind, &record.identity) {
+                (EventKind::Agent { event, .. }, Some(identity))
+                    if matches!(
+                        event.as_ref(),
+                        AgentEvent::ToolProgress { call_id, .. } if call_id == "parent"
+                    ) =>
+                {
+                    Some(identity.byte_span)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(progress, vec![Some((0, 2))]);
+    }
+
+    #[tokio::test]
+    async fn identity_map_prunes_old_epochs_and_finished_members() {
+        let (publisher, _receiver) = Publisher::open(64);
+        let cancel = CancellationToken::new();
+        let old_epoch = publisher.epoch();
+        let old_member = publisher.member(old_epoch, "a1").emitter(cancel.clone());
+        assert!(old_member.send(AgentEvent::TurnStarted { turn: 1 }).await);
+        assert!(
+            old_member
+                .send(AgentEvent::TextDelta {
+                    text: "old".to_owned(),
+                })
+                .await
+        );
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert!(
+                identities
+                    .get(&old_epoch)
+                    .is_some_and(|trackers| trackers.members.contains_key("a1"))
+            );
+        }
+
+        let new_epoch = publisher.advance_epoch();
+        assert_ne!(new_epoch, old_epoch);
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert!(
+                !identities.contains_key(&old_epoch),
+                "advancing the epoch must prune trackers from the old epoch"
+            );
+        }
+
+        let member = publisher.member(new_epoch, "a2").emitter(cancel.clone());
+        assert!(member.send(AgentEvent::TurnStarted { turn: 1 }).await);
+        publisher.record_member_skill_occurrences(
+            new_epoch,
+            "a2",
+            [OccurrenceId::new(1, HistoryRole::Skill, 4)],
+        );
+        {
+            let identities = publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let tracker = identities
+                .get(&new_epoch)
+                .and_then(|trackers| trackers.members.get("a2"))
+                .expect("member tracker");
+            assert_eq!(
+                tracker.ordinals.get(&(1, HistoryRole::Skill)),
+                Some(&4),
+                "durable skill occurrences seed the member tracker"
+            );
+        }
+
+        assert!(
+            member
+                .send(AgentEvent::MemberState {
+                    agent: "a2".to_owned(),
+                    name: None,
+                    status: ChildStatus::Failed,
+                    queued: false,
+                })
+                .await
+        );
+        assert!(
+            publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(&new_epoch)
+                .is_some_and(|trackers| !trackers.members.contains_key("a2")),
+            "a failed member tracker is forgotten"
+        );
+
+        let root = publisher.scoped(new_epoch, None, Origin::Root);
+        let root_emitter = root.emitter(cancel.clone());
+        let removed = publisher.member(new_epoch, "a3").emitter(cancel.clone());
+        assert!(removed.send(AgentEvent::TurnStarted { turn: 1 }).await);
+        assert!(
+            root_emitter
+                .send(AgentEvent::MemberRemoved {
+                    agent: "a3".to_owned(),
+                })
+                .await
+        );
+        assert!(
+            publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(&new_epoch)
+                .is_some_and(|trackers| !trackers.members.contains_key("a3")),
+            "a removed member tracker is forgotten"
+        );
+
+        let finished = publisher.member(new_epoch, "a4").emitter(cancel.clone());
+        assert!(finished.send(AgentEvent::TurnStarted { turn: 1 }).await);
+        assert!(
+            finished
+                .send(AgentEvent::AgentFinished {
+                    agent: "a4".to_owned(),
+                    role: "worker".to_owned(),
+                    status: ChildStatus::Failed,
+                    summary: String::new(),
+                    steps: 0,
+                    worktree: None,
+                    branch: None,
+                    elapsed_ms: 0,
+                })
+                .await
+        );
+        assert!(
+            publisher
+                .stream
+                .identities
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(&new_epoch)
+                .is_some_and(|trackers| !trackers.members.contains_key("a4")),
+            "a member finished with failure is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn member_origin_shares_agent_storage_and_keeps_visibility() {
+        let (publisher, mut receiver) = Publisher::open(8);
+        let cancel = CancellationToken::new();
+        let agent: Arc<str> = Arc::from("a1");
+        let member = publisher.member(2, Arc::clone(&agent));
+
+        assert!(
+            member
+                .publish_agent(
+                    AgentEvent::TextDelta {
+                        text: "one".to_owned(),
+                    },
+                    &cancel,
+                )
+                .await
+        );
+        let emitter = member.emitter(cancel.clone());
+        assert!(
+            emitter
+                .send(AgentEvent::TextDelta {
+                    text: "two".to_owned(),
+                })
+                .await
+        );
+
+        let first = receiver.recv().await.expect("first member record");
+        let second = receiver.recv().await.expect("second member record");
+        let records = [first, second];
+        let origins: Vec<_> = records
+            .iter()
+            .map(|record| match &record.kind {
+                EventKind::Agent { origin, .. } => origin.clone(),
+                other => panic!("unexpected record: {other:?}"),
+            })
+            .collect();
+        for origin in &origins {
+            let Origin::Member { agent: seen } = origin else {
+                panic!("member origin expected: {origin:?}");
+            };
+            assert!(
+                Arc::ptr_eq(seen, &agent),
+                "publisher clones must share the agent identifier"
+            );
+            assert_eq!(seen.as_ref(), "a1");
+        }
+        assert_eq!(origins[0], origins[1]);
+        let Origin::Member { agent: seen_first } = &origins[0] else {
+            unreachable!("member origin");
+        };
+        assert!(seen_first.as_ref() == "a1");
+
+        let equal_by_value = Origin::Member {
+            agent: Arc::from("a1"),
+        };
+        assert_eq!(origins[0], equal_by_value);
+        let Origin::Member {
+            agent: separate_agent,
+        } = &equal_by_value
+        else {
+            unreachable!("member origin");
+        };
+        assert!(!Arc::ptr_eq(&agent, separate_agent));
+
+        let scoped = publisher.scoped(
+            2,
+            None,
+            Origin::Member {
+                agent: Arc::clone(&agent),
+            },
+        );
+        assert!(
+            scoped
+                .publish_agent(
+                    AgentEvent::TextDelta {
+                        text: "three".to_owned(),
+                    },
+                    &cancel,
+                )
+                .await
+        );
+        let third = receiver.recv().await.expect("scoped record");
+        match &third.kind {
+            EventKind::Agent {
+                origin: Origin::Member { agent: seen },
+                event,
+                ..
+            } => {
+                assert!(Arc::ptr_eq(seen, &agent));
+                assert!(matches!(
+                    event.as_ref(),
+                    AgentEvent::TextDelta { text } if text == "three"
+                ));
+            }
+            other => panic!("unexpected scoped record: {other:?}"),
+        }
+        assert!(
+            records[0]
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.occurrence)
+                .is_some(),
+            "member text remains visible to identity tracking"
+        );
+        assert!(
+            third
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.occurrence)
+                .is_some()
+        );
     }
 }

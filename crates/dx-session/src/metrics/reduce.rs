@@ -672,8 +672,8 @@ fn entry_usage(entry: &LedgerEntry) -> Usage {
     Usage {
         input_tokens: entry.input_tokens,
         output_tokens: entry.output_tokens,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
+        cache_read_tokens: entry.cache_read_tokens,
+        cache_write_tokens: entry.cache_write_tokens,
         reasoning_tokens: None,
         cost_usd: entry.cost_usd.clone(),
         charge_source: entry.charge_source,
@@ -1442,6 +1442,7 @@ mod tests {
 
     use super::{daily_label, iso_week_label, iso_week_start, reduce};
     use crate::metrics::history::{HistoryScan, JournalToolEvent, OwnedMeasurement, ToolFact};
+    use crate::usage::LedgerEntry;
 
     fn tool_event(
         call: &str,
@@ -1814,5 +1815,55 @@ mod tests {
         assert_eq!(snapshot.totals.charges.unavailable.eligible(), 3);
         assert_eq!(snapshot.context_estimates.covered_requests, 0);
         assert_eq!(snapshot.context_estimates.eligible_requests, 3);
+    }
+    #[test]
+    fn ledger_cache_totals_reach_usage_snapshot() {
+        let mut scan = HistoryScan::default();
+
+        scan.root_sessions.insert("session-a".to_owned());
+        scan.ledger.extend([
+            LedgerEntry {
+                v: 1,
+                session_id: "session-a".to_owned(),
+                request_id: "r1".to_owned(),
+                generation_id: Some("gen-1".to_owned()),
+                model: "vendor/model".to_owned(),
+                agent: "root".to_owned(),
+                kind: "turn".to_owned(),
+                input_tokens: Some(120),
+                output_tokens: Some(30),
+                cache_read_tokens: Some(64),
+                cache_write_tokens: Some(16),
+                cost_usd: None,
+                charge_source: None,
+                recorded_at: 0,
+            },
+            LedgerEntry {
+                v: 1,
+                session_id: "session-a".to_owned(),
+                request_id: "r2".to_owned(),
+                generation_id: Some("gen-2".to_owned()),
+                model: "vendor/model".to_owned(),
+                agent: "root".to_owned(),
+                kind: "turn".to_owned(),
+                input_tokens: Some(40),
+                output_tokens: Some(10),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                cost_usd: None,
+                charge_source: None,
+                recorded_at: 0,
+            },
+        ]);
+
+        let snapshot = reduce(&scan, UsageScope::AllTime);
+
+        assert_eq!(snapshot.totals.cache_read_tokens.value(), Some(64));
+        assert!(snapshot.totals.cache_read_tokens.is_partial());
+        assert_eq!(snapshot.totals.cache_read_tokens.known(), 1);
+        assert_eq!(snapshot.totals.cache_read_tokens.eligible(), 2);
+        assert_eq!(snapshot.totals.cache_write_tokens.value(), Some(16));
+        assert!(snapshot.totals.cache_write_tokens.is_partial());
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(160));
     }
 }
