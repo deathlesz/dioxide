@@ -108,6 +108,9 @@ pub enum TuiCommand {
     /// to it. Refused while a turn is running, a swarm is active, or pending
     /// input exists.
     Fork,
+    /// Summarize older context in the current session without starting a turn.
+    /// Refused while a turn is running or when no model is selected.
+    Compact,
     /// Summarize this session in one turn, then continue in a new session
     /// seeded with that reply. Refused while a turn is running.
     Handoff,

@@ -135,6 +135,9 @@ pub(super) enum ActorCommand {
     Fork {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    Compact {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     Handoff {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
@@ -4665,6 +4668,60 @@ impl ActorState {
         Ok(())
     }
 
+    async fn compact_context(&mut self) -> Result<(), SessionError> {
+        if !session_has_model(&self.session) {
+            return Err(SessionError::InvalidInput(
+                self.no_model_message("compacting context"),
+            ));
+        }
+        if let Some(cause) = self
+            .session
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.failure())
+        {
+            return Err(SessionError::Busy(format!(
+                "Session writes are blocked: {cause}"
+            )));
+        }
+        if let Some(message) = self.discovery.pending_message() {
+            return Err(SessionError::Busy(format!("cannot compact: {message}")));
+        }
+
+        let started = tokio::time::Instant::now();
+        self.warming.stop_active().await;
+        // Re-point the compactor at the current pinned route and persist billing settings.
+        self.session.record_turn_route().await?;
+
+        let cancel = self.session_cancel.clone();
+        let emitter = self
+            .publisher
+            .scoped(self.publisher.epoch(), None, Origin::Root)
+            .emitter(cancel.clone());
+        let result = self
+            .session
+            .agent
+            .compact_now(&self.session.conversation, &emitter, &cancel)
+            .await;
+
+        match result {
+            Ok(dx_core::CompactionOutcome::Compacted) => {
+                self.warming.record_normal_activity(started);
+                Ok(())
+            }
+            Ok(dx_core::CompactionOutcome::NothingToCompact) => Err(SessionError::InvalidInput(
+                "nothing to compact: no safe compactable prefix exists outside the retained \
+                 recent context"
+                    .to_owned(),
+            )),
+            Err(dx_core::AgentError::Cancelled) => Err(SessionError::Busy(
+                "compaction was cancelled; the context was kept".into(),
+            )),
+            Err(dx_core::AgentError::Journal(message)) => Err(SessionError::Storage(message)),
+            Err(error) => Err(SessionError::InvalidInput(error.to_string())),
+        }
+    }
+
     async fn prepare_handoff(&mut self) -> Result<TurnSpec, SessionError> {
         if !session_has_model(&self.session) {
             return Err(SessionError::InvalidInput(
@@ -4965,6 +5022,13 @@ impl ActorState {
             }
             ActorCommand::Fork { reply: response } => {
                 let result = self.fork_command().await;
+                if result.is_ok() {
+                    self.shutdown.rearm();
+                }
+                reply(response, result);
+            }
+            ActorCommand::Compact { reply: response } => {
+                let result = self.compact_context().await;
                 if result.is_ok() {
                     self.shutdown.rearm();
                 }
@@ -7862,6 +7926,12 @@ impl ActiveTurns<'_> {
             ActorCommand::Fork { reply: response } => {
                 let result = self.require_space(1).map(|()| {
                     self.enqueue_warning("finish the current turn before forking".to_owned());
+                });
+                reply(response, result);
+            }
+            ActorCommand::Compact { reply: response } => {
+                let result = self.require_space(1).map(|()| {
+                    self.enqueue_warning("finish the current turn before compacting".to_owned());
                 });
                 reply(response, result);
             }

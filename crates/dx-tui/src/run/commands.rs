@@ -106,6 +106,7 @@ fn dispatch_command_with_delivery(
         "/mcp" => open_down_view(state, commands, DownView::Mcp),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
+        "/compact" => compact_context(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
         "/latest" => state.jump_to_latest(),
@@ -164,6 +165,18 @@ fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
     } else {
         let _ = commands.send(TuiCommand::Handoff);
         state.set_status("writing the handoff…".to_owned());
+    }
+}
+
+fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
+    if state.busy {
+        state.refuse("finish the current turn before compacting");
+    } else if state.header.model.trim().is_empty() {
+        let message = state.no_model_message();
+        state.refuse(message);
+    } else {
+        let _ = commands.send(TuiCommand::Compact);
+        state.set_status("compacting context…".to_owned());
     }
 }
 
@@ -807,6 +820,51 @@ mod tests {
     }
 
     #[test]
+    fn compact_asks_the_driver_when_idle_and_takes_no_argument() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        run_command(&mut state, &commands, "/compact extra");
+        assert_eq!(state.status, "usage: /compact");
+        assert!(received.try_recv().is_err(), "arguments were accepted");
+
+        run_command(&mut state, &commands, "/compact");
+
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact)));
+        assert!(state.status.contains("compact"), "{}", state.status);
+    }
+
+    #[test]
+    fn compact_is_refused_while_a_turn_is_running() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        state.busy = true;
+        run_command(&mut state, &commands, "/compact");
+
+        assert!(received.try_recv().is_err(), "a compaction was requested");
+        assert!(
+            state
+                .status
+                .contains("finish the current turn before compacting"),
+            "{}",
+            state.status
+        );
+    }
+
+    #[test]
+    fn compact_is_refused_without_a_model() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        state.header.model.clear();
+        run_command(&mut state, &commands, "/compact");
+
+        assert!(received.try_recv().is_err(), "a compaction was requested");
+        assert!(state.status.contains("no model"), "{}", state.status);
+    }
+
+    #[test]
     fn fork_asks_the_driver_when_idle_and_takes_no_argument() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
@@ -1150,6 +1208,7 @@ mod tests {
             ("/process stop id extra", "usage: /process"),
             ("/reasoning high extra", "usage: /reasoning [level]"),
             ("/plan foo", "usage: /plan"),
+            ("/compact extra", "usage: /compact"),
             ("/coding alias policy", "usage: /code"),
             ("/help extra", "usage: /help"),
             ("/attach", "usage: /attach <path>"),

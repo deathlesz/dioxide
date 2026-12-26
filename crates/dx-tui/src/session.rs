@@ -244,6 +244,7 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::NewSession { .. }
         | TuiCommand::ResumeSession(_)
         | TuiCommand::Fork
+        | TuiCommand::Compact
         | TuiCommand::Handoff
         | TuiCommand::Btw { .. }
         | TuiCommand::BtwCancel(_)
@@ -1285,6 +1286,7 @@ fn dispatch(
             },
             TuiCommand::LoadHistory => CommandOutcome::History(handle.prompt_history().await),
             TuiCommand::Fork => outcome_unit(handle.fork().await),
+            TuiCommand::Compact => outcome_unit(handle.compact().await),
             TuiCommand::Handoff => outcome_unit(handle.handoff().await),
             TuiCommand::Btw { id, question } => outcome_unit(handle.btw(id, question).await),
             TuiCommand::BtwCancel(id) => outcome_unit(handle.btw_cancel(id).await),

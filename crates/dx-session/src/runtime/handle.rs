@@ -386,6 +386,12 @@ impl SessionHandle {
         self.request(|reply| ActorCommand::Fork { reply }).await
     }
 
+    /// Summarize older context now. Refused while a turn is running, no model is
+    /// selected, or model discovery is still settling.
+    pub async fn compact(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Compact { reply }).await
+    }
+
     pub async fn handoff(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::Handoff { reply }).await
     }

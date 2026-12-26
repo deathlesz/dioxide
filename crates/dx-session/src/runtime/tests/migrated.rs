@@ -58,6 +58,17 @@ fn assistant_record(text: &str) -> JournalRecord {
     }
 }
 
+fn large_turn_records(turns: usize) -> Vec<JournalRecord> {
+    let mut records = Vec::with_capacity(turns * 2);
+
+    for index in 0..turns {
+        records.push(user_record(&format!("turn {index}\n{}", "x".repeat(5_000))));
+        records.push(assistant_record(&"y".repeat(5_000)));
+    }
+
+    records
+}
+
 fn reasoning_record(text: &str) -> JournalRecord {
     JournalRecord::Reasoning(dx_core::ReasoningRecord {
         text: text.to_owned(),
@@ -140,6 +151,29 @@ async fn until_warning(events: &mut SessionEvents, needle: &str) -> String {
     })
     .await
     .expect("warning arrived")
+}
+
+async fn until_compaction_finished(events: &mut SessionEvents) -> Vec<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut observed = Vec::new();
+
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+
+            if let EventKind::Agent { event, .. } = record.kind {
+                let event = (*event).clone();
+                let finished = matches!(event, AgentEvent::CompactionFinished { .. });
+
+                observed.push(event);
+
+                if finished {
+                    return observed;
+                }
+            }
+        }
+    })
+    .await
+    .expect("compaction finished")
 }
 
 async fn wait_for_turn_started(events: &mut SessionEvents) {
@@ -1357,6 +1391,309 @@ async fn fork_fails_cleanly_when_an_image_can_not_be_copied() {
     let listed = crate::session::summaries(&fixture.paths);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id.to_string(), id.to_string());
+}
+
+#[tokio::test]
+async fn manual_compaction_compacts_and_persists_without_starting_a_turn() {
+    let server = TestServer::start(vec![
+        text_reply("summary of older work"),
+        text_reply("after compact"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, large_turn_records(10)).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    handle.compact().await.expect("compaction succeeds");
+
+    let observed = until_compaction_finished(&mut events).await;
+    let started = observed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit,
+            } => Some((*estimated_tokens, *context_limit)),
+            _ => None,
+        })
+        .expect("compaction started");
+    let finished = observed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionFinished {
+                covered_messages,
+                summary_chars,
+            } => Some((*covered_messages, *summary_chars)),
+            _ => None,
+        })
+        .expect("compaction finished");
+
+    assert!(started.0 > 0, "{started:?}");
+    assert_eq!(started.1, 128_000);
+    assert!(finished.0 > 0, "{finished:?}");
+    assert_eq!(finished.1, "summary of older work".chars().count());
+    assert!(!observed.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnStarted { .. } | AgentEvent::TurnFinished { .. }
+    )));
+    assert_eq!(server.requests().len(), 1, "only the summary request ran");
+
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    let projection = loaded.projection.expect("projection committed");
+    assert_eq!(projection.summary, "summary of older work");
+    assert_eq!(projection.covered_messages, finished.0);
+    assert_eq!(loaded.conversation.messages().len(), 20);
+    let raw = String::from_utf8(fixture.journal_bytes(&id)).unwrap();
+    assert!(raw.contains("\"kind\":\"compaction\""), "{raw}");
+
+    let ticket = handle
+        .submit(Prompt::new("after compact"))
+        .await
+        .expect("submit");
+    let mut received = Vec::new();
+    collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("turn completes");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let system = requests[1].body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        system.contains("[earlier conversation summary]"),
+        "{system}"
+    );
+    assert!(
+        !request_texts(&requests[1])
+            .iter()
+            .any(|text| text.starts_with("turn 0\n"))
+    );
+    assert!(
+        request_texts(&requests[1])
+            .iter()
+            .any(|text| text == "after compact")
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn manual_compaction_refuses_while_a_turn_is_running() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![text_reply("done").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, vec![user_record("first prompt")]).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let ticket = handle.submit(Prompt::new("work")).await.expect("submit");
+    wait_for_turn_started(&mut events).await;
+    server.wait_for_requests(1).await;
+    handle.compact().await.expect("active compact is warned");
+    until_warning(&mut events, "finish the current turn before compacting").await;
+    handle.cancel().await.expect("cancel");
+    gate.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(5), ticket.finish())
+        .await
+        .expect("cancelled turn settles");
+    handle.shutdown().await.expect("shutdown");
+
+    let raw = String::from_utf8(fixture.journal_bytes(&id)).unwrap();
+    assert!(!raw.contains("\"kind\":\"compaction\""), "{raw}");
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert!(loaded.projection.is_none());
+    assert_eq!(server.requests().len(), 1, "compaction sent no request");
+}
+
+#[tokio::test]
+async fn manual_compaction_without_a_model_refuses_without_a_request() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    settings.litellm_api_key = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let error = handle
+        .compact()
+        .await
+        .expect_err("a model-less session refuses compaction");
+    let message = error.to_string();
+    assert!(message.contains("no model is selected"), "{message}");
+    assert!(message.contains("/login"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+    assert!(server.requests().is_empty());
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn manual_compaction_refuses_while_discovery_is_pending() {
+    let catalog_gate = Arc::new(Notify::new());
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
+    let server = FakeServer::start(vec![
+        Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
+        Reply::json("{}"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, vec![user_record("first")]).await;
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("open succeeds");
+    let _ = until_history(&mut events).await;
+
+    let error = handle
+        .compact()
+        .await
+        .expect_err("discovery blocks compaction");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot compact: waiting for model"),
+        "{error}"
+    );
+    catalog_gate.notify_one();
+    let _ = handle.shutdown().await;
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert!(loaded.projection.is_none());
+}
+
+#[tokio::test]
+async fn manual_compaction_refuses_a_blocked_journal() {
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let id = create_journal(&fixture, vec![user_record("first prompt")]).await;
+    let (handle, mut events) = open_resumed(&fixture, &id, server.base_url()).await;
+    let _ = until_history(&mut events).await;
+
+    handle
+        .fail_next_journal_write()
+        .await
+        .expect("failure injected");
+    let _ = handle.queue("trigger".to_owned()).await;
+    let error = handle
+        .compact()
+        .await
+        .expect_err("blocked journal refuses compaction");
+    assert!(
+        error.to_string().contains("Session writes are blocked"),
+        "{error}"
+    );
+    assert!(server.requests().is_empty());
+    let _ = handle.shutdown().await;
+    let raw = String::from_utf8(fixture.journal_bytes(&id)).unwrap();
+    assert!(!raw.contains("\"kind\":\"compaction\""), "{raw}");
+}
+
+#[tokio::test]
+async fn manual_compaction_nothing_to_compact_reports_reason() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let id = create_journal(
+        &fixture,
+        vec![user_record("short"), assistant_record("reply")],
+    )
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let error = handle
+        .compact()
+        .await
+        .expect_err("short history has nothing to compact");
+    assert!(matches!(error, SessionError::InvalidInput(_)), "{error}");
+    assert!(error.to_string().contains("nothing to compact"), "{error}");
+    assert!(server.requests().is_empty());
+    handle.shutdown().await.expect("shutdown");
+
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert!(loaded.projection.is_none());
+    assert_eq!(
+        conversation_texts(&loaded.conversation),
+        vec!["short", "reply"]
+    );
+}
+
+#[tokio::test]
+async fn manual_compaction_failure_reports_and_keeps_projection() {
+    let server = TestServer::start(vec![Reply::status(
+        400,
+        r#"{"error":{"message":"summary rejected"}}"#,
+    )])
+    .await;
+    let fixture = Fixture::new();
+    let mut records = large_turn_records(10);
+    records.push(JournalRecord::Compaction(dx_core::CompactionRecord {
+        summary: "existing summary".to_owned(),
+        covered_messages: 2,
+        model: "vendor/model-a".to_owned(),
+        chunks: 1,
+    }));
+    let id = create_journal(&fixture, records).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+
+    let error = handle
+        .compact()
+        .await
+        .expect_err("summary failure surfaces");
+    let message = error.to_string();
+    assert!(message.contains("context compaction failed"), "{message}");
+    assert!(
+        message.contains("the original context was retained"),
+        "{message}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    handle.shutdown().await.expect("shutdown");
+
+    let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
+    assert_eq!(
+        loaded.projection,
+        Some(dx_core::Projection {
+            summary: "existing summary".to_owned(),
+            covered_messages: 2,
+        })
+    );
+    assert_eq!(loaded.conversation.messages().len(), 20);
+    let raw = String::from_utf8(fixture.journal_bytes(&id)).unwrap();
+    assert_eq!(
+        raw.matches("\"kind\":\"compaction\",\"summary\"").count(),
+        1,
+        "{raw}"
+    );
+    assert!(
+        raw.contains("\"kind\":\"compaction\",\"summary\":\"existing summary\""),
+        "{raw}"
+    );
 }
 
 #[tokio::test]

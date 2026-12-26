@@ -196,6 +196,15 @@ pub struct TurnOutcome {
     pub finish: TurnFinish,
 }
 
+/// Outcome of an explicit, forced compaction request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionOutcome {
+    /// Older messages were summarized and a projection was committed.
+    Compacted,
+    /// No safe compactable prefix existed; nothing changed.
+    NothingToCompact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModeRequest {
     None,
@@ -317,6 +326,13 @@ impl BatchStop {
             }
         }
     }
+}
+
+/// Whether a compaction pass was triggered automatically or requested explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionMode {
+    Automatic,
+    Manual,
 }
 
 /// One compaction pass: the model that summarizes, the slice of the conversation
@@ -1093,6 +1109,34 @@ impl Agent {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// Compact older history immediately, ignoring the automatic threshold.
+    ///
+    /// Emits the same [`AgentEvent::CompactionStarted`] and
+    /// [`AgentEvent::CompactionFinished`] events as an automatic pass and syncs
+    /// the journal before reporting success.
+    pub async fn compact_now(
+        &self,
+        conversation: &Conversation,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+    ) -> Result<CompactionOutcome, AgentError> {
+        let caller = AgentId::new(self.config.agent_id.clone());
+        let (tool_specs, conditional) = self.offered_tools(&caller);
+        let system_for_estimate = format!("{}{}", self.system_prompt(), conditional);
+        let tool_tokens = estimate_tools(&tool_specs);
+        let system_tokens = estimate_tokens(&system_for_estimate);
+
+        self.compact_with(
+            conversation,
+            tool_tokens,
+            system_tokens,
+            events,
+            cancel,
+            CompactionMode::Manual,
+        )
+        .await
     }
 
     /// Replace the model profile: name, limits, capabilities, and the
@@ -2877,20 +2921,58 @@ impl Agent {
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<(), AgentError> {
+        self.compact_with(
+            conversation,
+            tool_tokens,
+            system_tokens,
+            events,
+            cancel,
+            CompactionMode::Automatic,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_with(
+        &self,
+        conversation: &Conversation,
+        tool_tokens: u64,
+        system_tokens: u64,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+        mode: CompactionMode,
+    ) -> Result<CompactionOutcome, AgentError> {
         let Some(limit) = self.config.model.context_limit else {
-            return Ok(());
+            return match mode {
+                CompactionMode::Automatic => Ok(CompactionOutcome::NothingToCompact),
+                CompactionMode::Manual => Err(AgentError::Compaction(
+                    "the selected model has no known context window; no content was compacted"
+                        .to_owned(),
+                )),
+            };
         };
         let previous = self.projection();
         let Some(compactor) = &self.compactor else {
-            let error = AgentError::Compaction(
-                "the estimated context reached its limit, but automatic compaction is not \
-                 configured; no content was dropped"
-                    .to_owned(),
-            );
+            let error = AgentError::Compaction(match mode {
+                CompactionMode::Automatic => {
+                    "the estimated context reached its limit, but automatic compaction is not \
+                     configured; no content was dropped"
+                        .to_owned()
+                }
+                CompactionMode::Manual => {
+                    "compaction is not configured; no content was dropped".to_owned()
+                }
+            });
 
-            return self
-                .keep_projection_after_failure(previous.as_ref(), error, events)
-                .await;
+            return match mode {
+                CompactionMode::Automatic => {
+                    self.keep_projection_after_failure(previous.as_ref(), error, events)
+                        .await?;
+                    Ok(CompactionOutcome::NothingToCompact)
+                }
+                CompactionMode::Manual => Err(error),
+            };
         };
 
         let estimated = self.estimated_context_tokens(conversation, tool_tokens, system_tokens);
@@ -2910,7 +2992,7 @@ impl Agent {
             // A configured percentage crossing this early without a cut is
             // expected, so only the reserve crossing reports it: warning about
             // nothing a user can act on would repeat on every early turn.
-            if budget.should_compact(estimated) {
+            if mode == CompactionMode::Automatic && budget.should_compact(estimated) {
                 events
                     .send(AgentEvent::Warning {
                         message:
@@ -2921,7 +3003,7 @@ impl Agent {
                     .await;
             }
 
-            return Ok(());
+            return Ok(CompactionOutcome::NothingToCompact);
         };
         let cut_index = covered + cut.cut;
 
@@ -2938,7 +3020,10 @@ impl Agent {
             journal: self.journal.as_ref(),
             events,
             measurement: self.measurement_context(),
-            turn: self.current_turn(),
+            turn: match mode {
+                CompactionMode::Automatic => self.current_turn(),
+                CompactionMode::Manual => None,
+            },
         };
         let output = match self
             .summarize_compaction(CompactionJob {
@@ -2956,9 +3041,14 @@ impl Agent {
         {
             Ok(output) => output,
             Err(error) => {
-                return self
-                    .keep_projection_after_failure(previous.as_ref(), error, events)
-                    .await;
+                return match mode {
+                    CompactionMode::Automatic => {
+                        self.keep_projection_after_failure(previous.as_ref(), error, events)
+                            .await?;
+                        Ok(CompactionOutcome::NothingToCompact)
+                    }
+                    CompactionMode::Manual => Err(error),
+                };
             }
         };
         let limits = crate::compaction::CompactionLimits {
@@ -2998,6 +3088,14 @@ impl Agent {
             .await
             .map_err(|error| AgentError::Journal(error.0))?;
 
+        if mode == CompactionMode::Manual {
+            self.journal
+                .sync()
+                .await
+                .map_err(|error| AgentError::Journal(error.0))?;
+            crate::metrics::flush_sink(self.metrics_sink.clone()).await;
+        }
+
         self.set_projection(Some(projection));
 
         events
@@ -3007,7 +3105,7 @@ impl Agent {
             })
             .await;
 
-        Ok(())
+        Ok(CompactionOutcome::Compacted)
     }
 
     /// Prepare one bounded retry after the provider rejected a request for

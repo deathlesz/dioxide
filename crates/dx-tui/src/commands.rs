@@ -63,9 +63,8 @@ impl CommandSpec {
     pub(crate) fn argument_rule(self) -> ArgumentRule {
         match self.name {
             "/help" | "/show-reasoning" | "/plan" | "/code" | "/latest" | "/new" | "/fork"
-            | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff" | "/quit" | "/process" => {
-                ArgumentRule::None
-            }
+            | "/compact" | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff" | "/quit"
+            | "/process" => ArgumentRule::None,
             "/model" | "/reasoning" | "/resume" | "/login" => ArgumentRule::OptionalToken,
             "/logout" => ArgumentRule::RequiredToken,
             "/attach" | "/btw" => ArgumentRule::RequiredRest,
@@ -77,7 +76,7 @@ impl CommandSpec {
     pub(crate) fn group(self) -> &'static str {
         match self.name {
             "/model" | "/reasoning" | "/show-reasoning" | "/plan" | "/code" | "/new"
-            | "/resume" | "/fork" => "Session / model",
+            | "/resume" | "/fork" | "/compact" => "Session / model",
             "/attach" | "/btw" | "/handoff" | "/latest" => "Prompt",
             "/agents" | "/tasks" | "/process" | "/mcp" | "/usage" | "/swarm" => "Activity",
             _ => "App",
@@ -358,6 +357,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         usage: "/fork",
         hint: "",
         description: "fork this session into a new one",
+        values: &[],
+    },
+    CommandSpec {
+        name: "/compact",
+        usage: "/compact",
+        hint: "",
+        description: "compact older context now",
         values: &[],
     },
     CommandSpec {
@@ -2821,6 +2827,48 @@ mod tests {
                 .group(),
             "Activity"
         );
+    }
+
+    #[test]
+    fn compact_is_advertised_by_completion_and_palette() {
+        let spec = COMMANDS
+            .iter()
+            .find(|spec| spec.name == "/compact")
+            .expect("compact command");
+
+        assert_eq!(spec.usage, "/compact");
+        assert_eq!(spec.hint, "");
+        assert!(spec.description.contains("compact"), "{}", spec.description);
+        assert_eq!(spec.group(), "Session / model");
+
+        let row = suggestions("/compact")
+            .into_iter()
+            .find(|completion| {
+                completion
+                    .spec()
+                    .is_some_and(|spec| spec.name == "/compact")
+            })
+            .expect("compact completion");
+
+        assert_eq!(row.label(), "/compact");
+        assert_eq!(row.hint(), "");
+        assert!(
+            row.description().contains("compact"),
+            "{}",
+            row.description()
+        );
+        let plain = state();
+
+        assert!(
+            super::palette_rows(&plain, "compact")
+                .iter()
+                .any(|row| row.name() == "/compact")
+        );
+        assert!(suggestions("/com").iter().any(|completion| {
+            completion
+                .spec()
+                .is_some_and(|spec| spec.name == "/compact")
+        }));
     }
 
     #[test]

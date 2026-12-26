@@ -6168,6 +6168,24 @@ mod tests {
         assert_eq!(state.status, "compacting context (412k/1.0M tokens)");
     }
 
+    #[test]
+    fn compaction_finished_reports_the_summary_and_resets_context_usage() {
+        let mut state = state();
+
+        state.usage.context_used = Some(123);
+        state.apply_event(AgentEvent::CompactionFinished {
+            covered_messages: 4,
+            summary_chars: 120,
+        });
+
+        assert!(state.transcript.entries.iter().any(|entry| matches!(
+            entry,
+            Entry::Info(text)
+                if text == "compacted 4 messages into a 120-character summary"
+        )));
+        assert_eq!(state.usage.context_used, None);
+    }
+
     fn mcp_row(
         name: &str,
         state: &str,

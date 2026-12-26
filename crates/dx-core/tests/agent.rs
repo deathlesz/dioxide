@@ -2507,6 +2507,309 @@ async fn compaction_commits_a_projection_only_after_success() {
 }
 
 #[tokio::test]
+async fn manual_compaction_compacts_below_the_automatic_threshold() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let prefix_len = Arc::new(AtomicUsize::new(0));
+    let provider = ScriptedProvider::new(vec![]);
+    let requests = provider.requests();
+    let agent = compaction_agent(
+        provider,
+        Vec::new(),
+        Some(20),
+        Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "manual summary".to_owned(),
+                chunks: 1,
+                truncated: false,
+            }),
+            called: Arc::clone(&called),
+            prefix_len: Arc::clone(&prefix_len),
+        }),
+    );
+    let conversation = compactable_conversation(9);
+    let before = conversation.clone();
+    let (emitter, mut events) = bounded_channel();
+    let outcome = agent
+        .compact_now(&conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect("manual compaction succeeds");
+
+    assert_eq!(outcome, dx_core::CompactionOutcome::Compacted);
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+    assert!(prefix_len.load(Ordering::SeqCst) >= 2);
+    assert_eq!(conversation, before);
+    assert!(requests.lock().expect("request log").is_empty());
+
+    let projection = agent.projection().expect("projection");
+
+    assert_eq!(projection.summary, "manual summary");
+    assert!(projection.covered_messages > 0);
+
+    let observed: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::CompactionStarted { .. }))
+            .count(),
+        1,
+        "{observed:?}"
+    );
+    assert!(observed.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionStarted {
+            estimated_tokens,
+            context_limit,
+        } if *estimated_tokens > 0 && *context_limit == TEST_CONTEXT_LIMIT
+    )));
+    assert!(observed.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionFinished {
+            covered_messages,
+            summary_chars,
+        } if *covered_messages == projection.covered_messages
+            && *summary_chars == "manual summary".chars().count()
+    )));
+    assert!(!observed.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnStarted { .. } | AgentEvent::TurnFinished { .. }
+    )));
+}
+
+#[tokio::test]
+async fn manual_compaction_with_nothing_to_compact_changes_nothing() {
+    for previous in [
+        None,
+        Some(dx_core::Projection {
+            summary: "existing summary".to_owned(),
+            covered_messages: 2,
+        }),
+    ] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let agent = compaction_agent(
+            ScriptedProvider::new(vec![]),
+            Vec::new(),
+            Some(20),
+            Arc::new(FixedCompactor {
+                outcome: Ok(dx_core::CompactionOutput {
+                    summary: "unused".to_owned(),
+                    chunks: 1,
+                    truncated: false,
+                }),
+                called: Arc::clone(&called),
+                prefix_len: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+
+        agent.set_projection(previous.clone());
+
+        let conversation = compactable_conversation(1);
+        let before = conversation.clone();
+        let (emitter, mut events) = bounded_channel();
+        let outcome = agent
+            .compact_now(&conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("nothing to compact is not an error in core");
+
+        assert_eq!(outcome, dx_core::CompactionOutcome::NothingToCompact);
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        assert_eq!(agent.projection(), previous);
+        assert_eq!(conversation, before);
+        assert!(events.try_recv().is_err(), "no events on a no-op");
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_failure_is_not_swallowed_with_an_existing_projection() {
+    for previous in [
+        None,
+        Some(dx_core::Projection {
+            summary: "existing summary".to_owned(),
+            covered_messages: 2,
+        }),
+    ] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let agent = compaction_agent(
+            ScriptedProvider::new(vec![]),
+            Vec::new(),
+            Some(20),
+            Arc::new(FixedCompactor {
+                outcome: Err(dx_core::CompactionError::Failed(
+                    "summary provider failed".to_owned(),
+                )),
+                called: Arc::clone(&called),
+                prefix_len: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+
+        agent.set_projection(previous.clone());
+
+        let conversation = compactable_conversation(10);
+        let before = conversation.clone();
+        let (emitter, mut events) = bounded_channel();
+        let error = agent
+            .compact_now(&conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect_err("manual compaction failure must surface");
+
+        assert!(matches!(error, AgentError::Compaction(_)), "{error}");
+        assert!(
+            error.to_string().contains("summary provider failed"),
+            "{error}"
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.projection(), previous);
+        assert_eq!(conversation, before);
+
+        let observed: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+        assert!(
+            observed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::CompactionStarted { .. })),
+            "{observed:?}"
+        );
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })),
+            "{observed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_requires_a_context_window_and_a_compactor() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.model.max_output_tokens = Some(20);
+
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+
+    agent.set_compactor(Arc::new(FixedCompactor {
+        outcome: Ok(dx_core::CompactionOutput {
+            summary: "unused".to_owned(),
+            chunks: 1,
+            truncated: false,
+        }),
+        called: Arc::clone(&called),
+        prefix_len: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let conversation = compactable_conversation(9);
+    let (emitter, mut events) = bounded_channel();
+    let error = agent
+        .compact_now(&conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect_err("no context window must refuse");
+
+    assert!(matches!(error, AgentError::Compaction(_)), "{error}");
+    assert!(
+        error.to_string().contains("no known context window"),
+        "{error}"
+    );
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert!(agent.projection().is_none());
+    assert!(events.try_recv().is_err());
+
+    let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+    config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+        Policy::new(Mode::Coding),
+        config,
+        ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+    );
+    let (emitter, mut events) = bounded_channel();
+    let error = agent
+        .compact_now(&conversation, &emitter, &CancellationToken::new())
+        .await
+        .expect_err("missing compactor must refuse");
+
+    assert!(matches!(error, AgentError::Compaction(_)), "{error}");
+    assert!(error.to_string().contains("not configured"), "{error}");
+    assert!(agent.projection().is_none());
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn manual_compaction_syncs_the_journal_before_reporting_success() {
+    for fail_sync in [false, true] {
+        let journal = Arc::new(FailingJournal {
+            fail_sync,
+            ..Default::default()
+        });
+        let mut agent = compaction_agent(
+            ScriptedProvider::new(vec![]),
+            Vec::new(),
+            Some(20),
+            Arc::new(FixedCompactor {
+                outcome: Ok(dx_core::CompactionOutput {
+                    summary: "manual summary".to_owned(),
+                    chunks: 1,
+                    truncated: false,
+                }),
+                called: Arc::default(),
+                prefix_len: Arc::default(),
+            }),
+        );
+
+        agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+        let conversation = compactable_conversation(10);
+        let (emitter, mut events) = bounded_channel();
+        let result = agent
+            .compact_now(&conversation, &emitter, &CancellationToken::new())
+            .await;
+
+        assert_eq!(
+            journal.syncs.load(Ordering::SeqCst),
+            1,
+            "fail_sync={fail_sync}"
+        );
+        assert_eq!(journal.compactions.lock().unwrap().len(), 1);
+
+        let observed: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+        if fail_sync {
+            assert!(matches!(result, Err(AgentError::Journal(_))), "{result:?}");
+            assert!(agent.projection().is_none());
+            assert!(
+                !observed
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })),
+                "{observed:?}"
+            );
+        } else {
+            assert_eq!(
+                result.expect("sync succeeds"),
+                dx_core::CompactionOutcome::Compacted
+            );
+            assert!(agent.projection().is_some());
+            assert!(
+                observed
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::CompactionFinished { .. })),
+                "{observed:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn compaction_failure_retains_the_original_context_and_stops() {
     let called = Arc::new(AtomicUsize::new(0));
     let agent = agent_with(
@@ -3125,6 +3428,7 @@ struct FailingJournal {
     fail_attempt_at: Option<usize>,
     fail_message_at: Option<usize>,
     fail_final_sync: bool,
+    fail_sync: bool,
     syncs: AtomicUsize,
     fail_usage: bool,
     fail_compaction: bool,
@@ -3224,9 +3528,16 @@ impl dx_core::AgentJournal for FailingJournal {
     }
 
     async fn sync(&self) -> Result<(), dx_core::JournalError> {
-        if self.fail_final_sync && self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+        let syncs = self.syncs.fetch_add(1, Ordering::SeqCst);
+
+        if self.fail_sync {
+            return Err(dx_core::JournalError::new("sync failed"));
+        }
+
+        if self.fail_final_sync && syncs == 1 {
             return Err(dx_core::JournalError::new("final sync failed"));
         }
+
         Ok(())
     }
 }
