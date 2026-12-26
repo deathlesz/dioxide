@@ -915,19 +915,18 @@ fn deferred_during_compaction(command: &ActorCommand) -> bool {
     )
 }
 
-/// Commands held by root compaction or by the target member's own compaction.
-fn command_waits_for_compaction(session: &Session, command: &ActorCommand) -> bool {
-    if session.agent.compaction_status().is_active() && deferred_during_compaction(command) {
-        return true;
-    }
-
-    match command {
-        ActorCommand::MessageMember { target, .. } => session
+/// Whether root or a member owns a compaction pass that holds new turns and notices.
+fn compaction_barrier_active(session: &Session) -> bool {
+    session.agent.compaction_status().is_active()
+        || session
             .agents
             .as_ref()
-            .is_some_and(|agents| agents.registry.target_is_compacting(target)),
-        _ => false,
-    }
+            .is_some_and(|agents| agents.registry.compaction_active())
+}
+
+/// Commands whose input or wake delivery must wait for a compaction pass to end.
+fn command_waits_for_compaction(session: &Session, command: &ActorCommand) -> bool {
+    deferred_during_compaction(command) && compaction_barrier_active(session)
 }
 
 fn start_member_compaction(
@@ -2570,6 +2569,7 @@ async fn run_actor(mut state: ActorState) {
             && state.pending_queued_skill_validation.is_none()
             && state.pending_skill_turn
             && session_has_model(&state.session)
+            && !compaction_barrier_active(&state.session)
             && state
                 .pending_publications
                 .has_space(TURN_PUBLICATION_RESERVE + 2)
@@ -2593,6 +2593,8 @@ async fn run_actor(mut state: ActorState) {
                 .expect("deferred command checked non-empty");
             if deferred.epoch != state.publisher.epoch() {
                 reject_ordered_command(deferred.command, stale_pending_command());
+            } else if command_waits_for_compaction(&state.session, &deferred.command) {
+                state.deferred_for_compaction.push_back(deferred.command);
             } else {
                 state.handle_idle_command(deferred.command).await;
             }
@@ -2602,6 +2604,7 @@ async fn run_actor(mut state: ActorState) {
         if !state.discovery.pending()
             && state.pending_skill_preps == 0
             && state.pending_queued_skill_validation.is_none()
+            && !compaction_barrier_active(&state.session)
         {
             if let Some(spec) = state.take_queued_turn().await {
                 state.wake_pending = false;
@@ -7290,6 +7293,45 @@ impl ActorState {
                                 publisher.epoch(),
                                 &*session_id,
                             );
+                            if deferred_for_compaction.front().is_some_and(|command| {
+                                !command_waits_for_compaction(&*session, command)
+                            }) {
+                                ActiveTurns {
+                                    session: &*session,
+                                    shutdown: &*session_shutdown,
+                                    queue,
+                                    attachments,
+                                    paths,
+                                    project_root,
+                                    btw,
+                                    limits,
+                                    progress_control,
+                                    auth_generation: *auth_generation,
+                                    discovery,
+                                    boundary,
+                                    reported_journal_failure,
+                                    publisher,
+                                    watches,
+                                    next_turn,
+                                    pending_queued,
+                                    pending_publications,
+                                    turn_publisher: &turn_publisher,
+                                    session_id: &*session_id,
+                                    idle_wake: *idle_wake,
+                                    completion_tx: &*completion_tx,
+                                    pending_skill_preps: &mut *pending_skill_preps,
+                                    superseded_skill_preps: &mut *superseded_skill_preps,
+                                    pending_queued_skill_validation:
+                                        &mut *pending_queued_skill_validation,
+                                    validated_queued_skill: &mut *validated_queued_skill,
+                                    deferred_skill_finishes: &mut *deferred_skill_finishes,
+                                    deferred_ordered: &mut *deferred_ordered,
+                                    pending_compaction: &mut *pending_compaction,
+                                    deferred_for_compaction: &mut *deferred_for_compaction,
+                                }
+                                .flush_compaction_deferred()
+                                .await;
+                            }
                         }
                         ActiveEvent::Pause => {
                             settle_pause_if_requested(

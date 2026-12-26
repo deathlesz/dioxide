@@ -866,6 +866,7 @@ impl ChildFactory for SessionChildFactory {
         .journal(Some(as_trait))
         .metrics_sink(metrics_sink)
         .compactor(child_compactor(&provider, &wire_session))
+        .wake_registry(self.runtime.registry.clone())
         // The summary the member was compacted with belongs with the
         // conversation the journal replays: without it the restored member
         // re-sends a prefix the model already had summarized, and without the

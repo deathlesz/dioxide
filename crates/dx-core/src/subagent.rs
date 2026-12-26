@@ -1322,10 +1322,6 @@ struct ChildEntry {
     /// Ends the turn in flight at its next step boundary, without interrupting
     /// the tool that is running now.
     turn_stop: Option<CancellationToken>,
-    /// Nonzero while this member's manual compaction owns its wake queue.
-    wake_hold_depth: usize,
-    /// Wakes accepted for this member while its own compaction runs.
-    held_wakes: VecDeque<BufferedInput>,
     /// True while a manual compaction command is pending or running.
     compacting: bool,
     /// Cancels the pending or running manual compaction for this member.
@@ -1592,6 +1588,7 @@ impl AgentRegistry {
     /// Buffer member wakes until the returned hold is dropped.
     pub fn hold_wakes(&self) -> WakeHold {
         self.lock_inner().wake_hold_depth += 1;
+        self.bump();
 
         WakeHold {
             registry: self.clone(),
@@ -1622,21 +1619,7 @@ impl AgentRegistry {
                 }
 
                 Self::drain_wake_queue(&self.limits, &mut inner);
-
-                if let Some((id, input)) = inner.held_wakes.pop_front() {
-                    Some((id, input))
-                } else {
-                    let id = inner.children.iter().find_map(|(id, entry)| {
-                        (entry.wake_hold_depth == 0 && !entry.held_wakes.is_empty())
-                            .then(|| id.clone())
-                    });
-                    id.and_then(|id| {
-                        inner
-                            .children
-                            .get_mut(&id)
-                            .and_then(|entry| entry.held_wakes.pop_front().map(|input| (id, input)))
-                    })
-                }
+                inner.held_wakes.pop_front()
             };
 
             let Some((id, input)) = next else {
@@ -1650,27 +1633,30 @@ impl AgentRegistry {
     }
 
     fn end_member_compaction_hold(&self, id: &AgentId) {
-        let release = {
+        let remaining = {
             let mut inner = self.lock_inner();
-            let Some(entry) = inner.children.get_mut(id) else {
-                return;
-            };
-
-            entry.compacting = false;
-            entry.compaction_cancel = None;
-            entry.wake_hold_depth = entry.wake_hold_depth.saturating_sub(1);
-            if matches!(entry.status, ChildStatus::Removed | ChildStatus::Failed) {
-                entry.held_wakes.clear();
-                false
-            } else {
-                entry.wake_hold_depth == 0
+            inner.wake_hold_depth = inner.wake_hold_depth.saturating_sub(1);
+            if let Some(entry) = inner.children.get_mut(id) {
+                entry.compacting = false;
+                entry.compaction_cancel = None;
             }
+            inner.wake_hold_depth
         };
 
-        if release {
+        if remaining == 0 {
             self.flush_held_wakes();
         }
         self.bump();
+    }
+
+    /// Whether any compaction currently owns member wakes or member turns.
+    pub fn compaction_active(&self) -> bool {
+        let inner = self.lock_inner();
+        inner.wake_hold_depth > 0
+            || inner.children.values().any(|entry| {
+                entry.compacting
+                    && !matches!(entry.status, ChildStatus::Removed | ChildStatus::Failed)
+            })
     }
 
     /// Start a manual compaction for one member, cancelling its active turn.
@@ -1745,7 +1731,7 @@ impl AgentRegistry {
             }
             entry.compacting = true;
             entry.compaction_cancel = Some(cancel.clone());
-            entry.wake_hold_depth += 1;
+            inner.wake_hold_depth += 1;
 
             let hold = WakeHold {
                 registry: self.clone(),
@@ -1886,8 +1872,6 @@ impl AgentRegistry {
                     lifetime: lifetime.clone(),
                     turn_cancel: None,
                     turn_stop: None,
-                    wake_hold_depth: 0,
-                    held_wakes: VecDeque::new(),
                     compacting: false,
                     compaction_cancel: None,
                 },
@@ -2102,10 +2086,10 @@ impl AgentRegistry {
 
         while Self::working_count(inner) < limits.max_concurrent {
             let next = inner.wake_queue.iter().position(|id| {
-                inner
+                !inner
                     .children
                     .get(id)
-                    .is_none_or(|entry| entry.wake_hold_depth == 0 && !entry.settling_cancellation)
+                    .is_some_and(|entry| entry.settling_cancellation)
             });
             let Some(id) = next.and_then(|index| inner.wake_queue.remove(index)) else {
                 return;
@@ -2276,17 +2260,6 @@ impl AgentRegistry {
 
                     return Ok(WakeOutcome::Queued);
                 }
-                _ if inner
-                    .children
-                    .get(id)
-                    .is_some_and(|entry| entry.wake_hold_depth > 0) =>
-                {
-                    if let Some(entry) = inner.children.get_mut(id) {
-                        entry.held_wakes.push_back(input);
-                    }
-
-                    return Ok(WakeOutcome::Queued);
-                }
                 ChildStatus::Working => {
                     // A working member takes the input mid-turn: the live turn
                     // drains the same steering queue the root's `Ctrl-Q` uses at
@@ -2411,11 +2384,7 @@ impl AgentRegistry {
             return notice;
         }
 
-        let wake_held = inner.wake_hold_depth > 0
-            || inner
-                .children
-                .get(&id)
-                .is_some_and(|entry| entry.wake_hold_depth > 0);
+        let wake_held = inner.wake_hold_depth > 0;
         let RegistryInner {
             children,
             wake_queue,
@@ -2696,7 +2665,6 @@ impl AgentRegistry {
                 entry.inbox.clear();
                 entry.turn_cancel = None;
                 entry.turn_stop = None;
-                entry.held_wakes.clear();
                 entry.finished = Some(Instant::now());
                 entry.lifetime.cancel();
                 entry.commands = None;
@@ -2805,8 +2773,6 @@ impl AgentRegistry {
                     lifetime: CancellationToken::new(),
                     turn_cancel: None,
                     turn_stop: None,
-                    wake_hold_depth: 0,
-                    held_wakes: VecDeque::new(),
                     compacting: false,
                     compaction_cancel: None,
                 },
@@ -3999,7 +3965,7 @@ mod tests {
     }
 
     #[test]
-    fn member_compaction_holds_only_its_own_wakes_until_released() {
+    fn member_compaction_holds_wakes_until_released_in_order() {
         let (registry, launcher) = registry_with(AgentLimits {
             max_concurrent: 4,
             max_spawns_per_turn: 16,
@@ -4026,16 +3992,18 @@ mod tests {
             Ok(WakeOutcome::Queued)
         );
         assert!(launcher.next("a1").is_none(), "a1 woke during compaction");
+        assert!(launcher.next("a2").is_none(), "a2 woke during compaction");
         assert_eq!(
             registry.wake(&a2, "other wake".to_owned()),
-            Ok(WakeOutcome::Started)
+            Ok(WakeOutcome::Queued)
         );
-        assert_eq!(launcher.turn("a2").0, "other wake");
+        assert!(launcher.next("a2").is_none(), "a2 woke during compaction");
 
         drop(hold);
         assert!(!registry.target_is_compacting("a1"));
         let _ = reply.send(Ok(CompactionOutcome::Compacted));
         assert_eq!(launcher.turn("a1").0, "held");
+        assert_eq!(launcher.turn("a2").0, "other wake");
     }
 
     #[test]

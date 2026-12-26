@@ -3553,6 +3553,53 @@ mod tests {
     }
 
     #[test]
+    fn member_automatic_compaction_shows_the_loader_during_a_working_turn() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+            context: Default::default(),
+        });
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::CompactionStarted {
+                estimated_tokens: 50_000,
+                context_limit: 128_000,
+            },
+        ));
+
+        let theme = state.theme;
+        let session_id = state.header.session_id.clone();
+        let member = state.member.as_mut().expect("member view");
+        assert_eq!(member.status, Some(ChildStatus::Working));
+        assert!(member.compacting.is_some());
+        assert!(
+            member
+                .view(theme, false, &session_id, 0)
+                .busy
+                .expect("automatic member compaction loader")
+                .compacting
+        );
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::CompactionFinished {
+                covered_messages: 8,
+                summary_chars: 200,
+            },
+        ));
+
+        let member = state.member.as_mut().expect("member view");
+        assert!(member.compacting.is_none());
+        assert!(member.view(theme, false, &session_id, 0).busy.is_none());
+        assert_eq!(member.status, Some(ChildStatus::Working));
+    }
+
+    #[test]
     fn member_compaction_loader_clears_on_failure_cancel_and_reset() {
         let clears = [
             nested(
