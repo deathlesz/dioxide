@@ -9007,6 +9007,11 @@ async fn pty_removed_slash_forms_are_rejected_inline() {
     let timeout = Duration::from_secs(20);
 
     assert!(session.wait_for_ready(timeout));
+    assert!(
+        session.wait_for_input_ready(timeout),
+        "interface did not consume input: {:?}",
+        session.screen
+    );
 
     for (input, expected, forbidden) in [
         ("/sessions", "unknown command /sessions", "saved session"),
