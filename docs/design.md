@@ -1,6 +1,6 @@
 # How dx behaves
 
-[Usage](../README.md) · [Nix options](nix-modules.md#options) · [Development](../AGENTS.md)
+[Usage](../README.md) · [Architecture](architecture.md) · [Configuration](configuration.md) · [Nix](nix.md#options) · [Development](../AGENTS.md)
 
 ## D02 — Project root and configuration
 

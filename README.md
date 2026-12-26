@@ -121,7 +121,7 @@ Put the model and proxy in your user config. dx ignores them in system and untru
 
 **Coding mode runs commands without a sandbox or approval.** Plan mode blocks local edits but can still read sensitive files. Only mark an MCP server read-only if you trust it.
 
-See [Nix options](docs/nix-modules.md#options) and [configuration rules](docs/design.md#d02--project-root-and-configuration). Sessions, usage and trust data live under `$XDG_STATE_HOME/dx` (usually `~/.local/state/dx`).
+See the full [configuration reference](docs/configuration.md), [Nix options](docs/nix.md#options), and [behavior](docs/design.md). Sessions, usage and trust data live under `$XDG_STATE_HOME/dx` (usually `~/.local/state/dx`).
 
 ### Automatic compaction
 
@@ -155,7 +155,7 @@ Outside a swarm, integrate isolated worktrees yourself. In a swarm, `swarm_land`
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for checks and [docs/design.md](docs/design.md) for behavior. The optional pre-commit hook checks whitespace and, for Rust or Cargo changes, formatting and Clippy. Enable it with `git config --local core.hooksPath .githooks` unless you already use custom hooks.
+See [guidelines](docs/guidelines.md), [architecture](docs/architecture.md), [behavior](docs/design.md), and [AGENTS.md](AGENTS.md) for the docs and repo-skills index. The optional pre-commit hook checks whitespace and, for Rust or Cargo changes, formatting and Clippy. Enable it with `git config --local core.hooksPath .githooks` unless you already use custom hooks.
 
 For a local build, use the musl environment from [Install](#install). Only the sandbox tests need `sandbox_probe`. It runs in place of the worker to check what the sandbox can access.
 
