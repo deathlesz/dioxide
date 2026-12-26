@@ -14,6 +14,9 @@ pub struct SseEvent {
 pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 /// Longest accumulated SSE frame accepted, in bytes.
 pub const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on one chunk slice appended to the buffer before completed lines are
+/// drained, so an arbitrarily large transport chunk cannot grow memory at once.
+const PUSH_SLICE_BYTES: usize = 64 * 1024;
 
 /// A response that cannot be a bounded SSE stream.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -48,19 +51,21 @@ impl SseDecoder {
     /// An over-limit line or frame clears the decoder and returns an error, so
     /// a malformed stream is reported instead of retained.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseError> {
-        if chunk.len() > MAX_SSE_FRAME_BYTES {
-            self.reset();
+        let mut events = Vec::new();
 
-            return Err(SseError::FrameTooLong {
-                limit: MAX_SSE_FRAME_BYTES,
-            });
+        for piece in chunk.chunks(PUSH_SLICE_BYTES) {
+            self.push_piece(piece, &mut events)?;
         }
 
-        self.buffer.extend_from_slice(chunk);
+        Ok(events)
+    }
+
+    fn push_piece(&mut self, piece: &[u8], events: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        self.buffer.extend_from_slice(piece);
 
         let lines = self.take_lines(false);
 
-        if self.buffer.len() > MAX_SSE_LINE_BYTES {
+        if self.pending_line_len() > MAX_SSE_LINE_BYTES {
             self.reset();
 
             return Err(SseError::LineTooLong {
@@ -68,7 +73,21 @@ impl SseDecoder {
             });
         }
 
-        self.consume_lines(lines)
+        events.extend(self.consume_lines(lines)?);
+        Ok(())
+    }
+
+    /// Bytes in the incomplete line still buffered. A trailing CR that may be
+    /// the first half of CRLF is not part of the line's own length.
+    fn pending_line_len(&self) -> usize {
+        if !self.buffer.is_empty()
+            && self.scan + 1 == self.buffer.len()
+            && self.buffer[self.scan] == b'\r'
+        {
+            self.buffer.len() - 1
+        } else {
+            self.buffer.len()
+        }
     }
 
     /// Flush the remaining bytes at end of stream.
@@ -196,7 +215,7 @@ impl SseDecoder {
         let data_lines = std::mem::take(&mut self.data_lines);
         self.frame_bytes = 0;
 
-        if data_lines.is_empty() && event.is_none() {
+        if data_lines.is_empty() {
             return None;
         }
 
@@ -233,6 +252,33 @@ mod tests {
                 .map(|event| event.data),
         );
         data
+    }
+
+    #[test]
+    fn decodes_large_chunks_like_individual_frames() {
+        let frame = format!("data: {}\n\n", "x".repeat(8192));
+        let input = frame.repeat(512);
+        assert_eq!(
+            decode_in_chunks(&[input.as_bytes()]),
+            decode_in_chunks(&vec![frame.as_bytes(); 512])
+        );
+    }
+
+    #[test]
+    fn decodes_limit_line_with_split_crlf() {
+        let line = format!(":{}\r", "x".repeat(MAX_SSE_LINE_BYTES - 1));
+        assert_eq!(
+            decode_in_chunks(&[line.as_bytes(), b"\ndata: ok\n\n"]),
+            ["ok"]
+        );
+    }
+
+    #[test]
+    fn skips_event_only_frames_but_preserves_empty_data() {
+        assert_eq!(
+            decode_in_chunks(&[b"event: ping\n\ndata:\n\ndata: ok\n\n"]),
+            ["", "ok"]
+        );
     }
 
     #[test]
