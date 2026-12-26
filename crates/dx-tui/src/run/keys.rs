@@ -6289,11 +6289,11 @@ mod tests {
             "focus left the visible action targets"
         );
         assert!(
-            !clipped
+            clipped
                 .active_transcript()
                 .focus
                 .as_ref()
-                .is_some_and(|focus| !targets.contains(focus)),
+                .is_none_or(|focus| targets.contains(focus)),
             "focus moved to a clipped-off action"
         );
 
