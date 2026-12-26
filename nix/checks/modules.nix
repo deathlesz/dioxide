@@ -1,6 +1,4 @@
-# Evaluate both modules and assert what they produce. Only text derivations are
-# involved, so this stays cheap and hermetic: no activation, no system rebuild,
-# no network.
+# Check both modules without activation or a system rebuild.
 {
   pkgs,
   system,
@@ -15,11 +13,15 @@ let
 
   # A pinned skill source, the shape a flake input or fetchFromGitHub checkout
   # has. The modules only ever link to store paths.
-  skill = pkgs.writeTextDir "SKILL.md" ''
+  skill = pkgs.runCommand "demo-skill" { } ''
+    mkdir -p "$out/references"
+    echo Guide > "$out/references/guide.md"
+    cat > "$out/SKILL.md" <<'EOF'
     ---
     name: demo
     description: Demo skill used by the dx module evaluation check.
     ---
+    EOF
   '';
 
   mkHome =
@@ -55,6 +57,7 @@ let
   # that omits `tools` inherits the parent's and must get no key at all.
   homeSettings = {
     provider.model = "litellm:vendor/test-model";
+    agent.mode = "coding";
     provider.litellm_base_url = "http://gateway.example.test:4000";
     agent.reasoning_effort = "high";
     agent.compaction = {
@@ -91,7 +94,7 @@ let
   homeWithoutProxy = builtins.removeAttrs homeSettings [ "network" ];
 
   nixosSettings = {
-    provider.model = "openrouter:test/model";
+    agent.mode = "plan";
     provider.litellm_base_url = "http://gateway.example.test:4000";
     agent.reasoning_effort = "medium";
   };
@@ -169,10 +172,10 @@ let
       ]).config
     );
 
-  traversal = {
+  withSkill = name: {
     programs.dx = {
       enable = true;
-      skills."../escape" = skill;
+      skills.${name} = skill;
     };
   };
 
@@ -197,8 +200,12 @@ let
       message = "Home Manager: a module-managed link covers the user's writable skill";
     }
     {
-      failed = !homeRejects [ traversal ];
+      failed = !homeRejects [ (withSkill "../escape") ];
       message = "Home Manager: a skill name with a path separator was accepted";
+    }
+    {
+      failed = !homeRejects [ (withSkill ".hidden") ];
+      message = "Home Manager: a hidden skill name was accepted";
     }
     {
       failed = !lib.elem dx nixosEnabled.environment.systemPackages;
@@ -215,8 +222,13 @@ let
       message = "NixOS: a disabled module still installs dx or writes its config";
     }
     {
-      failed = !rejected (mkSystem [ traversal ]).config;
+      failed = !rejected (mkSystem [ (withSkill "../escape") ]).config;
       message = "NixOS: a skill name with a path separator was accepted";
+    }
+
+    {
+      failed = !rejected (mkSystem [ (withSkill ".hidden") ]).config;
+      message = "NixOS: a hidden skill name was accepted";
     }
 
     # dx allows the LiteLLM endpoint from system configuration, unlike the
@@ -224,6 +236,14 @@ let
     {
       failed = systemRejects { provider.litellm_base_url = "http://gateway.example.test:4000"; };
       message = "NixOS: provider.litellm_base_url is rejected in the system scope";
+    }
+    {
+      failed = !systemRejects { provider.model = "openrouter:test/model"; };
+      message = "NixOS: provider.model is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { agent.mode = "coding"; };
+      message = "NixOS: coding mode is accepted in the system scope";
     }
     {
       failed = !systemRejects { network.proxy = "direct"; };
@@ -274,6 +294,11 @@ else
       nixosExpected = builtins.toJSON nixosSettings;
     }
     ''
+      demo=${homeWritable.home-files}/.config/dx/skills/demo
+      test -L "$demo"
+      test -f "$demo/references/guide.md"
+      test ! -L "$demo/references/guide.md"
+
       python3 - <<'EOF'
       import json, os, sys, tomllib
 

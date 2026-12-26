@@ -40,9 +40,9 @@ let
   prune = pruneAt [ ];
 
   # Skill names become single path components under the skills root, so they
-  # must not contain a separator or resolve to a parent directory.
-  isValidSkillName =
-    name: builtins.match "[A-Za-z0-9._-]+" name != null && name != "." && name != "..";
+  # must not be hidden (a leading dot), contain a separator, or resolve to a
+  # parent directory.
+  isValidSkillName = name: builtins.match "[A-Za-z0-9_-][A-Za-z0-9._-]*" name != null;
 in
 {
   inherit prune isValidSkillName;

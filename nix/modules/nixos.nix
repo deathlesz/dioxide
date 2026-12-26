@@ -70,7 +70,7 @@ in
         message = ''
           programs.dx.skills contains names that are not single path
           components: ${lib.concatStringsSep ", " invalidSkills}. Use only
-          letters, digits, `.`, `_` and `-`, and avoid `.` and `..`.
+          letters, digits, `.`, `_` and `-`, and do not start with `.`.
         '';
       }
     ];

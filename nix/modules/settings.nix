@@ -4,10 +4,11 @@
 # nullable and defaults to unset, so the modules only write what was asked for
 # and never override another configuration layer with a default.
 #
-# `scope = "system"` omits the settings dx refuses to read from system
-# configuration: only user configuration, the environment, or an explicitly
-# selected file may widen the skill roots or change when automatic compaction
-# starts.
+# `scope = "system"` omits settings dx refuses to read from system
+# configuration, or offers only their restricted form: system configuration
+# may not choose the billing model, widen the skill roots, change when
+# automatic compaction starts, or switch to coding mode; it may only set plan
+# mode as a lower-priority default.
 {
   lib,
   scope,
@@ -118,15 +119,6 @@ in
     type = types.submodule {
       options = {
         provider = {
-          model = optional types.str ''
-            Default model pin in `route:model-id` form, for the
-            `litellm`, `openrouter`, `opencode-go`, or `chatgpt` route, e.g.
-            `chatgpt:<id>`.
-            A model can also come from the global `--model` flag or `DX_MODEL`.
-            When neither is set, the terminal interface remembers the last
-            selected model and otherwise starts without one; a new headless run
-            refuses to start, and a resume uses the session's saved pin.
-          '';
           catalog_timeout_ms = optional types.ints.positive ''
             Deadline for the model catalog request, in milliseconds.
           '';
@@ -134,6 +126,19 @@ in
             LiteLLM gateway base URL, default `http://localhost:4000/v1`. The
             `LITELLM_BASE_URL` environment variable and a URL saved by
             `dx login litellm` take precedence.
+          '';
+        }
+        // optionalAttrs (!isSystem) {
+          model = optional types.str ''
+            Default model pin in `route:model-id` form, for the
+            `litellm`, `openrouter`, `opencode-go`, or `chatgpt` route, e.g.
+            `chatgpt:<id>`.
+            A model can also come from the global `--model` flag or `DX_MODEL`.
+            When neither is set, the terminal interface remembers the last
+            selected model and otherwise starts without one; a new headless run
+            refuses to start, and a resume uses the session's saved pin. Only
+            user configuration may select the billing model, so the option is
+            offered in the user scope only.
           '';
         };
 
@@ -169,12 +174,18 @@ in
               '';
           mode =
             optional
-              (types.enum [
-                "coding"
-                "plan"
-              ])
+              (types.enum (
+                if isSystem then
+                  [ "plan" ]
+                else
+                  [
+                    "coding"
+                    "plan"
+                  ]
+              ))
               ''
                 Interaction mode. `plan` denies file mutation and runs shell commands in a sandbox.
+                System configuration may only set `plan`, as a lower-priority default.
               '';
           system_prompt_extra = optional types.lines ''
             Extra text appended to the built-in system prompt.

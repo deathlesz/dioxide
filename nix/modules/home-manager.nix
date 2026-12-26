@@ -70,7 +70,7 @@ in
         message = ''
           programs.dx.skills contains names that are not single path
           components: ${lib.concatStringsSep ", " invalidSkills}. Use only
-          letters, digits, `.`, `_` and `-`, and avoid `.` and `..`.
+          letters, digits, `.`, `_` and `-`, and do not start with `.`.
         '';
       }
     ];
@@ -82,13 +82,7 @@ in
         "dx/config.toml".source = rendered;
       })
 
-      (lib.mapAttrs' (
-        name: source:
-        lib.nameValuePair "dx/skills/${name}" {
-          inherit source;
-          recursive = true;
-        }
-      ) cfg.skills)
+      (lib.mapAttrs' (name: source: lib.nameValuePair "dx/skills/${name}" { inherit source; }) cfg.skills)
     ];
   };
 }

@@ -33,13 +33,13 @@ Under `programs.dx`, `enable` defaults to false, `package` to `dx.packages.<syst
 
 ### `programs.dx.settings`
 
-Use Home Manager for model selection and coding mode. dx ignores both in system config. NixOS can require plan mode and tighten limits.
+Use Home Manager for model selection and to switch to coding mode. NixOS does not offer `provider.model`, and accepts only `agent.mode = "plan"`, which sets a lower-priority default that user config, `--config`, the environment or CLI can override. NixOS can tighten limits.
 
 Home Manager only: `network.proxy`, `skills.paths`, compaction, warming, MCP servers, `tools.lazy_mcp` and `tools.codemode_timeout_ms`. `provider.litellm_base_url` is accepted in both scopes. Integers are positive unless noted.
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
-| `provider.model` | string | Billing pin: `route:model-id`. |
+| `provider.model` | string | Billing pin: `route:model-id`. User scope only. |
 | `provider.litellm_base_url` | string | LiteLLM gateway base URL; default `http://localhost:4000/v1`. `LITELLM_BASE_URL` and a URL saved by `dx login litellm` take precedence. |
 | `provider.catalog_timeout_ms` | int | Catalog deadline. |
 | `network.proxy` | string | `env` (default), `direct` or a [proxy URL](design.md#d02--project-root-and-configuration). |
@@ -47,7 +47,7 @@ Home Manager only: `network.proxy`, `skills.paths`, compaction, warming, MCP ser
 | `agent.max_output_tokens` | int | 1–4,294,967,295 tokens. |
 | `agent.context_limit`, `agent.context_limit_fallback` | int | Override catalog window or fill missing data, respectively. |
 | `agent.reasoning_effort` | string | `default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
-| `agent.mode` | string | `coding` or `plan`. |
+| `agent.mode` | string | `coding` or `plan`; system scope accepts only `plan`. |
 | `agent.system_prompt_extra` | lines | Appended instructions. |
 | `agent.compaction.threshold_percent` | int | Earlier trigger (1–100); never delays automatic compaction. |
 | `agent.compaction.models` | attrs of int | Exact `route:model-id` overrides (1–100). Use 100 to skip the earlier trigger. |
@@ -117,7 +117,7 @@ Install `mcp-server-filesystem` on `PATH` and export `LINEAR_TOKEN` before launc
 programs.dx.skills.commit = ./skills/commit; # contains SKILL.md
 ```
 
-Names allow letters, digits, `.`, `_` and `-`, except `.` and `..` alone. Modules link each skill under `dx/skills` beside the config. dx won't overwrite managed links.
+Names allow letters, digits, `.`, `_` and `-`, but must not start with `.`. Modules link each skill under `dx/skills` beside the config. dx won't overwrite managed links.
 
 ## Checks
 

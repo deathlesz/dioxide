@@ -12,7 +12,7 @@ Settings take precedence in this order: CLI, environment, `--config`, project, u
 
 Trust covers one canonical project root and the exact bytes of its config. Editing the file requires a new decision. `--trust-project` applies once. Headless runs warn and ignore restricted values rather than prompting.
 
-System and untrusted project config can't choose the billing model, proxy, notification command, skill paths, MCP servers, warming or compaction; only the LiteLLM gateway URL (`provider.litellm_base_url`) is allowed from system config and trusted project config. They can require plan mode, deny tools and tighten limits, but can't switch to coding mode or raise spending and delegation limits. Only user config and `--config` can set `tools.lazy_mcp`.
+System and untrusted project config can't choose the billing model, proxy, notification command, skill paths, MCP servers, warming or compaction; only the LiteLLM gateway URL (`provider.litellm_base_url`) is allowed from system config and trusted project config. System config can set plan mode only as a lower-priority default, which user config, `--config`, the environment or CLI can override; an untrusted project can set plan mode. Both can deny tools and tighten limits, but can't switch to coding mode or raise spending and delegation limits. Only user config and `--config` can set `tools.lazy_mcp`.
 
 `network.proxy` applies to providers, ChatGPT auth and remote MCP, not subprocesses or browsers. An explicit proxy still honors `NO_PROXY`; `direct` ignores proxy variables. Credentialed plaintext MCP on literal loopback goes direct. TLS uses bundled Mozilla roots.
 
