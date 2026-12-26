@@ -244,8 +244,7 @@ impl Activity {
                 .collect(),
             DownView::Agents => state
                 .agents
-                .views
-                .iter()
+                .live()
                 .map(|agent| {
                     let id = agent.name.as_deref().unwrap_or(&agent.id);
 
@@ -489,8 +488,7 @@ impl Activity {
                             DownView::Agents => {
                                 if let Some(agent) = state
                                     .agents
-                                    .views
-                                    .iter()
+                                    .live()
                                     .find(|agent| agent.address() == row.id)
                                     .map(|agent| agent.id.clone())
                                 {

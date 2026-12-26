@@ -46,6 +46,13 @@ pub struct Agents {
     pub(crate) reported_failures: std::collections::BTreeMap<String, (u64, bool)>,
 }
 
+impl Agents {
+    /// Keep tombstones for history and stale-view checks, not for navigation.
+    pub(crate) fn live(&self) -> impl Iterator<Item = &crate::bridge::AgentView> {
+        self.views.iter().filter(|view| !view.status.is_removed())
+    }
+}
+
 impl Default for Agents {
     fn default() -> Self {
         Self {
@@ -521,6 +528,27 @@ mod tests {
             branch: None,
             report: None,
         }
+    }
+
+    #[test]
+    fn removed_agents_stay_out_of_the_drawer_after_refresh() {
+        let mut state = state();
+        state.set_agents(AgentsSnapshot {
+            agents: vec![
+                view("a1", ChildStatus::Sleeping, 0),
+                view("a2", ChildStatus::Working, 0),
+            ],
+        });
+        state.open_activity(crate::state::DownView::Agents);
+        state.member_removed("a1".into());
+        let rows = state.activity.rows(&state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[state.activity.selected(&rows)].id, "a2");
+
+        state.set_agents(AgentsSnapshot {
+            agents: vec![view("a1", ChildStatus::Removed, 0)],
+        });
+        assert!(state.activity.rows(&state).is_empty());
     }
 
     #[test]

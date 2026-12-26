@@ -749,7 +749,11 @@ impl AppState {
             return Some(DownView::Board);
         }
 
-        (!self.agents.views.is_empty()).then_some(DownView::Agents)
+        self.agents
+            .live()
+            .next()
+            .is_some()
+            .then_some(DownView::Agents)
     }
 
     /// The lock status a live swarm gives a mode change, if one is active.

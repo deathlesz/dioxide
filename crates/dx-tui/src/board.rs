@@ -161,7 +161,7 @@ impl Board {
     }
 
     /// The roster rows, grouped coordinator → working → sleeping → paused →
-    /// failed → removed → plain subagents, in registry order within a group.
+    /// failed → plain subagents, in registry order within a group.
     pub fn roster(state: &AppState) -> Vec<RosterRow> {
         let swarm = state.swarm.as_ref();
         let mut rows = vec![RosterRow {
@@ -173,7 +173,7 @@ impl Board {
             model: state.header.model.clone(),
         }];
 
-        for agent in &state.agents.views {
+        for agent in state.agents.live() {
             let key = agent.name.clone().unwrap_or_else(|| agent.id.clone());
             // The registry knows a member; board traffic is only the fallback
             // for a row whose snapshot predates the flag.
@@ -722,7 +722,6 @@ mod tests {
                 (Group::Sleeping, "parser"),
                 (Group::Sleeping, "a6"),
                 (Group::Paused, "a4"),
-                (Group::Removed, "a5"),
                 (Group::Subagent, "bystander"),
             ],
             "{order:?}"

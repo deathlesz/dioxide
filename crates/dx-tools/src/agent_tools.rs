@@ -1283,12 +1283,13 @@ impl Tool for AgentStatusTool {
             true => Vec::new(),
             false => resolve_all(&registry, &args.agents)?,
         };
-        let snapshots = registry.snapshots_of(&wanted);
+        let mut snapshots = registry.snapshots_of(&wanted);
+        if wanted.is_empty() {
+            snapshots.retain(|snapshot| !snapshot.status.is_removed());
+        }
 
         if snapshots.is_empty() {
-            return Ok(ToolOutput::text(
-                "no child agents have been started in this session",
-            ));
+            return Ok(ToolOutput::text("no child agents in the live roster"));
         }
 
         let content = snapshots
@@ -4047,6 +4048,18 @@ mod tests {
         )
         .await
         .expect("removed");
+
+        let status = AgentStatusTool::new(spawner);
+        let live = status
+            .execute(&call(json!({})), &context())
+            .await
+            .expect("live");
+        assert!(!live.content.contains("a1"), "{}", live.content);
+        let history = status
+            .spawner
+            .registry()
+            .snapshots_of(&[AgentId::new("a1")]);
+        assert_eq!(history[0].status, ChildStatus::Removed);
 
         let error = run(
             tool_named(&tools, "agent_steer"),
