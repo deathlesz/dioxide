@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub const NAMESPACE: &str = "dx";
+pub const PROVIDER_ID: &str = "chatgpt";
 
 pub fn valid_call_id(id: &str) -> bool {
     !id.is_empty()
@@ -17,6 +18,10 @@ pub fn valid_call_id(id: &str) -> bool {
 
 pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
     let mut input = Vec::new();
+    if !request.system.trim().is_empty() {
+        input.push(json!({"role":"developer","content":request.system}));
+    }
+
     let mut seen = HashSet::new();
     let mut pending = HashMap::new();
     let mut ordinal = 0_u64;
@@ -41,34 +46,24 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
                 }
             }
             Role::Assistant => {
-                if !text.is_empty() {
-                    // A local transcript has no remote message ID, so use the
-                    // documented easy-input message with assistant role.
-                    input.push(json!({"role":"assistant","content":text}));
-                }
-                for call in message.tool_calls() {
-                    let original = call.id.as_str();
-                    let mut id = original.to_owned();
-                    while !id.starts_with("call_")
-                        || !valid_call_id(&id)
-                        || !seen.insert(id.clone())
-                    {
-                        let mut hasher = Sha256::new();
-                        hasher.update(ordinal.to_le_bytes());
-                        hasher.update(original.as_bytes());
-                        id = "call_".to_owned();
-                        for byte in &hasher.finalize()[..24] {
-                            use std::fmt::Write;
-                            let _ = write!(id, "{byte:02x}");
-                        }
-                        ordinal += 1;
-                    }
-                    if pending.insert(original, id.clone()).is_some() {
-                        return Err(ProviderError::Other(
-                            "duplicate pending tool call in local history".into(),
-                        ));
-                    }
-                    input.push(json!({"type":"function_call","call_id":id,"namespace":NAMESPACE,"name":call.name,"arguments":call.arguments.to_string()}));
+                let replayed = if let Some(continuation) = message.continuation()
+                    && continuation.is_from(PROVIDER_ID, &request.model)
+                    && let Some(plan) = continuation_plan(message, continuation)
+                {
+                    emit_continuation(plan, &mut input, &mut seen, &mut pending, &mut ordinal)?;
+                    true
+                } else {
+                    false
+                };
+                if !replayed {
+                    push_easy_assistant(
+                        message,
+                        &text,
+                        &mut input,
+                        &mut seen,
+                        &mut pending,
+                        &mut ordinal,
+                    )?;
                 }
             }
             Role::Tool => {
@@ -98,17 +93,9 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
 
     let mut body = json!({"model":request.model,"input":input,"store":false,"stream":true});
     if request.cache_policy == CachePolicy::Default
-        && let Some(id) = request
-            .session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
+        && let Some(id) = session_id(request)
     {
-        let key = format!("dx:{id}");
-        body["prompt_cache_key"] = json!(truncate_utf8(&key, 256));
-    }
-    if !request.system.trim().is_empty() {
-        body["instructions"] = json!(request.system);
+        body["prompt_cache_key"] = json!(clamp_prompt_cache_key(id));
     }
     if !request.tools.is_empty() {
         body["tools"] = json!([{"type":"namespace","name":NAMESPACE,"description":"Local dx tools","tools":
@@ -123,34 +110,349 @@ pub fn body(request: &ProviderRequest) -> Result<Value, ProviderError> {
         }]);
     }
     // The catalog decides which levels reach here, so the wire only ever carries
-    // a level the model advertised. `default` sends nothing at all, and `off`
-    // is spelled `none` on this route because the field has no other off value.
+    // a level the model advertised. `default` requests an automatic summary
+    // without an effort, and `off` is spelled `none` on this route because the
+    // field has no other off value and asks for no summary.
     match request.reasoning {
-        ReasoningEffort::Default => {}
+        ReasoningEffort::Default => body["reasoning"] = json!({"summary": "auto"}),
         ReasoningEffort::Off => body["reasoning"] = json!({"effort": "none"}),
         level => {
             let effort = request
                 .reasoning_value
                 .as_deref()
                 .unwrap_or_else(|| level.label());
-            body["reasoning"] = json!({"effort": effort});
+            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
         }
+    }
+    if request.reasoning != ReasoningEffort::Off {
+        body["include"] = json!(["reasoning.encrypted_content"]);
     }
 
     Ok(body)
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
+pub(crate) fn session_id(request: &ProviderRequest) -> Option<&str> {
+    request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+fn clamp_prompt_cache_key(key: &str) -> String {
+    key.chars().take(64).collect()
+}
+
+fn push_easy_assistant(
+    message: &dx_core::Message,
+    text: &str,
+    input: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    pending: &mut HashMap<String, String>,
+    ordinal: &mut u64,
+) -> Result<(), ProviderError> {
+    if !text.is_empty() {
+        // A local transcript has no remote message ID, so use the
+        // documented easy-input message with assistant role.
+        input.push(json!({"role":"assistant","content":text}));
+    }
+    for call in message.tool_calls() {
+        let original = call.id.as_str();
+        let id = normalize_call_id(original, seen, ordinal);
+        if pending.insert(original.to_owned(), id.clone()).is_some() {
+            return Err(ProviderError::Other(
+                "duplicate pending tool call in local history".into(),
+            ));
+        }
+        input.push(json!({"type":"function_call","call_id":id,"namespace":NAMESPACE,"name":call.name,"arguments":call.arguments.to_string()}));
+    }
+    Ok(())
+}
+
+fn normalize_call_id(original: &str, seen: &mut HashSet<String>, ordinal: &mut u64) -> String {
+    let mut id = original.to_owned();
+    while !id.starts_with("call_") || !valid_call_id(&id) || !seen.insert(id.clone()) {
+        let mut hasher = Sha256::new();
+        hasher.update(ordinal.to_le_bytes());
+        hasher.update(original.as_bytes());
+        id = "call_".to_owned();
+        for byte in &hasher.finalize()[..24] {
+            use std::fmt::Write;
+            let _ = write!(id, "{byte:02x}");
+        }
+        *ordinal += 1;
+    }
+    id
+}
+
+struct ContinuationPlan {
+    items: Vec<Value>,
+    function_indices: Vec<usize>,
+}
+
+fn continuation_plan(
+    message: &dx_core::Message,
+    continuation: &dx_core::Continuation,
+) -> Option<ContinuationPlan> {
+    let payload = continuation.payload.as_object()?;
+    if let Some(version) = payload.get("v")
+        && version.as_u64() != Some(1)
+    {
+        return None;
+    }
+    let items = payload.get("items")?.as_array()?;
+    if items.is_empty() {
+        return None;
     }
 
-    let mut end = max_bytes;
-    while !input.is_char_boundary(end) {
-        end -= 1;
+    let message_text = message.text();
+    let tool_calls: Vec<_> = message.tool_calls().collect();
+    let mut matched_tools = vec![false; tool_calls.len()];
+    let mut seen_call_ids = HashSet::new();
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut function_indices = Vec::new();
+    let mut message_entries: Vec<(usize, Option<&str>)> = Vec::new();
+
+    for item in items {
+        let object = item.as_object()?;
+        match object.get("type")?.as_str()? {
+            "reasoning" => {
+                let id = nonempty_str(object, "id")?;
+                let encrypted_content = nonempty_str(object, "encrypted_content")?;
+                let summary = sanitize_summary(object.get("summary"), false)?;
+                if let Some(status) = object.get("status")
+                    && status.as_str() != Some("completed")
+                {
+                    return None;
+                }
+                let mut wire = serde_json::Map::new();
+                wire.insert("type".to_owned(), json!("reasoning"));
+                wire.insert("id".to_owned(), Value::String(id.to_owned()));
+                wire.insert(
+                    "encrypted_content".to_owned(),
+                    Value::String(encrypted_content.to_owned()),
+                );
+                wire.insert("summary".to_owned(), Value::Array(summary));
+                wire.insert("status".to_owned(), json!("completed"));
+                parsed.push(Value::Object(wire));
+            }
+            "message" => {
+                let id = nonempty_str(object, "id")?;
+                let phase = match object.get("phase") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(phase)) if !phase.is_empty() => Some(phase.as_str()),
+                    Some(_) => return None,
+                };
+                if let Some(status) = object.get("status")
+                    && status.as_str() != Some("completed")
+                {
+                    return None;
+                }
+                let text = match object.get("text") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    Some(_) => return None,
+                };
+                let mut wire = serde_json::Map::new();
+                wire.insert("type".to_owned(), json!("message"));
+                wire.insert("role".to_owned(), json!("assistant"));
+                wire.insert(
+                    "content".to_owned(),
+                    json!([{"type":"output_text","text": text.unwrap_or_default(),"annotations":[]}]),
+                );
+                wire.insert("status".to_owned(), json!("completed"));
+                wire.insert("id".to_owned(), Value::String(id.to_owned()));
+                if let Some(phase) = phase {
+                    wire.insert("phase".to_owned(), Value::String(phase.to_owned()));
+                }
+                message_entries.push((parsed.len(), text));
+                parsed.push(Value::Object(wire));
+            }
+            "function_call" => {
+                let id = nonempty_str(object, "id")?;
+                let call_id = nonempty_str(object, "call_id")?;
+                let name = nonempty_str(object, "name")?;
+                let arguments = object.get("arguments")?.as_str()?;
+                let parsed_arguments = parse_arguments(arguments, invalid_stored_arguments).ok()?;
+                let namespace = match object.get("namespace") {
+                    None | Some(Value::Null) => NAMESPACE,
+                    Some(Value::String(namespace)) if namespace == NAMESPACE => namespace.as_str(),
+                    Some(_) => return None,
+                };
+                if let Some(status) = object.get("status")
+                    && status.as_str() != Some("completed")
+                {
+                    return None;
+                }
+                if !seen_call_ids.insert(call_id) {
+                    return None;
+                }
+                let found = tool_calls.iter().enumerate().find(|(position, call)| {
+                    !matched_tools[*position]
+                        && call.id.as_str() == call_id
+                        && call.name.as_str() == name
+                        && call.arguments == parsed_arguments
+                });
+                let position = found?.0;
+                matched_tools[position] = true;
+                function_indices.push(parsed.len());
+                let mut wire = serde_json::Map::new();
+                wire.insert("type".to_owned(), json!("function_call"));
+                wire.insert("id".to_owned(), Value::String(id.to_owned()));
+                wire.insert("call_id".to_owned(), Value::String(call_id.to_owned()));
+                wire.insert("status".to_owned(), json!("completed"));
+                wire.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+                wire.insert("name".to_owned(), Value::String(name.to_owned()));
+                wire.insert("arguments".to_owned(), Value::String(arguments.to_owned()));
+                parsed.push(Value::Object(wire));
+            }
+            _ => return None,
+        }
     }
 
-    &input[..end]
+    if function_indices.len() != tool_calls.len() {
+        return None;
+    }
+    if matched_tools.iter().any(|matched| !matched) {
+        return None;
+    }
+
+    if message_entries.is_empty() {
+        if !message_text.is_empty() {
+            return None;
+        }
+    } else {
+        let all_have_text = message_entries.iter().all(|(_, text)| text.is_some());
+        if all_have_text {
+            let mut remaining = message_text.as_str();
+            for (_, text) in &message_entries {
+                let text = (*text).expect("all message entries have text");
+                if !remaining.starts_with(text) {
+                    return None;
+                }
+                remaining = &remaining[text.len()..];
+            }
+            if !remaining.is_empty() {
+                return None;
+            }
+        } else if message_entries.len() == 1 {
+            let (index, text) = message_entries[0];
+            if text.is_some() {
+                return None;
+            }
+            if let Value::Object(object) = &mut parsed[index]
+                && let Some(Value::Array(content)) = object.get_mut("content")
+                && let Some(Value::Object(part)) = content.first_mut()
+            {
+                part.insert("text".to_owned(), Value::String(message_text.to_owned()));
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    Some(ContinuationPlan {
+        items: parsed,
+        function_indices,
+    })
+}
+
+/// Keep only `summary_text` entries from a stored or wire reasoning summary.
+///
+/// `skip_non_objects` decides how a non-object entry is handled: `true` skips
+/// it and keeps the remaining parts, while `false` invalidates the summary.
+pub(crate) fn sanitize_summary(
+    summary: Option<&Value>,
+    skip_non_objects: bool,
+) -> Option<Vec<Value>> {
+    let Some(summary) = summary else {
+        return Some(Vec::new());
+    };
+    if summary.is_null() {
+        return Some(Vec::new());
+    }
+    let parts = summary.as_array()?;
+    let mut sanitized = Vec::new();
+    for part in parts {
+        let Some(object) = part.as_object() else {
+            if !skip_non_objects {
+                return None;
+            }
+            continue;
+        };
+        if !object
+            .get("type")
+            .is_none_or(|kind| kind.is_null() || kind == "summary_text")
+        {
+            continue;
+        }
+        if let Some(text) = object.get("text").and_then(Value::as_str) {
+            sanitized.push(json!({ "type": "summary_text", "text": text }));
+        }
+    }
+    Some(sanitized)
+}
+
+fn nonempty_str<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    object.get(key)?.as_str().filter(|value| !value.is_empty())
+}
+
+fn emit_continuation(
+    plan: ContinuationPlan,
+    input: &mut Vec<Value>,
+    seen: &mut HashSet<String>,
+    pending: &mut HashMap<String, String>,
+    ordinal: &mut u64,
+) -> Result<(), ProviderError> {
+    let mut functions = plan.function_indices.into_iter().peekable();
+    for (index, mut item) in plan.items.into_iter().enumerate() {
+        if functions.peek().copied() == Some(index) {
+            functions.next();
+            let slot = match &mut item {
+                Value::Object(object) => match object.get_mut("call_id") {
+                    Some(Value::String(slot)) => slot,
+                    _ => {
+                        return Err(ProviderError::Other(
+                            "stored continuation function call lost its call id".into(),
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(ProviderError::Other(
+                        "stored continuation function call lost its call id".into(),
+                    ));
+                }
+            };
+            let original = std::mem::take(slot);
+            let wire = normalize_call_id(&original, seen, ordinal);
+            if pending.insert(original, wire.clone()).is_some() {
+                return Err(ProviderError::Other(
+                    "duplicate pending tool call in local history".into(),
+                ));
+            }
+            *slot = wire;
+        }
+        input.push(item);
+    }
+    Ok(())
+}
+
+fn invalid_stored_arguments() -> ProviderError {
+    ProviderError::MalformedStream("invalid stored function arguments".into())
+}
+
+/// Parse function-call arguments as a JSON object, mapping malformed or
+/// non-object JSON through the caller's error constructor.
+pub(crate) fn parse_arguments(
+    input: &str,
+    invalid: impl FnOnce() -> ProviderError,
+) -> Result<Value, ProviderError> {
+    serde_json::from_str::<Value>(input)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(invalid)
 }
 
 #[cfg(test)]
@@ -166,7 +468,7 @@ mod tests {
     use dx_core::tool::{ToolCall, ToolResult, ToolSpec, ToolStatus};
     use serde_json::json;
 
-    use super::body;
+    use super::{PROVIDER_ID, body};
 
     const SYSTEM_BASE: &str = "You are dx, a coding agent.";
     const SUMMARY_MARKER: &str = "[earlier conversation summary]\n";
@@ -253,6 +555,64 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_reasoning_summary_matrix() {
+        let cases = [
+            (ReasoningEffort::Default, None, json!({"summary": "auto"})),
+            (ReasoningEffort::Off, None, json!({"effort": "none"})),
+            (
+                ReasoningEffort::Minimal,
+                None,
+                json!({"effort": "minimal", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::Low,
+                None,
+                json!({"effort": "low", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::Medium,
+                None,
+                json!({"effort": "medium", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::High,
+                None,
+                json!({"effort": "high", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::XHigh,
+                None,
+                json!({"effort": "xhigh", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::Max,
+                None,
+                json!({"effort": "max", "summary": "auto"}),
+            ),
+            (
+                ReasoningEffort::High,
+                Some("catalog-spelling"),
+                json!({"effort": "catalog-spelling", "summary": "auto"}),
+            ),
+        ];
+
+        for (effort, value, expected) in cases {
+            let mut prompt = request();
+            prompt.reasoning = effort;
+            prompt.reasoning_value = value.map(str::to_owned);
+
+            let body = body(&prompt).unwrap();
+
+            assert_eq!(
+                body["reasoning"], expected,
+                "{effort:?} with {value:?} sent the wrong reasoning field"
+            );
+            assert_eq!(body["store"], json!(false));
+            assert_eq!(body["stream"], json!(true));
+        }
+    }
+
+    #[test]
     fn metrics_context_partition() {
         let image_bytes = vec![0xab; 48 * 1024];
         let (_file, image, image_url) = stored_image_with_bytes(&image_bytes);
@@ -283,14 +643,18 @@ mod tests {
         let body = body(&prompt).unwrap();
 
         // Verify the test really exercised this dialect's wire fields.
-        assert_eq!(body["instructions"], json!(system));
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"][0],
+            json!({"role": "developer", "content": system})
+        );
         assert_eq!(body["tools"][0]["type"], json!("namespace"));
         assert_eq!(body["tools"][0]["tools"][0]["name"], json!(TOOL_NAME));
-        assert_eq!(body["input"][0]["role"], json!("user"));
-        assert_eq!(body["input"][0]["content"][1]["type"], json!("input_image"));
-        assert_eq!(body["input"][1]["role"], json!("assistant"));
-        assert_eq!(body["input"][2]["type"], json!("function_call"));
-        assert_eq!(body["input"][3]["type"], json!("function_call_output"));
+        assert_eq!(body["input"][1]["role"], json!("user"));
+        assert_eq!(body["input"][1]["content"][1]["type"], json!("input_image"));
+        assert_eq!(body["input"][2]["role"], json!("assistant"));
+        assert_eq!(body["input"][3]["type"], json!("function_call"));
+        assert_eq!(body["input"][4]["type"], json!("function_call_output"));
 
         let before = serde_json::to_string(&body).unwrap();
         let counts = context::chatgpt(&body);
@@ -381,7 +745,14 @@ mod tests {
 
         let body = body(&prompt).unwrap();
 
-        assert_eq!(body["input"][0]["role"], json!("developer"));
+        assert_eq!(
+            body["input"][0],
+            json!({"role": "developer", "content": SYSTEM_BASE})
+        );
+        assert_eq!(
+            body["input"][1],
+            json!({"role": "developer", "content": summary})
+        );
 
         let counts = context::chatgpt(&body);
 
@@ -411,7 +782,7 @@ mod tests {
             large_before,
             "classification must not change the wire body"
         );
-        assert_eq!(large_body["input"][2]["output"], json!(large));
+        assert_eq!(large_body["input"][3]["output"], json!(large));
         assert!(
             large_body.get("context").is_none(),
             "classification must not add fields to the wire body"
@@ -427,6 +798,237 @@ mod tests {
             tool_results_percent(&large_counts.estimate(1, 1))
                 > tool_results_percent(&small_counts.estimate(1, 1)),
             "a larger tool result must raise its share"
+        );
+    }
+    #[test]
+    fn chatgpt_request_places_prompt_and_cache_fields() {
+        let mut req = request();
+        req.session_id = Some(
+            "  stable-session-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ  "
+                .into(),
+        );
+        req.reasoning = ReasoningEffort::High;
+
+        let wire = super::body(&req).unwrap();
+
+        assert!(wire.get("instructions").is_none());
+        assert_eq!(
+            wire["input"][0],
+            json!({"role": "developer", "content": SYSTEM_BASE})
+        );
+        assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
+        let key = wire["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(key.chars().count(), 64);
+        assert!(!key.starts_with("dx:"), "{key:?}");
+        assert_eq!(key, &req.session_id.as_deref().unwrap().trim()[..64]);
+
+        // Empty or whitespace system prompts add no developer item.
+        for empty in ["", "   \n\t "] {
+            req.system = empty.into();
+            req.messages = vec![Message::user_text(USER_TEXT)].into();
+            let wire = super::body(&req).unwrap();
+            assert_eq!(wire["input"][0]["role"], json!("user"));
+            assert!(
+                wire["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["role"] != json!("developer"))
+            );
+        }
+
+        // A system-role message remains its own developer item after the
+        // stable leading prompt.
+        req.system = SYSTEM_BASE.into();
+        req.messages = vec![
+            Message::system_text("summary update"),
+            Message::user_text(USER_TEXT),
+        ]
+        .into();
+        let wire = super::body(&req).unwrap();
+        assert_eq!(wire["input"][0]["role"], json!("developer"));
+        assert_eq!(wire["input"][0]["content"], json!(SYSTEM_BASE));
+        assert_eq!(wire["input"][1]["role"], json!("developer"));
+        assert_eq!(wire["input"][1]["content"], json!("summary update"));
+
+        // `off` asks for no reasoning, so encrypted reasoning is not included.
+        req.reasoning = ReasoningEffort::Off;
+        assert!(super::body(&req).unwrap().get("include").is_none());
+        for reasoning in [
+            ReasoningEffort::Default,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            req.reasoning = reasoning;
+            assert_eq!(
+                super::body(&req).unwrap()["include"],
+                json!(["reasoning.encrypted_content"]),
+                "{reasoning:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_cache_key_tracks_session_id_and_cache_policy() {
+        let mut req = request();
+
+        assert!(
+            body(&req).unwrap().get("prompt_cache_key").is_none(),
+            "missing session id omits prompt_cache_key"
+        );
+
+        req.session_id = Some("  sess-abc  ".into());
+        assert_eq!(body(&req).unwrap()["prompt_cache_key"], json!("sess-abc"));
+
+        req.session_id = Some("   ".into());
+        assert!(
+            body(&req).unwrap().get("prompt_cache_key").is_none(),
+            "blank session id omits prompt_cache_key"
+        );
+
+        req.session_id = Some("  sess-abc  ".into());
+        req.cache_policy = dx_core::CachePolicy::Disable;
+        assert!(
+            body(&req).unwrap().get("prompt_cache_key").is_none(),
+            "disabled cache policy omits prompt_cache_key"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_key_is_capped_to_64_chars_on_a_char_boundary() {
+        let mut req = request();
+        // A multi-byte tail proves the cap counts chars and cuts UTF-8 safely.
+        req.session_id = Some(format!("{}{}", "a".repeat(60), "\u{00e9}".repeat(10)));
+        req.cache_policy = dx_core::CachePolicy::Default;
+
+        let body = super::body(&req).unwrap();
+        let key = body["prompt_cache_key"].as_str().unwrap();
+
+        assert_eq!(key.chars().count(), 64, "{key:?}");
+        assert!(key.starts_with("aaaa"), "{key:?}");
+        assert!(!key.starts_with("dx:"), "{key:?}");
+        assert!(key.is_char_boundary(key.len()), "{key:?}");
+    }
+
+    #[test]
+    fn continuation_replay_many_payloads_builds_wire_items_directly() {
+        use dx_core::Continuation;
+        use dx_core::content::Content;
+
+        const ROUNDS: usize = 64;
+        let mut messages = vec![Message::user_text(USER_TEXT)];
+        for index in 0..ROUNDS {
+            let call = ToolCall::new(
+                format!("call_{index}"),
+                TOOL_NAME,
+                json!({ "path": format!("src/{index}.rs") }),
+            );
+            let encrypted = format!("encrypted-{index}-{}", "x".repeat(256));
+            let payload = json!({
+                "v": 1,
+                "items": [
+                    {
+                        "type": "reasoning",
+                        "id": format!("rs_{index}"),
+                        "encrypted_content": encrypted,
+                        "summary": [
+                            {"type": "summary_text", "text": format!("thought {index}")},
+                            {"type": "ignored", "text": "MUST-NOT-REPLAY"}
+                        ],
+                        "status": "completed",
+                        "content": [{"type": "reasoning_text", "text": "RAW-NOT-REPLAY"}]
+                    },
+                    {
+                        "type": "message",
+                        "id": format!("msg_{index}"),
+                        "status": "completed",
+                        "text": format!("answer {index}"),
+                        "phase": "final_answer"
+                    },
+                    {
+                        "type": "function_call",
+                        "id": format!("fc_{index}"),
+                        "call_id": call.id.as_str(),
+                        "name": TOOL_NAME,
+                        "arguments": call.arguments.to_string(),
+                        "status": "completed"
+                    }
+                ]
+            });
+            let continuation = Continuation::new(PROVIDER_ID, "gpt-5-mini", payload);
+            let assistant = Message::assistant(vec![
+                Content::text(format!("answer {index}")),
+                Content::ToolCall(call.clone()),
+                Content::continuation(continuation),
+            ]);
+            let plan = super::continuation_plan(
+                &assistant,
+                assistant.continuation().expect("stored continuation"),
+            )
+            .expect("continuation plan");
+            assert_eq!(plan.items.len(), 3);
+            assert_eq!(plan.function_indices, vec![2]);
+            assert_eq!(
+                plan.items[0]["summary"],
+                json!([{"type": "summary_text", "text": format!("thought {index}")}])
+            );
+            assert_eq!(plan.items[0]["encrypted_content"], json!(encrypted));
+            assert_eq!(plan.items[2]["namespace"], json!("dx"));
+
+            messages.push(assistant);
+            messages.push(Message::tool_results([ToolResult::new(
+                &call,
+                ToolStatus::Ok,
+                format!("result {index}"),
+                false,
+            )]));
+        }
+
+        let mut req = request();
+        req.messages = messages.into();
+        let wire = body(&req).unwrap();
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2 + ROUNDS * 4);
+
+        for index in 0..ROUNDS {
+            let base = 2 + index * 4;
+            assert_eq!(input[base]["type"], json!("reasoning"));
+            assert_eq!(input[base]["id"], json!(format!("rs_{index}")));
+            assert_eq!(
+                input[base]["encrypted_content"],
+                json!(format!("encrypted-{index}-{}", "x".repeat(256)))
+            );
+            assert_eq!(
+                input[base]["summary"],
+                json!([{"type": "summary_text", "text": format!("thought {index}")}])
+            );
+            assert_eq!(input[base + 1]["type"], json!("message"));
+            assert_eq!(input[base + 1]["id"], json!(format!("msg_{index}")));
+            assert_eq!(
+                input[base + 1]["content"],
+                json!([{"type": "output_text", "text": format!("answer {index}"), "annotations": []}])
+            );
+            assert_eq!(input[base + 1]["phase"], json!("final_answer"));
+            assert_eq!(input[base + 2]["type"], json!("function_call"));
+            assert_eq!(input[base + 2]["id"], json!(format!("fc_{index}")));
+            assert_eq!(input[base + 2]["call_id"], json!(format!("call_{index}")));
+            assert_eq!(input[base + 2]["namespace"], json!("dx"));
+            assert_eq!(input[base + 2]["status"], json!("completed"));
+            assert_eq!(input[base + 3]["type"], json!("function_call_output"));
+            assert_eq!(input[base + 3]["call_id"], json!(format!("call_{index}")));
+            assert_eq!(input[base + 3]["output"], json!(format!("result {index}")));
+        }
+        let rendered = wire.to_string();
+        assert!(!rendered.contains("MUST-NOT-REPLAY"));
+        assert!(!rendered.contains("RAW-NOT-REPLAY"));
+        assert_eq!(
+            rendered.matches("encrypted-63-").count(),
+            1,
+            "stored reasoning payload must be emitted once"
         );
     }
 }

@@ -72,6 +72,14 @@ impl UsageRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningRecord {
     pub text: String,
+    /// Reasoning block ordinal within its turn, including blocks whose text was
+    /// whitespace and therefore dropped from replay.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub block: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +93,13 @@ pub struct CompactionRecord {
 
 #[async_trait]
 pub trait AgentJournal: Send + Sync {
+    /// Mark the turn subsequent records belong to. Implementations that store
+    /// turn identity stamp their records with it; others ignore it.
+    fn begin_turn(&self, _turn: u64) {}
+
+    /// Clear the active turn once its terminal event was published.
+    fn end_turn(&self, _turn: u64) {}
+
     async fn record_message(&self, message: &Message) -> Result<(), JournalError>;
 
     /// Record display-only reasoning for transcript replay.

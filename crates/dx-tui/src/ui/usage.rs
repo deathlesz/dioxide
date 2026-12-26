@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use dx_core::metrics::{ContextBucket, Purpose, ToolBreakdown, UsageSnapshotV1, UsageTotalsV1};
-use dx_core::usage::{Decimal, Total};
+use dx_core::usage::{Decimal, Total, format_usd};
 
 use crate::bridge::{LimitStatus, LimitUnit, LimitsView};
 use crate::state::{AppState, UsagePanelData, UsagePanelScope, UsageSection};
@@ -18,7 +18,7 @@ mod history;
 pub(super) fn panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     // panel_frame reserves a left rail when more than one cell is available.
     let width = usize::from(width.saturating_sub(u16::from(width > 1)));
-    let theme = state.theme;
+    let theme = super::tinted_theme(state);
     let panel = &state.overlays.usage;
     let full_body = build_body(panel, &state.catalog.models, theme, width);
     let mut body = Vec::new();
@@ -68,7 +68,10 @@ pub(super) fn panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPa
     let hint = if panel.section == UsageSection::History && panel.scope == UsagePanelScope::AllTime
     {
         match width {
-            72.. => "[ previous week · ] next week · t today · s scope · ↑↓ scroll · Esc close",
+            90.. => {
+                "[ previous week · ] next week · t today · s scope · PgUp/PgDn page · ↑↓ scroll · Esc close"
+            }
+            62.. => "[ ] week · t today · s scope · PgUp/PgDn page · ↑↓ · Esc close",
             43.. => "[ ] week · t today · s scope · ↑↓ · Esc",
             _ => "[ ] week · t today · Esc",
         }
@@ -95,7 +98,8 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
     }
 
     parts.extend([
-        "Tab/←→ page".to_owned(),
+        "Tab/←→ section".to_owned(),
+        "PgUp/PgDn page".to_owned(),
         "s scope".to_owned(),
         "↑↓ scroll".to_owned(),
         "Esc close".to_owned(),
@@ -107,10 +111,16 @@ fn hint_line(width: usize, total_lines: usize, scroll: usize, budget: usize) -> 
         return full;
     }
 
-    let medium = "s scope · Tab/←→ · ↑↓ scroll · Esc close";
+    let medium = "Tab/←→ section · PgUp/PgDn page · s scope · ↑↓ · Esc close";
 
     if Span::raw(medium).width() <= width {
         return medium.to_owned();
+    }
+
+    let sections = "Tab/←→ section · ↑↓ · s scope · Esc close";
+
+    if Span::raw(sections).width() <= width {
+        return sections.to_owned();
     }
 
     let short = "s scope · ↑↓ · Esc close";
@@ -176,6 +186,14 @@ fn push_limits(
     let limits = &panel.limits;
     let provider = match limits.route.as_deref() {
         Some("openrouter") => return,
+        Some(dx_core::route::CHATGPT) => {
+            lines.push(Line::styled(
+                elide("Provider usage unavailable", width),
+                Style::default().fg(theme.warning),
+            ));
+
+            return;
+        }
         Some(route) => dx_core::route::display_name(route),
         _ => "Subscription",
     };
@@ -235,26 +253,45 @@ fn push_limits(
                     LimitStatus::Unknown => "  unknown",
                     LimitStatus::Ok => "",
                 };
-                let mut row = format!("{name:<7}  ");
-                if show_bars && let Some(percent) = used {
-                    row.push_str(&meter(percent.into(), 100));
-                    row.push_str("  ");
-                }
-                row.push_str(&amount);
-                row.push_str(warning);
-                let color = if warning.is_empty() {
+                let prefix = format!("{name:<7}  ");
+                let meter_text = if show_bars && let Some(percent) = used {
+                    meter(percent.into(), 100)
+                } else {
+                    String::new()
+                };
+                let meter_gap = if meter_text.is_empty() { 0 } else { 2 };
+                let mut suffix = format!("{amount}{warning}");
+                let suffix_color = if warning.is_empty() {
                     theme.fg
                 } else {
                     theme.warning
                 };
                 let reset = window.reset_at.map(|at| reset_label(at, now));
                 if let Some(reset) = reset
-                    && Span::raw(&row).width() + 2 + reset.len() <= width
+                    && Span::raw(&prefix).width()
+                        + Span::raw(&meter_text).width()
+                        + meter_gap
+                        + Span::raw(&suffix).width()
+                        + 2
+                        + Span::raw(&reset).width()
+                        <= width
                 {
-                    row.push_str("  ");
-                    row.push_str(&reset);
+                    suffix.push_str("  ");
+                    suffix.push_str(&reset);
                 }
-                lines.push(Line::styled(elide(&row, width), Style::default().fg(color)));
+                let remaining = width.saturating_sub(
+                    Span::raw(&prefix).width() + Span::raw(&meter_text).width() + meter_gap,
+                );
+                let mut spans = vec![Span::styled(prefix, Style::default().fg(suffix_color))];
+                if !meter_text.is_empty() {
+                    spans.push(Span::styled(meter_text, Style::default().fg(theme.accent)));
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    elide(&suffix, remaining),
+                    Style::default().fg(suffix_color),
+                ));
+                lines.push(Line::from(spans));
             }
             return;
         }
@@ -273,22 +310,12 @@ fn usd_amount_text(window: &crate::bridge::LimitWindow) -> String {
     match (spend, limit) {
         (spend, Some(limit)) => format!(
             "{} / {}",
-            spend.map(render_usd).unwrap_or_else(|| "—".to_owned()),
-            render_usd(limit)
+            spend.map(format_usd).unwrap_or_else(|| "—".to_owned()),
+            format_usd(limit)
         ),
-        (Some(spend), None) => format!("{} spent (uncapped)", render_usd(spend)),
+        (Some(spend), None) => format!("{} spent (uncapped)", format_usd(spend)),
         (None, _) => "—".to_owned(),
     }
-}
-
-/// Render a USD amount: three digits below a cent so tiny spends stay visible.
-fn render_usd(value: Decimal) -> String {
-    let digits = if value > Decimal::zero() && value < Decimal::CENT {
-        3
-    } else {
-        2
-    };
-    format!("${}", value.render_fixed(digits))
 }
 
 fn push_snapshot(
@@ -990,14 +1017,9 @@ fn total_count(total: &Total<u64>) -> String {
 fn total_money(total: &Total<Decimal>) -> String {
     match total.value() {
         Some(value) => {
-            let digits = if value > Decimal::zero() && value < Decimal::CENT {
-                3
-            } else {
-                2
-            };
             let marker = if total.is_partial() { "+" } else { "" };
 
-            format!("${}{marker}", value.render_fixed(digits))
+            format!("{}{marker}", format_usd(value))
         }
         None => "—".to_owned(),
     }
@@ -1073,6 +1095,10 @@ mod tests {
                 "width {width} was too narrow for {hint:?}"
             );
             assert!(hint.contains("Esc close"), "width {width}: {hint:?}");
+            if width >= 63 {
+                assert!(hint.contains("Tab/←→ section"), "width {width}: {hint:?}");
+                assert!(hint.contains("PgUp/PgDn page"), "width {width}: {hint:?}");
+            }
         }
     }
 }

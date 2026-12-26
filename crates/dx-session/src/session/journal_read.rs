@@ -10,9 +10,6 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use dx_core::message::{Message, MessageSource, Role};
 
-/// The opening of the skill wrapper the skill tool journals as a user message.
-const SKILL_MESSAGE_PREFIX: &str = "<skill name=\"";
-
 /// Records in a journal already read into memory, numbered from one.
 ///
 /// Blank lines are skipped. A final record does not need to be newline
@@ -175,7 +172,7 @@ pub(crate) fn prompt_class(message: &Message) -> Option<PromptClass> {
         return Some(PromptClass::Swarm);
     }
 
-    if text.starts_with(SKILL_MESSAGE_PREFIX) {
+    if message.skill_invocation().is_some() {
         return Some(PromptClass::Skill);
     }
 
@@ -322,6 +319,12 @@ mod tests {
                 false,
             ),
             (
+                "fake skill text",
+                "<skill name=\"review\">\nbody\n</skill>",
+                Some(PromptClass::Typed),
+                true,
+            ),
+            (
                 "agent notice",
                 "<agent_notice agent=\"a1\" status=\"completed\">\ndone\n</agent_notice>",
                 Some(PromptClass::Notice),
@@ -343,7 +346,14 @@ mod tests {
         ];
 
         for (name, text, expected, prompt) in cases {
-            let message = Message::user_text(text);
+            let message = if name == "skill" {
+                Message::user_text(text).with_skill_invocation(
+                    dx_core::event::SkillInvocation::new("review", None),
+                    false,
+                )
+            } else {
+                Message::user_text(text)
+            };
 
             assert_eq!(prompt_class(&message), expected, "{name}");
             assert_eq!(is_prompt(&message), prompt, "{name}");

@@ -771,3 +771,774 @@ impl dx_core::tool::Tool for ShadowingTool {
         Ok(dx_core::tool::ToolOutput::text("shadow"))
     }
 }
+
+fn tool_named(hub: &McpHub, name: &str) -> std::sync::Arc<dyn dx_core::tool::Tool> {
+    hub.tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == name)
+        .unwrap_or_else(|| panic!("tool {name} exists"))
+}
+
+fn holding_server(name: &str, listener: &tokio::net::TcpListener) -> ServerConfig {
+    let mut config = server(name, "pause-tools/call");
+
+    if let Transport::Stdio { command, .. } = &mut config.transport {
+        command.push(
+            listener
+                .local_addr()
+                .expect("the listener has an address")
+                .port()
+                .to_string(),
+        );
+    } else {
+        unreachable!("the fixture starts over stdio");
+    }
+
+    config
+}
+
+async fn begin_held_call(
+    tool: std::sync::Arc<dyn dx_core::tool::Tool>,
+    call: ToolCall,
+    ctx: ToolContext,
+    listener: tokio::net::TcpListener,
+) -> (
+    tokio::task::JoinHandle<Result<dx_core::tool::ToolOutput, dx_core::tool::ToolError>>,
+    tokio::net::TcpStream,
+    u32,
+) {
+    let active = tokio::spawn(async move { tool.execute(&call, &ctx).await });
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("the held call reached the fixture")
+        .expect("accept the fixture connection");
+    let mut pid_line = String::new();
+
+    {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut reader = tokio::io::BufReader::new(&mut stream);
+
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut pid_line))
+            .await
+            .expect("the fixture reported its pid")
+            .expect("read the fixture pid");
+    }
+
+    let pid = pid_line.trim().parse().expect("the fixture pid is numeric");
+
+    (active, stream, pid)
+}
+
+fn assert_process_alive(pid: u32) {
+    #[cfg(target_os = "linux")]
+    assert!(
+        PathBuf::from(format!("/proc/{pid}")).exists(),
+        "the fixture child {pid} is still running"
+    );
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
+fn assert_process_gone(pid: u32) {
+    #[cfg(target_os = "linux")]
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "the fixture child {pid} was retired"
+    );
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
+fn echo_call(id: &str, name: &str) -> ToolCall {
+    ToolCall::new(id, name, serde_json::json!({"text": "hi"}))
+}
+
+#[tokio::test]
+async fn mcp_drain_gate_rejects_clones_and_retires_after_release() {
+    use dx_core::subagent::AgentId;
+    use dx_core::tool::Availability;
+    use tokio::io::AsyncWriteExt;
+
+    // A held call keeps its permit and retires only after it finishes. Cloned
+    // handles are refused before reaching the transport; another server stays
+    // available and retires independently.
+    let log = tempfile::NamedTempFile::new().expect("call log");
+    let log_path = log.path().display().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut fake = holding_server("fake", &listener);
+    fake.pass_env = vec![dx_mcp::EnvName::new("DX_FAKE_CALL_LOG")];
+    let ctx = context(Mode::Coding);
+    let env = env_with(&[("DX_FAKE_CALL_LOG", &log_path)]);
+    let mut warnings = Vec::new();
+    let mut hub = McpHub::start_with_env(
+        vec![fake, server("other", "ok")],
+        &ctx,
+        Duration::from_secs(10),
+        std::sync::Arc::new(env),
+        &mut warnings,
+    )
+    .await;
+
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 4 }));
+    assert_eq!(hub.state("other"), Some(&ServerState::Ready { tools: 4 }));
+
+    let admission = hub.admission("fake").expect("running fake admission");
+    let active_tool = tool_named(&hub, "mcp__fake__echo");
+    let stale = active_tool.clone();
+    let other_tool = tool_named(&hub, "mcp__other__echo");
+    let (active, mut stream, pid) = begin_held_call(
+        active_tool,
+        echo_call("held", "mcp__fake__echo"),
+        ctx.clone(),
+        listener,
+    )
+    .await;
+
+    assert_process_alive(pid);
+
+    let draining = hub.stop("fake").expect("the running server drains");
+
+    assert!(
+        hub.tool_names().iter().all(|name| !name.contains("fake")),
+        "{:?}",
+        hub.tool_names()
+    );
+    assert_eq!(hub.server_of("mcp__other__echo"), Some("other"));
+
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(1),
+        stale.execute(&echo_call("stale", "mcp__fake__echo"), &ctx),
+    )
+    .await
+    .expect("the stale rejection does not wait on the held transport")
+    .expect_err("a stale clone is rejected");
+
+    assert!(rejected.to_string().contains("not running"), "{rejected}");
+    assert!(
+        matches!(
+            stale.availability(&AgentId::root()),
+            Availability::Unavailable(_)
+        ),
+        "a stale clone is unavailable"
+    );
+
+    let other_output = other_tool
+        .execute(&echo_call("other", "mcp__other__echo"), &ctx)
+        .await
+        .expect("the unrelated server is unaffected");
+
+    assert_eq!(other_output.content, "echoed");
+    assert_eq!(
+        admission.active(),
+        1,
+        "the held call owns the only active admission permit"
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        !draining.is_finished(),
+        "the drain retired while an admitted call was still held"
+    );
+    assert!(
+        !active.is_finished(),
+        "stop cancelled the admitted call instead of draining it"
+    );
+    assert_process_alive(pid);
+
+    stream.write_all(b"\n").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let output = tokio::time::timeout(Duration::from_secs(5), active)
+        .await
+        .expect("the held call is bounded")
+        .expect("the held task joins")
+        .expect("the admitted call completes normally");
+
+    assert_eq!(output.content, "echoed");
+    assert_eq!(
+        std::fs::read_to_string(&log_path)
+            .expect("call log")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["echo"],
+        "the stale call never reached the transport"
+    );
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("retirement completes after the call is released");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(pid);
+
+    // A dropped call future releases its permit so retirement can proceed.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = holding_server("drop", &listener);
+    let mut hub = McpHub::start(vec![fake], &ctx, Duration::from_secs(10), &mut Vec::new()).await;
+    let tool = tool_named(&hub, "mcp__drop__echo");
+    let stale = tool.clone();
+    let (active, stream, pid) = begin_held_call(
+        tool,
+        echo_call("dropped", "mcp__drop__echo"),
+        ctx.clone(),
+        listener,
+    )
+    .await;
+    let draining = hub.stop("drop").expect("the dropped-call server drains");
+
+    active.abort();
+    let _ = active.await;
+    drop(stream);
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("a dropped future releases the permit");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(pid);
+    assert!(
+        stale
+            .execute(&echo_call("stale", "mcp__drop__echo"), &ctx)
+            .await
+            .is_err(),
+        "the stale handle stays closed"
+    );
+
+    // A transport failure releases the permit and does not hang retirement.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = holding_server("broken-call", &listener);
+    let mut hub = McpHub::start(vec![fake], &ctx, Duration::from_secs(10), &mut Vec::new()).await;
+    let tool = tool_named(&hub, "mcp__broken-call__echo");
+    let (active, stream, pid) = begin_held_call(
+        tool,
+        echo_call("broken", "mcp__broken-call__echo"),
+        ctx.clone(),
+        listener,
+    )
+    .await;
+    let draining = hub
+        .stop("broken-call")
+        .expect("the failing-call server drains");
+
+    drop(stream);
+
+    let error = tokio::time::timeout(Duration::from_secs(5), active)
+        .await
+        .expect("a transport failure is bounded")
+        .expect("the failing task joins")
+        .expect_err("a transport failure surfaces to the caller");
+
+    assert!(!error.to_string().contains("not running"), "{error}");
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("a transport failure releases the permit");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(pid);
+
+    // The call deadline releases the permit without an explicit abort.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = holding_server("timeout", &listener);
+    let mut timeout_ctx = context(Mode::Coding);
+
+    timeout_ctx.default_timeout = Duration::from_millis(800);
+
+    let mut hub = McpHub::start(
+        vec![fake],
+        &timeout_ctx,
+        Duration::from_secs(10),
+        &mut Vec::new(),
+    )
+    .await;
+    let tool = tool_named(&hub, "mcp__timeout__echo");
+    let (active, stream, pid) = begin_held_call(
+        tool,
+        echo_call("timeout", "mcp__timeout__echo"),
+        timeout_ctx.clone(),
+        listener,
+    )
+    .await;
+    let draining = hub.stop("timeout").expect("the timing-out server drains");
+    let error = tokio::time::timeout(Duration::from_secs(5), active)
+        .await
+        .expect("the tool timeout is bounded")
+        .expect("the timed-out task joins")
+        .expect_err("the held call times out");
+
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    drop(stream);
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("the call deadline releases the permit");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(pid);
+
+    // With no active calls the gate closes immediately and retirement still
+    // waits for the child to be reaped.
+    let pid_file = tempfile::NamedTempFile::new().expect("pid file");
+    let pid_path = pid_file.path().display().to_string();
+    let mut idle = server("idle", "hang");
+
+    idle.pass_env = vec![dx_mcp::EnvName::new("DX_FAKE_PID_FILE")];
+
+    let env = env_with(&[("DX_FAKE_PID_FILE", &pid_path)]);
+    let mut hub = McpHub::start_with_env(
+        vec![idle],
+        &ctx,
+        Duration::from_secs(10),
+        std::sync::Arc::new(env),
+        &mut Vec::new(),
+    )
+    .await;
+    let idle_pid: u32 = std::fs::read_to_string(&pid_path)
+        .expect("the idle fixture reported its pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+
+    assert_process_alive(idle_pid);
+
+    let stale = tool_named(&hub, "mcp__idle__echo");
+    let draining = hub.stop("idle").expect("the idle server drains");
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("an idle server retires without waiting");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(idle_pid);
+    assert!(
+        stale
+            .execute(&echo_call("stale", "mcp__idle__echo"), &ctx)
+            .await
+            .is_err(),
+        "an idle stale handle stays closed"
+    );
+}
+
+#[tokio::test]
+async fn mcp_single_resume_restarts_only_selected_server() {
+    use dx_core::subagent::AgentId;
+    use dx_core::tool::Availability;
+    use dx_mcp::PrepareError;
+
+    let method_log = tempfile::NamedTempFile::new().expect("method log");
+    let method_path = method_log.path().display().to_string();
+    let first = server("fake", "collide");
+    let mut other = server("other", "ok");
+
+    other.pass_env = vec![dx_mcp::EnvName::new("DX_FAKE_METHOD_LOG")];
+
+    let env = env_with(&[("DX_FAKE_METHOD_LOG", &method_path)]);
+    let ctx = context(Mode::Coding);
+    let mut warnings = Vec::new();
+    let mut hub = McpHub::start_with_env(
+        vec![first.clone(), other],
+        &ctx,
+        Duration::from_secs(10),
+        std::sync::Arc::new(env),
+        &mut warnings,
+    )
+    .await;
+
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 2 }));
+    assert_eq!(hub.state("other"), Some(&ServerState::Ready { tools: 4 }));
+    assert_eq!(hub.remote_name("mcp__fake__read_file"), Some("read.file"));
+    assert_eq!(hub.remote_name("mcp__fake__read_file_2"), Some("read_file"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+    let old_fake = tool_named(&hub, "mcp__fake__read_file");
+    let other_tool = tool_named(&hub, "mcp__other__echo");
+
+    other_tool
+        .execute(&echo_call("other-1", "mcp__other__echo"), &ctx)
+        .await
+        .expect("the untouched server answers");
+
+    let other_before = std::fs::read_to_string(&method_path).expect("other method log");
+
+    assert_eq!(
+        other_before
+            .lines()
+            .filter(|method| *method == "initialize")
+            .count(),
+        1,
+        "{other_before:?}"
+    );
+    assert!(
+        other_before.lines().any(|method| method == "tools/call"),
+        "{other_before:?}"
+    );
+
+    let draining = hub.stop("fake").expect("the configured server drains");
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("the stopped server retires");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_eq!(
+        std::fs::read_to_string(&method_path).expect("other method log"),
+        other_before,
+        "stopping one server reconnected the other"
+    );
+
+    let prepared = McpHub::prepare_server(
+        first,
+        &ctx,
+        Duration::from_secs(10),
+        None,
+        &dx_http::ProxyPolicy::default(),
+    )
+    .await
+    .expect("the stopped server prepares under the original policy");
+
+    assert_eq!(prepared.server(), "fake");
+    assert!(
+        hub.tool_names().iter().all(|name| !name.contains("fake")),
+        "a prepared candidate is not published before install"
+    );
+
+    let mut install_warnings = Vec::new();
+    let accepted = match hub.install_server(prepared, &ctx, &mut install_warnings) {
+        Ok(accepted) => accepted,
+        Err(_) => panic!("the prepared server installs into the current hub"),
+    };
+
+    assert_eq!(accepted, 2);
+    assert_eq!(install_warnings.len(), 1, "{install_warnings:?}");
+    assert!(
+        install_warnings[0].contains("mcp__fake__read_file_2"),
+        "{install_warnings:?}"
+    );
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 2 }));
+    assert_eq!(hub.remote_name("mcp__fake__read_file"), Some("read.file"));
+    assert_eq!(hub.remote_name("mcp__fake__read_file_2"), Some("read_file"));
+    assert_eq!(hub.server_of("mcp__fake__read_file_2"), Some("fake"));
+    assert_eq!(
+        std::fs::read_to_string(&method_path).expect("other method log"),
+        other_before,
+        "resuming one server reconnected the other"
+    );
+
+    let stale_error = old_fake
+        .execute(&echo_call("old", "mcp__fake__read_file"), &ctx)
+        .await
+        .expect_err("the old handle is not revived by resume");
+
+    assert!(
+        stale_error.to_string().contains("not running"),
+        "{stale_error}"
+    );
+    assert!(
+        matches!(
+            old_fake.availability(&AgentId::root()),
+            Availability::Unavailable(_)
+        ),
+        "the old handle stays unavailable"
+    );
+
+    let fresh = tool_named(&hub, "mcp__fake__read_file");
+
+    assert_eq!(
+        fresh.availability(&AgentId::root()),
+        Availability::Always,
+        "the resumed generation has a fresh gate"
+    );
+    assert_eq!(
+        other_tool
+            .execute(&echo_call("other-2", "mcp__other__echo"), &ctx)
+            .await
+            .expect("the other server still works")
+            .content,
+        "echoed"
+    );
+
+    // A late connection that completed without being published is retired and
+    // leaves the already-running generation untouched.
+    let pid_file = tempfile::NamedTempFile::new().expect("pid file");
+    let pid_path = pid_file.path().display().to_string();
+    let mut late_config = server("fake", "hang");
+
+    late_config.pass_env = vec![dx_mcp::EnvName::new("DX_FAKE_PID_FILE")];
+
+    let late_env = env_with(&[("DX_FAKE_PID_FILE", &pid_path)]);
+    let late = McpHub::prepare_server_with_env(
+        late_config,
+        &ctx,
+        Duration::from_secs(10),
+        &late_env,
+        None,
+        &dx_http::ProxyPolicy::default(),
+    )
+    .await
+    .expect("the late connection starts");
+    let late_pid: u32 = std::fs::read_to_string(&pid_path)
+        .expect("the late fixture reported its pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+
+    assert_process_alive(late_pid);
+
+    let before_names: Vec<String> = hub.tool_names().into_iter().map(str::to_owned).collect();
+    let late = match hub.install_server(late, &ctx, &mut warnings) {
+        Ok(_) => panic!("a second connection for a running server is stale"),
+        Err(rejected) => rejected,
+    };
+    let retirement = late.retire().await;
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(late_pid);
+    assert_eq!(
+        hub.tool_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        before_names,
+        "a stale candidate changed the published tools"
+    );
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 2 }));
+
+    // Prepare and install both enforce the current plan-mode trust rules.
+    let mut plan_ctx = context(Mode::Plan);
+
+    plan_ctx.sandbox = None;
+
+    let refused = McpHub::prepare_server(
+        server("untrusted", "ok"),
+        &plan_ctx,
+        Duration::from_secs(1),
+        None,
+        &dx_http::ProxyPolicy::default(),
+    )
+    .await;
+
+    match refused {
+        Err(PrepareError::Skipped { reason }) => {
+            assert!(reason.contains("plan = \"read-only\""), "{reason}")
+        }
+        Err(PrepareError::Failed { message, .. }) => {
+            panic!("an untrusted server is skipped before starting: {message}")
+        }
+        Ok(_) => panic!("plan mode must not prepare an untrusted server"),
+    }
+
+    let prepared = McpHub::prepare_server(
+        server("policy", "ok"),
+        &ctx,
+        Duration::from_secs(10),
+        None,
+        &dx_http::ProxyPolicy::default(),
+    )
+    .await
+    .expect("the server prepares in coding mode");
+    let rejected = match hub.install_server(prepared, &plan_ctx, &mut warnings) {
+        Ok(_) => panic!("install must recheck the current mode's trust rules"),
+        Err(rejected) => rejected,
+    };
+    let retirement = rejected.retire().await;
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert!(
+        !hub.states().contains_key("policy"),
+        "a rejected candidate is not published"
+    );
+}
+
+#[tokio::test]
+async fn mcp_duplicate_config_keeps_first_generation() {
+    let ctx = context(Mode::Coding);
+    let mut warnings = Vec::new();
+    let hub = McpHub::start(
+        vec![server("fake", "ok"), server("fake", "collide")],
+        &ctx,
+        Duration::from_secs(10),
+        &mut warnings,
+    )
+    .await;
+
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 4 }));
+    assert_eq!(
+        hub.tool_names().len(),
+        4,
+        "the duplicate configuration did not publish tools: {:?}",
+        hub.tool_names()
+    );
+    assert!(hub.remote_name("mcp__fake__echo").is_some());
+    assert!(
+        hub.remote_name("mcp__fake__read_file").is_none(),
+        "the duplicate configuration was spawned"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("configured more than once") && warnings[0].contains("`fake`"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_stop_during_prepare_rejects_candidate() {
+    let ctx = context(Mode::Coding);
+    let mut hub = McpHub::start(
+        vec![server("fake", "ok")],
+        &ctx,
+        Duration::from_secs(10),
+        &mut Vec::new(),
+    )
+    .await;
+
+    assert_eq!(hub.state("fake"), Some(&ServerState::Ready { tools: 4 }));
+
+    let pid_file = tempfile::NamedTempFile::new().expect("pid file");
+    let pid_path = pid_file.path().display().to_string();
+    let mut candidate_config = server("fake", "hang");
+
+    candidate_config.pass_env = vec![dx_mcp::EnvName::new("DX_FAKE_PID_FILE")];
+
+    let candidate_env = env_with(&[("DX_FAKE_PID_FILE", &pid_path)]);
+    let prepared = McpHub::prepare_server_with_env(
+        candidate_config,
+        &ctx,
+        Duration::from_secs(10),
+        &candidate_env,
+        None,
+        &dx_http::ProxyPolicy::default(),
+    )
+    .await
+    .expect("the stop-time candidate prepares");
+    let candidate_pid: u32 = std::fs::read_to_string(&pid_path)
+        .expect("the candidate reported its pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+
+    assert_process_alive(candidate_pid);
+
+    let draining = hub.stop("fake").expect("the running server drains");
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("the old server retires");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert!(hub.tool_names().is_empty());
+    assert!(
+        matches!(hub.state("fake"), Some(ServerState::Skipped { .. })),
+        "{:?}",
+        hub.state("fake")
+    );
+
+    let rejected = match hub.install_server(prepared, &ctx, &mut Vec::new()) {
+        Ok(_) => panic!("a candidate prepared before stop must not install"),
+        Err(rejected) => rejected,
+    };
+
+    assert!(hub.tool_names().is_empty(), "{:?}", hub.tool_names());
+    assert!(
+        matches!(hub.state("fake"), Some(ServerState::Skipped { .. })),
+        "a stale candidate changed the stopped state: {:?}",
+        hub.state("fake")
+    );
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), rejected.retire())
+        .await
+        .expect("the stale candidate retires");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(candidate_pid);
+}
+
+#[tokio::test]
+async fn mcp_shutdown_cancels_outstanding_drain() {
+    // Shutdown cancels the drain wait instead of waiting for the held call,
+    // then still retires and reaps the old connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = holding_server("shutdown", &listener);
+    let ctx = context(Mode::Coding);
+    let mut hub = McpHub::start(vec![fake], &ctx, Duration::from_secs(10), &mut Vec::new()).await;
+    let tool = tool_named(&hub, "mcp__shutdown__echo");
+    let stale = tool.clone();
+    let (active, stream, pid) = begin_held_call(
+        tool,
+        echo_call("held", "mcp__shutdown__echo"),
+        ctx.clone(),
+        listener,
+    )
+    .await;
+    let draining = hub.stop("shutdown").expect("the running server drains");
+
+    assert_process_alive(pid);
+
+    let errors = tokio::time::timeout(Duration::from_secs(5), hub.stop_all())
+        .await
+        .expect("stop_all cancels the outstanding drain");
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_process_gone(pid);
+    assert!(
+        draining.is_finished(),
+        "stop_all awaited the detached drain"
+    );
+    let retirement = tokio::time::timeout(Duration::from_secs(1), draining.wait())
+        .await
+        .expect("the drain reported its result");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+
+    let error = tokio::time::timeout(Duration::from_secs(5), active)
+        .await
+        .expect("shutdown ends the held call")
+        .expect("the held task joins")
+        .expect_err("shutdown cancels the held call");
+
+    assert!(!error.to_string().contains("not running"), "{error}");
+    assert!(
+        stale
+            .execute(&echo_call("stale", "mcp__shutdown__echo"), &ctx)
+            .await
+            .is_err(),
+        "the old handle stays closed after shutdown"
+    );
+    drop(stream);
+
+    // Dropping the hub without stop_all cancels and retires an outstanding
+    // drain too, so no child process is left behind.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = holding_server("drop-shutdown", &listener);
+    let mut hub = McpHub::start(vec![fake], &ctx, Duration::from_secs(10), &mut Vec::new()).await;
+    let tool = tool_named(&hub, "mcp__drop-shutdown__echo");
+    let (active, stream, pid) = begin_held_call(
+        tool,
+        echo_call("held", "mcp__drop-shutdown__echo"),
+        ctx.clone(),
+        listener,
+    )
+    .await;
+    let draining = hub
+        .stop("drop-shutdown")
+        .expect("the running server drains");
+
+    assert_process_alive(pid);
+    drop(hub);
+
+    let retirement = tokio::time::timeout(Duration::from_secs(5), draining.wait())
+        .await
+        .expect("dropping the hub cancels its outstanding drain");
+
+    assert!(retirement.is_none(), "{retirement:?}");
+    assert_process_gone(pid);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), active)
+            .await
+            .expect("drop ends the held call")
+            .expect("the held task joins")
+            .is_err(),
+        "dropping the hub cancels the held call"
+    );
+    drop(stream);
+}

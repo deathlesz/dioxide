@@ -61,6 +61,7 @@ fn assistant_record(text: &str) -> JournalRecord {
 fn reasoning_record(text: &str) -> JournalRecord {
     JournalRecord::Reasoning(dx_core::ReasoningRecord {
         text: text.to_owned(),
+        block: 0,
     })
 }
 
@@ -384,7 +385,9 @@ async fn rewind_counts_only_ordinary_user_prompts() {
     .await;
     let (handle, mut events) = open_resumed(&fixture, &id, server.base_url()).await;
     let initial = until_history(&mut events).await;
-    assert_eq!(initial[0].role, HistoryRole::Info);
+    assert_eq!(initial[0].role, HistoryRole::Swarm);
+    assert_eq!(initial[0].text, HistoryRole::SWARM_STARTED);
+    assert!(!initial[0].text.contains("audit"));
     assert_eq!(initial[1].role, HistoryRole::Info);
     assert_eq!(initial[2].role, HistoryRole::User);
     assert!(initial[2].text.is_empty());
@@ -394,7 +397,8 @@ async fn rewind_counts_only_ordinary_user_prompts() {
     let (entries, prompt) = until_rewound(&mut events).await;
     assert_eq!(prompt, "first");
     assert_eq!(entries.len(), 3, "{entries:?}");
-    assert_eq!(entries[0].role, HistoryRole::Info);
+    assert_eq!(entries[0].role, HistoryRole::Swarm);
+    assert_eq!(entries[0].text, HistoryRole::SWARM_STARTED);
     assert_eq!(entries[1].role, HistoryRole::Info);
     assert_eq!(entries[2].images, vec![image]);
     assert!(
@@ -517,6 +521,11 @@ async fn rewind_keeps_retained_reasoning_and_drops_dropped_reasoning() {
         vec![dx_core::event::HistoryReasoning {
             before_message: 1,
             text: "kept thought".to_owned(),
+            occurrence: dx_core::event::OccurrenceId::new(
+                0,
+                dx_core::event::HistoryRole::Reasoning,
+                1
+            ),
         }]
     );
 }
@@ -614,6 +623,7 @@ async fn rewind_refuses_while_the_follow_up_queue_is_held() {
     let held = crate::session::QueuedInput {
         id: uuid::Uuid::new_v4().to_string(),
         text: "held".to_owned(),
+        skill: None,
     };
     let id = create_journal(
         &fixture,
@@ -623,6 +633,7 @@ async fn rewind_refuses_while_the_follow_up_queue_is_held() {
             JournalRecord::QueueAdded {
                 id: held.id.clone(),
                 text: held.text.clone(),
+                skill: None,
             },
         ],
     )
@@ -1174,6 +1185,7 @@ async fn fork_refusal_reasons_cover_empty_queue_and_active_swarm() {
             JournalRecord::QueueAdded {
                 id: "queued-1".to_owned(),
                 text: "follow up".to_owned(),
+                skill: None,
             },
         ],
     )
@@ -1201,7 +1213,10 @@ async fn fork_refusal_reasons_cover_empty_queue_and_active_swarm() {
     handle.resume(swarm).await.expect("resume swarm");
     let error = handle.fork().await.expect_err("active swarm fork refused");
     assert!(
-        error.to_string().contains("swarm `audit` is active"),
+        error
+            .to_string()
+            .contains("cannot fork while a swarm is active")
+            && !error.to_string().contains("audit"),
         "{error}"
     );
     let _ = current;
@@ -1900,12 +1915,210 @@ async fn member_history_unknown_member_reports_empty_with_warning() {
     wait_for_discovery_settled(&handle).await;
 
     let history = handle
-        .member_history("ghost".to_owned())
+        .member_history("ghost".to_owned(), 1, 0)
         .await
         .expect("history reply");
     assert!(history.entries.is_empty());
     assert!(history.usage.is_empty());
     until_warning(&mut events, "@ghost is not a member").await;
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn member_history_replies_carry_epoch_and_generation_for_a_b_a() {
+    use crate::child_journal::ChildJournal;
+    use dx_core::AgentJournal;
+    use dx_core::usage::Usage as CoreUsage;
+
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("session journal");
+    let id = journal.id().clone();
+    for agent in ["A", "B"] {
+        let mut request = super::restored_member_request(agent);
+        request.session_id = id.as_str().to_owned();
+        journal
+            .append(JournalRecord::MemberAdded {
+                request: Box::new(request),
+            })
+            .await
+            .expect("member added");
+    }
+    journal.sync().await.expect("session journal sync");
+    drop(journal);
+
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let journal_a = ChildJournal::new(&session_dir, id.as_str(), "A", None);
+    journal_a
+        .record_message(&Message::user_text("old A"))
+        .await
+        .expect("old A message");
+    journal_a
+        .record_usage(&dx_core::journal::UsageRecord {
+            request_id: "stale-a".to_owned(),
+            model: MODEL.to_owned(),
+            agent: "A".to_owned(),
+            kind: "turn".to_owned(),
+            usage: CoreUsage {
+                cost_usd: Some("0.11".to_owned()),
+                ..CoreUsage::default()
+            },
+        })
+        .await
+        .expect("old A usage");
+    let journal_b = ChildJournal::new(&session_dir, id.as_str(), "B", None);
+    journal_b
+        .record_message(&Message::user_text("member B"))
+        .await
+        .expect("B message");
+    journal_b
+        .record_usage(&dx_core::journal::UsageRecord {
+            request_id: "req-b".to_owned(),
+            model: MODEL.to_owned(),
+            agent: "B".to_owned(),
+            kind: "turn".to_owned(),
+            usage: CoreUsage {
+                cost_usd: Some("0.22".to_owned()),
+                ..CoreUsage::default()
+            },
+        })
+        .await
+        .expect("B usage");
+
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::Resume(id.clone()),
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let handle = Arc::new(handle);
+
+    let (entered, release) =
+        crate::runtime::actor::member_history_gate::arm(Some(id.to_string()), "A", 1);
+    let oldest_handle = Arc::clone(&handle);
+    let oldest =
+        tokio::spawn(async move { oldest_handle.member_history("A".to_owned(), epoch, 1).await });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("gate waiter")
+        .expect("oldest A read reached its gate");
+
+    // The oldest A read already captured its snapshot and is parked. Rewrite A's
+    // journal so the reopened A read sees newer content and usage.
+    let path = ChildJournal::path_for(&session_dir, "A");
+    std::fs::remove_file(&path).expect("remove old A journal");
+    let current_a = ChildJournal::new(&session_dir, id.as_str(), "A", None);
+    current_a
+        .record_message(&Message::user_text("new A"))
+        .await
+        .expect("new A message");
+    current_a
+        .record_usage(&dx_core::journal::UsageRecord {
+            request_id: "current-a".to_owned(),
+            model: MODEL.to_owned(),
+            agent: "A".to_owned(),
+            kind: "turn".to_owned(),
+            usage: CoreUsage {
+                cost_usd: Some("0.33".to_owned()),
+                ..CoreUsage::default()
+            },
+        })
+        .await
+        .expect("new A usage");
+
+    // A user has already switched B then reopened A while the oldest read is
+    // still parked at its gate.
+    let b_handle = Arc::clone(&handle);
+    let b = tokio::spawn(async move { b_handle.member_history("B".to_owned(), epoch, 2).await });
+    let current_handle = Arc::clone(&handle);
+    let current = tokio::spawn(async move {
+        current_handle
+            .member_history("A".to_owned(), epoch, 3)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    release.send(()).expect("release oldest A read");
+    let oldest_a = oldest
+        .await
+        .expect("join oldest A")
+        .expect("oldest A reply");
+    let b = b.await.expect("join B").expect("B reply");
+    let current_a = current
+        .await
+        .expect("join current A")
+        .expect("current A reply");
+
+    assert_eq!(
+        (
+            oldest_a.agent.as_str(),
+            oldest_a.context.epoch,
+            oldest_a.context.open_generation
+        ),
+        ("A", epoch, 1)
+    );
+    assert!(
+        oldest_a.entries.iter().any(|entry| entry.text == "old A"),
+        "oldest A did not capture its gated snapshot: {:?}",
+        oldest_a.entries
+    );
+    assert_eq!(
+        oldest_a
+            .usage
+            .iter()
+            .map(|record| record.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["stale-a"]
+    );
+    assert_eq!(
+        (b.agent.as_str(), b.context.epoch, b.context.open_generation),
+        ("B", epoch, 2)
+    );
+    assert!(
+        b.entries.iter().any(|entry| entry.text == "member B"),
+        "B history missing: {:?}",
+        b.entries
+    );
+    assert_eq!(
+        (
+            current_a.agent.as_str(),
+            current_a.context.epoch,
+            current_a.context.open_generation
+        ),
+        ("A", epoch, 3)
+    );
+    assert!(
+        current_a.entries.iter().any(|entry| entry.text == "new A"),
+        "current A did not read its new journal: {:?}",
+        current_a.entries
+    );
+    assert_eq!(
+        current_a
+            .usage
+            .iter()
+            .map(|record| record.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["current-a"]
+    );
+    assert!(
+        current_a.entries.iter().all(|entry| entry.text != "old A"),
+        "stale A snapshot leaked into the current A reply: {:?}",
+        current_a.entries
+    );
+
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -1970,6 +2183,7 @@ async fn failed_dequeue_neither_retracts_nor_dispatches_queued_prompt() {
     let item = crate::session::QueuedInput {
         id: uuid::Uuid::new_v4().to_string(),
         text: "held prompt".to_owned(),
+        skill: None,
     };
     let image = ImageInput::new(
         "image/png",
@@ -1984,6 +2198,7 @@ async fn failed_dequeue_neither_retracts_nor_dispatches_queued_prompt() {
             JournalRecord::QueueAdded {
                 id: item.id.clone(),
                 text: item.text.clone(),
+                skill: None,
             },
             JournalRecord::Attachment {
                 attachment: image.clone(),
@@ -2225,8 +2440,9 @@ async fn an_active_swarm_refuses_a_mode_switch_both_ways_and_finishing_lifts_the
         assert!(
             error
                 .to_string()
-                .contains("mode is locked while swarm `audit` is active")
-                && error.to_string().contains("/swarm finish"),
+                .contains("mode is locked while swarm is active")
+                && error.to_string().contains("/swarm finish")
+                && !error.to_string().contains("audit"),
             "{error}"
         );
         let state = handle.observe_state().await.expect("state observed");
@@ -2405,7 +2621,15 @@ async fn skill_discovery_never_starts_a_turn_in_an_adopted_session() {
         initial_session_id(&mut events).await;
         server.wait_for_requests(1).await;
         handle
-            .activate_skill("review".into(), Some("source only".into()))
+            .activate_skill(
+                1,
+                None,
+                dx_core::event::SkillInvocation::new(
+                    "review".to_owned(),
+                    Some("source only".to_owned()),
+                ),
+                crate::runtime::SkillDelivery::Enter,
+            )
             .await
             .unwrap();
         if resume {
@@ -2597,4 +2821,94 @@ async fn fork_refuses_working_children_and_pending_steering_without_a_journal() 
                 .any(|q| q.text == "source usable")
         );
     }
+}
+
+#[tokio::test]
+async fn gated_member_history_read_does_not_block_streaming_turn_and_stale_reply_is_rejected() {
+    let model_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("streamed reply").with_gate(Arc::clone(&model_gate)),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let handle = Arc::new(handle);
+
+    let ticket = handle
+        .submit(Prompt::new("active turn"))
+        .await
+        .expect("turn admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("turn reaches the model");
+
+    let (entered, release) =
+        crate::runtime::actor::member_history_gate::arm(Some(session_id), "ghost", 9);
+    let history_handle = Arc::clone(&handle);
+    let pending_history = tokio::spawn(async move {
+        history_handle
+            .member_history("ghost".to_owned(), epoch, 9)
+            .await
+    });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("gate waiter")
+        .expect("member history read reached its gate");
+
+    // The actor must keep polling the streaming turn and publishing its
+    // events while the blocking member read stays parked.
+    model_gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_turn(ticket, &mut events, &mut received),
+    )
+    .await
+    .expect("the streaming turn settles while the member read is parked")
+    .expect("turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert!(
+        received.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::TextCompleted { .. })
+        )),
+        "streamed text was not published while the member read was parked"
+    );
+
+    // Switch sessions before the old read completes: its reply must be
+    // rejected rather than overwriting the new session's state.
+    handle.new_session(None, None).await.expect("new session");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if record.epoch > epoch
+                && matches!(
+                    &record.kind,
+                    EventKind::Transition(SessionTransition::SessionChanged { .. })
+                )
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("new session epoch published");
+
+    release.send(()).expect("release parked read");
+    let stale = tokio::time::timeout(Duration::from_secs(5), pending_history)
+        .await
+        .expect("stale member history reply arrives")
+        .expect("join member history request");
+    assert!(
+        matches!(stale, Err(SessionError::Locked(_))),
+        "a stale member history reply leaked: {stale:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
 }

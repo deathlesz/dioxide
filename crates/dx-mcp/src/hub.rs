@@ -1,8 +1,10 @@
 //! Starting, tracking, and stopping every configured MCP server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::future::{Future, poll_fn};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -11,7 +13,9 @@ use dx_core::tool::{Tool, ToolContext, ToolRegistry};
 use dx_http::ProxyPolicy;
 use tokio::process::Child;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use crate::admission::Admission;
 use crate::client::ClientHandle;
 use crate::config::{Env, PlanTrust, ProcessEnv, ServerConfig, Transport};
 use crate::name;
@@ -20,6 +24,13 @@ use crate::transport::{self, Client, SpawnMode};
 
 /// How long a server gets to answer `close()` before it is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Monotonic ordering for hub creation, server preparation, and stops.
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_epoch() -> u64 {
+    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// What happened to one configured server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +53,8 @@ struct Running {
     /// value, so a plan-mode agent can refuse a local server that a coding
     /// generation started on the host.
     spawn: SpawnMode,
+    /// Admission for this connection generation, shared by its tools.
+    admission: Admission,
 }
 
 impl Running {
@@ -51,6 +64,7 @@ impl Running {
     /// A remote server has no child; only its session close is left, and that
     /// one never delays the caller.
     async fn stop(mut self, server: &str) -> Result<(), String> {
+        self.admission.close();
         self.handle.close();
         stop_connection(server, self.client.take(), self.child.take()).await
     }
@@ -96,12 +110,234 @@ async fn stop_connection(
     }
 }
 
+/// One server connection that finished discovery but has not been published.
+pub struct PreparedServer {
+    config: ServerConfig,
+    running: Running,
+    definitions: Vec<rmcp::model::Tool>,
+    /// Ordering token captured when this candidate started preparing.
+    generation: u64,
+}
+
+impl fmt::Debug for PreparedServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedServer")
+            .field("server", &self.config.name)
+            .field("tools", &self.definitions.len())
+            .finish()
+    }
+}
+
+impl PreparedServer {
+    /// The configured server name.
+    pub fn server(&self) -> &str {
+        &self.config.name
+    }
+
+    /// Retire a candidate that will not be installed and return any local
+    /// process retirement failure.
+    pub async fn retire(self) -> Option<String> {
+        let PreparedServer {
+            config, running, ..
+        } = self;
+
+        running.admission.close();
+        running.stop(&config.name).await.err()
+    }
+}
+
+/// Why a configured server could not produce a ready connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareError {
+    /// The current mode's trust rules refuse to start this server.
+    Skipped { reason: String },
+    /// Startup, handshake, or discovery failed.
+    Failed {
+        message: String,
+        retirement: Option<String>,
+    },
+}
+
+impl PrepareError {
+    /// The user-facing reason this server was not prepared.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Skipped { reason } => reason,
+            Self::Failed { message, .. } => message,
+        }
+    }
+}
+
+/// A prepared connection that could not be installed into a hub.
+///
+/// The candidate is still owned here so the caller can retire it cleanly;
+/// dropping this value also closes the handle and kills a local child.
+#[derive(Debug)]
+pub struct RejectedServer {
+    prepared: Box<PreparedServer>,
+}
+
+impl RejectedServer {
+    /// The configured server name.
+    pub fn server(&self) -> &str {
+        self.prepared.server()
+    }
+
+    /// Retire the rejected connection and return any local retirement error.
+    pub async fn retire(self) -> Option<String> {
+        self.prepared.retire().await
+    }
+}
+
+/// The status of a detached drain task, shared with its [`Draining`] handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DrainStatus {
+    Running,
+    Finished(Option<String>),
+}
+
+/// Shared completion and observation state for one detached drain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DrainRecord {
+    status: DrainStatus,
+    observed: bool,
+}
+
+/// A stopped server connection draining and retiring in the background.
+///
+/// Dropping this handle detaches only the observer: the hub still tracks the
+/// task so shutdown can cancel and await it. Awaiting [`wait`](Self::wait)
+/// observes its retirement result once. The admission gate was already closed
+/// when the server was withdrawn, so old handles stay closed regardless.
+pub struct Draining {
+    server: String,
+    record: Arc<Mutex<DrainRecord>>,
+    changed: watch::Receiver<()>,
+}
+
+impl Draining {
+    /// The server whose connection is draining.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Whether the background retirement task has finished.
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.record
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .status,
+            DrainStatus::Finished(_)
+        )
+    }
+
+    /// Wait for retirement to finish and report an unconfirmed local exit.
+    ///
+    /// The result is marked observed so a later hub shutdown does not replay an
+    /// error the caller already received.
+    pub async fn wait(mut self) -> Option<String> {
+        loop {
+            if let Some(result) = self.finished() {
+                self.mark_observed();
+                return result;
+            }
+
+            if self.changed.changed().await.is_err() {
+                if let Some(result) = self.finished() {
+                    self.mark_observed();
+                    return result;
+                }
+
+                return Some(format!(
+                    "MCP server `{}` retirement task ended before reporting a result",
+                    self.server
+                ));
+            }
+        }
+    }
+
+    fn finished(&self) -> Option<Option<String>> {
+        match &self
+            .record
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .status
+        {
+            DrainStatus::Running => None,
+            DrainStatus::Finished(error) => Some(error.clone()),
+        }
+    }
+
+    fn mark_observed(&self) {
+        self.record
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .observed = true;
+    }
+}
+
+/// The hub-owned owner of one detached drain task.
+struct DrainTask {
+    server: String,
+    cancel: watch::Sender<bool>,
+    record: Arc<Mutex<DrainRecord>>,
+    task: JoinHandle<()>,
+}
+
+fn spawn_drain(server: String, running: Running) -> (Draining, DrainTask) {
+    let (cancel, mut cancellation) = watch::channel(false);
+    let record = Arc::new(Mutex::new(DrainRecord {
+        status: DrainStatus::Running,
+        observed: false,
+    }));
+    let (changed, changed_rx) = watch::channel(());
+    let task_server = server.clone();
+    let task_record = Arc::clone(&record);
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cancellation.wait_for(|cancelled| *cancelled) => {}
+            _ = running.admission.drained() => {}
+        }
+
+        let result = match running.stop(&task_server).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(target: "dx::mcp", "MCP server `{task_server}` retirement failed");
+                Some(error)
+            }
+        };
+
+        task_record
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .status = DrainStatus::Finished(result);
+        changed.send_replace(());
+    });
+
+    (
+        Draining {
+            server: server.clone(),
+            record: Arc::clone(&record),
+            changed: changed_rx,
+        },
+        DrainTask {
+            server,
+            cancel,
+            record,
+            task,
+        },
+    )
+}
+
 /// Every configured server, plus the tools they contribute.
 ///
 /// Dropping the hub shuts every server down, so a session switch or a failed
 /// build cannot leave a server process behind.
-#[derive(Default)]
 pub struct McpHub {
+    /// Ordering token created before any server preparation for this hub.
+    created_epoch: u64,
     /// Per-server outcome, in server-name order.
     servers: BTreeMap<String, ServerState>,
     /// Per-server live state, for servers that started.
@@ -114,11 +350,141 @@ pub struct McpHub {
     owners: BTreeMap<String, String>,
     /// A local child whose exit could not be confirmed during failed startup.
     retirement_errors: Vec<String>,
+    /// Per-server stop epoch; candidates prepared at or before it are stale.
+    stopped_at: BTreeMap<String, u64>,
+    /// Last `stop_all` epoch; candidates prepared before it are stale.
+    stopped_all_at: u64,
+    /// Detached per-server drains that shutdown must cancel and await.
+    drains: Vec<DrainTask>,
+}
+
+impl Default for McpHub {
+    fn default() -> Self {
+        Self {
+            created_epoch: next_epoch(),
+            servers: BTreeMap::new(),
+            running: BTreeMap::new(),
+            tool_list: Vec::new(),
+            remote_names: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            retirement_errors: Vec::new(),
+            stopped_at: BTreeMap::new(),
+            stopped_all_at: 0,
+            drains: Vec::new(),
+        }
+    }
+}
+
+impl Drop for McpHub {
+    fn drop(&mut self) {
+        for drain in self.drains.drain(..) {
+            let _ = drain.cancel.send(true);
+            drop(drain.task);
+        }
+    }
 }
 
 impl McpHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start one configured server without publishing its tools into a hub.
+    ///
+    /// The connection uses the current mode's trust rules and normal credential
+    /// resolution. The returned candidate records a preparation epoch: it must
+    /// be prepared after the target hub exists and after any stop it is meant
+    /// to resume past, or [`McpHub::install_server`] rejects it as stale. Install
+    /// it with [`McpHub::install_server`], or call [`PreparedServer::retire`]
+    /// when it turns out to be stale.
+    pub async fn prepare_server(
+        config: ServerConfig,
+        ctx: &ToolContext,
+        startup_timeout: Duration,
+        cancel: Option<watch::Receiver<()>>,
+        proxy: &ProxyPolicy,
+    ) -> Result<PreparedServer, PrepareError> {
+        Self::prepare_server_with_env(config, ctx, startup_timeout, &ProcessEnv, cancel, proxy)
+            .await
+    }
+
+    /// [`McpHub::prepare_server`] with an injected environment for tests.
+    ///
+    /// The same preparation-epoch ordering and install rules apply.
+    pub async fn prepare_server_with_env(
+        config: ServerConfig,
+        ctx: &ToolContext,
+        startup_timeout: Duration,
+        env: &dyn Env,
+        cancel: Option<watch::Receiver<()>>,
+        proxy: &ProxyPolicy,
+    ) -> Result<PreparedServer, PrepareError> {
+        let mode = match spawn_mode(&config, ctx) {
+            Ok(mode) => mode,
+            Err(reason) => return Err(PrepareError::Skipped { reason }),
+        };
+        let (outcome, retirement) =
+            prepare_one(&config, mode, ctx, startup_timeout, env, cancel, proxy).await;
+
+        match outcome {
+            Ok(prepared) => Ok(prepared),
+            Err(message) => Err(PrepareError::Failed {
+                message,
+                retirement,
+            }),
+        }
+    }
+
+    /// Publish a prepared connection into this hub under its current naming
+    /// and trust rules.
+    ///
+    /// The candidate must have been prepared after this hub was created and
+    /// after this server's latest [`stop`](Self::stop) or any
+    /// [`stop_all`](Self::stop_all); otherwise it is returned untouched as
+    /// stale. It is also returned untouched when this hub already runs that
+    /// server or the current context no longer permits its spawn mode. A
+    /// rejected candidate can be retired with [`RejectedServer::retire`] or
+    /// dropped, which closes its handle and kills any local child.
+    pub fn install_server(
+        &mut self,
+        prepared: PreparedServer,
+        ctx: &ToolContext,
+        warnings: &mut Vec<String>,
+    ) -> Result<usize, RejectedServer> {
+        self.prune_drains();
+
+        let stale = prepared.generation < self.created_epoch
+            || prepared.generation <= self.stopped_all_at
+            || self
+                .stopped_at
+                .get(&prepared.config.name)
+                .is_some_and(|stopped| prepared.generation <= *stopped);
+
+        if stale || spawn_mode(&prepared.config, ctx) != Ok(prepared.running.spawn) {
+            return Err(RejectedServer {
+                prepared: Box::new(prepared),
+            });
+        }
+
+        if self.running.contains_key(&prepared.config.name) {
+            return Err(RejectedServer {
+                prepared: Box::new(prepared),
+            });
+        }
+
+        let PreparedServer {
+            config,
+            running,
+            definitions,
+            ..
+        } = prepared;
+        let accepted = self.add_tools(&config, &running, definitions, warnings);
+
+        self.servers
+            .insert(config.name.clone(), ServerState::Ready { tools: accepted });
+        self.running.insert(config.name, running);
+
+        Ok(accepted)
     }
 
     /// Start every configured server concurrently and return once all settle.
@@ -242,10 +608,22 @@ impl McpHub {
         }
 
         // Decide the spawn mode once, before starting anything: a refusal here
-        // is a configuration or mode decision, not a startup failure.
+        // is a configuration or mode decision, not a startup failure. A
+        // duplicate server name later in the list must not start a second
+        // connection or overwrite the first configuration's outcome.
         let mut to_start = Vec::new();
+        let mut seen = BTreeSet::new();
 
         for config in configs {
+            if !seen.insert(config.name.clone()) {
+                warnings.push(format!(
+                    "MCP server `{}` is configured more than once; ignoring the duplicate",
+                    config.name
+                ));
+
+                continue;
+            }
+
             match spawn_mode(&config, ctx) {
                 Ok(mode) => to_start.push((config, mode)),
                 Err(reason) => {
@@ -262,7 +640,7 @@ impl McpHub {
             let cancel = cancel.clone();
             async move {
                 let (outcome, retirement) =
-                    start_one(&config, mode, ctx, startup_timeout, env, cancel, proxy).await;
+                    prepare_one(&config, mode, ctx, startup_timeout, env, cancel, proxy).await;
                 (config, outcome, retirement)
             }
         }))
@@ -275,12 +653,26 @@ impl McpHub {
             }
 
             match outcome {
-                Ok((running, definitions)) => {
-                    let accepted = hub.add_tools(&config, &running, definitions, warnings);
+                Ok(prepared) => {
+                    if let Err(rejected) = hub.install_server(prepared, ctx, warnings) {
+                        let message = format!(
+                            "MCP server `{}` could not be installed because it is already running \
+                             or no longer allowed",
+                            rejected.server()
+                        );
 
-                    hub.running.insert(config.name.clone(), running);
-                    hub.servers
-                        .insert(config.name.clone(), ServerState::Ready { tools: accepted });
+                        warnings.push(message.clone());
+
+                        if !hub.running.contains_key(&config.name) {
+                            hub.servers
+                                .insert(config.name.clone(), ServerState::Failed { message });
+                        }
+
+                        if let Some(message) = rejected.retire().await {
+                            warnings.push(message.clone());
+                            hub.retirement_errors.push(message);
+                        }
+                    }
                 }
                 Err(message) => {
                     warnings.push(message.clone());
@@ -310,6 +702,7 @@ impl McpHub {
                 config,
                 &definition,
                 running.handle.clone(),
+                running.admission.clone(),
                 running.spawn,
             );
 
@@ -395,6 +788,13 @@ impl McpHub {
         self.servers.get(server)
     }
 
+    /// The admission gate of one running server generation, when it is live.
+    pub fn admission(&self, server: &str) -> Option<Admission> {
+        self.running
+            .get(server)
+            .map(|running| running.admission.clone())
+    }
+
     pub fn states(&self) -> &BTreeMap<String, ServerState> {
         &self.servers
     }
@@ -413,12 +813,20 @@ impl McpHub {
         self.remote_names.keys().map(String::as_str).collect()
     }
 
-    /// Stop one server and withdraw its tools.
-    pub async fn stop(&mut self, server: &str) {
-        if let Some(running) = self.running.remove(server)
-            && let Err(error) = running.stop(server).await
-        {
-            self.retirement_errors.push(error);
+    /// Stop one server immediately: close admission, withdraw its tools and
+    /// remote names, and detach the drain and disconnect of the old connection.
+    ///
+    /// Admitted calls finish under their existing deadlines before the old
+    /// transport and local child are retired. Old handles stay closed forever;
+    /// a resumed generation gets a fresh admission gate.
+    pub fn stop(&mut self, server: &str) -> Option<Draining> {
+        self.prune_drains();
+        self.stopped_at.insert(server.to_owned(), next_epoch());
+
+        let running = self.running.remove(server);
+
+        if let Some(running) = &running {
+            running.admission.close();
         }
 
         self.tool_list.retain(|tool| tool.server() != server);
@@ -431,30 +839,74 @@ impl McpHub {
                 reason: format!("server `{server}` was stopped"),
             };
         }
+
+        running.map(|running| {
+            let (draining, task) = spawn_drain(server.to_owned(), running);
+
+            self.drains.push(task);
+            draining
+        })
     }
 
     /// Withdraw all handles and stop every server concurrently. Return each
-    /// local process exit that could not be confirmed. A remote session close
-    /// runs detached, so its server is unreachable when this returns without
-    /// the caller waiting for the network.
+    /// local process exit that could not be confirmed. Detached drains are
+    /// cancelled first and awaited with the live connections, so shutdown does
+    /// not leave them waiting for active calls or leave children behind.
     pub async fn stop_all(&mut self) -> Vec<String> {
+        self.stopped_all_at = next_epoch();
         self.tool_list.clear();
         self.remote_names.clear();
         self.owners.clear();
 
         let running = std::mem::take(&mut self.running);
         for connection in running.values() {
+            connection.admission.close();
             connection.handle.close();
         }
-        let results = scoped_join(
+
+        let drains = std::mem::take(&mut self.drains);
+        for drain in &drains {
+            let _ = drain.cancel.send(true);
+        }
+
+        let running_results = scoped_join(
             running
                 .into_iter()
-                .map(|(name, running)| async move { running.stop(&name).await }),
-        )
-        .await;
+                .map(|(name, running)| async move { running.stop(&name).await.err() }),
+        );
+        let drain_results = scoped_join(drains.into_iter().map(|drain| async move {
+            let DrainTask {
+                server,
+                record,
+                task,
+                ..
+            } = drain;
+            let joined = task.await;
+            let record = record
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+
+            match joined {
+                Ok(()) => match record.status {
+                    DrainStatus::Finished(error) if !record.observed => error,
+                    DrainStatus::Finished(_) => None,
+                    DrainStatus::Running => Some(format!(
+                        "MCP server `{server}` retirement task ended before reporting a result"
+                    )),
+                },
+                Err(error) => Some(format!(
+                    "MCP server `{server}` retirement task failed: {error}"
+                )),
+            }
+        }));
+
+        let (running_results, drain_results) = tokio::join!(running_results, drain_results);
 
         self.retirement_errors
-            .extend(results.into_iter().filter_map(Result::err));
+            .extend(running_results.into_iter().flatten());
+        self.retirement_errors
+            .extend(drain_results.into_iter().flatten());
         std::mem::take(&mut self.retirement_errors)
     }
 
@@ -465,12 +917,31 @@ impl McpHub {
     pub fn len(&self) -> usize {
         self.tool_list.len()
     }
+
+    /// Drop completed drains that cannot produce a new shutdown error.
+    ///
+    /// Running tasks stay tracked; completed failures stay tracked until a
+    /// caller observes them through [`Draining::wait`] or shutdown reports them.
+    fn prune_drains(&mut self) {
+        self.drains.retain(|drain| {
+            let record = drain
+                .record
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+
+            match &record.status {
+                DrainStatus::Running => true,
+                DrainStatus::Finished(error) => !record.observed && error.is_some(),
+            }
+        });
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         // The client's drop guard cancels its transport. Even a tool clone
         // that outlives this generation must not be able to send new calls.
+        self.admission.close();
         self.handle.close();
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
@@ -478,8 +949,8 @@ impl Drop for Running {
     }
 }
 
-/// One started server plus its tool list.
-type StartOutcome = Result<(Running, Vec<rmcp::model::Tool>), String>;
+/// One prepared connection plus its tool list.
+type PrepareOutcome = Result<PreparedServer, String>;
 
 /// Whether this server may start now, and how.
 fn spawn_mode(config: &ServerConfig, ctx: &ToolContext) -> Result<SpawnMode, String> {
@@ -560,7 +1031,7 @@ async fn scoped_join<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::
     .await
 }
 
-async fn start_one(
+async fn prepare_one(
     config: &ServerConfig,
     mode: SpawnMode,
     ctx: &ToolContext,
@@ -568,7 +1039,8 @@ async fn start_one(
     env: &dyn Env,
     mut cancel: Option<watch::Receiver<()>>,
     proxy: &ProxyPolicy,
-) -> (StartOutcome, Option<String>) {
+) -> (PrepareOutcome, Option<String>) {
+    let generation = next_epoch();
     let started = std::time::Instant::now();
     let mut child = None;
     let mut client = None;
@@ -620,16 +1092,20 @@ async fn start_one(
     match outcome {
         Ok(definitions) => {
             let handle = ClientHandle::new(client.as_ref().expect("discovery requires a client"));
+            let admission = Admission::new();
             (
-                Ok((
-                    Running {
+                Ok(PreparedServer {
+                    config: config.clone(),
+                    running: Running {
                         client,
                         handle,
                         child,
                         spawn: mode,
+                        admission,
                     },
                     definitions,
-                )),
+                    generation,
+                }),
                 None,
             )
         }
@@ -652,7 +1128,7 @@ mod tests {
     use dx_core::sandbox::{Sandbox, SandboxError, SandboxedCommand, SandboxedProcess};
     use dx_core::tool::ToolContext;
 
-    use super::{McpHub, ServerState, spawn_mode};
+    use super::{DrainRecord, DrainStatus, DrainTask, Draining, McpHub, ServerState, spawn_mode};
     use crate::config::{Env, EnvName, PlanTrust, ServerConfig, Transport};
     use crate::name::MAX_NAME_LEN;
     use crate::transport::SpawnMode;
@@ -1047,5 +1523,84 @@ mod tests {
                 .any(|warning| warning.contains("coding-secret-value")),
             "{warnings:?}"
         );
+    }
+
+    fn finished_drain(server: &str, error: Option<&str>) -> (Draining, DrainTask) {
+        let record = Arc::new(Mutex::new(DrainRecord {
+            status: DrainStatus::Finished(error.map(str::to_owned)),
+            observed: false,
+        }));
+        let (_changed, changed_rx) = tokio::sync::watch::channel(());
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async {});
+
+        (
+            Draining {
+                server: server.to_owned(),
+                record: Arc::clone(&record),
+                changed: changed_rx,
+            },
+            DrainTask {
+                server: server.to_owned(),
+                cancel,
+                record,
+                task,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn drain_retirement_error_is_observed_once_and_pruned() {
+        let mut hub = McpHub::new();
+
+        // An observed failure is pruned by a later hub operation and is not
+        // replayed by shutdown.
+        let (draining, task) = finished_drain("fake", Some("retire failed"));
+        hub.drains.push(task);
+        assert_eq!(draining.wait().await.as_deref(), Some("retire failed"));
+        assert_eq!(hub.drains.len(), 1);
+        assert!(hub.stop("prune").is_none());
+        assert!(
+            hub.drains.is_empty(),
+            "an observed completed drain must be pruned"
+        );
+        let errors = hub.stop_all().await;
+        assert!(
+            errors.is_empty(),
+            "an observed drain error was replayed: {errors:?}"
+        );
+
+        // Even before pruning, shutdown skips a failure its caller already saw.
+        let (draining, task) = finished_drain("fake", Some("already observed"));
+        hub.drains.push(task);
+        assert_eq!(draining.wait().await.as_deref(), Some("already observed"));
+        let errors = hub.stop_all().await;
+        assert!(
+            errors.is_empty(),
+            "shutdown replayed an observed drain error: {errors:?}"
+        );
+
+        // An unobserved failure survives pruning so shutdown reports it once.
+        let (draining, task) = finished_drain("late", Some("unobserved failure"));
+        drop(draining);
+        hub.drains.push(task);
+        assert!(hub.stop("prune").is_none());
+        assert_eq!(hub.drains.len(), 1, "an unobserved error must be kept");
+        let errors = hub.stop_all().await;
+        assert_eq!(errors, ["unobserved failure"]);
+        assert!(hub.drains.is_empty());
+
+        // Completed successes are pruned even when no caller observes them,
+        // so repeated stop cycles do not grow the tracked-drain list.
+        for iteration in 0..8 {
+            let (draining, task) = finished_drain("ok", None);
+            drop(draining);
+            hub.drains.push(task);
+            assert!(hub.stop("prune").is_none());
+            assert!(
+                hub.drains.is_empty(),
+                "completed success stayed tracked at iteration {iteration}"
+            );
+        }
     }
 }

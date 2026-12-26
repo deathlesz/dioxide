@@ -464,25 +464,24 @@ impl<W: Write> Renderer<W> {
                     terminal_safe_line(first)
                 )?;
             }
-            dx_core::event::AgentEvent::SwarmStarted { name, budget_usd } => {
+            dx_core::event::AgentEvent::SwarmStarted { budget_usd, .. } => {
                 self.close_text()?;
 
                 writeln!(
                     self.out,
-                    "[swarm {} started, budget ${}]",
-                    terminal_safe_line(name),
-                    terminal_safe_line(budget_usd)
+                    "[swarm started, budget {}]",
+                    dx_core::usage::format_usd_str(&terminal_safe_line(budget_usd))
                 )?;
             }
-            dx_core::event::AgentEvent::SwarmDone { name } => {
+            dx_core::event::AgentEvent::SwarmDone { .. } => {
                 self.close_text()?;
 
-                writeln!(self.out, "[swarm {} done]", terminal_safe_line(name))?;
+                writeln!(self.out, "[swarm done]")?;
             }
             dx_core::event::AgentEvent::SwarmFinished {
-                name,
                 spent_usd,
                 integration_branch,
+                ..
             } => {
                 self.close_text()?;
 
@@ -493,16 +492,15 @@ impl<W: Write> Renderer<W> {
 
                 writeln!(
                     self.out,
-                    "[swarm {} finished, spent ${}{integration}]",
-                    terminal_safe_line(name),
-                    terminal_safe_line(spent_usd)
+                    "[swarm finished, spent {}{integration}]",
+                    dx_core::usage::format_usd_str(&terminal_safe_line(spent_usd))
                 )?;
             }
             dx_core::event::AgentEvent::SwarmBudget {
-                name,
                 budget_usd,
                 spent_usd,
                 exhausted,
+                ..
             } => {
                 self.close_text()?;
 
@@ -510,10 +508,9 @@ impl<W: Write> Renderer<W> {
 
                 writeln!(
                     self.out,
-                    "[swarm {} budget ${}, spent ${}{marker}]",
-                    terminal_safe_line(name),
-                    terminal_safe_line(budget_usd),
-                    terminal_safe_line(spent_usd)
+                    "[swarm budget {}, spent {}{marker}]",
+                    dx_core::usage::format_usd_str(&terminal_safe_line(budget_usd)),
+                    dx_core::usage::format_usd_str(&terminal_safe_line(spent_usd))
                 )?;
             }
             dx_core::event::AgentEvent::RunFinished { stop_reason, swarm } => {
@@ -521,12 +518,11 @@ impl<W: Write> Renderer<W> {
 
                 writeln!(
                     self.out,
-                    "[stopped: {} · swarm {} {} · ${} of ${}]",
+                    "[stopped: {} · swarm {} · {} of {}]",
                     terminal_safe_line(stop_reason),
-                    terminal_safe_line(&swarm.name),
                     terminal_safe_line(swarm.phase.as_str()),
-                    terminal_safe_line(&swarm.spent_usd),
-                    terminal_safe_line(&swarm.budget_usd)
+                    dx_core::usage::format_usd_str(&terminal_safe_line(&swarm.spent_usd)),
+                    dx_core::usage::format_usd_str(&terminal_safe_line(&swarm.budget_usd))
                 )?;
             }
             _ => {}
@@ -693,7 +689,8 @@ mod writer_tests {
 
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("stopped: budget_exhausted"), "{text}");
-        assert!(text.contains("swarm audit live"), "{text}");
+        assert!(text.contains("swarm live"), "{text}");
+        assert!(!text.contains("swarm audit"), "{text}");
         assert!(text.contains("$0.02 of $0.01"), "{text}");
 
         let json = {
@@ -924,6 +921,7 @@ mod tests {
             truncated,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         }
     }
 
@@ -939,6 +937,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         };
         let events = [
             AgentEvent::ToolCallStarted {
@@ -1202,6 +1201,95 @@ mod tests {
         }
     }
 
+    /// Human swarm output keeps status, spending, user posts and real branch
+    /// paths while hiding the generated swarm name; JSON keeps its identifier.
+    #[test]
+    fn headless_reports_omit_generated_swarm_name() {
+        let name = "audit-the-parser";
+        let branch = format!("dx/s1/swarm-{name}");
+        let user_post = format!("keep swarm {name} in this post");
+        let events = vec![
+            AgentEvent::SwarmStarted {
+                name: name.to_owned(),
+                budget_usd: "5".to_owned(),
+            },
+            AgentEvent::SwarmBudget {
+                name: name.to_owned(),
+                budget_usd: "5".to_owned(),
+                spent_usd: "2.17543351".to_owned(),
+                exhausted: false,
+            },
+            AgentEvent::BoardPosted {
+                swarm: name.to_owned(),
+                id: 1,
+                at_ms: 1_000,
+                from: "coordinator".to_owned(),
+                to: vec!["user".to_owned()],
+                text: user_post.clone(),
+                done: false,
+            },
+            AgentEvent::SwarmFinished {
+                name: name.to_owned(),
+                spent_usd: "2.17543351".to_owned(),
+                integration_branch: Some(branch.clone()),
+            },
+            AgentEvent::RunFinished {
+                stop_reason: "done".to_owned(),
+                swarm: dx_core::event::SwarmSummary {
+                    name: name.to_owned(),
+                    phase: dx_core::swarm::SwarmPhase::Finished,
+                    budget_usd: "5".to_owned(),
+                    spent_usd: "2.17543351".to_owned(),
+                },
+            },
+        ];
+
+        let rendered = text(&events);
+
+        assert!(
+            rendered.contains("[swarm started, budget $5.00]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[swarm budget $5.00, spent $2.18]"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(&user_post), "{rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "[swarm finished, spent $2.18, integration {branch}]"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[stopped: done · swarm finished · $2.18 of $5.00]"),
+            "{rendered}"
+        );
+
+        let human = rendered.replace(&branch, "").replace(&user_post, "");
+        assert!(
+            !human.contains(name),
+            "generated name leaked into human output: {rendered}"
+        );
+
+        let json = render(OutputFormat::Json, &events);
+        let parsed: Vec<Value> = json
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+
+        assert_eq!(parsed[0]["event"]["name"], name);
+        assert_eq!(parsed[1]["event"]["name"], name);
+        assert_eq!(parsed[1]["event"]["spent_usd"], "2.17543351");
+        assert_eq!(parsed[1]["event"]["budget_usd"], "5");
+        assert_eq!(parsed[2]["event"]["text"], user_post);
+        assert_eq!(parsed[3]["event"]["name"], name);
+        assert_eq!(parsed[3]["event"]["spent_usd"], "2.17543351");
+        assert_eq!(parsed[4]["event"]["swarm"]["name"], name);
+        assert_eq!(parsed[4]["event"]["swarm"]["spent_usd"], "2.17543351");
+        assert_eq!(parsed[4]["event"]["swarm"]["budget_usd"], "5");
+    }
+
     #[test]
     fn swarm_events_render_as_bracketed_lines() {
         let cases = vec![
@@ -1237,14 +1325,30 @@ mod tests {
                     name: "auth-fix".to_owned(),
                     budget_usd: "5".to_owned(),
                 },
-                "[swarm auth-fix started, budget $5]\n",
+                "[swarm started, budget $5.00]\n",
+            ),
+            (
+                "a malformed budget keeps the currency prefix",
+                AgentEvent::SwarmStarted {
+                    name: "auth-fix".to_owned(),
+                    budget_usd: "n/a".to_owned(),
+                },
+                "[swarm started, budget $n/a]\n",
+            ),
+            (
+                "an already prefixed malformed budget is not doubled",
+                AgentEvent::SwarmStarted {
+                    name: "auth-fix".to_owned(),
+                    budget_usd: "$n/a".to_owned(),
+                },
+                "[swarm started, budget $n/a]\n",
             ),
             (
                 "a done swarm is marked done",
                 AgentEvent::SwarmDone {
                     name: "auth-fix".to_owned(),
                 },
-                "[swarm auth-fix done]\n",
+                "[swarm done]\n",
             ),
             (
                 "a finished swarm reports what it spent",
@@ -1253,7 +1357,7 @@ mod tests {
                     spent_usd: "1.20".to_owned(),
                     integration_branch: None,
                 },
-                "[swarm auth-fix finished, spent $1.20]\n",
+                "[swarm finished, spent $1.20]\n",
             ),
             (
                 "a finished swarm names the branch its work landed on",
@@ -1262,7 +1366,7 @@ mod tests {
                     spent_usd: "1.20".to_owned(),
                     integration_branch: Some("dx/s1/swarm-auth-fix".to_owned()),
                 },
-                "[swarm auth-fix finished, spent $1.20, integration dx/s1/swarm-auth-fix]\n",
+                "[swarm finished, spent $1.20, integration dx/s1/swarm-auth-fix]\n",
             ),
             (
                 "an exhausted budget says so",
@@ -1272,7 +1376,7 @@ mod tests {
                     spent_usd: "5.10".to_owned(),
                     exhausted: true,
                 },
-                "[swarm auth-fix budget $5, spent $5.10, exhausted]\n",
+                "[swarm budget $5.00, spent $5.10, exhausted]\n",
             ),
             (
                 "a raised budget is reported without the exhaustion marker",
@@ -1282,7 +1386,7 @@ mod tests {
                     spent_usd: "5.10".to_owned(),
                     exhausted: false,
                 },
-                "[swarm auth-fix budget $8, spent $5.10]\n",
+                "[swarm budget $8.00, spent $5.10]\n",
             ),
         ];
 
@@ -1317,6 +1421,8 @@ mod tests {
                 source: dx_core::event::UserMessageSource::Submitted,
                 images: Vec::new(),
                 delivery_id: None,
+                skill: None,
+                skill_truncated: false,
             },
             AgentEvent::TurnFinished {
                 turn: 1,

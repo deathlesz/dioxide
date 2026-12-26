@@ -3094,7 +3094,7 @@ async fn metrics_export_reconciles_history() {
     let all_time_text = String::from_utf8_lossy(&all_time_text.stdout);
     assert!(
         all_time_text.contains(
-            "5 request(s): input 277 / output 67 tokens, cost reported_usd $0.00052 + legacy_unknown $0.75 (partial)"
+            "5 request(s): input 277 / output 67 tokens, cost reported_usd <$0.01 + legacy_unknown $0.75 (partial)"
         ),
         "{all_time_text}"
     );
@@ -3467,7 +3467,7 @@ async fn active_swarm_resume_is_refused_before_mutation_and_finished_history_res
 
         assert!(!output.status.success(), "{label}: the active resume ran");
         assert!(
-            stderr.contains("active swarm `audit-the-parser`"),
+            stderr.contains("active swarm") && !stderr.contains("audit-the-parser"),
             "{label}: {stderr}"
         );
         assert!(

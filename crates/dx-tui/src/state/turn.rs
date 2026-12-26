@@ -1,9 +1,11 @@
 use std::time::Instant;
 
 use dx_core::TurnFinishReason;
+use dx_core::event::SkillInvocation;
 use dx_core::usage::Total;
+use dx_session::runtime::SkillDelivery;
 
-use super::{AppState, Entry};
+use super::{AppState, Entry, ViewKey};
 use crate::bridge::{TuiCommand, TuiCommandSender};
 use crate::edit::Editor;
 
@@ -29,8 +31,24 @@ pub(crate) struct TurnState {
     pub(crate) awaiting: bool,
     admission: u64,
     pub(super) pending_draft: Option<Editor>,
+    /// Unsent skill activations waiting for the driver's admission verdict.
+    /// An accepted continuation is dropped when its delivery or queue update
+    /// arrives; a rejected one restores its compact invocation to the draft.
+    pub(super) pending_skills: Vec<PendingSkillAdmission>,
     /// Display-only telemetry from the live turn, never journaled.
     pub(crate) display: Option<TurnDisplay>,
+}
+
+/// One optimistic skill admission whose draft can still be restored.
+#[derive(Debug, Clone)]
+pub(super) struct PendingSkillAdmission {
+    pub(super) admission: u64,
+    pub(super) draft: Editor,
+    pub(super) label: String,
+    /// Whether the activation was optimistically shown as pending steering.
+    pub(super) steering: bool,
+    /// The view and target the activation was bound to at submission.
+    pub(super) view: ViewKey,
 }
 
 impl AppState {
@@ -52,11 +70,16 @@ impl AppState {
         self.set_status(format!("turn {turn} started"));
     }
 
+    /// Reserve one truthful optimistic admission identity.
+    fn reserve_admission(&mut self) -> u64 {
+        self.turn.admission = self.turn.admission.wrapping_add(1);
+        self.turn.admission
+    }
+
     /// Mark the UI as waiting for a driver-started turn.
     pub fn request_turn(&mut self, status: impl Into<String>) {
         self.busy = true;
         self.turn.awaiting = true;
-        self.turn.admission = self.turn.admission.wrapping_add(1);
         self.turn.pending_draft = None;
         self.set_status(status);
     }
@@ -68,7 +91,7 @@ impl AppState {
         if text.is_empty() {
             return;
         }
-        let admission = self.turn.admission.wrapping_add(1);
+        let admission = self.reserve_admission();
         if commands
             .send(TuiCommand::Submit {
                 admission: Some(admission),
@@ -93,28 +116,203 @@ impl AppState {
     pub fn send_skill(
         &mut self,
         commands: &TuiCommandSender,
-        name: &str,
-        value: Option<String>,
-        argument: &str,
+        invocation: SkillInvocation,
+        command: &str,
+        delivery: SkillDelivery,
     ) {
-        let admission = value.as_ref().map(|_| self.turn.admission.wrapping_add(1));
-        let draft = Editor::from_text(format!("/skill {argument}"));
+        let view = self.view_key();
+        let _ = self.send_skill_in_view(commands, view, invocation, command, delivery);
+    }
+
+    /// Send one skill activation bound to the view captured before crossing
+    /// the bridge. A member follow-up is refused locally so the draft stays.
+    /// Returns whether the activation was handed to the driver.
+    pub(crate) fn send_skill_in_view(
+        &mut self,
+        commands: &TuiCommandSender,
+        view: ViewKey,
+        invocation: SkillInvocation,
+        command: &str,
+        delivery: SkillDelivery,
+    ) -> bool {
+        let name = invocation.name.clone();
+        let label = invocation.label();
+        let draft = Editor::from_text(command.to_owned());
+
+        if view.agent.is_none() && self.header.model.trim().is_empty() {
+            let message = self.no_model_message();
+            self.refuse(message);
+
+            return false;
+        }
+
+        if view.agent.is_some() && delivery == SkillDelivery::FollowUp {
+            self.refuse(
+                "follow-up queue is not supported for a member; press Enter to send the skill",
+            );
+
+            return false;
+        }
+
+        let target_name = view
+            .agent
+            .as_ref()
+            .and_then(|id| {
+                self.agents
+                    .views
+                    .iter()
+                    .find(|agent| agent.id == *id)
+                    .and_then(|agent| agent.name.clone())
+            })
+            .or_else(|| view.agent.clone())
+            .unwrap_or_default();
+        let member_busy = view.agent.as_ref().is_some_and(|id| {
+            self.agents
+                .views
+                .iter()
+                .find(|agent| agent.id == *id)
+                .is_some_and(|agent| agent.status == dx_core::subagent::ChildStatus::Working)
+        });
+        let admission = self.reserve_admission();
+        let agent = view.agent.clone();
         if commands
             .send(TuiCommand::ActivateSkill {
-                admission,
-                name: name.to_owned(),
-                value,
+                admission: Some(admission),
+                epoch: view.epoch,
+                agent,
+                invocation,
+                delivery,
             })
             .is_err()
         {
             self.restore_draft(draft);
+            return false;
+        }
+
+        if view.agent.is_some() {
+            let current = self.view_key() == view;
+            match delivery {
+                SkillDelivery::Enter if member_busy => {
+                    self.turn.pending_skills.push(PendingSkillAdmission {
+                        admission,
+                        draft,
+                        label: label.clone(),
+                        steering: true,
+                        view,
+                    });
+                    if current {
+                        self.remember_steering(label);
+                        self.set_status("steering after the current step".to_owned());
+                    }
+                }
+                SkillDelivery::Enter => {
+                    self.turn.pending_skills.push(PendingSkillAdmission {
+                        admission,
+                        draft,
+                        label,
+                        steering: false,
+                        view,
+                    });
+                    if current {
+                        self.set_status(format!("loading skill {name} for @{target_name}…"));
+                    }
+                }
+                SkillDelivery::FollowUp => {}
+            }
+
+            return true;
+        }
+
+        let was_busy = self.busy;
+        match (delivery, was_busy) {
+            (SkillDelivery::Enter, false) => {
+                self.request_turn("requesting the model…");
+                self.turn.pending_draft = Some(draft);
+                self.set_status(format!("loading skill {name}…"));
+            }
+            (SkillDelivery::Enter, true) => {
+                self.turn.pending_skills.push(PendingSkillAdmission {
+                    admission,
+                    draft,
+                    label: label.clone(),
+                    steering: true,
+                    view,
+                });
+                self.remember_steering(label);
+                self.set_status("steering after the current step".to_owned());
+            }
+            (SkillDelivery::FollowUp, _) => {
+                self.turn.pending_skills.push(PendingSkillAdmission {
+                    admission,
+                    draft,
+                    label,
+                    steering: false,
+                    view,
+                });
+                self.set_status(format!("queuing skill {name}…"));
+            }
+        }
+
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_skill_count(&self) -> usize {
+        self.turn.pending_skills.len()
+    }
+
+    /// Drop the optimistic pending row once its skill is delivered.
+    pub(super) fn acknowledge_skill_delivery(&mut self, invocation: &SkillInvocation) {
+        let label = invocation.label();
+        if let Some(position) = self
+            .turn
+            .pending_skills
+            .iter()
+            .position(|pending| pending.view.agent.is_none() && pending.label == label)
+        {
+            let pending = self.turn.pending_skills.remove(position);
+            if pending.steering {
+                self.drop_steering(&label);
+            }
+        }
+    }
+
+    /// Drop the matching pending row for the view that received the skill.
+    pub(super) fn acknowledge_skill_delivery_for(
+        &mut self,
+        view: &ViewKey,
+        invocation: &SkillInvocation,
+    ) {
+        let label = invocation.label();
+        let Some(position) = self
+            .turn
+            .pending_skills
+            .iter()
+            .position(|pending| pending.view == *view && pending.label == label)
+        else {
             return;
+        };
+        let pending = self.turn.pending_skills.remove(position);
+        if pending.steering {
+            self.drop_steering(&label);
         }
-        if admission.is_some() {
-            self.request_turn("requesting the model…");
-            self.turn.pending_draft = Some(draft);
+    }
+
+    /// Newly queued skills are no longer awaiting a rejection verdict.
+    pub(super) fn accept_queued_skills(&mut self, added: &[String]) {
+        for label in added {
+            if let Some(position) = self
+                .turn
+                .pending_skills
+                .iter()
+                .position(|pending| pending.view.agent.is_none() && pending.label == *label)
+            {
+                let pending = self.turn.pending_skills.remove(position);
+                if pending.steering {
+                    self.drop_steering(&pending.label);
+                }
+            }
         }
-        self.set_status(format!("loading skill {name}…"));
     }
 
     fn restore_draft(&mut self, draft: Editor) {
@@ -122,15 +320,94 @@ impl AppState {
         self.refresh_completions();
     }
 
-    pub(super) fn reject_turn(&mut self, admission: u64, message: String) {
-        if self.turn.awaiting
-            && self.turn.admission == admission
-            && let Some(draft) = self.turn.pending_draft.take()
-        {
-            self.abandon_awaiting_turn();
-            self.restore_draft(draft);
+    /// Restore a deferred skill draft after its replay was rejected while the
+    /// same view and epoch remain current.
+    pub(crate) fn restore_skill_draft(&mut self, draft: Editor) {
+        if self.input_editor().same_draft(&draft) {
+            return;
         }
-        self.push_info(format!("warning: {message}"));
+        self.restore_draft(draft);
+    }
+
+    /// Clear a deferred skill command from the composer when the user has not
+    /// edited it since the defer, preserving any newer draft.
+    pub(crate) fn clear_deferred_skill_draft(&mut self, draft: &Editor) {
+        if self.input_editor().same_draft(draft) {
+            self.set_input(String::new());
+        }
+    }
+
+    pub(super) fn reject_turn(
+        &mut self,
+        admission: u64,
+        epoch: u64,
+        agent: Option<String>,
+        message: String,
+    ) {
+        if epoch != self.session_epoch {
+            if let Some(position) = self
+                .turn
+                .pending_skills
+                .iter()
+                .position(|pending| pending.admission == admission)
+            {
+                let pending = self.turn.pending_skills.remove(position);
+                if pending.steering {
+                    self.drop_steering(&pending.label);
+                }
+            }
+
+            return;
+        }
+
+        let current_view = self.view_key();
+
+        if self.turn.awaiting && self.turn.admission == admission && agent.is_none() {
+            if let Some(draft) = self.turn.pending_draft.take() {
+                self.abandon_awaiting_turn();
+                self.restore_draft(draft);
+            }
+            if current_view.agent.is_none() {
+                self.push_info(format!("warning: {message}"));
+            } else {
+                self.refuse(format!("turn refused: {message}"));
+            }
+
+            return;
+        }
+
+        if let Some(position) = self
+            .turn
+            .pending_skills
+            .iter()
+            .position(|pending| pending.admission == admission)
+        {
+            let pending = self.turn.pending_skills.remove(position);
+            if pending.steering {
+                self.drop_steering(&pending.label);
+            }
+            if pending.view.epoch == epoch
+                && pending.view.agent == agent
+                && current_view == pending.view
+            {
+                self.restore_draft(pending.draft);
+                if pending.view.agent.is_none() {
+                    self.push_info(format!("warning: {message}"));
+                } else {
+                    self.refuse(format!("skill not loaded: {message}"));
+                }
+            }
+
+            return;
+        }
+
+        if agent.is_none() {
+            if current_view.agent.is_none() {
+                self.push_info(format!("warning: {message}"));
+            } else {
+                self.refuse(format!("turn refused: {message}"));
+            }
+        }
     }
 
     /// The turn ended: clear the busy state and return the summary card it

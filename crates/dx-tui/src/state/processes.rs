@@ -20,7 +20,7 @@ pub(crate) struct Processes {
     pub(crate) buffers: HashMap<String, PendingProcessOutput>,
     /// Processes that exited before their Bash result linked the card.
     pub(crate) exits: HashMap<String, (ProcessState, Option<i32>)>,
-    /// Process id a `/process stop` is waiting on, for its confirmation.
+    /// Process id a drawer stop request is waiting on, for its confirmation.
     pub(crate) pending_stop: Option<String>,
 }
 
@@ -58,15 +58,15 @@ impl AppState {
         self.processes.loaded
     }
 
-    /// Remember a requested stop so the status line can report its outcome.
+    /// Remember a requested drawer stop so its reply can report the outcome.
     pub fn expect_process_stop(&mut self, id: impl Into<String>) {
         self.processes.pending_stop = Some(id.into());
     }
 
     /// The driver answered a stop request.
     ///
-    /// The reply, not a process status, confirms a `/process stop`: a process
-    /// that had already ended and been reported gets no second status, so the
+    /// The reply, not a process status, confirms the stop: a process that had
+    /// already ended and been reported gets no second status, so the
     /// confirmation would otherwise never arrive.
     pub fn process_stop_replied(
         &mut self,
@@ -92,40 +92,7 @@ impl AppState {
             (None, None) => format!("could not stop {id}"),
         };
 
-        self.transcript.entries.push(Entry::Info(message));
-    }
-
-    /// The multi-line `/process list` report.
-    pub fn process_report(&self) -> String {
-        if self.processes.views.is_empty() {
-            return "no background processes have been started".to_owned();
-        }
-
-        self.processes
-            .views
-            .iter()
-            .map(|process| {
-                let mut state = process.state.as_str().to_owned();
-
-                if let Some(code) = process.exit_code {
-                    state.push_str(&format!(" (exit {code})"));
-                }
-
-                if let Some(signal) = process.signal {
-                    state.push_str(&format!(" (signal {signal})"));
-                }
-
-                format!(
-                    "{:<12}  {:<16}  {:>7}  {} bytes  {}",
-                    process.id,
-                    state,
-                    format!("{:.1}s", process.elapsed_ms as f64 / 1000.0),
-                    process.total_bytes,
-                    process.command
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.transcript.push_row(Entry::Info(message), None);
     }
 
     /// A managed process started; it occupies one running-process line.
@@ -173,18 +140,6 @@ impl AppState {
                 .lines
                 .push(format!("{process_id} {}{exit}", state.as_str()));
         }
-    }
-
-    pub(super) fn process_output(&mut self, process_id: String, chunk: String, truncated: bool) {
-        let marker = if truncated {
-            "\n[output truncated]"
-        } else {
-            ""
-        };
-
-        self.transcript.entries.push(Entry::Info(format!(
-            "{process_id} output:\n{chunk}{marker}"
-        )));
     }
 
     /// Stream display-only output for a process no card has claimed yet, and
@@ -259,6 +214,13 @@ impl AppState {
         };
 
         let run = self.remove_tool_run_at(index);
+        let row_key = run
+            .scope
+            .as_ref()
+            .map(|scope| super::RowKey::Call(scope.clone()))
+            .or_else(|| {
+                (!run.call_id.is_empty()).then(|| super::RowKey::CallId(run.call_id.clone()))
+            });
         let ToolRun {
             call_id,
             tool,
@@ -268,6 +230,7 @@ impl AppState {
             progress,
             mut truncated,
             result,
+            facts,
             placement,
             ..
         } = run;
@@ -297,18 +260,22 @@ impl AppState {
         }
 
         self.processes.buffers.remove(process_id);
-        self.transcript.entries.push(Entry::Tool {
-            call_id,
-            name: tool,
-            status,
-            content,
-            truncated,
-            title,
-            preview,
-            duration: Some(started.elapsed()),
-            placement,
-            images: Vec::new(),
-        });
+        self.transcript.push_row(
+            Entry::Tool {
+                call_id,
+                name: tool,
+                status,
+                content,
+                truncated,
+                title,
+                preview,
+                duration: Some(started.elapsed()),
+                placement,
+                images: Vec::new(),
+                facts,
+            },
+            row_key,
+        );
 
         true
     }

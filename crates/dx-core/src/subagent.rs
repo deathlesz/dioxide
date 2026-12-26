@@ -32,11 +32,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{SteerInput, Steering};
+use crate::event::SkillActivation;
 use crate::journal::AgentJournal;
 use crate::message::Conversation;
 use crate::policy::Mode;
 use crate::provider::{ReasoningEffort, ReasoningProfile};
-use crate::usage::Usage;
+use crate::usage::{Usage, format_usd_str};
 
 /// Identifier of one agent in a session tree.
 ///
@@ -872,7 +873,7 @@ impl AgentReport {
             let mut line = format!("usage: {input} in / {output} out");
 
             if let Some(cost) = &self.usage.cost_usd {
-                line.push_str(&format!(" • ${cost}"));
+                line.push_str(&format!(" • {}", format_usd_str(cost)));
             }
 
             lines.push(line);
@@ -1072,6 +1073,9 @@ pub enum MemberCommand {
         /// so its journal record says so and a rebuilt transcript draws a
         /// received message rather than a prompt the member typed.
         delivered: bool,
+        /// The prepared skill this turn's `input` carries, when the user
+        /// explicitly activated one for this member.
+        skill: Option<SkillActivation>,
         cancel: CancellationToken,
         soft_stop: CancellationToken,
     },
@@ -1167,6 +1171,9 @@ struct BufferedInput {
     notice: Option<(u64, String)>,
     /// The text was delivered to the member by another agent or the user.
     delivered: bool,
+    /// The prepared skill invocation this text carries, when the user
+    /// explicitly activated one for this member.
+    skill: Option<SkillActivation>,
 }
 
 impl From<SteerInput> for BufferedInput {
@@ -1175,6 +1182,7 @@ impl From<SteerInput> for BufferedInput {
             text: input.text,
             notice: input.notice,
             delivered: input.delivered,
+            skill: input.skill,
         }
     }
 }
@@ -1185,6 +1193,7 @@ impl BufferedInput {
             text,
             notice: None,
             delivered: false,
+            skill: None,
         }
     }
 
@@ -1194,6 +1203,16 @@ impl BufferedInput {
             text,
             notice: None,
             delivered: true,
+            skill: None,
+        }
+    }
+
+    fn skill(prompt: String, skill: SkillActivation) -> Self {
+        Self {
+            text: prompt,
+            notice: None,
+            delivered: false,
+            skill: Some(skill),
         }
     }
 
@@ -1202,6 +1221,7 @@ impl BufferedInput {
             text: String::new(),
             notice: Some((upto, notice)),
             delivered: false,
+            skill: None,
         }
     }
 
@@ -1210,18 +1230,35 @@ impl BufferedInput {
             text,
             notice: Some((upto, notice)),
             delivered: true,
+            skill: None,
         }
     }
 
-    /// The two messages one turn receives: the notice it hands over, then the
-    /// text that always runs and whether that text was delivered.
-    fn into_parts(self) -> (Option<(u64, String)>, String, bool) {
-        (self.notice, self.text, self.delivered)
+    /// A prepared skill message that also hands over the board notice it owes.
+    fn board_and_skill(notice: String, upto: u64, prompt: String, skill: SkillActivation) -> Self {
+        Self {
+            text: prompt,
+            notice: Some((upto, notice)),
+            delivered: false,
+            skill: Some(skill),
+        }
+    }
+
+    /// The messages one turn receives: the notice it hands over, then the
+    /// text that always runs, whether that text was delivered, and its skill.
+    fn into_parts(self) -> (Option<(u64, String)>, String, bool, Option<SkillActivation>) {
+        (self.notice, self.text, self.delivered, self.skill)
     }
 
     /// Hand this input to a running turn, which takes it at its next step
     /// boundary.
     fn steer(self, steering: &Steering) {
+        if let Some(skill) = self.skill {
+            steering.push_skill_with(self.notice, self.text, self.delivered, skill);
+
+            return;
+        }
+
         match self.notice {
             Some((upto, notice)) if self.text.is_empty() => steering.push_board(notice, upto),
             Some((upto, notice)) if self.delivered => {
@@ -1698,7 +1735,7 @@ impl AgentRegistry {
         };
         let cancel = pending_cancel.unwrap_or_else(|| entry.lifetime.child_token());
         let soft_stop = CancellationToken::new();
-        let (notice, text, delivered) = input.into_parts();
+        let (notice, text, delivered, skill) = input.into_parts();
 
         // The receiver is the member loop: it is either already reading, or it
         // reads as soon as the runtime has launched it. A closed channel means
@@ -1708,15 +1745,24 @@ impl AgentRegistry {
             notice,
             input: text,
             delivered,
+            skill,
             cancel: cancel.clone(),
             soft_stop: soft_stop.clone(),
         });
 
-        if let Err(mpsc::error::SendError(MemberCommand::Turn { notice, input, .. })) = sent {
+        if let Err(mpsc::error::SendError(MemberCommand::Turn {
+            notice,
+            input,
+            delivered,
+            skill,
+            ..
+        })) = sent
+        {
             entry.inbox.push(BufferedInput {
                 text: input,
                 notice,
                 delivered,
+                skill,
             });
 
             entry.status = ChildStatus::Failed;
@@ -1758,6 +1804,14 @@ impl AgentRegistry {
             return None;
         }
 
+        // A prepared skill carries its own typed invocation beside its prompt,
+        // so it must stay one message instead of being joined with other
+        // buffered text. Preserve arrival order by taking the oldest item alone
+        // whenever the inbox holds a skill; later inputs wait for the next turn.
+        if entry.inbox.iter().any(|item| item.skill.is_some()) {
+            return Some(entry.inbox.remove(0));
+        }
+
         let seen = entry.board_seen;
         let mut notice: Option<(u64, String)> = None;
         let mut texts = Vec::new();
@@ -1785,6 +1839,7 @@ impl AgentRegistry {
             text: texts.join("\n\n"),
             notice,
             delivered,
+            skill: None,
         })
     }
 
@@ -1832,6 +1887,36 @@ impl AgentRegistry {
     /// the installed launcher, before the turn is sent.
     pub fn wake(&self, id: &AgentId, input: String) -> Result<WakeOutcome, String> {
         self.wake_with(id, BufferedInput::message(input))
+    }
+
+    /// Wake a member with one prepared skill invocation.
+    ///
+    /// An idle member starts one turn with it; a working member receives it at
+    /// its next step boundary through the same steering queue ordinary input
+    /// uses.
+    pub fn wake_skill(
+        &self,
+        id: &AgentId,
+        prompt: String,
+        skill: SkillActivation,
+    ) -> Result<WakeOutcome, String> {
+        self.wake_with(id, BufferedInput::skill(prompt, skill))
+    }
+
+    /// Wake a member with a prepared skill invocation that also hands over the
+    /// board notice it still owes, keeping the notice's read watermark intact.
+    pub fn wake_board_message_skill(
+        &self,
+        id: &AgentId,
+        notice: String,
+        upto: u64,
+        prompt: String,
+        skill: SkillActivation,
+    ) -> Result<WakeOutcome, String> {
+        self.wake_with(
+            id,
+            BufferedInput::board_and_skill(notice, upto, prompt, skill),
+        )
     }
 
     /// Wake a member with a board notice that carries the posts up to `upto`.
@@ -4860,6 +4945,27 @@ mod tests {
         for text in ["", "Working", " working", "timed_out"] {
             assert_eq!(ChildStatus::parse(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn agent_report_formats_cost_with_shared_usd() {
+        let mut report = report("a1", ChildStatus::Sleeping);
+        report.usage.cost_usd = Some("2.17543351".to_owned());
+
+        let text = report.render();
+
+        assert!(text.contains("usage: 120 in / 30 out • $2.18"), "{text}");
+        assert_eq!(report.usage.cost_usd.as_deref(), Some("2.17543351"));
+
+        report.usage.cost_usd = Some("n/a".to_owned());
+        let malformed = report.render();
+
+        assert!(
+            malformed.contains("usage: 120 in / 30 out • $n/a"),
+            "{malformed}"
+        );
+        assert!(!malformed.contains("$$n/a"), "{malformed}");
+        assert_eq!(report.usage.cost_usd.as_deref(), Some("n/a"));
     }
 
     #[test]

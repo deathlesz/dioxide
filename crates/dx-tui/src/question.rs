@@ -446,7 +446,7 @@ pub(crate) fn handle_progress_key(
         KeyCode::Enter if progress.review() => match progress.submit_review() {
             Some(answers) => deliver_answers(state, pending, answers),
             None => {
-                state.set_status("answer every question first".to_owned());
+                state.refuse("answer every question first");
 
                 false
             }
@@ -554,7 +554,7 @@ fn finish_multi_select(
     pending: &mut Option<PendingQuestion>,
 ) -> bool {
     if progress.checked.is_empty() && progress.custom_draft.is_none() {
-        state.set_status("choose at least one option".to_owned());
+        state.refuse("choose at least one option");
 
         return false;
     }

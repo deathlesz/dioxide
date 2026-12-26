@@ -434,12 +434,14 @@ pub fn environment_variables(provider: &str) -> Option<&'static [&'static str]> 
     }
 }
 
-/// Every variable a provider credential can come from, including the OpenAI
-/// key no API-key route here reads but a provider client might.
+/// Whether a variable is reserved from MCP servers because a provider
+/// credential or private account id can come from it.
 ///
 /// MCP `pass_env` may not name any of these: a server gets its own credentials,
 /// not the ones dx authenticates with.
-pub const RESERVED_CREDENTIAL_VARIABLES: &[&str] = dx_core::CREDENTIAL_VARIABLES;
+pub fn is_reserved_credential_variable(variable: &str) -> bool {
+    dx_core::is_credential_variable(variable)
+}
 
 /// The provider's environment credential in force, with the name it came from.
 pub fn environment_credential(provider: &str) -> Option<(&'static str, Secret)> {
@@ -1149,15 +1151,20 @@ mod tests {
         ] {
             for variable in super::environment_variables(route.id()).expect("known route") {
                 assert!(
-                    super::RESERVED_CREDENTIAL_VARIABLES.contains(variable),
+                    super::is_reserved_credential_variable(variable),
                     "{variable} is missing from the reserved list"
                 );
             }
         }
-        assert!(
-            super::RESERVED_CREDENTIAL_VARIABLES.contains(&"OPENAI_API_KEY"),
-            "the OpenAI key a client may read is missing from the reserved list"
-        );
+        for variable in ["OPENAI_API_KEY", "DX_CHATGPT_SAMPLE_TOKEN"] {
+            assert!(
+                super::is_reserved_credential_variable(variable),
+                "{variable} is missing from the reserved list"
+            );
+        }
+        assert!(!super::is_reserved_credential_variable(
+            "DX_CHATGPT_SAMPLE_KEY"
+        ));
     }
 
     #[test]

@@ -19,8 +19,11 @@ impl AppState {
         text: String,
         source: dx_core::event::UserMessageSource,
         images: Vec<dx_core::content::ImageInput>,
+        occurrence: Option<dx_core::event::OccurrenceId>,
+        skill: Option<dx_core::event::SkillInvocation>,
+        skill_truncated: bool,
     ) {
-        if source == dx_core::event::UserMessageSource::Steered {
+        if source == dx_core::event::UserMessageSource::Steered && skill.is_none() {
             self.drop_steering(&text);
         }
 
@@ -28,15 +31,31 @@ impl AppState {
         // the user typed: the driver publishes a card for them instead, and the
         // full block lives only in the journal and the conversation.
         if source != dx_core::event::UserMessageSource::Swarm && !text.is_empty() {
-            // Board posts steered into the coordinator's turn are a notice,
-            // drawn as the decoded card rather than the raw envelope.
-            let entry = super::notice_entry(&text).unwrap_or(Entry::User(text, self.header.mode));
+            if let Some(invocation) = skill {
+                self.acknowledge_skill_delivery(&invocation);
+                self.commit_reasoning();
+                let key = occurrence.map(super::RowKey::Skill);
+                self.transcript.push_row(
+                    Entry::Skill {
+                        invocation,
+                        content: text,
+                        truncated: skill_truncated,
+                    },
+                    key,
+                );
+            } else {
+                // Board posts steered into the coordinator's turn are a notice,
+                // drawn as the decoded card rather than the raw envelope.
+                let entry =
+                    super::notice_entry(&text).unwrap_or(Entry::User(text, self.header.mode));
+                let key = occurrence.map(super::RowKey::Message);
 
-            self.transcript.entries.push(entry);
+                self.transcript.push_row(entry, key);
+            }
         }
 
         if !images.is_empty() {
-            self.transcript.entries.push(Entry::Images(images));
+            self.transcript.push_row(Entry::Images(images), None);
         }
 
         if source == dx_core::event::UserMessageSource::Submitted {
@@ -46,6 +65,8 @@ impl AppState {
 
     /// The driver published the follow-up queue and whether it is paused.
     pub(super) fn apply_queue(&mut self, items: Vec<String>, paused: bool) {
+        let added = added_queue_labels(&self.queue.items, &items);
+        self.accept_queued_skills(&added);
         self.queue.items = items;
         self.queue.paused = paused;
     }
@@ -147,11 +168,7 @@ impl AppState {
             return false;
         };
 
-        self.set_status(message.clone());
-        self.active_transcript_mut()
-            .entries
-            .push(Entry::Info(message));
-        self.active_transcript_mut().jump_to_latest();
+        self.refuse(message);
 
         true
     }
@@ -178,11 +195,7 @@ impl AppState {
             return false;
         };
 
-        self.set_status(message.clone());
-        self.active_transcript_mut()
-            .entries
-            .push(Entry::Info(message));
-        self.active_transcript_mut().jump_to_latest();
+        self.refuse(message);
 
         true
     }
@@ -211,6 +224,16 @@ impl AppState {
             }
         }
 
+        for label in steering.iter().chain(follow_ups.iter()) {
+            if let Some(position) = self
+                .turn
+                .pending_skills
+                .iter()
+                .position(|pending| pending.view.agent.is_none() && pending.label == *label)
+            {
+                self.turn.pending_skills.remove(position);
+            }
+        }
         steering.extend(follow_ups);
         let draft = self.input.typed_text();
         if !draft.is_empty() {
@@ -224,4 +247,22 @@ impl AppState {
             if count == 1 { "" } else { "s" }
         ));
     }
+}
+
+/// Labels newly appended to the visible queue between two snapshots.
+fn added_queue_labels(previous: &[String], next: &[String]) -> Vec<String> {
+    let mut matched = vec![false; previous.len()];
+    let mut added = Vec::new();
+
+    'label: for label in next {
+        for (index, old) in previous.iter().enumerate() {
+            if !matched[index] && old == label {
+                matched[index] = true;
+                continue 'label;
+            }
+        }
+        added.push(label.clone());
+    }
+
+    added
 }

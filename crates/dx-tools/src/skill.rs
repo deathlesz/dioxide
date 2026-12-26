@@ -32,7 +32,7 @@ pub struct SkillSummary {
 /// Who asked for a skill to be loaded, so the wrapper attributes it truthfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillLoadSource {
-    /// The user activated the skill with `/skill` or `--skill`.
+    /// The user activated the skill with `/skill:<name>` or `--skill`.
     User,
     /// The model called the `skill` tool itself.
     Model,

@@ -212,8 +212,23 @@ pub(crate) fn rebuild_entries(paths: &StatePaths) -> Result<Vec<LedgerEntry>, St
     // Detached journals and complementary records for the same request
     // may now exist only in the ledger. Ignore append time when matching.
     let projected: HashSet<_> = entries.iter().map(RecordIdentity::from).collect();
-    scan.ledger
-        .retain(|entry| !projected.contains(&RecordIdentity::from(entry)));
+    let projected_with_cache: HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry.cache_read_tokens.is_some() || entry.cache_write_tokens.is_some())
+        .map(|entry| RecordIdentity::from(entry).without_cache())
+        .collect();
+    scan.ledger.retain(|entry| {
+        let identity = RecordIdentity::from(entry);
+        if projected.contains(&identity) {
+            return false;
+        }
+        // An older ledger line without cache fields is still the projection
+        // of a journal record that now carries cache tokens. Keep the journal
+        // entry and drop the stale line instead of duplicating the request.
+        !(entry.cache_read_tokens.is_none()
+            && entry.cache_write_tokens.is_none()
+            && projected_with_cache.contains(&identity.without_cache()))
+    });
     entries.extend(scan.ledger);
     Ok(entries)
 }

@@ -20,7 +20,7 @@
 //! The one exception is the incomplete tail, which [`repair_trailing`] cuts
 //! before loading so a crash mid-append stays recoverable.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use dx_core::CallId;
 use dx_core::content::ImageInput;
 use dx_core::context::Projection;
-use dx_core::event::HistoryReasoning;
+use dx_core::event::{HistoryReasoning, MemberFailureRecord, OccurrenceId};
 use dx_core::journal::{ReasoningRecord, UsageRecord};
 use dx_core::message::{Conversation, Message, Role};
 use dx_core::policy::Mode;
@@ -97,6 +97,7 @@ pub(super) fn load_from_bytes(
         swarm: scan.swarm,
         last_message_at: replayed.last_message_at,
         records: scan.records,
+        last_turn: scan.last_turn,
     })
 }
 
@@ -271,8 +272,15 @@ struct JournalScan {
     swarm: Option<Swarm>,
     /// Display-only reasoning recorded since the last message record, waiting
     /// to be attached to the message that follows it.
-    pending_reasoning: Vec<String>,
+    pending_reasoning: Vec<(String, OccurrenceId)>,
+    /// Fallback reasoning block counters for records written before identity
+    /// metadata existed, keyed by turn.
+    reasoning_blocks: BTreeMap<u64, u64>,
+    /// Tracks top-level call slots so nested audit records carry their parent's
+    /// turn and dispatch occurrence.
+    audit_scope: AuditScope,
     records: u64,
+    last_turn: u64,
 }
 
 /// One member as its records rebuild it.
@@ -326,7 +334,10 @@ impl JournalScan {
             members: BTreeMap::new(),
             swarm: None,
             pending_reasoning: Vec::new(),
+            reasoning_blocks: BTreeMap::new(),
+            audit_scope: AuditScope::default(),
             records: 1,
+            last_turn: 0,
         })
     }
 
@@ -336,7 +347,11 @@ impl JournalScan {
     /// message recorded before it, and queue entries are consumed in the order
     /// the journal delivered them.
     fn apply(&mut self, line: JournalLine) -> Result<(), SessionError> {
-        let JournalLine { at, record, .. } = line;
+        let JournalLine {
+            at, turn, record, ..
+        } = line;
+        let turn_number = turn.unwrap_or(0);
+        self.last_turn = self.last_turn.max(turn_number);
 
         match record {
             JournalRecord::Message { message, queue_id } => {
@@ -347,6 +362,7 @@ impl JournalScan {
                     return Ok(());
                 }
 
+                self.audit_scope.observe_message(&message, turn_number);
                 self.original_ids
                     .extend(message.tool_calls().map(|call| call.id.clone()));
                 self.original_ids
@@ -355,13 +371,22 @@ impl JournalScan {
                 self.messages.push(RecordedMessage {
                     message,
                     at,
+                    turn: turn_number,
                     evidence: BTreeMap::new(),
                     reasoning,
                 });
             }
-            JournalRecord::Reasoning(ReasoningRecord { text }) => {
+            JournalRecord::Reasoning(ReasoningRecord { text, block }) => {
+                let block = reasoning_block(&mut self.reasoning_blocks, turn_number, block, &text);
                 if !text.trim().is_empty() {
-                    self.pending_reasoning.push(text);
+                    self.pending_reasoning.push((
+                        text,
+                        OccurrenceId::new(
+                            turn_number,
+                            dx_core::event::HistoryRole::Reasoning,
+                            block,
+                        ),
+                    ));
                 }
             }
             JournalRecord::Settings {
@@ -378,7 +403,7 @@ impl JournalScan {
                 self.mode = selected_mode;
                 self.reasoning_effort = selected_effort;
             }
-            JournalRecord::QueueAdded { id, text } => self.queue.add(id, text),
+            JournalRecord::QueueAdded { id, text, skill } => self.queue.add(id, text, skill),
             // Journals written before consumption became one record marked a
             // delivery separately and then recorded the message without an id.
             // Nothing writes this record now; reading it keeps those journals
@@ -393,11 +418,16 @@ impl JournalScan {
             JournalRecord::Dispatch {
                 call,
                 parent_call_id: Some(parent),
-            } => self.audit.dispatched(parent, call),
+            } => {
+                let parent_occurrence = self.audit_scope.parent_occurrence(turn_number, &parent);
+                self.audit
+                    .dispatched(parent, call, turn_number, parent_occurrence);
+            }
             JournalRecord::Dispatch {
                 call,
                 parent_call_id: None,
             } => {
+                self.audit_scope.top_dispatch(turn_number, &call.id);
                 self.original_ids.insert(call.id.clone());
 
                 if let Some(batch) = self
@@ -417,12 +447,17 @@ impl JournalScan {
                 result,
                 parent_call_id: Some(parent),
                 arguments,
-            } => self.audit.answered(parent, result, arguments),
+            } => {
+                let parent_occurrence = self.audit_scope.parent_occurrence(turn_number, &parent);
+                self.audit
+                    .answered(parent, result, arguments, turn_number, parent_occurrence);
+            }
             JournalRecord::ToolResult {
                 result,
                 parent_call_id: None,
                 ..
             } => {
+                self.audit_scope.top_result(turn_number, &result.call_id);
                 self.original_ids.insert(result.call_id.clone());
 
                 if let Some(batch) = self
@@ -775,6 +810,7 @@ pub(crate) fn replay_child_resume(bytes: &[u8]) -> Result<ChildResume, String> {
     Ok(ChildResume {
         conversation,
         projection,
+        last_turn: scan.last_turn,
     })
 }
 
@@ -787,6 +823,7 @@ pub(crate) fn replay_child_resume(bytes: &[u8]) -> Result<ChildResume, String> {
 /// stays a running row, and a member that is not working reports it as
 /// interrupted. Nothing here reaches an agent loop; [`ToolEvidence::recover`]
 /// stays the resume classifier.
+#[cfg(test)]
 pub(crate) fn replay_child_journal_for_view(
     bytes: &[u8],
     working: bool,
@@ -798,6 +835,26 @@ pub(crate) fn replay_child_journal_for_view(
     ),
     String,
 > {
+    let replay = replay_child_journal_for_view_with_failure(bytes, working)?;
+
+    Ok((replay.conversation, replay.audit, replay.reasoning))
+}
+
+/// The full result of rebuilding one member view, including the display-only
+/// terminal failure record the child journal carries outside its messages.
+pub(crate) struct ChildJournalViewReplay {
+    pub conversation: Conversation,
+    pub audit: Vec<dx_core::codemode::AuditCall>,
+    pub reasoning: Vec<HistoryReasoning>,
+    pub failure: Option<MemberFailureRecord>,
+    pub records: u64,
+}
+
+/// Rebuild one member view plus its terminal failure record.
+pub(crate) fn replay_child_journal_for_view_with_failure(
+    bytes: &[u8],
+    working: bool,
+) -> Result<ChildJournalViewReplay, String> {
     let mut scan = child_messages(bytes)?;
     let mut replayed = replay_with(
         scan.messages,
@@ -815,7 +872,13 @@ pub(crate) fn replay_child_journal_for_view(
             call.pending = false;
         }
     }
-    Ok((replayed.conversation, scan.audit.calls, replayed.reasoning))
+    Ok(ChildJournalViewReplay {
+        conversation: replayed.conversation,
+        audit: scan.audit.calls,
+        reasoning: replayed.reasoning,
+        failure: scan.failure,
+        records: scan.records,
+    })
 }
 
 #[derive(Default)]
@@ -825,9 +888,13 @@ struct ChildScan {
     audit: NestedReplay,
     /// Display-only reasoning recorded since the last message record, waiting
     /// to be attached to the message that follows it.
-    pending_reasoning: Vec<String>,
+    pending_reasoning: Vec<(String, OccurrenceId)>,
     /// Every compaction the journal recorded, in journal order.
     projections: Vec<Projection>,
+    /// The last display-only terminal failure record, when one was written.
+    failure: Option<MemberFailureRecord>,
+    records: u64,
+    last_turn: u64,
 }
 
 /// The projection a resumed member continues from.
@@ -860,31 +927,50 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     let mut messages: Vec<RecordedMessage> = Vec::new();
     let mut original_ids: HashSet<CallId> = HashSet::new();
     let mut audit = NestedReplay::default();
+    let mut audit_scope = AuditScope::default();
     let mut projections = Vec::new();
     let mut pending_reasoning = Vec::new();
+    let mut reasoning_blocks = BTreeMap::new();
+    let mut failure = None;
+    let mut records = 0;
+    let mut last_turn = 0;
 
     for (number, raw) in journal_read::records(accepted) {
-        let line = child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
+        let (line, line_turn) =
+            child_line(raw).map_err(|error| format!("line {number}: {error}"))?;
+        records += 1;
+        let turn = line_turn.unwrap_or(0);
+        last_turn = last_turn.max(turn);
 
         match line {
             ChildLine::Message(message) => {
+                audit_scope.observe_message(&message, turn);
                 original_ids.extend(message.tool_calls().map(|call| call.id.clone()));
                 original_ids.extend(message.results().map(|result| result.call_id.clone()));
                 let reasoning = std::mem::take(&mut pending_reasoning);
                 messages.push(RecordedMessage {
                     message,
                     at: 0,
+                    turn,
                     evidence: BTreeMap::new(),
                     reasoning,
                 });
             }
-            ChildLine::Reasoning(text) => {
+            ChildLine::Reasoning(text, block) => {
+                let block = reasoning_block(&mut reasoning_blocks, turn, block, &text);
                 if !text.trim().is_empty() {
-                    pending_reasoning.push(text);
+                    pending_reasoning.push((
+                        text,
+                        OccurrenceId::new(turn, dx_core::event::HistoryRole::Reasoning, block),
+                    ));
                 }
             }
-            ChildLine::Dispatch(call, Some(parent)) => audit.dispatched(parent, call),
+            ChildLine::Dispatch(call, Some(parent)) => {
+                let parent_occurrence = audit_scope.parent_occurrence(turn, &parent);
+                audit.dispatched(parent, call, turn, parent_occurrence);
+            }
             ChildLine::Dispatch(call, None) => {
+                audit_scope.top_dispatch(turn, &call.id);
                 original_ids.insert(call.id.clone());
 
                 if let Some(batch) = messages
@@ -900,9 +986,11 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
                 }
             }
             ChildLine::ToolResult(result, Some(parent), arguments) => {
-                audit.answered(parent, result, arguments)
+                let parent_occurrence = audit_scope.parent_occurrence(turn, &parent);
+                audit.answered(parent, result, arguments, turn, parent_occurrence);
             }
             ChildLine::ToolResult(result, None, _) => {
+                audit_scope.top_result(turn, &result.call_id);
                 original_ids.insert(result.call_id.clone());
 
                 if let Some(batch) = messages
@@ -918,6 +1006,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
                 }
             }
             ChildLine::Compaction(projection) => projections.push(projection),
+            ChildLine::MemberFailure(record) => failure = Some(record),
             // Every other record is history for the child's own inspection: it
             // contributes nothing to the conversation.
             ChildLine::Other => {}
@@ -930,13 +1019,95 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
         audit,
         pending_reasoning,
         projections,
+        failure,
+        records,
+        last_turn,
     })
+}
+
+/// Tracks top-level tool dispatch slots while replaying a journal so nested
+/// audit records and their results can be scoped to the exact parent dispatch.
+#[derive(Default)]
+struct AuditScope {
+    /// Next top-level Tool occurrence ordinal per turn.
+    next_tool: BTreeMap<u64, u64>,
+    /// Assistant call slots waiting for their dispatch/result, per turn and id.
+    pending_slots: HashMap<(u64, CallId), VecDeque<u64>>,
+    /// Top-level dispatch occurrence currently running, per turn and id.
+    active_parents: HashMap<(u64, CallId), u64>,
+    /// Most recent top-level dispatch occurrence per turn and id.
+    last_parents: HashMap<(u64, CallId), u64>,
+}
+
+impl AuditScope {
+    fn next_tool(&mut self, turn: u64) -> u64 {
+        let next = self.next_tool.entry(turn).or_insert(0);
+        *next += 1;
+        *next
+    }
+
+    fn observe_message(&mut self, message: &Message, turn: u64) {
+        if message.role == Role::Assistant {
+            for call in message.tool_calls() {
+                let occurrence = self.next_tool(turn);
+                self.pending_slots
+                    .entry((turn, call.id.clone()))
+                    .or_default()
+                    .push_back(occurrence);
+            }
+        }
+    }
+
+    fn top_dispatch(&mut self, turn: u64, call_id: &CallId) -> u64 {
+        let occurrence = self
+            .pending_slots
+            .get_mut(&(turn, call_id.clone()))
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| self.next_tool(turn));
+        self.active_parents
+            .insert((turn, call_id.clone()), occurrence);
+        self.last_parents
+            .insert((turn, call_id.clone()), occurrence);
+        occurrence
+    }
+
+    fn top_result(&mut self, turn: u64, call_id: &CallId) {
+        if self
+            .active_parents
+            .remove(&(turn, call_id.clone()))
+            .is_none()
+        {
+            let consumed = self
+                .pending_slots
+                .get_mut(&(turn, call_id.clone()))
+                .and_then(VecDeque::pop_front);
+            if consumed.is_none() {
+                self.next_tool(turn);
+            }
+        }
+    }
+
+    fn parent_occurrence(&self, turn: u64, parent: &CallId) -> u64 {
+        self.active_parents
+            .get(&(turn, parent.clone()))
+            .or_else(|| self.last_parents.get(&(turn, parent.clone())))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NestedKey {
+    turn: u64,
+    parent_occurrence: u64,
+    parent: CallId,
+    call: CallId,
 }
 
 #[derive(Default)]
 struct NestedReplay {
     calls: Vec<dx_core::codemode::AuditCall>,
-    index: std::collections::HashMap<(CallId, CallId), usize>,
+    index: HashMap<NestedKey, VecDeque<usize>>,
 }
 
 impl NestedReplay {
@@ -970,30 +1141,39 @@ impl NestedReplay {
         self.index.clear();
 
         for (index, call) in self.calls.iter().enumerate() {
-            self.index
-                .insert((call.parent_call_id.clone(), call.call.id.clone()), index);
+            let key = NestedKey {
+                turn: call.turn,
+                parent_occurrence: call.parent_occurrence,
+                parent: call.parent_call_id.clone(),
+                call: call.call.id.clone(),
+            };
+            self.index.entry(key).or_default().push_back(index);
         }
     }
 
-    fn dispatched(&mut self, parent: CallId, call: ToolCall) {
+    fn dispatched(&mut self, parent: CallId, call: ToolCall, turn: u64, parent_occurrence: u64) {
         let result = ToolResult::new(
             &call,
             ToolStatus::Indeterminate,
             "no durable nested result; the outcome is unknown and will not be replayed",
             false,
         );
-        self.index
-            .entry((parent.clone(), call.id.clone()))
-            .or_insert_with(|| {
-                let index = self.calls.len();
-                self.calls.push(dx_core::codemode::AuditCall {
-                    parent_call_id: parent,
-                    pending: true,
-                    call,
-                    result,
-                });
-                index
-            });
+        let key = NestedKey {
+            turn,
+            parent_occurrence,
+            parent: parent.clone(),
+            call: call.id.clone(),
+        };
+        let index = self.calls.len();
+        self.calls.push(dx_core::codemode::AuditCall {
+            parent_call_id: parent,
+            turn,
+            parent_occurrence,
+            pending: true,
+            call,
+            result,
+        });
+        self.index.entry(key).or_default().push_back(index);
     }
 
     fn answered(
@@ -1001,10 +1181,21 @@ impl NestedReplay {
         parent: CallId,
         mut result: ToolResult,
         arguments: Option<serde_json::Value>,
+        turn: u64,
+        parent_occurrence: u64,
     ) {
         result.images.clear();
-        let key = (parent.clone(), result.call_id.clone());
-        if let Some(&index) = self.index.get(&key) {
+        let key = NestedKey {
+            turn,
+            parent_occurrence,
+            parent: parent.clone(),
+            call: result.call_id.clone(),
+        };
+        if let Some(index) = self
+            .index
+            .get_mut(&key)
+            .and_then(|pending| pending.pop_front())
+        {
             self.calls[index].result = result;
             self.calls[index].pending = false;
         } else {
@@ -1013,13 +1204,16 @@ impl NestedReplay {
                 result.name.clone(),
                 arguments.unwrap_or_default(),
             );
-            self.index.insert(key, self.calls.len());
+            let index = self.calls.len();
             self.calls.push(dx_core::codemode::AuditCall {
                 parent_call_id: parent,
+                turn,
+                parent_occurrence,
                 pending: false,
                 call,
                 result,
             });
+            self.index.entry(key).or_default().push_back(index);
         }
     }
 }
@@ -1027,21 +1221,25 @@ impl NestedReplay {
 /// One record of a child journal, as far as resuming its conversation and audit needs it.
 enum ChildLine {
     Message(Message),
-    Reasoning(String),
+    Reasoning(String, u64),
     Dispatch(ToolCall, Option<CallId>),
     ToolResult(ToolResult, Option<CallId>, Option<serde_json::Value>),
     /// A committed compaction: the summary a resumed member continues from.
     Compaction(Projection),
+    /// A display-only terminal member failure, kept outside conversation.
+    MemberFailure(MemberFailureRecord),
     Other,
 }
 
-/// Decode one nested child-journal line.
-fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
+/// Decode one nested child-journal line and the optional turn it carries.
+fn child_line(raw: &[u8]) -> Result<(ChildLine, Option<u64>), String> {
     #[derive(Deserialize)]
     struct Envelope {
         v: u64,
         kind: String,
         record: serde_json::Value,
+        #[serde(default)]
+        turn: Option<u64>,
     }
 
     let envelope = serde_json::from_slice::<Envelope>(raw).map_err(|error| error.to_string())?;
@@ -1081,7 +1279,7 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
         "message" => serde_json::from_value::<MessageRecord>(envelope.record)
             .map(|record| ChildLine::Message(record.message)),
         "reasoning" => serde_json::from_value::<ReasoningRecord>(envelope.record)
-            .map(|record| ChildLine::Reasoning(record.text)),
+            .map(|record| ChildLine::Reasoning(record.text, record.block)),
         "dispatch" => serde_json::from_value::<DispatchRecord>(envelope.record)
             .map(|record| ChildLine::Dispatch(record.call, record.parent_call_id)),
         "tool_result" => serde_json::from_value::<ResultRecord>(envelope.record).map(|record| {
@@ -1093,10 +1291,14 @@ fn child_line(raw: &[u8]) -> Result<ChildLine, String> {
                 covered_messages: record.covered_messages,
             })
         }),
-        _ => return Ok(ChildLine::Other),
+        "member_failure" => serde_json::from_value::<MemberFailureRecord>(envelope.record)
+            .map(ChildLine::MemberFailure),
+        _ => return Ok((ChildLine::Other, envelope.turn)),
     };
 
-    decoded.map_err(|error| error.to_string())
+    decoded
+        .map(|line| (line, envelope.turn))
+        .map_err(|error| error.to_string())
 }
 
 /// Decode one journal line, refusing a version this build cannot read.
@@ -1145,9 +1347,9 @@ struct QueueReplay {
 
 impl QueueReplay {
     /// Queue an entry. Re-adding one that is still pending is a no-op.
-    fn add(&mut self, id: String, text: String) {
+    fn add(&mut self, id: String, text: String, skill: Option<dx_core::event::SkillActivation>) {
         if !self.pending.iter().any(|item| item.id == id) {
-            self.pending.push_back(QueuedInput { id, text });
+            self.pending.push_back(QueuedInput { id, text, skill });
         }
     }
 
@@ -1194,9 +1396,28 @@ fn check_project_root(
 struct RecordedMessage {
     message: Message,
     at: u64,
+    /// Agent turn that recorded the message, or zero when unknown.
+    turn: u64,
     evidence: BTreeMap<CallId, ToolEvidence>,
     /// Display-only reasoning blocks recorded immediately before this message.
-    reasoning: Vec<String>,
+    reasoning: Vec<(String, OccurrenceId)>,
+}
+
+/// Assign a stable block ordinal to a reasoning record, keeping stored ordinals
+/// and filling a sequential fallback for records written before they existed.
+/// A corrupted stored ordinal at `u64::MAX` saturates instead of overflowing
+/// the fallback increment.
+fn reasoning_block(seen: &mut BTreeMap<u64, u64>, turn: u64, stored: u64, _text: &str) -> u64 {
+    let counter = seen.entry(turn).or_insert(0);
+    if stored > 0 {
+        *counter = (*counter).max(stored);
+
+        stored
+    } else {
+        *counter = (*counter).saturating_add(1);
+
+        *counter
+    }
 }
 
 /// What the journal recorded about one tool call: where it was dispatched, and
@@ -1306,13 +1527,14 @@ struct ReplayedConversation {
 fn append_trailing_reasoning(
     reasoning: &mut Vec<HistoryReasoning>,
     before_message: usize,
-    pending: Vec<String>,
+    pending: Vec<(String, OccurrenceId)>,
 ) {
-    for text in pending {
+    for (text, occurrence) in pending {
         if !text.trim().is_empty() {
             reasoning.push(HistoryReasoning {
                 before_message,
                 text,
+                occurrence,
             });
         }
     }
@@ -1352,17 +1574,19 @@ fn replay_with(
     for RecordedMessage {
         mut message,
         at,
+        turn,
         mut evidence,
         reasoning: blocks,
     } in messages
     {
         let before_message = conversation.messages().len();
 
-        for text in blocks {
+        for (text, occurrence) in blocks {
             if !text.trim().is_empty() {
                 reasoning.push(HistoryReasoning {
                     before_message,
                     text,
+                    occurrence,
                 });
             }
         }
@@ -1408,10 +1632,10 @@ fn replay_with(
         }
 
         last_message_at = at;
-        conversation.push(message);
+        conversation.push_at_turn(message, turn);
 
         if !results.is_empty() {
-            conversation.push(Message::tool_results(results));
+            conversation.push_at_turn(Message::tool_results(results), turn);
         }
     }
 
@@ -1775,14 +1999,29 @@ mod tests {
                 dx_core::event::HistoryReasoning {
                     before_message: 1,
                     text: "first thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        1
+                    ),
                 },
                 dx_core::event::HistoryReasoning {
                     before_message: 2,
                     text: "second thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        2
+                    ),
                 },
                 dx_core::event::HistoryReasoning {
                     before_message: 3,
                     text: "trailing thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        3
+                    ),
                 },
             ]
         );
@@ -1828,14 +2067,29 @@ mod tests {
                 dx_core::event::HistoryReasoning {
                     before_message: 1,
                     text: "first thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        1
+                    ),
                 },
                 dx_core::event::HistoryReasoning {
                     before_message: 2,
                     text: "second thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        2
+                    ),
                 },
                 dx_core::event::HistoryReasoning {
                     before_message: 3,
                     text: "trailing thought".to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        3
+                    ),
                 },
             ]
         );
@@ -1846,6 +2100,166 @@ mod tests {
                 .all(|message| !message.text().contains("thought")),
             "reasoning must never enter the child conversation"
         );
+    }
+
+    #[test]
+    fn a_malformed_reasoning_block_ordinal_saturates_instead_of_overflowing() {
+        let with_block = |at: u64, text: &str, block: Option<u64>| {
+            let mut value = serde_json::json!({
+                "v": 1,
+                "at": at,
+                "kind": "reasoning",
+                "text": text,
+            });
+            if let Some(block) = block {
+                value["block"] = serde_json::json!(block);
+            }
+            value.to_string()
+        };
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "hi"),
+            with_block(3, "first thought", Some(u64::MAX)),
+            with_block(4, "second thought", None),
+            assistant_json(5, "", "answer"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None)
+            .expect("a malformed block ordinal must not abort session load");
+        assert_eq!(loaded.reasoning_history.len(), 2);
+        assert_eq!(loaded.reasoning_history[0].text, "first thought");
+        assert_eq!(loaded.reasoning_history[0].occurrence.ordinal, u64::MAX);
+        assert_eq!(loaded.reasoning_history[1].text, "second thought");
+        assert_eq!(
+            loaded.reasoning_history[1].occurrence.ordinal,
+            u64::MAX,
+            "a legacy record after a max stored block saturates instead of wrapping to zero"
+        );
+
+        let child = [
+            child_record(
+                "message",
+                r#"{"message":{"role":"user","content":[{"kind":"text","text":"hi"}]}}"#,
+            ),
+            child_record(
+                "reasoning",
+                &serde_json::json!({ "text": "first thought", "block": u64::MAX }).to_string(),
+            ),
+            child_record("reasoning", r#"{"text":"second thought"}"#),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"answer"}]}}"#,
+            ),
+        ]
+        .join("\n");
+        let (_conversation, _audit, reasoning) =
+            super::replay_child_journal_for_view(child.as_bytes(), false)
+                .expect("a malformed child block ordinal must not abort replay");
+        assert_eq!(reasoning.len(), 2);
+        assert_eq!(reasoning[1].occurrence.ordinal, u64::MAX);
+    }
+
+    #[test]
+    fn journal_roundtrip_preserves_reasoning_trace_anchors() {
+        let quoted_space = "\" \"";
+        let body = journal(&[
+            HEADER.to_owned(),
+            user_json(2, "hi"),
+            reasoning_json(3, quoted_space),
+            assistant_json(4, "", "first answer"),
+            reasoning_json(5, quoted_space),
+            assistant_json(6, "", "second answer"),
+        ]);
+
+        let loaded = load_from_bytes(body.as_bytes(), None)
+            .expect("a journal with literal quoted reasoning");
+
+        assert_eq!(
+            loaded.reasoning_history,
+            vec![
+                dx_core::event::HistoryReasoning {
+                    before_message: 1,
+                    text: quoted_space.to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        1
+                    ),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 2,
+                    text: quoted_space.to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        2
+                    ),
+                },
+            ],
+            "equal literal thoughts must keep their message anchors"
+        );
+        assert_eq!(loaded.conversation.messages().len(), 3);
+        assert!(
+            loaded
+                .conversation
+                .messages()
+                .iter()
+                .all(|message| !message.text().contains('"')),
+            "quoted reasoning entered the restored conversation"
+        );
+
+        let bytes = [
+            child_record(
+                "message",
+                r#"{"message":{"role":"user","content":[{"kind":"text","text":"hi"}]}}"#,
+            ),
+            child_record(
+                "reasoning",
+                &serde_json::json!({ "text": quoted_space }).to_string(),
+            ),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"first answer"}]}}"#,
+            ),
+            child_record(
+                "reasoning",
+                &serde_json::json!({ "text": quoted_space }).to_string(),
+            ),
+            child_record(
+                "message",
+                r#"{"message":{"role":"assistant","content":[{"kind":"text","text":"second answer"}]}}"#,
+            ),
+        ]
+        .join("\n");
+
+        let (conversation, _audit, reasoning) =
+            super::replay_child_journal_for_view(bytes.as_bytes(), false)
+                .expect("a child journal with literal quoted reasoning replays");
+
+        assert_eq!(
+            reasoning,
+            vec![
+                dx_core::event::HistoryReasoning {
+                    before_message: 1,
+                    text: quoted_space.to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        1
+                    ),
+                },
+                dx_core::event::HistoryReasoning {
+                    before_message: 2,
+                    text: quoted_space.to_owned(),
+                    occurrence: dx_core::event::OccurrenceId::new(
+                        0,
+                        dx_core::event::HistoryRole::Reasoning,
+                        2
+                    ),
+                },
+            ]
+        );
+        assert_eq!(conversation.messages().len(), 3);
     }
 
     /// A compaction record is not conversation: a member's transcript view still
@@ -2609,6 +3023,11 @@ mod tests {
             vec![dx_core::event::HistoryReasoning {
                 before_message: 1,
                 text: "kept thought".to_owned(),
+                occurrence: dx_core::event::OccurrenceId::new(
+                    0,
+                    dx_core::event::HistoryRole::Reasoning,
+                    1
+                ),
             }]
         );
         assert_eq!(loaded.conversation.messages().len(), 2);

@@ -7,9 +7,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dx_core::provider::ReasoningEffort;
 
 use crate::bridge::TuiCommand;
+use crate::commands::PaletteRowId;
 use crate::state::AppState;
 
-use super::commands::run_command;
+use super::commands::activate_command;
 
 enum PickerInput {
     Close,
@@ -38,10 +39,63 @@ fn picker_input(key: KeyEvent, search: Option<&mut crate::edit::Editor>) -> Pick
     }
 }
 
-pub(super) fn open_palette(state: &mut AppState) {
+pub(super) fn open_palette(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
+    state.clear_notice();
     state.help = true;
     state.palette_filter.clear();
     state.palette_index = 0;
+    state.palette_selection_missing = false;
+    state.invalidate_palette();
+    state.set_palette_commands(commands);
+}
+
+/// Close the palette without touching any other overlay or the composer draft.
+pub(super) fn close_palette(state: &mut AppState) {
+    state.help = false;
+    state.palette_filter.clear();
+    state.palette_index = 0;
+    state.palette_selection_missing = false;
+    state.invalidate_palette();
+    state.clear_palette_commands();
+}
+
+/// Activate one visible palette row through the shared command decision.
+pub(super) fn activate_palette_row(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    row: PaletteRowId,
+) {
+    close_palette(state);
+
+    match &row {
+        PaletteRowId::Command(_) => {
+            let decision = crate::commands::resolve_command(state, &row.name(), None);
+
+            activate_command(state, commands, decision);
+        }
+        PaletteRowId::Skill {
+            target,
+            generation,
+            name,
+        } => {
+            if state.discovery.skill_target != *target
+                || state.discovery.skill_generation != *generation
+                || !state
+                    .discovery
+                    .skills
+                    .iter()
+                    .any(|skill| skill.name == *name)
+            {
+                state.refuse("skills changed; reopen the command list");
+
+                return;
+            }
+
+            let decision = crate::commands::resolve_command(state, &format!("/skill:{name}"), None);
+
+            activate_command(state, commands, decision);
+        }
+    }
 }
 
 pub(super) fn handle_palette_key(
@@ -49,33 +103,44 @@ pub(super) fn handle_palette_key(
     key: KeyEvent,
     commands: &crate::bridge::TuiCommandSender,
 ) {
+    state.cancel_palette_press();
+
     match picker_input(key, Some(&mut state.palette_filter)) {
-        PickerInput::Close => {
-            state.help = false;
-            state.palette_filter.clear();
-        }
+        PickerInput::Close => close_palette(state),
         PickerInput::Move(down) => {
-            state.palette_index = crate::state::picker_position(
-                state.palette_index,
-                crate::commands::palette_rows(state.palette_filter.as_str()).count(),
-                down,
-            )
+            let count =
+                crate::commands::palette_row_ids(state, state.palette_filter.as_str()).len();
+            if count == 0 {
+                state.palette_index = 0;
+                state.palette_selection_missing = false;
+
+                return;
+            }
+            if state.palette_selection_missing {
+                state.palette_index = if down { 0 } else { count - 1 };
+                state.palette_selection_missing = false;
+
+                return;
+            }
+            let current = state.palette_index.min(count.saturating_sub(1));
+
+            state.palette_index = crate::state::picker_position(current, count, down);
         }
         PickerInput::Confirm => {
-            let Some(spec) = crate::commands::palette_rows(state.palette_filter.as_str())
-                .nth(state.palette_index)
-            else {
+            let Some(row) = crate::commands::palette_selected_row(state) else {
+                if state.palette_selection_missing {
+                    state.refuse("the selected command is no longer available");
+                }
+
                 return;
             };
-            state.help = false;
-            state.palette_filter.clear();
-            if spec.requires_prefix() {
-                state.set_input(format!("{} ", spec.name));
-            } else {
-                run_command(state, commands, spec.name);
-            }
+
+            activate_palette_row(state, commands, row);
         }
-        PickerInput::Edited => state.palette_index = 0,
+        PickerInput::Edited => {
+            state.palette_index = 0;
+            state.palette_selection_missing = false;
+        }
         PickerInput::Ignore => {}
     }
 }
@@ -85,24 +150,45 @@ pub(super) fn handle_provider_key(
     key: KeyEvent,
     commands: &crate::bridge::TuiCommandSender,
 ) {
+    enum ProviderAction {
+        Close,
+        Confirm(&'static str),
+    }
+
     let Some(picker) = state.login.picker.as_mut() else {
         return;
     };
-    match picker_input(key, Some(&mut picker.search)) {
-        PickerInput::Close => state.login.picker = None,
+    let action = match picker_input(key, Some(&mut picker.search)) {
+        PickerInput::Close => ProviderAction::Close,
         PickerInput::Move(down) => {
             picker.selected =
-                crate::state::picker_position(picker.selected, picker.rows().len(), down)
+                crate::state::picker_position(picker.selected, picker.rows().len(), down);
+
+            return;
         }
-        PickerInput::Edited => picker.selected = 0,
+        PickerInput::Edited => {
+            picker.selected = 0;
+
+            return;
+        }
         PickerInput::Confirm => {
             let Some(&(provider, _)) = picker.rows().get(picker.selected) else {
                 return;
             };
-            state.login.picker = None;
-            super::commands::log_in(state, commands, provider);
+
+            ProviderAction::Confirm(provider)
         }
-        PickerInput::Ignore => {}
+        PickerInput::Ignore => return,
+    };
+
+    match action {
+        ProviderAction::Close => state.login.picker = None,
+        ProviderAction::Confirm(provider) => super::commands::launch_login(
+            state,
+            commands,
+            provider,
+            crate::state::LoginOrigin::Picker,
+        ),
     }
 }
 
@@ -111,44 +197,98 @@ pub(super) fn handle_login_key(
     key: KeyEvent,
     commands: &crate::bridge::TuiCommandSender,
 ) {
-    let Some(modal) = state.login.modal.as_mut() else {
+    if state.login.modal.is_none() {
         return;
+    }
+    if key.code == KeyCode::Esc {
+        if let Some(generation) = state.cancel_login() {
+            let _ = commands.send(TuiCommand::ChatGptCancel { generation });
+        }
+
+        return;
+    }
+
+    let (litellm_stage, api_key_provider) = {
+        let modal = state.login.modal.as_ref().expect("checked above");
+
+        (modal.litellm_stage, modal.api_key_provider.is_some())
     };
-    if let Some(stage) = modal.litellm_stage {
+    if let Some(stage) = litellm_stage {
         handle_litellm_login_key(state, key, commands, stage);
 
         return;
     }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if api_key_provider {
+        match key.code {
+            KeyCode::Enter => {
+                if let Some((provider, key)) = state.take_api_key_login() {
+                    let _ = commands.send(TuiCommand::SaveApiKey { provider, key });
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(modal) = state.login.modal.as_mut() {
+                    modal.buffer.pop();
+                }
+            }
+            KeyCode::Char(ch) if !control && !alt => {
+                if let Some(modal) = state.login.modal.as_mut()
+                    && modal.buffer.expose().len() + ch.len_utf8() <= 8192
+                {
+                    modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+                }
+            }
+            _ => {}
+        }
+
+        return;
+    }
+
     match key.code {
-        KeyCode::Esc if modal.api_key_provider.is_some() => state.login.modal = None,
-        KeyCode::Enter
-            if modal.api_key_provider.is_some() && !modal.buffer.expose().trim().is_empty() =>
-        {
-            if let Some(provider) = modal.api_key_provider {
-                let key = std::mem::take(&mut modal.buffer);
-                let _ = commands.send(TuiCommand::SaveApiKey { provider, key });
-                state.login.modal = None;
+        KeyCode::Up => {
+            if let Some(modal) = state.login.modal.as_mut() {
+                modal.url_scroll = modal.url_scroll.saturating_sub(1);
             }
         }
-        KeyCode::Esc => {
-            let _ = commands.send(TuiCommand::ChatGptCancel);
+        KeyCode::Down => {
+            if let Some(modal) = state.login.modal.as_mut() {
+                modal.url_scroll = modal.url_scroll.saturating_add(1);
+            }
         }
-        KeyCode::Char('o') if control && modal.authorization_url.is_some() => {
-            let _ = commands.send(TuiCommand::ChatGptOpenBrowser);
+        KeyCode::PageUp => {
+            if let Some(modal) = state.login.modal.as_mut() {
+                modal.url_scroll = modal.url_scroll.saturating_sub(4);
+            }
         }
-        KeyCode::Enter
-            if !modal.buffer.expose().is_empty() && modal.authorization_url.is_some() =>
-        {
-            let _ = commands.send(TuiCommand::ChatGptPaste(std::mem::take(&mut modal.buffer)));
+        KeyCode::PageDown => {
+            if let Some(modal) = state.login.modal.as_mut() {
+                modal.url_scroll = modal.url_scroll.saturating_add(4);
+            }
         }
-        KeyCode::Backspace => modal.buffer.pop(),
-        KeyCode::Char(ch)
-            if !control
-                && !key.modifiers.contains(KeyModifiers::ALT)
-                && modal.buffer.expose().len() + ch.len_utf8() <= 8192 =>
-        {
-            modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+        KeyCode::Char('o') if control => {
+            if let Some(modal) = state.login.modal.as_mut()
+                && modal.authorization_url.is_some()
+            {
+                modal.browser_requested = true;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some((generation, key)) = state.take_chatgpt_paste() {
+                let _ = commands.send(TuiCommand::ChatGptPaste { generation, key });
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(modal) = state.login.modal.as_mut() {
+                modal.buffer.pop();
+            }
+        }
+        KeyCode::Char(ch) if !control && !alt => {
+            if let Some(modal) = state.login.modal.as_mut()
+                && modal.buffer.expose().len() + ch.len_utf8() <= 8192
+            {
+                modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+            }
         }
         _ => {}
     }
@@ -168,38 +308,43 @@ fn handle_litellm_login_key(
     stage: crate::state::LitellmLoginStage,
 ) {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match stage {
         crate::state::LitellmLoginStage::Url => {
+            if key.code == KeyCode::Enter {
+                let Some(modal) = state.login.modal.as_mut() else {
+                    return;
+                };
+                let typed = modal.litellm_url_input.trim().to_owned();
+                let url = if typed.is_empty() {
+                    None
+                } else {
+                    match dx_litellm::url::LiteLlmUrl::parse(&typed) {
+                        Ok(parsed) => Some(parsed.canonical()),
+                        Err(error) => {
+                            modal.litellm_error = Some(error.to_string());
+
+                            return;
+                        }
+                    }
+                };
+                modal.litellm_url = url;
+                modal.litellm_error = None;
+                modal.litellm_stage = Some(crate::state::LitellmLoginStage::Key);
+
+                return;
+            }
             let Some(modal) = state.login.modal.as_mut() else {
                 return;
             };
             match key.code {
-                KeyCode::Esc => state.login.modal = None,
-                KeyCode::Enter => {
-                    let typed = modal.litellm_url_input.trim().to_owned();
-                    let url = if typed.is_empty() {
-                        None
-                    } else {
-                        match dx_litellm::url::LiteLlmUrl::parse(&typed) {
-                            Ok(parsed) => Some(parsed.canonical()),
-                            Err(error) => {
-                                modal.litellm_error = Some(error.to_string());
-
-                                return;
-                            }
-                        }
-                    };
-                    modal.litellm_url = url;
-                    modal.litellm_error = None;
-                    modal.litellm_stage = Some(crate::state::LitellmLoginStage::Key);
-                }
                 KeyCode::Backspace => {
                     modal.litellm_url_input.pop();
                     modal.litellm_error = None;
                 }
                 KeyCode::Char(ch)
                     if !control
-                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && !alt
                         && modal.litellm_url_input.len() + ch.len_utf8() <= 2048 =>
                 {
                     modal.litellm_url_input.push(ch);
@@ -209,25 +354,23 @@ fn handle_litellm_login_key(
             }
         }
         crate::state::LitellmLoginStage::Key => {
+            if key.code == KeyCode::Enter {
+                if let Some((url, key)) = state.take_litellm_login() {
+                    let _ = commands.send(TuiCommand::SaveLitellm { url, key });
+                }
+
+                return;
+            }
             let Some(modal) = state.login.modal.as_mut() else {
                 return;
             };
             match key.code {
-                KeyCode::Esc => state.login.modal = None,
-                KeyCode::Enter if !modal.buffer.expose().trim().is_empty() => {
-                    let key = std::mem::take(&mut modal.buffer);
-                    let url = modal.litellm_url.clone();
-                    let _ = commands.send(TuiCommand::SaveLitellm { url, key });
-                    state.login.modal = None;
-                }
                 KeyCode::Backspace => {
                     modal.buffer.pop();
                     modal.litellm_error = None;
                 }
                 KeyCode::Char(ch)
-                    if !control
-                        && !key.modifiers.contains(KeyModifiers::ALT)
-                        && modal.buffer.expose().len() + ch.len_utf8() <= 8192 =>
+                    if !control && !alt && modal.buffer.expose().len() + ch.len_utf8() <= 8192 =>
                 {
                     modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
                     modal.litellm_error = None;
@@ -316,7 +459,7 @@ fn apply_plan_action(
     // turn that cannot implement anything; a new session would silently
     // abandon the members. Refuse both with the lock message instead.
     if let Some(message) = state.swarm_mode_lock() {
-        state.set_status(message);
+        state.refuse(message);
         return;
     }
 
@@ -442,7 +585,7 @@ pub(super) fn set_reasoning_effort(
     effort: ReasoningEffort,
 ) {
     if !state.reasoning_options().contains(&effort) {
-        state.set_status(format!(
+        state.refuse(format!(
             "this model does not offer `{}`; choose one of {}",
             effort.label(),
             state
@@ -469,14 +612,16 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::oneshot;
 
+    use super::activate_palette_row;
     use crate::bridge::{AuthSnapshotExt, TuiCommand};
     use crate::question::{PendingQuestion, QuestionProgress};
     use crate::run::commands::run_command;
     use crate::run::keys::handle_key;
     use crate::run::test_support::{
-        key, live_swarm, load_sessions, press, press_with, question_request, row, session, state,
-        type_text,
+        key, live_swarm, load_sessions, load_skills, press, press_with, question_request, row,
+        session, skill, state, type_text, value_skill,
     };
+    use crate::state::AppState;
 
     #[test]
     fn the_plan_hand_off_starts_a_seeded_new_session() {
@@ -603,6 +748,11 @@ mod tests {
             assert!(
                 state.status.contains("/swarm finish"),
                 "{label}: {}",
+                state.status
+            );
+            assert!(
+                !state.status.contains("audit"),
+                "{label}: generated swarm name leaked: {}",
                 state.status
             );
         }
@@ -850,11 +1000,11 @@ mod tests {
         let (commands, mut received) = crate::bridge::command_channel();
         state.set_input("keep this draft");
         run_command(&mut state, &commands, "/help");
-        for ch in "sidebar".chars() {
+        for ch in "show-reasoning".chars() {
             press(&mut state, &commands, KeyCode::Char(ch));
         }
         press(&mut state, &commands, KeyCode::Enter);
-        assert!(!state.sidebar_visible);
+        assert!(state.reasoning.show_reasoning);
         assert!(!state.help);
         assert_eq!(state.input(), "keep this draft");
         assert!(received.try_recv().is_err());
@@ -894,7 +1044,12 @@ mod tests {
                 assert_eq!(modal.litellm_stage, None);
             }
             if provider.is_none() {
-                assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
+                let generation = modal.attempt_generation;
+                assert!(generation > 0);
+                assert!(matches!(
+                    received.try_recv(),
+                    Ok(TuiCommand::ChatGptLogin { generation: sent }) if sent == generation
+                ));
             }
             assert!(received.try_recv().is_err());
             assert_eq!(state.input(), "draft");
@@ -1096,7 +1251,17 @@ mod tests {
         assert!(received.try_recv().is_err());
 
         run_command(&mut state, &commands, "/login chatgpt");
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
+        let generation = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the sign-in form opened")
+            .attempt_generation;
+        assert!(generation > 0);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptLogin { generation: sent }) if sent == generation
+        ));
         state.login.modal.as_mut().unwrap().authorization_url =
             Some(dx_core::Secret::new("authorization-link"));
         let callback = "http://127.0.0.1:1455/auth/callback?code=not-for-logs";
@@ -1108,9 +1273,17 @@ mod tests {
         press(&mut state, &commands, KeyCode::Enter);
         let command = received.try_recv().unwrap();
         assert!(!format!("{command:?}").contains(callback));
-        assert!(matches!(command, TuiCommand::ChatGptPaste(value) if value.expose() == callback));
+        assert!(matches!(
+            command,
+            TuiCommand::ChatGptPaste { generation: sent, key }
+                if sent == generation && key.expose() == callback
+        ));
         press(&mut state, &commands, KeyCode::Esc);
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptCancel)));
+        assert!(state.login.modal.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptCancel { generation: sent }) if sent == generation
+        ));
     }
 
     #[test]
@@ -1445,5 +1618,448 @@ mod tests {
         state.apply_reasoning(crate::bridge::Versioned::new(0, levels));
         assert_eq!(state.reasoning.effort, ReasoningEffort::High);
         assert_eq!(state.reasoning_options(), &state.reasoning.levels);
+    }
+    fn fresh_state() -> AppState {
+        state()
+    }
+
+    fn no_cancel_notice(state: &AppState) -> bool {
+        state.transcript.entries.iter().all(|entry| match entry {
+            crate::state::Entry::Info(text) | crate::state::Entry::Error(text) => {
+                !text.to_ascii_lowercase().contains("cancel")
+            }
+            _ => true,
+        })
+    }
+
+    #[test]
+    fn login_origins_restore_picker_or_close_direct() {
+        use crate::bridge::{ChatGptLoginAttempt, ChatGptLoginSnapshot, ChatGptLoginUpdate};
+        use crate::state::LoginOrigin;
+
+        // Direct ChatGPT: Esc closes, cancels the matching attempt, wipes the
+        // callback, and leaves the composer draft and transcript untouched.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.set_input("keep this draft");
+        run_command(&mut state, &commands, "/login chatgpt");
+        let modal = state.login.modal.as_ref().expect("direct form opens");
+        assert_eq!(modal.origin, LoginOrigin::Direct);
+        let direct_generation = modal.attempt_generation;
+        assert!(direct_generation > 0);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptLogin { generation }) if generation == direct_generation
+        ));
+        type_text(&mut state, &commands, "callback-secret");
+        assert_eq!(state.input(), "keep this draft");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.login.modal.is_none());
+        assert!(state.login.picker.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptCancel { generation }) if generation == direct_generation
+        ));
+        assert_eq!(state.input(), "keep this draft");
+        assert!(no_cancel_notice(&state));
+
+        // Picker-launched ChatGPT: Esc restores the filter and selection.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.set_input("keep this draft");
+        run_command(&mut state, &commands, "/login");
+        type_text(&mut state, &commands, "chat");
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("picker form opens");
+        assert_eq!(modal.origin, LoginOrigin::Picker);
+        assert_eq!(modal.api_key_provider, None);
+        let chat_generation = modal.attempt_generation;
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptLogin { generation }) if generation == chat_generation
+        ));
+        assert!(state.login.picker.is_none());
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.login.modal.is_none());
+        let picker = state.login.picker.as_ref().expect("picker restored");
+        assert_eq!(picker.search.as_str(), "chat");
+        let rows = picker.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "chatgpt");
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::ChatGptCancel { generation }) if generation == chat_generation
+        ));
+        assert_eq!(state.input(), "keep this draft");
+        assert!(no_cancel_notice(&state));
+
+        // Stale Link or Result for the cancelled direct attempt cannot reopen
+        // or close a newer picker form.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut state, &commands, "/login chatgpt");
+        let first_generation = state.login.modal.as_ref().unwrap().attempt_generation;
+        let _ = received.try_recv();
+        press(&mut state, &commands, KeyCode::Esc);
+        let _ = received.try_recv();
+        run_command(&mut state, &commands, "/login chatgpt");
+        let second_generation = state.login.modal.as_ref().unwrap().attempt_generation;
+        assert!(second_generation > first_generation);
+        let _ = received.try_recv();
+        let stale = state.apply_chatgpt_login(ChatGptLoginSnapshot {
+            attempt: ChatGptLoginAttempt {
+                epoch: 1,
+                generation: first_generation,
+            },
+            update: ChatGptLoginUpdate::Link(dx_core::Secret::new("https://auth.example/stale")),
+        });
+        assert!(stale.open_browser.is_none());
+        assert!(
+            state
+                .login
+                .modal
+                .as_ref()
+                .is_some_and(|modal| modal.authorization_url.is_none())
+        );
+        let stale_result = state.apply_chatgpt_login(ChatGptLoginSnapshot {
+            attempt: ChatGptLoginAttempt {
+                epoch: 1,
+                generation: first_generation,
+            },
+            update: ChatGptLoginUpdate::Result,
+        });
+        assert!(!stale_result.changed);
+        assert!(state.login.modal.is_some());
+
+        // Picker API-key forms save the selection/filter and restore it on Esc.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut state, &commands, "/login");
+        type_text(&mut state, &commands, "o");
+        press(&mut state, &commands, KeyCode::Down);
+        let (expected_provider, expected_selected, expected_rows) = {
+            let picker = state.login.picker.as_ref().unwrap();
+            assert_eq!(picker.search.as_str(), "o");
+            assert_eq!(picker.selected, 1);
+            let rows = picker.rows();
+            (rows[picker.selected].0, picker.selected, rows.len())
+        };
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("api-key form opens");
+        assert_eq!(modal.origin, LoginOrigin::Picker);
+        assert_eq!(modal.api_key_provider, Some(expected_provider));
+        assert!(received.try_recv().is_err());
+        type_text(&mut state, &commands, "not-submitted");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.login.modal.is_none());
+        let picker = state.login.picker.as_ref().expect("picker restored");
+        assert_eq!(picker.search.as_str(), "o");
+        assert_eq!(picker.selected, expected_selected);
+        assert_eq!(picker.rows().len(), expected_rows);
+        assert!(received.try_recv().is_err());
+        assert!(no_cancel_notice(&state));
+    }
+
+    #[test]
+    fn login_paths_litellm_stages_and_enter_validation() {
+        use crate::bridge::ChatGptLoginAttempt;
+        use crate::bridge::ChatGptLoginSnapshot;
+        use crate::bridge::ChatGptLoginUpdate;
+        use crate::state::LitellmLoginStage;
+        use crate::state::LoginOrigin;
+
+        // Direct LiteLLM walks URL -> key, validates the URL, and submits the
+        // masked key together with the canonical URL.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.set_input("keep this draft");
+        run_command(&mut state, &commands, "/login litellm");
+        let modal = state.login.modal.as_ref().expect("url step opens");
+        assert_eq!(modal.origin, LoginOrigin::Direct);
+        assert_eq!(modal.litellm_stage, Some(LitellmLoginStage::Url));
+        type_text(&mut state, &commands, "ftp://bad");
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("invalid URL stays open");
+        assert_eq!(modal.litellm_stage, Some(LitellmLoginStage::Url));
+        assert!(modal.litellm_error.is_some());
+        assert!(received.try_recv().is_err());
+        for _ in 0.."ftp://bad".len() {
+            press(&mut state, &commands, KeyCode::Backspace);
+        }
+        type_text(&mut state, &commands, "gateway.example:4000/proxy/");
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("key step opens");
+        assert_eq!(modal.litellm_stage, Some(LitellmLoginStage::Key));
+        assert_eq!(
+            modal.litellm_url.as_deref(),
+            Some("http://gateway.example:4000/proxy/v1")
+        );
+        type_text(&mut state, &commands, "sk-litellm-secret");
+        assert!(!format!("{:?}", state.login.modal).contains("sk-litellm-secret"));
+        press(&mut state, &commands, KeyCode::Enter);
+        let command = received.try_recv().expect("key submits");
+        assert!(!format!("{command:?}").contains("sk-litellm-secret"));
+        assert!(matches!(
+            command,
+            TuiCommand::SaveLitellm { url, key }
+                if url.as_deref() == Some("http://gateway.example:4000/proxy/v1")
+                    && key.expose() == "sk-litellm-secret"
+        ));
+        assert!(state.login.modal.is_none());
+        assert_eq!(state.input(), "keep this draft");
+
+        // Picker LiteLLM Esc restores the picker from the URL and key stages
+        // and saves nothing from either.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut state, &commands, "/login");
+        type_text(&mut state, &commands, "lit");
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state.login.modal.as_ref().unwrap().origin,
+            LoginOrigin::Picker
+        );
+        type_text(&mut state, &commands, "gateway.example:4000");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.login.modal.is_none());
+        assert_eq!(state.login.picker.as_ref().unwrap().search.as_str(), "lit");
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state
+                .login
+                .modal
+                .as_ref()
+                .and_then(|modal| modal.litellm_stage),
+            Some(LitellmLoginStage::Url)
+        );
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state
+                .login
+                .modal
+                .as_ref()
+                .and_then(|modal| modal.litellm_stage),
+            Some(LitellmLoginStage::Key)
+        );
+        type_text(&mut state, &commands, "sk-not-saved");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.login.modal.is_none());
+        assert_eq!(state.login.picker.as_ref().unwrap().search.as_str(), "lit");
+        assert!(received.try_recv().is_err());
+
+        // API-key validation and masked submission from the picker.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut state, &commands, "/login openrouter");
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(state.login.modal.is_some());
+        assert!(received.try_recv().is_err());
+        type_text(&mut state, &commands, "   ");
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(state.login.modal.is_some());
+        assert!(received.try_recv().is_err());
+        for _ in 0..3 {
+            press(&mut state, &commands, KeyCode::Backspace);
+        }
+        type_text(&mut state, &commands, "sk-or-secret");
+        press(&mut state, &commands, KeyCode::Enter);
+        let command = received.try_recv().expect("api key submits");
+        assert!(matches!(
+            command,
+            TuiCommand::SaveApiKey { provider: "openrouter", key }
+                if key.expose() == "sk-or-secret"
+        ));
+        assert!(state.login.modal.is_none());
+
+        // ChatGPT Enter ignores an empty buffer or a missing link, accepts the
+        // masked callback only with its link, and keeps it out of the draft.
+        let mut state = fresh_state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.set_input("draft");
+        run_command(&mut state, &commands, "/login chatgpt");
+        let generation = state.login.modal.as_ref().unwrap().attempt_generation;
+        let _ = received.try_recv();
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(received.try_recv().is_err());
+        type_text(&mut state, &commands, "call");
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(received.try_recv().is_err());
+        let callback = "http://127.0.0.1:1455/auth/callback?code=callback-secret";
+        for _ in 0..4 {
+            press(&mut state, &commands, KeyCode::Backspace);
+        }
+        let _ = state.apply_chatgpt_login(ChatGptLoginSnapshot {
+            attempt: ChatGptLoginAttempt {
+                epoch: 1,
+                generation,
+            },
+            update: ChatGptLoginUpdate::Link(dx_core::Secret::new(
+                "https://auth.example/authorize",
+            )),
+        });
+        type_text(&mut state, &commands, callback);
+        press(&mut state, &commands, KeyCode::Enter);
+        let command = received.try_recv().expect("callback submits");
+        assert!(!format!("{command:?}").contains(callback));
+        assert!(matches!(
+            command,
+            TuiCommand::ChatGptPaste { generation: sent, key }
+                if sent == generation && key.expose() == callback
+        ));
+        assert!(state.login.modal.is_some());
+        assert_eq!(state.input(), "draft");
+        assert!(!format!("{:?}", state.login.modal).contains(callback));
+
+        // Cancelling wipes every credential field carried by the form.
+        let mut modal = crate::state::LoginModal {
+            buffer: dx_core::Secret::new("secret-key"),
+            authorization_url: Some(dx_core::Secret::new("https://auth.example/url")),
+            litellm_url_input: "http://user:pass@gateway.example".to_owned(),
+            litellm_url: Some("http://gateway.example/v1".to_owned()),
+            litellm_error: Some("bad http://user:pass@gateway.example".to_owned()),
+            browser_requested: true,
+            ..Default::default()
+        };
+        modal.discard_secrets();
+        assert!(modal.buffer.expose().is_empty());
+        assert!(modal.authorization_url.is_none());
+        assert!(modal.litellm_url_input.is_empty());
+        assert!(modal.litellm_url.is_none());
+        assert!(modal.litellm_error.is_none());
+        assert!(!modal.browser_requested);
+    }
+
+    #[test]
+    fn stale_palette_skill_row_is_rejected() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        load_skills(
+            &mut state,
+            vec![value_skill("review", "Review a change.", None)],
+        );
+        let row = crate::commands::palette_rows(&state, "review")
+            .into_iter()
+            .next()
+            .expect("skill palette row")
+            .id();
+
+        state.apply_skills(crate::bridge::SkillsSnapshot {
+            loaded: true,
+            epoch: 1,
+            target: None,
+            generation: 2,
+            skills: vec![skill("release", "Prepare a release.", None)],
+        });
+        activate_palette_row(&mut state, &commands, row);
+
+        assert!(state.status.contains("skills changed"), "{}", state.status);
+        assert!(!state.busy);
+        assert!(received.try_recv().is_err());
+        assert!(!state.help);
+    }
+
+    #[test]
+    fn palette_skill_selection_survives_catalog_refresh() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        load_skills(
+            &mut state,
+            vec![
+                skill("review", "Review a change.", None),
+                skill("release", "Prepare a release.", None),
+            ],
+        );
+        press(&mut state, &commands, KeyCode::Char('?'));
+        type_text(&mut state, &commands, "skill");
+        assert_eq!(
+            crate::commands::palette_selected_row(&state).map(|row| row.name()),
+            Some("/skill:review".to_owned())
+        );
+
+        // The same skill moves to another index; the selection follows it by
+        // identity and Enter activates the new generation of that row.
+        state.apply_skills(crate::bridge::SkillsSnapshot {
+            loaded: true,
+            epoch: state.session_epoch(),
+            target: None,
+            generation: 2,
+            skills: vec![
+                skill("release", "Prepare a release.", None),
+                skill("review", "Review a change.", None),
+            ],
+        });
+        assert_eq!(state.palette_index, 1);
+        assert_eq!(
+            crate::commands::palette_selected_row(&state).map(|row| row.name()),
+            Some("/skill:review".to_owned())
+        );
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(!state.help);
+        let messages: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [TuiCommand::ActivateSkill { invocation, delivery, .. }]
+                    if invocation == &dx_core::event::SkillInvocation::new("review", None)
+                        && *delivery == dx_session::runtime::SkillDelivery::Enter
+            ),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn removed_palette_skill_blocks_activation() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        load_skills(
+            &mut state,
+            vec![
+                skill("review", "Review a change.", None),
+                skill("release", "Prepare a release.", None),
+            ],
+        );
+        press(&mut state, &commands, KeyCode::Char('?'));
+        type_text(&mut state, &commands, "skill");
+        assert_eq!(
+            crate::commands::palette_selected_row(&state).map(|row| row.name()),
+            Some("/skill:review".to_owned())
+        );
+
+        state.apply_skills(crate::bridge::SkillsSnapshot {
+            loaded: true,
+            epoch: state.session_epoch(),
+            target: None,
+            generation: 2,
+            skills: vec![skill("release", "Prepare a release.", None)],
+        });
+        assert!(crate::commands::palette_selected_row(&state).is_none());
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(
+            received.try_recv().is_err(),
+            "Enter ran the first row instead"
+        );
+        assert!(state.help, "the palette closed after a blocked activation");
+        assert!(
+            state.status.contains("no longer available"),
+            "{}",
+            state.status
+        );
+
+        // Even if the removed skill reappears, the cleared selection stays
+        // empty until the user explicitly edits or moves it.
+        state.apply_skills(crate::bridge::SkillsSnapshot {
+            loaded: true,
+            epoch: state.session_epoch(),
+            target: None,
+            generation: 3,
+            skills: vec![
+                skill("review", "Review a change.", None),
+                skill("release", "Prepare a release.", None),
+            ],
+        });
+        assert!(crate::commands::palette_selected_row(&state).is_none());
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(received.try_recv().is_err());
+        assert!(state.help);
     }
 }

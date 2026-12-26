@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use dx_core::codemode::AuditCall;
-use dx_core::event::AgentEvent;
+use dx_core::event::{AgentEvent, EventIdentity, ScopedCallId};
 use dx_core::tool::{ToolStatus, truncate_output};
 
 use super::{
@@ -13,10 +13,33 @@ use super::{
 #[derive(Debug, Clone, Default)]
 pub struct ToolRuns {
     pub runs: Vec<ToolRun>,
-    pub(crate) index: std::collections::HashMap<String, usize>,
-    nested: std::collections::HashMap<String, Vec<NestedRow>>,
+    index: std::collections::HashMap<CallKey, usize>,
+    nested: std::collections::HashMap<CallKey, Vec<NestedRow>>,
+    /// Running calls restored from a journal have no measured start time.
+    unknown_starts: std::collections::HashSet<CallKey>,
     /// Dispatch counter behind [`CardPlacement::seq`].
     pub(crate) next_card_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CallKey {
+    Raw(String),
+    Scoped(ScopedCallId),
+}
+
+struct StartSpec {
+    anchor: usize,
+    placement: Option<CardPlacement>,
+    known_start: bool,
+}
+
+impl CallKey {
+    fn scoped(scope: Option<&ScopedCallId>, raw: &str) -> Self {
+        match scope {
+            Some(scope) => Self::Scoped(scope.clone()),
+            None => Self::Raw(raw.to_owned()),
+        }
+    }
 }
 
 impl ToolRuns {
@@ -43,30 +66,152 @@ impl ToolRuns {
         arguments: serde_json::Value,
         anchor: usize,
     ) {
-        if self.index.contains_key(&call_id) {
+        self.start_with(
+            None,
+            call_id,
+            tool,
+            arguments,
+            StartSpec {
+                anchor,
+                placement: None,
+                known_start: true,
+            },
+        );
+    }
+
+    /// A scoped call started; its identity keeps a reused provider call id in
+    /// another turn or view from colliding with this run.
+    pub(crate) fn start_scoped(
+        &mut self,
+        scope: ScopedCallId,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+        anchor: usize,
+    ) {
+        self.start_with(
+            Some(scope),
+            call_id,
+            tool,
+            arguments,
+            StartSpec {
+                anchor,
+                placement: None,
+                known_start: true,
+            },
+        );
+    }
+
+    /// Seed a running call restored from a journal at its dispatch placement.
+    pub(crate) fn start_restored(
+        &mut self,
+        scope: Option<ScopedCallId>,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+        placement: CardPlacement,
+    ) {
+        let anchor = placement.anchor;
+        self.start_with(
+            scope,
+            call_id,
+            tool,
+            arguments,
+            StartSpec {
+                anchor,
+                placement: Some(placement),
+                known_start: false,
+            },
+        );
+    }
+
+    fn start_with(
+        &mut self,
+        scope: Option<ScopedCallId>,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+        spec: StartSpec,
+    ) {
+        let StartSpec {
+            anchor,
+            placement,
+            known_start,
+        } = spec;
+        let key = CallKey::scoped(scope.as_ref(), &call_id);
+        if self.index.contains_key(&key) {
             return;
         }
 
         let title = super::tool_title(&tool, &arguments);
         let preview = super::tool_preview(&tool, &arguments);
-        let placement = self.next_placement(anchor);
+        let placement = placement.unwrap_or_else(|| self.next_placement(anchor));
         let run = ToolRun {
             call_id: call_id.clone(),
+            scope,
             tool,
             title,
             preview,
             arguments,
             started: Instant::now(),
             progress: String::new(),
+            progress_bytes: 0,
             truncated: false,
             generation: 0,
             process_id: None,
             result: None,
+            facts: None,
             placement,
         };
 
-        self.index.insert(call_id, self.runs.len());
+        if known_start {
+            self.unknown_starts.remove(&key);
+        } else {
+            self.unknown_starts.insert(key.clone());
+        }
+        self.index.insert(key, self.runs.len());
         self.runs.push(run);
+    }
+
+    /// Whether a live run's start event gave a measured start time.
+    pub(crate) fn has_known_start(&self, run: &ToolRun) -> bool {
+        !self
+            .unknown_starts
+            .contains(&CallKey::scoped(run.scope.as_ref(), &run.call_id))
+    }
+
+    /// Whether the start event for this call measured a start time; results
+    /// for a call without a matching start do not fabricate a duration.
+    pub(crate) fn known_start_for(&self, scope: Option<&ScopedCallId>, call_id: &str) -> bool {
+        let Some(index) = self.locate(scope, call_id) else {
+            return false;
+        };
+        self.has_known_start(&self.runs[index])
+    }
+
+    pub(crate) fn contains_raw(&self, call_id: &str) -> bool {
+        self.index.contains_key(&CallKey::Raw(call_id.to_owned()))
+    }
+
+    fn locate(&self, scope: Option<&ScopedCallId>, call_id: &str) -> Option<usize> {
+        let key = CallKey::scoped(scope, call_id);
+        if let Some(index) = self.index.get(&key) {
+            return Some(*index);
+        }
+        if scope.is_some() {
+            return None;
+        }
+        if let Some(index) = self.runs.iter().position(|run| run.call_id == call_id) {
+            return Some(index);
+        }
+        let mut matches = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.call_id == call_id);
+        let first = matches.next()?.0;
+
+        matches.next().is_none().then_some(first)
     }
 
     /// Grow the live card of a call that is still running.
@@ -74,24 +219,31 @@ impl ToolRuns {
     /// A nested call has no card of its own: its bytes grow the row under the
     /// parent, which is where the model's audit will land anyway.
     pub(crate) fn record_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
-        if let Some(index) = self.index.get(call_id).copied() {
-            let run = &mut self.runs[index];
+        self.record_progress_fragment(None, call_id, chunk, truncated, None);
+    }
 
-            if run.progress.len() < TOOL_PROGRESS_CAP {
-                let room = TOOL_PROGRESS_CAP - run.progress.len();
-                let mut take = chunk.len().min(room);
+    pub(crate) fn record_progress_scoped(
+        &mut self,
+        identity: Option<&EventIdentity>,
+        call_id: &str,
+        chunk: &str,
+        truncated: bool,
+    ) {
+        let scope = identity.and_then(|identity| identity.call.as_ref());
+        let span = identity.and_then(|identity| identity.byte_span);
+        self.record_progress_fragment(scope, call_id, chunk, truncated, span);
+    }
 
-                // Never split a character: the reporter hands over arbitrary
-                // byte chunks.
-                while take > 0 && !chunk.is_char_boundary(take) {
-                    take -= 1;
-                }
-
-                run.progress.push_str(&chunk[..take]);
-            }
-
-            run.truncated |= truncated;
-            run.generation = run.generation.wrapping_add(1);
+    fn record_progress_fragment(
+        &mut self,
+        scope: Option<&ScopedCallId>,
+        call_id: &str,
+        chunk: &str,
+        truncated: bool,
+        span: Option<(u64, u64)>,
+    ) {
+        if let Some(index) = self.locate(scope, call_id) {
+            append_progress(&mut self.runs[index], chunk, truncated, span);
 
             return;
         }
@@ -103,17 +255,7 @@ impl ToolRuns {
                 continue;
             };
 
-            if row.progress.len() < TOOL_PROGRESS_CAP {
-                let room = TOOL_PROGRESS_CAP - row.progress.len();
-                let mut take = chunk.len().min(room);
-
-                while take > 0 && !chunk.is_char_boundary(take) {
-                    take -= 1;
-                }
-
-                row.progress.push_str(&chunk[..take]);
-            }
-
+            append_nested_progress(row, chunk, truncated, span);
             owner = Some(parent.clone());
 
             break;
@@ -124,20 +266,51 @@ impl ToolRuns {
             && let Some(calls) = self.nested.get(&parent)
         {
             let run = &mut self.runs[index];
+            let source = run.preview.source.take();
             run.preview = audit_preview(calls);
+            run.preview.source = source;
             run.generation = run.generation.wrapping_add(1);
         }
     }
 
     pub(crate) fn take(&mut self, call_id: &str) -> Option<ToolRun> {
-        let index = self.index.remove(call_id)?;
+        let key = CallKey::Raw(call_id.to_owned());
+        let index = if let Some(index) = self.index.remove(&key) {
+            index
+        } else {
+            let mut matches = self
+                .runs
+                .iter()
+                .enumerate()
+                .filter(|(_, run)| run.call_id == call_id);
+            let first = matches.next()?.0;
+            if matches.next().is_some() {
+                return None;
+            }
+            first
+        };
+
+        Some(self.remove_at(index))
+    }
+
+    pub(crate) fn take_scoped(&mut self, scope: &ScopedCallId) -> Option<ToolRun> {
+        let key = CallKey::Scoped(scope.clone());
+        let index = match self.index.remove(&key) {
+            Some(index) => index,
+            None => self
+                .runs
+                .iter()
+                .position(|run| run.call_id == scope.call_id && run.scope.is_none())?,
+        };
 
         Some(self.remove_at(index))
     }
 
     pub(crate) fn remove_at(&mut self, index: usize) -> ToolRun {
         let run = self.runs.remove(index);
-        self.nested.remove(&run.call_id);
+        let key = CallKey::scoped(run.scope.as_ref(), run.call_id.as_str());
+        self.nested.remove(&key);
+        self.unknown_starts.remove(&key);
 
         // Removing shifts every later index; rebuild the lookup.
         self.reindex();
@@ -151,15 +324,26 @@ impl ToolRuns {
         self.runs.retain(|run| run.process_id.is_some());
         self.nested.clear();
         self.reindex();
+        self.unknown_starts
+            .retain(|key| self.index.contains_key(key));
     }
 
     pub(crate) fn clear(&mut self) {
         self.runs.clear();
         self.index.clear();
         self.nested.clear();
+        self.unknown_starts.clear();
     }
 
     pub(crate) fn apply_nested(&mut self, event: &AgentEvent) -> bool {
+        self.apply_nested_identified(event, None)
+    }
+
+    pub(crate) fn apply_nested_identified(
+        &mut self,
+        event: &AgentEvent,
+        identity: Option<&EventIdentity>,
+    ) -> bool {
         let (parent, id, tool, args, result) = match event {
             AgentEvent::ToolCallStarted {
                 parent_call_id: Some(parent),
@@ -185,10 +369,25 @@ impl ToolRuns {
             ),
             _ => return false,
         };
-        let Some(&index) = self.index.get(parent) else {
+        let parent_key = if let Some(call) = identity.and_then(|identity| identity.call.as_ref())
+            && let (Some(parent_id), Some(parent_occurrence)) =
+                (&call.parent_call_id, call.parent_occurrence)
+        {
+            let parent_scope =
+                ScopedCallId::top_level(call.turn, parent_id.clone(), parent_occurrence);
+            let key = CallKey::Scoped(parent_scope);
+            if self.index.contains_key(&key) {
+                key
+            } else {
+                CallKey::Raw(parent.clone())
+            }
+        } else {
+            CallKey::Raw(parent.clone())
+        };
+        let Some(&index) = self.index.get(&parent_key) else {
             return true;
         };
-        let calls = self.nested.entry(parent.clone()).or_default();
+        let calls = self.nested.entry(parent_key).or_default();
         let row = if let Some(position) = calls.iter().position(|row| row.id == *id) {
             &mut calls[position]
         } else {
@@ -208,18 +407,42 @@ impl ToolRuns {
             row.outcome = Some((status, content.to_owned(), truncated));
         }
         let run = &mut self.runs[index];
+        let source = run.preview.source.take();
         run.preview = audit_preview(calls);
+        run.preview.source = source;
         run.generation = run.generation.wrapping_add(1);
         true
     }
 
-    pub(crate) fn seed_nested(&mut self, parent: &str, audit: Vec<AuditCall>) {
+    pub(crate) fn seed_nested_scoped(
+        &mut self,
+        parent: Option<&ScopedCallId>,
+        parent_raw: &str,
+        audit: Vec<AuditCall>,
+    ) {
+        self.seed_nested_key(parent, parent_raw, audit);
+    }
+
+    fn seed_nested_key(
+        &mut self,
+        parent_scope: Option<&ScopedCallId>,
+        parent_raw: &str,
+        audit: Vec<AuditCall>,
+    ) {
+        let key = CallKey::scoped(parent_scope, parent_raw);
+        let key = if self.index.contains_key(&key) {
+            key
+        } else {
+            CallKey::Raw(parent_raw.to_owned())
+        };
         if !audit.is_empty()
-            && let Some(&index) = self.index.get(parent)
+            && let Some(&index) = self.index.get(&key)
         {
             let calls = audit.iter().map(NestedRow::from).collect::<Vec<_>>();
+            let source = self.runs[index].preview.source.take();
             self.runs[index].preview = audit_preview(&calls);
-            self.nested.insert(parent.to_owned(), calls);
+            self.runs[index].preview.source = source;
+            self.nested.insert(key, calls);
         }
     }
 
@@ -227,9 +450,63 @@ impl ToolRuns {
         self.index.clear();
 
         for (position, run) in self.runs.iter().enumerate() {
-            self.index.insert(run.call_id.clone(), position);
+            self.index
+                .insert(CallKey::scoped(run.scope.as_ref(), &run.call_id), position);
         }
     }
+}
+
+fn append_progress(run: &mut ToolRun, chunk: &str, truncated: bool, span: Option<(u64, u64)>) {
+    let piece = progress_suffix(run.progress_bytes, chunk, span);
+    if !piece.is_empty() && run.progress.len() < TOOL_PROGRESS_CAP {
+        let room = TOOL_PROGRESS_CAP - run.progress.len();
+        let mut take = piece.len().min(room);
+        while take > 0 && !piece.is_char_boundary(take) {
+            take -= 1;
+        }
+        run.progress.push_str(&piece[..take]);
+    }
+    if let Some((_, end)) = span {
+        run.progress_bytes = run.progress_bytes.max(end);
+    } else {
+        run.progress_bytes = run.progress_bytes.max(run.progress.len() as u64);
+    }
+    run.truncated |= truncated;
+    run.generation = run.generation.wrapping_add(1);
+}
+
+fn append_nested_progress(
+    row: &mut NestedRow,
+    chunk: &str,
+    truncated: bool,
+    span: Option<(u64, u64)>,
+) {
+    let _ = truncated;
+    let seen = row.progress.len() as u64;
+    let piece = progress_suffix(seen, chunk, span);
+    if !piece.is_empty() && row.progress.len() < TOOL_PROGRESS_CAP {
+        let room = TOOL_PROGRESS_CAP - row.progress.len();
+        let mut take = piece.len().min(room);
+        while take > 0 && !piece.is_char_boundary(take) {
+            take -= 1;
+        }
+        row.progress.push_str(&piece[..take]);
+    }
+}
+
+fn progress_suffix(seen: u64, chunk: &str, span: Option<(u64, u64)>) -> &str {
+    let Some((start, end)) = span else {
+        return chunk;
+    };
+    if end <= seen {
+        return "";
+    }
+    let mut skip = seen.saturating_sub(start) as usize;
+    skip = skip.min(chunk.len());
+    while skip < chunk.len() && !chunk.is_char_boundary(skip) {
+        skip += 1;
+    }
+    &chunk[skip..]
 }
 
 #[derive(Debug, Clone)]
@@ -286,12 +563,16 @@ fn audit_preview(calls: &[NestedRow]) -> ToolPreview {
         };
         let _ = writeln!(text, "  · {}: {status}", safe(&child.tool));
         if let Some(args) = &child.args {
-            let (args, _) = truncate_output(safe(args), dx_core::codemode::ARGUMENT_LIMIT);
+            let (bounded, _) =
+                crate::transcript::ansi::bounded_text(args, dx_core::codemode::ARGUMENT_LIMIT);
+            let (args, _) = truncate_output(safe(&bounded), dx_core::codemode::ARGUMENT_LIMIT);
             let _ = writeln!(text, "    args: {args}");
         }
         if let Some((_, content, truncated)) = &child.outcome {
+            let (bounded, _) =
+                crate::transcript::ansi::bounded_text(content, dx_core::codemode::OUTPUT_LIMIT);
             let (content, clipped) =
-                truncate_output(safe(content), dx_core::codemode::OUTPUT_LIMIT);
+                truncate_output(safe(&bounded), dx_core::codemode::OUTPUT_LIMIT);
             let _ = writeln!(
                 text,
                 "    result{}: {content}",
@@ -304,8 +585,12 @@ fn audit_preview(calls: &[NestedRow]) -> ToolPreview {
         } else if !child.progress.is_empty() {
             // A running nested call shows what it has produced so far; the
             // capped row is display-only and the result replaces it.
+            let (bounded, _) = crate::transcript::ansi::bounded_text(
+                &child.progress,
+                dx_core::codemode::OUTPUT_LIMIT,
+            );
             let (progress, clipped) =
-                truncate_output(safe(&child.progress), dx_core::codemode::OUTPUT_LIMIT);
+                truncate_output(safe(&bounded), dx_core::codemode::OUTPUT_LIMIT);
             let _ = writeln!(
                 text,
                 "    progress{}: {progress}",
@@ -317,6 +602,58 @@ fn audit_preview(calls: &[NestedRow]) -> ToolPreview {
         text,
         kind: super::PreviewKind::Audit,
         language: None,
+        source: None,
+        nested: calls
+            .iter()
+            .map(|child| {
+                let mut truncated = child
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|(_, _, truncated)| *truncated);
+                let (arguments, clipped_args) = match &child.args {
+                    Some(args) => {
+                        let (args, clipped) = crate::transcript::ansi::bounded_text(
+                            args,
+                            dx_core::codemode::ARGUMENT_LIMIT,
+                        );
+                        (Some(args), clipped)
+                    }
+                    None => (None, false),
+                };
+                let (content, clipped_content) = match &child.outcome {
+                    Some((_, content, _)) => {
+                        let (content, clipped) = crate::transcript::ansi::bounded_text(
+                            content,
+                            dx_core::codemode::OUTPUT_LIMIT,
+                        );
+                        (content, clipped)
+                    }
+                    None => (String::new(), false),
+                };
+                let (progress, clipped_progress) = if child.outcome.is_none() {
+                    let (progress, clipped) = crate::transcript::ansi::bounded_text(
+                        &child.progress,
+                        dx_core::codemode::OUTPUT_LIMIT,
+                    );
+                    (progress, clipped)
+                } else {
+                    (String::new(), false)
+                };
+                truncated |= clipped_args || clipped_content || clipped_progress;
+                super::PreviewNestedCall {
+                    id: child.id.clone(),
+                    tool: child.tool.clone(),
+                    arguments,
+                    status: child
+                        .outcome
+                        .as_ref()
+                        .map(|(status, ..)| status_label(*status)),
+                    content,
+                    truncated,
+                    progress,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -332,20 +669,48 @@ impl AppState {
         call_id: String,
         tool: String,
         arguments: serde_json::Value,
+        scope: Option<ScopedCallId>,
     ) {
         self.commit_reasoning();
         self.set_status(format!("running {}", friendly_tool_name(&tool)));
-        self.push_tool_run(call_id, tool, arguments);
+        self.push_tool_run(call_id, tool, arguments, scope);
     }
 
-    fn push_tool_run(&mut self, call_id: String, tool: String, arguments: serde_json::Value) {
+    fn push_tool_run(
+        &mut self,
+        call_id: String,
+        tool: String,
+        arguments: serde_json::Value,
+        scope: Option<ScopedCallId>,
+    ) {
         let anchor = self.transcript.entries.len();
 
-        self.tools.start(call_id, tool, arguments, anchor);
+        match scope {
+            Some(scope) => self
+                .tools
+                .start_scoped(scope, call_id, tool, arguments, anchor),
+            None => self.tools.start(call_id, tool, arguments, anchor),
+        }
     }
 
     pub(super) fn record_tool_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {
         self.tools.record_progress(call_id, chunk, truncated);
+    }
+
+    pub(super) fn record_tool_progress_scoped(
+        &mut self,
+        identity: Option<&EventIdentity>,
+        call_id: &str,
+        chunk: &str,
+        truncated: bool,
+    ) {
+        match identity {
+            Some(identity) => {
+                self.tools
+                    .record_progress_scoped(Some(identity), call_id, chunk, truncated)
+            }
+            None => self.record_tool_progress(call_id, chunk, truncated),
+        }
     }
 
     pub(super) fn take_tool_run(&mut self, call_id: &str) -> Option<ToolRun> {
@@ -374,6 +739,8 @@ pub(super) struct ToolOutcome {
     pub(super) truncated: bool,
     pub(super) process_id: Option<String>,
     pub(super) images: Vec<dx_core::content::ImageInput>,
+    pub(super) facts: Option<dx_core::tool::ToolDisplayFacts>,
+    pub(super) identity: Option<EventIdentity>,
 }
 
 impl AppState {
@@ -388,15 +755,17 @@ impl AppState {
             truncated,
             process_id,
             images,
+            facts,
+            identity,
         } = outcome;
+        let row_key = super::row_key_for_call(identity.as_ref(), &call_id);
 
         self.commit_reasoning();
 
         if tool == "ask_user_question" {
             let run = self.take_tool_run(&call_id);
             self.transcript
-                .entries
-                .push(question_entry(call_id, status, &content, run));
+                .push_row(question_entry(call_id, status, &content, run), row_key);
             return;
         }
 
@@ -406,20 +775,47 @@ impl AppState {
         // including `process_status`, `process_output`, `process_wait`,
         // and `process_stop` (which also carry a process id), is an
         // ordinary call and commits like one.
+        let background_run = if tool == "bash" {
+            let target_scope = identity
+                .as_ref()
+                .and_then(|identity| identity.call.as_ref());
+            self.tools
+                .runs
+                .iter()
+                .position(|run| {
+                    run.call_id == call_id
+                        && target_scope.is_none_or(|scope| run.scope.as_ref() == Some(scope))
+                })
+                .or_else(|| {
+                    target_scope.and_then(|_| {
+                        self.tools
+                            .runs
+                            .iter()
+                            .position(|run| run.call_id == call_id && run.scope.is_none())
+                    })
+                })
+                .or_else(|| {
+                    self.tools
+                        .runs
+                        .iter()
+                        .position(|run| run.call_id == call_id)
+                })
+        } else {
+            None
+        };
+
         if tool == "bash"
             && let Some(process_id) = process_id
-            && let Some(run) = self
-                .tools
-                .runs
-                .iter_mut()
-                .find(|run| run.call_id == call_id)
+            && let Some(index) = background_run
         {
+            let run = &mut self.tools.runs[index];
             run.process_id = Some(process_id.clone());
             run.result = Some(ToolRunResult {
                 status: status_label(status),
                 content,
                 truncated,
             });
+            run.facts = facts;
 
             if let Some(buffer) = self.processes.buffers.get(&process_id) {
                 run.progress = buffer.text.clone();
@@ -438,7 +834,32 @@ impl AppState {
             return;
         }
 
-        let start = self.take_tool_run(&call_id);
+        let known_start = self.tools.known_start_for(
+            identity
+                .as_ref()
+                .and_then(|identity| identity.call.as_ref()),
+            &call_id,
+        );
+        let duration = if known_start {
+            self.tools
+                .runs
+                .iter()
+                .find(|run| {
+                    run.call_id == call_id
+                        && identity
+                            .as_ref()
+                            .and_then(|identity| identity.call.as_ref())
+                            .is_none_or(|scope| run.scope.as_ref() == Some(scope))
+                })
+                .map(|run| run.started.elapsed())
+        } else {
+            None
+        };
+        let start = identity
+            .as_ref()
+            .and_then(|identity| identity.call.as_ref())
+            .and_then(|scope| self.tools.take_scoped(scope))
+            .or_else(|| self.take_tool_run(&call_id));
 
         // A result with no matching start event has no dispatch
         // position, so it belongs where it arrived.
@@ -452,12 +873,13 @@ impl AppState {
         // row.
         if let Some(card) = call_card(
             &tool,
+            Some(&call_id),
             start.as_ref().map(|start| &start.arguments),
             status,
             &content,
             placement,
         ) {
-            self.transcript.entries.push(card);
+            self.transcript.push_row(card, row_key);
 
             return;
         }
@@ -471,11 +893,14 @@ impl AppState {
                 .and_then(serde_json::Value::as_str);
 
             if let Some(body) = body {
-                self.transcript.entries.push(Entry::Plan {
-                    body: body.to_owned(),
-                    mode: self.header.mode,
-                    placement,
-                });
+                self.transcript.push_row(
+                    Entry::Plan {
+                        body: body.to_owned(),
+                        mode: self.header.mode,
+                        placement,
+                    },
+                    row_key.clone(),
+                );
                 self.set_status("plan presented".to_owned());
 
                 // Display the proposal now, but don't offer actions until
@@ -496,41 +921,56 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        self.transcript.entries.push(Entry::Tool {
-            call_id,
-            name: tool,
-            status: status_label(status),
-            content,
-            truncated,
-            title: start
-                .as_ref()
-                .map(|start| start.title.clone())
-                .unwrap_or_default(),
-            preview,
-            duration: start.map(|start| start.started.elapsed()),
-            placement,
-            images,
-        });
+        let title = start
+            .as_ref()
+            .map(|start| {
+                crate::transcript::groups::retained_title(&tool, &start.title, &start.arguments)
+            })
+            .unwrap_or_default();
+        let facts = crate::transcript::groups::attach_spawn_facts(
+            &tool,
+            start.as_ref().map(|start| &start.arguments),
+            facts,
+        );
+
+        self.transcript.push_row(
+            Entry::Tool {
+                call_id,
+                name: tool,
+                status: status_label(status),
+                content,
+                truncated,
+                title,
+                preview,
+                duration,
+                placement,
+                images,
+                facts,
+            },
+            row_key,
+        );
     }
 
-    /// A skill loaded on explicit user request gets the same card the `skill`
-    /// tool returns, so every activation path renders one way.
-    pub(super) fn skill_loaded(&mut self, name: String, content: String, truncated: bool) {
+    /// A skill loaded on explicit user request is a compact user invocation
+    /// with expandable instructions, keyed by its durable occurrence.
+    pub(super) fn skill_loaded(
+        &mut self,
+        invocation: dx_core::event::SkillInvocation,
+        occurrence: dx_core::event::OccurrenceId,
+        content: String,
+        truncated: bool,
+    ) {
         self.commit_reasoning();
-        let placement = self.next_card_placement();
+        let name = invocation.name.clone();
 
-        self.transcript.entries.push(Entry::Tool {
-            call_id: format!("skill:{name}"),
-            name: "skill".to_owned(),
-            status: "ok".to_owned(),
-            content,
-            truncated,
-            title: name.clone(),
-            preview: ToolPreview::default(),
-            duration: None,
-            placement,
-            images: Vec::new(),
-        });
+        self.transcript.push_row(
+            Entry::Skill {
+                invocation,
+                content,
+                truncated,
+            },
+            Some(super::RowKey::Skill(occurrence)),
+        );
 
         if !self.busy {
             self.set_status(format!("skill {name} loaded"));
@@ -546,6 +986,7 @@ impl AppState {
 /// parallel messages keep their dispatch order the way two tool cards do.
 pub(super) fn call_card(
     tool: &str,
+    call_id: Option<&str>,
     arguments: Option<&serde_json::Value>,
     status: ToolStatus,
     content: &str,
@@ -610,6 +1051,7 @@ pub(super) fn call_card(
     };
 
     Some(Entry::MemberCard {
+        call_id: call_id.map(str::to_owned),
         heading,
         body,
         placement,

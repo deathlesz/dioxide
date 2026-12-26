@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use dx_core::agent::{TurnFinish, TurnOutcome};
 use dx_core::event::AgentEvent;
+use dx_core::event::SkillInvocation;
 use dx_core::message::Role;
 use dx_core::policy::Mode;
 use dx_openai::test_support::{FakeServer, Reply, RequestRecord, sse_frame};
@@ -21,7 +22,9 @@ use super::open::{
 };
 use super::requests::ProcessDetail;
 use super::stream::{EventKind, SessionEvent, SessionTransition};
-use super::subscriptions::{AgentsSnapshot, ContextSnapshot, Versioned};
+use super::subscriptions::{
+    AgentsSnapshot, ContextSnapshot, McpAction, McpLifecycle, McpServerRow, McpSnapshot, Versioned,
+};
 use crate::config::{ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings};
 use crate::instructions::Instructions;
 use crate::root::{RootInfo, RootSource};
@@ -620,7 +623,8 @@ async fn failed_resume_keeps_owner() {
         error.to_string().contains("mode is locked while swarm")
             && error
                 .to_string()
-                .contains("cannot resume the session in plan mode"),
+                .contains("cannot resume the session in plan mode")
+            && !error.to_string().contains("audit"),
         "{error}"
     );
     assert_eq!(
@@ -1083,6 +1087,10 @@ async fn refused_active_swarm_startup_resume_is_non_mutating() {
         "unexpected error: {error}"
     );
     assert!(error.to_string().contains("active swarm"), "{error}");
+    assert!(
+        !error.to_string().contains("audit"),
+        "generated swarm name leaked into the refusal: {error}"
+    );
     assert_eq!(
         fixture.journal_bytes(&candidate),
         before,
@@ -1133,6 +1141,10 @@ async fn refused_active_swarm_handle_resume_leaves_owner_usable() {
         "unexpected error: {error}"
     );
     assert!(error.to_string().contains("active swarm"), "{error}");
+    assert!(
+        !error.to_string().contains("audit"),
+        "generated swarm name leaked into the refusal: {error}"
+    );
     assert_eq!(fixture.journal_bytes(&candidate), before);
     assert!(!worktree_root.exists());
     assert!(server.requests().is_empty());
@@ -3246,6 +3258,10 @@ async fn pressured_queue_precedes_direct_and_steered_turns() {
     let options = fixture.options(&settings, OpenTarget::New { lazy: true });
     let (handle, mut events) = super::actor::open_with_capacity(options, 1).await.unwrap();
     initial_session_id(&mut events).await;
+    // Drain the fixed startup records and settle discovery so pressure below
+    // starts from an empty stream and a fully available normal budget.
+    initial_empty_history(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
     fill_before_queue(&handle).await;
 
     let later = handle.submit(Prompt::new("direct second")).await;
@@ -4005,6 +4021,7 @@ async fn paused_queue_journal(fixture: &Fixture) -> SessionId {
         .append_durable(JournalRecord::QueueAdded {
             id: "stored-1".to_owned(),
             text: "stored follow-up".to_owned(),
+            skill: None,
         })
         .await
         .expect("stored queue item");
@@ -4814,9 +4831,25 @@ async fn busy_session(capacity: usize) -> BusySession {
     .await
     .expect("spawn turn settles")
     .expect("spawn turn completes");
-    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(2))
-        .await
-        .expect("member provider request is in flight");
+    // The member publishes its startup records before entering the provider, so
+    // keep draining the bounded stream until its request is observed; a full
+    // stream would otherwise stall the member before the request reaches the
+    // server.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let request = server.wait_for_requests(2);
+        tokio::pin!(request);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut request => break,
+                record = events.recv() => {
+                    record.expect("event stream stays open while the member starts");
+                }
+            }
+        }
+    })
+    .await
+    .expect("member provider request is in flight");
     tokio::time::timeout(Duration::from_secs(5), async {
         watch_agents
             .wait_for(|snapshot| {
@@ -8546,6 +8579,7 @@ async fn watchdog_join_failure_rejects_resume_without_applying_candidate_policy(
             .append_durable(JournalRecord::QueueAdded {
                 id: "queued-restricted".to_owned(),
                 text: "pending".to_owned(),
+                skill: None,
             })
             .await
             .expect("queue record");
@@ -10617,5 +10651,4436 @@ async fn litellm_logout_and_blank_url_login_fall_back_to_the_configured_endpoint
     assert_eq!(saved_server.requests().len(), 1);
     let requests = config_server.requests();
     assert_eq!(requests[0].path, "/model_group/info");
+    handle.shutdown().await.expect("shutdown");
+}
+
+async fn wait_chatgpt_login(
+    login: &mut watch::Receiver<
+        Versioned<Option<crate::runtime::subscriptions::ChatGptLoginSnapshot>>,
+    >,
+    mut matches: impl FnMut(&crate::runtime::subscriptions::ChatGptLoginSnapshot) -> bool,
+) -> crate::runtime::subscriptions::ChatGptLoginSnapshot {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let current = login.borrow_and_update();
+                if let Some(snapshot) = current.value.as_ref()
+                    && matches(snapshot)
+                {
+                    return snapshot.clone();
+                }
+            }
+            if login.changed().await.is_err() {
+                panic!("the login watch closed before the expected update");
+            }
+        }
+    })
+    .await
+    .expect("the expected login update arrived")
+}
+
+/// Drain events already delivered by the actor after an explicit probe barrier.
+fn drain_buffered_events(events: &mut SessionEvents) -> Vec<SessionEvent> {
+    let mut drained = Vec::new();
+    while let Some(record) = events.recv().now_or_never() {
+        match record {
+            Some(record) => drained.push(record),
+            None => break,
+        }
+    }
+    drained
+}
+
+#[tokio::test]
+async fn login_attempt_generation_survives_cancel_and_restart() {
+    use crate::runtime::subscriptions::{ChatGptLoginSnapshot, ChatGptLoginUpdate};
+    use dx_core::Secret;
+
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let mut login = handle.watch_chatgpt_login();
+
+    handle.chatgpt_login(1).await.expect("attempt A starts");
+    let first = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 1 && matches!(snapshot.update, ChatGptLoginUpdate::Link(_))
+    })
+    .await;
+    assert!(first.attempt.epoch > 0);
+    assert_eq!(first.attempt.epoch, login.borrow().epoch);
+    let url_a = match &first.update {
+        ChatGptLoginUpdate::Link(url) => url.expose().to_owned(),
+        other => panic!("expected a link, got {other:?}"),
+    };
+    assert!(url_a.contains("auth.openai.com"));
+
+    // Cancelling A and starting B immediately must not drop B while A's old
+    // result receiver is still settling.
+    handle.chatgpt_cancel(1).await.expect("A cancels");
+    handle
+        .chatgpt_login(2)
+        .await
+        .expect("B starts in the same tick");
+    let second = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 2 && matches!(snapshot.update, ChatGptLoginUpdate::Link(_))
+    })
+    .await;
+    assert_eq!(second.attempt.epoch, first.attempt.epoch);
+    let url_b = match &second.update {
+        ChatGptLoginUpdate::Link(url) => url.expose().to_owned(),
+        other => panic!("expected a link, got {other:?}"),
+    };
+    assert_ne!(url_a, url_b, "each attempt gets its own OAuth link");
+
+    // Stale cancel and paste for A must not touch B, and A's cancelled task
+    // result must not close or replace B's link.
+    handle
+        .chatgpt_cancel(1)
+        .await
+        .expect("stale cancel ignored");
+    handle
+        .chatgpt_paste(
+            1,
+            Secret::new("http://127.0.0.1:9/auth/callback?code=stale&state=stale"),
+        )
+        .await
+        .expect("stale paste ignored");
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after stale login commands");
+    let current: ChatGptLoginSnapshot = login
+        .borrow_and_update()
+        .value
+        .clone()
+        .expect("B remains the active attempt");
+    assert_eq!(current.attempt.generation, 2);
+    assert!(
+        matches!(current.update, ChatGptLoginUpdate::Link(ref url) if url.expose() == url_b),
+        "{current:?}"
+    );
+
+    // Typed cancellation is not a transcript warning.
+    handle.chatgpt_cancel(2).await.expect("B cancels");
+    let cancelled = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 2 && matches!(snapshot.update, ChatGptLoginUpdate::Cancelled)
+    })
+    .await;
+    assert_eq!(cancelled.attempt.generation, 2);
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after typed cancellation");
+    for record in drain_buffered_events(&mut events) {
+        if let crate::runtime::stream::EventKind::Agent { event, .. } = &record.kind
+            && let AgentEvent::Warning { message } = event.as_ref()
+            && message.to_ascii_lowercase().contains("cancel")
+        {
+            panic!("a typed cancellation produced a warning: {message}");
+        }
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn login_state_clears_on_session_reset_and_shutdown() {
+    use crate::runtime::subscriptions::ChatGptLoginUpdate;
+
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let mut login = handle.watch_chatgpt_login();
+
+    handle.chatgpt_login(1).await.expect("attempt starts");
+    let first = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 1 && matches!(snapshot.update, ChatGptLoginUpdate::Link(_))
+    })
+    .await;
+    let old_epoch = first.attempt.epoch;
+
+    handle
+        .new_session(None, None)
+        .await
+        .expect("session switch succeeds");
+    let cancelled = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 1 && matches!(snapshot.update, ChatGptLoginUpdate::Cancelled)
+    })
+    .await;
+    assert_eq!(cancelled.attempt.epoch, old_epoch);
+
+    handle.chatgpt_login(2).await.expect("new attempt starts");
+    let second = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 2 && matches!(snapshot.update, ChatGptLoginUpdate::Link(_))
+    })
+    .await;
+    assert!(second.attempt.epoch > old_epoch);
+
+    handle.shutdown().await.expect("shutdown");
+    let cleared = wait_chatgpt_login(&mut login, |snapshot| {
+        snapshot.attempt.generation == 2 && matches!(snapshot.update, ChatGptLoginUpdate::Cancelled)
+    })
+    .await;
+    assert_eq!(cleared.attempt.generation, 2);
+}
+
+async fn wait_mcp_rows(
+    handle: &SessionHandle,
+    label: &str,
+    predicate: impl Fn(&[McpServerRow]) -> bool,
+) -> (u64, Vec<McpServerRow>) {
+    let epoch = handle.startup_info().epoch;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snapshot = handle.mcp_snapshot().await.expect("MCP snapshot");
+            if let McpSnapshot::Ready { servers } = snapshot
+                && predicate(&servers)
+            {
+                return (epoch, servers);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+fn mcp_row<'a>(rows: &'a [McpServerRow], name: &str) -> &'a McpServerRow {
+    rows.iter()
+        .find(|row| row.name == name)
+        .unwrap_or_else(|| panic!("MCP server `{name}` missing from {rows:?}"))
+}
+
+fn offered_tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn accept_paused_fixture(
+    listener: &tokio::net::TcpListener,
+    label: &str,
+) -> (tokio::net::TcpStream, u32) {
+    use tokio::io::AsyncBufReadExt;
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+        .unwrap_or_else(|error| panic!("{label} did not connect: {error}"));
+    let pid = {
+        let mut reader = tokio::io::BufReader::new(&mut stream);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("{label} did not report its pid"))
+            .unwrap_or_else(|error| panic!("{label} pid read failed: {error}"));
+        line.trim()
+            .parse::<u32>()
+            .unwrap_or_else(|error| panic!("{label} pid is not numeric: {error} ({line:?})"))
+    };
+    (stream, pid)
+}
+
+async fn release_paused_stream(mut stream: tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+
+    stream
+        .write_all(b"go\n")
+        .await
+        .expect("release the paused fixture");
+}
+
+async fn wait_for_process_exit(pid: u32, label: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while process_exists(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} process {pid} survived retirement"));
+}
+
+#[tokio::test]
+async fn mcp_stop_drains_generation_while_turn_runs() {
+    use tokio::io::AsyncWriteExt;
+
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let server = TestServer::start(vec![
+        tool_reply("mcp-call", "mcp__A__echo", &json!({"text": "hi"})),
+        text_reply("after tool"),
+        text_reply("after stop"),
+        text_reply("after resume"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.tool_disabled.insert("mcp__A__env".to_owned());
+    settings.mcp_servers = vec![
+        fake_mcp_config_named(&fixture, "A", &["pause-tools/call", &port]),
+        fake_mcp_config_named(&fixture, "B", &["ok"]),
+    ];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let (epoch, rows) = wait_mcp_rows(&handle, "A and B running", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Running)
+        })
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+    assert!(
+        !mcp_row(&rows, "A")
+            .tools
+            .iter()
+            .any(|tool| tool == "mcp__A__env"),
+        "disabled tools are not offered: {rows:?}"
+    );
+
+    // Stop A while a root turn owns the registry and an admitted A call is held.
+    let first = handle
+        .submit(Prompt::new("use A"))
+        .await
+        .expect("prompt admitted");
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the held A call reaches its fixture")
+        .expect("accept the fixture connection");
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop accepted during the turn");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopping with its active call", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopping { active_calls: 1 })
+    })
+    .await;
+    assert!(!mcp_row(&rows, "A").actions.stop);
+    assert_eq!(mcp_row(&rows, "B").state, McpLifecycle::Running);
+    assert!(mcp_row(&rows, "B").actions.stop);
+    assert!(
+        mcp_row(&rows, "B")
+            .tools
+            .iter()
+            .any(|tool| tool == "mcp__B__echo")
+    );
+    let stopping_generation = mcp_row(&rows, "A").generation;
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+            .await
+            .is_err(),
+        "a stale generation was accepted"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), stopping_generation, McpAction::Resume)
+            .await
+            .is_err(),
+        "a stopping server was resumed"
+    );
+
+    // The admitted call finishes under its deadline, then the turn settles and
+    // the stop applies at the boundary, withdrawing A's tools.
+    stream.write_all(b"go\n").await.unwrap();
+    drop(stream);
+    server.wait_for_requests(2).await;
+    let mut received = Vec::new();
+    let _ = collect_turn(first, &mut events, &mut received)
+        .await
+        .expect("the first turn settles");
+    assert!(
+        body_text(&server.requests()[1].body).contains("echoed"),
+        "the active A call finished normally"
+    );
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped after draining", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    assert!(mcp_row(&rows, "A").actions.resume);
+    assert!(mcp_row(&rows, "A").tools.is_empty());
+    let stopped_generation = mcp_row(&rows, "A").generation;
+
+    // B stays available and the root registry no longer offers A.
+    let second = handle
+        .submit(Prompt::new("check B"))
+        .await
+        .expect("second prompt admitted");
+    server.wait_for_requests(3).await;
+    let second_tools = offered_tool_names(&server.requests()[2].body);
+    assert!(
+        second_tools.iter().any(|tool| tool == "mcp__B__echo"),
+        "{second_tools:?}"
+    );
+    assert!(
+        !second_tools.iter().any(|tool| tool == "mcp__A__echo"),
+        "{second_tools:?}"
+    );
+    collect_turn(second, &mut events, &mut received)
+        .await
+        .expect("the second turn settles");
+
+    // Resume A only, under its original config and with disabled tools withheld.
+    handle
+        .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+        .await
+        .expect("A resumes");
+    let (_, rows) = wait_mcp_rows(&handle, "A resumed beside B", |rows| {
+        rows.iter().any(|row| {
+            row.name == "A"
+                && row.state == McpLifecycle::Running
+                && row.tools.iter().any(|tool| tool == "mcp__A__echo")
+        }) && rows
+            .iter()
+            .any(|row| row.name == "B" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    assert!(
+        !mcp_row(&rows, "A")
+            .tools
+            .iter()
+            .any(|tool| tool == "mcp__A__env"),
+        "a disabled tool came back after resume: {rows:?}"
+    );
+    let third = handle
+        .submit(Prompt::new("check A"))
+        .await
+        .expect("third prompt admitted");
+    server.wait_for_requests(4).await;
+    let third_tools = offered_tool_names(&server.requests()[3].body);
+    assert!(
+        third_tools.iter().any(|tool| tool == "mcp__A__echo"),
+        "{third_tools:?}"
+    );
+    assert!(
+        !third_tools.iter().any(|tool| tool == "mcp__A__env"),
+        "{third_tools:?}"
+    );
+    collect_turn(third, &mut events, &mut received)
+        .await
+        .expect("the third turn settles");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn mcp_stop_generation_member_and_mode_change() {
+    let fixture = Fixture::new();
+    let child_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        tool_reply(
+            "spawn-child",
+            "spawn_agents",
+            &json!({ "agents": [{ "prompt": "child task" }] }),
+        ),
+        tool_reply("child-a", "mcp__A__echo", &json!({"text": "hi"}))
+            .with_gate(Arc::clone(&child_gate)),
+        text_reply("child finished"),
+        text_reply("after resume"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.max_steps = Some(1);
+    settings.agents.wake_on_finish = false;
+    settings.mcp_servers = vec![
+        fake_mcp_config_named(&fixture, "A", &["ok"]),
+        fake_mcp_config_named(&fixture, "B", &["ok"]),
+    ];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let (epoch, rows) = wait_mcp_rows(&handle, "A and B running", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Running)
+        })
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+    let b_running_generation = mcp_row(&rows, "B").generation;
+
+    let parent = handle
+        .submit(Prompt::new("spawn a child"))
+        .await
+        .expect("parent prompt admitted");
+    let mut received = Vec::new();
+    collect_turn(parent, &mut events, &mut received)
+        .await
+        .expect("parent turn settles");
+    server.wait_for_requests(2).await;
+
+    // Stop A while the child holds a cloned A handle from the root registry.
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop accepted while the child is sleeping");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped while the child waits", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    let a_stopped_before_mode = mcp_row(&rows, "A").generation;
+    assert!(mcp_row(&rows, "A").actions.resume);
+    assert_eq!(mcp_row(&rows, "B").state, McpLifecycle::Running);
+
+    child_gate.notify_one();
+    server.wait_for_requests(3).await;
+    let child_body = body_text(&server.requests()[2].body);
+    assert!(
+        child_body.contains("not running"),
+        "the old member clone reached transport: {child_body}"
+    );
+    wait_for_child_finished(&mut events).await;
+    wait_for_pending_report(&handle).await;
+
+    // A mode change round-trip cannot restart the user-stopped server, while B
+    // is rebuilt under the coding generation.
+    handle.set_mode(Mode::Plan).await.expect("plan switch");
+    let (_, rows) = wait_mcp_rows(&handle, "plan rows settle", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Skipped)
+        })
+    })
+    .await;
+    assert!(rows.iter().all(|row| !row.actions.resume));
+    handle.set_mode(Mode::Coding).await.expect("coding switch");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped and B running in coding", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped && row.actions.resume)
+            && rows
+                .iter()
+                .any(|row| row.name == "B" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    let a_stopped_generation = mcp_row(&rows, "A").generation;
+    let b_generation = mcp_row(&rows, "B").generation;
+    assert!(
+        a_stopped_generation > a_stopped_before_mode,
+        "a mode cutover must replace the stopped row's generation"
+    );
+    assert!(
+        b_generation > b_running_generation,
+        "a mode cutover must replace the running row's generation"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), a_stopped_before_mode, McpAction::Resume)
+            .await
+            .is_err(),
+        "a pre-cutover A generation was accepted"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "B".into(), b_running_generation, McpAction::Stop)
+            .await
+            .is_err(),
+        "a pre-cutover B generation was accepted"
+    );
+
+    handle
+        .mcp_action(epoch, "A".into(), a_stopped_generation, McpAction::Resume)
+        .await
+        .expect("A resumes after the mode round-trip");
+    let (_, rows) = wait_mcp_rows(&handle, "A resumed without restarting B", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Running)
+        })
+    })
+    .await;
+    assert_eq!(
+        mcp_row(&rows, "B").generation,
+        b_generation,
+        "resuming A reconnected B"
+    );
+    assert!(
+        mcp_row(&rows, "A")
+            .tools
+            .iter()
+            .any(|tool| tool == "mcp__A__echo")
+    );
+
+    let next = handle
+        .submit(Prompt::new("after resume"))
+        .await
+        .expect("resumed prompt admitted");
+    server.wait_for_requests(4).await;
+    let body = body_text(&server.requests()[3].body);
+    assert!(body.contains("mcp__A__echo"), "{body}");
+    assert!(body.contains("mcp__B__echo"), "{body}");
+    collect_turn(next, &mut events, &mut received)
+        .await
+        .expect("turn after resume settles");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn mcp_resume_failure_stays_retryable() {
+    let fixture = Fixture::new();
+    let gate = fixture.temp.path().join("resume-failure-gate");
+    std::fs::write(&gate, b"go").expect("initial gate");
+    let server = TestServer::start(Vec::new()).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.mcp_startup_timeout = Duration::from_secs(1);
+    settings.mcp_servers = vec![fake_mcp_config_named(
+        &fixture,
+        "A",
+        &["slow", gate.to_str().expect("utf-8 gate path")],
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let (epoch, rows) = wait_mcp_rows(&handle, "A running", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop accepted");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    let stopped_generation = mcp_row(&rows, "A").generation;
+
+    std::fs::remove_file(&gate).expect("hold the resumed handshake");
+    handle
+        .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+        .await
+        .expect("resume attempt starts");
+    let (_, rows) = wait_mcp_rows(&handle, "resume failure settles retryable", |rows| {
+        rows.iter().any(|row| {
+            row.name == "A"
+                && row.state == McpLifecycle::Stopped
+                && row.actions.resume
+                && row.detail.contains("could not resume MCP server `A`")
+        })
+    })
+    .await;
+    let failed = mcp_row(&rows, "A");
+    assert!(
+        failed.detail.contains("did not finish initializing"),
+        "{}",
+        failed.detail
+    );
+    assert!(!failed.detail.contains("test-key"));
+    assert!(!failed.detail.contains("Bearer"));
+
+    std::fs::write(&gate, b"go").expect("release the retried handshake");
+    handle
+        .mcp_action(epoch, "A".into(), failed.generation, McpAction::Resume)
+        .await
+        .expect("failed resume remains retryable");
+    let (_, rows) = wait_mcp_rows(&handle, "A running after retry", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    assert!(
+        mcp_row(&rows, "A")
+            .tools
+            .iter()
+            .any(|tool| tool == "mcp__A__echo")
+    );
+    drop(handle);
+}
+
+#[tokio::test]
+async fn mcp_session_switch_during_resume_retires_candidate() {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let server = TestServer::start(Vec::new()).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.mcp_startup_timeout = Duration::from_secs(10);
+    settings.mcp_servers = vec![fake_mcp_config_named(
+        &fixture,
+        "A",
+        &["pause-initialize", &port],
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let (initial_stream, _initial_pid) =
+        accept_paused_fixture(&listener, "initial initialize").await;
+    release_paused_stream(initial_stream).await;
+    wait_for_discovery_settled(&handle).await;
+    let (epoch, rows) = wait_mcp_rows(&handle, "A running", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop accepted");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    let stopped_generation = mcp_row(&rows, "A").generation;
+
+    handle
+        .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+        .await
+        .expect("resume candidate starts");
+    let (candidate_stream, candidate_pid) =
+        accept_paused_fixture(&listener, "resume candidate").await;
+    assert!(
+        process_exists(candidate_pid),
+        "the stale candidate child is running before the switch"
+    );
+    let _ = wait_mcp_rows(&handle, "A resuming", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Starting)
+    })
+    .await;
+
+    handle
+        .new_session(None, None)
+        .await
+        .expect("session switch retires the stale candidate");
+    let snapshot = handle.mcp_snapshot().await.expect("snapshot");
+    let McpSnapshot::Ready { servers } = snapshot else {
+        panic!("the switched session published rows: {snapshot:?}");
+    };
+    let row = mcp_row(&servers, "A");
+    assert_eq!(row.state, McpLifecycle::Stopped);
+    assert!(!row.actions.resume, "the override was inherited: {row:?}");
+    assert!(row.detail.contains("session switched"), "{}", row.detail);
+    assert!(
+        servers
+            .iter()
+            .all(|row| !row.actions.resume && !row.actions.stop),
+        "a switched session inherited actions: {servers:?}"
+    );
+    assert!(
+        servers
+            .iter()
+            .all(|row| !matches!(row.state, McpLifecycle::Running | McpLifecycle::Starting)),
+        "a switched session kept a running or starting server: {servers:?}"
+    );
+
+    // The stale candidate's child and task are retired, and later availability
+    // cannot revive them.
+    wait_for_process_exit(candidate_pid, "resume candidate").await;
+    drop(candidate_stream);
+    tokio::task::yield_now().await;
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after the stale candidate exited");
+    let snapshot = handle.mcp_snapshot().await.expect("snapshot");
+    let McpSnapshot::Ready { servers } = snapshot else {
+        panic!("a late candidate replaced the session rows: {snapshot:?}");
+    };
+    let row = mcp_row(&servers, "A");
+    assert_eq!(row.state, McpLifecycle::Stopped);
+    assert!(!row.actions.resume);
+    drop(handle);
+}
+
+#[tokio::test]
+async fn mcp_shutdown_during_resume_retires_candidate() {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let server = TestServer::start(Vec::new()).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.mcp_startup_timeout = Duration::from_secs(10);
+    settings.mcp_servers = vec![fake_mcp_config_named(
+        &fixture,
+        "A",
+        &["pause-initialize", &port],
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let (initial_stream, _initial_pid) =
+        accept_paused_fixture(&listener, "initial initialize").await;
+    release_paused_stream(initial_stream).await;
+    wait_for_discovery_settled(&handle).await;
+    let (epoch, rows) = wait_mcp_rows(&handle, "A running", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop accepted");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    let stopped_generation = mcp_row(&rows, "A").generation;
+    handle
+        .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+        .await
+        .expect("resume candidate starts");
+    let (candidate_stream, candidate_pid) =
+        accept_paused_fixture(&listener, "resume candidate").await;
+    assert!(
+        process_exists(candidate_pid),
+        "the resume candidate child is running before shutdown"
+    );
+    let _ = wait_mcp_rows(&handle, "A resuming", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Starting)
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown cancels the in-flight resume")
+        .expect("shutdown succeeds");
+    wait_for_process_exit(candidate_pid, "resume candidate").await;
+    drop(candidate_stream);
+    assert!(
+        handle.mcp_snapshot().await.is_err(),
+        "shutdown must close session commands"
+    );
+}
+
+#[tokio::test]
+async fn mcp_controls_validate_epoch_generation_and_running_state() {
+    let fixture = Fixture::new();
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("gated").with_gate(Arc::clone(&gate)),
+        text_reply("after gated"),
+    ])
+    .await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.mcp_servers = vec![
+        fake_mcp_config_named(&fixture, "A", &["ok"]),
+        fake_mcp_config_named(&fixture, "B", &["ok"]),
+    ];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let (epoch, rows) = wait_mcp_rows(&handle, "A and B running", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Running)
+        })
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+    let b_generation = mcp_row(&rows, "B").generation;
+
+    assert!(
+        handle
+            .mcp_action(epoch + 1, "A".into(), a_generation, McpAction::Stop)
+            .await
+            .is_err(),
+        "a stale session epoch was accepted"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), a_generation + 99, McpAction::Stop)
+            .await
+            .is_err(),
+        "a stale generation was accepted"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), a_generation, McpAction::Resume)
+            .await
+            .is_err(),
+        "a running server was resumed"
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "missing".into(), a_generation, McpAction::Stop)
+            .await
+            .is_err(),
+        "an unknown server was accepted"
+    );
+    let snapshot = handle.mcp_snapshot().await.expect("snapshot");
+    let McpSnapshot::Ready { servers } = snapshot else {
+        panic!("rows remain published");
+    };
+    assert_eq!(mcp_row(&servers, "A").state, McpLifecycle::Running);
+    assert_eq!(mcp_row(&servers, "A").generation, a_generation);
+
+    // Idle stop applies immediately and rejects repeats/stale generations.
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("idle stop accepted");
+    let (_, rows) = wait_mcp_rows(&handle, "A stopped idle", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    let stopped_generation = mcp_row(&rows, "A").generation;
+    assert!(!mcp_row(&rows, "A").actions.stop);
+    assert!(mcp_row(&rows, "A").actions.resume);
+    assert!(mcp_row(&rows, "B").actions.stop);
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+            .await
+            .is_err()
+    );
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Stop)
+            .await
+            .is_err()
+    );
+
+    // Busy resume is accepted without blocking the turn and applies at its
+    // boundary; only A reconnects while B stays the same generation.
+    let ticket = handle
+        .submit(Prompt::new("hold the turn"))
+        .await
+        .expect("prompt admitted");
+    server.wait_for_requests(1).await;
+    handle
+        .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+        .await
+        .expect("busy resume accepted");
+    let snapshot = handle.mcp_snapshot().await.expect("snapshot");
+    let McpSnapshot::Ready { servers } = snapshot else {
+        panic!("rows remain published");
+    };
+    assert_eq!(mcp_row(&servers, "A").state, McpLifecycle::Starting);
+    assert!(!mcp_row(&servers, "A").actions.stop);
+    assert!(!mcp_row(&servers, "A").actions.resume);
+    assert!(
+        handle
+            .mcp_action(epoch, "A".into(), stopped_generation, McpAction::Resume)
+            .await
+            .is_err(),
+        "a duplicate busy resume was accepted"
+    );
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("gated turn settles");
+    let (_, rows) = wait_mcp_rows(&handle, "A resumed after the turn", |rows| {
+        ["A", "B"].iter().all(|name| {
+            rows.iter()
+                .any(|row| row.name == *name && row.state == McpLifecycle::Running)
+        })
+    })
+    .await;
+    assert_eq!(
+        mcp_row(&rows, "B").generation,
+        b_generation,
+        "resuming A reconnected B"
+    );
+    drop(handle);
+}
+
+#[tokio::test]
+async fn member_snapshot_context_limit_updates_with_model() {
+    use dx_core::subagent::ChildStatus;
+
+    let fixture = Fixture::new();
+    let server = TestServer::start(vec![
+        tool_reply(
+            "call-update",
+            "agent_update",
+            &json!({ "agent": "worker-1", "model": "litellm:vendor/model-b" }),
+        ),
+        text_reply("model updated"),
+    ])
+    .await;
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("journal");
+    let id = journal.id().clone();
+    let mut member = restored_member_request("a1");
+
+    member.name = Some("worker-1".to_owned());
+    member.session_id = id.as_str().to_owned();
+    member.profile.model = "vendor/model-a".to_owned();
+    member.profile.context_limit = 400_000;
+    journal
+        .append(JournalRecord::MemberAdded {
+            request: Box::new(member),
+        })
+        .await
+        .expect("member added");
+    journal
+        .append(JournalRecord::MemberState {
+            agent: "a1".to_owned(),
+            status: ChildStatus::Sleeping,
+        })
+        .await
+        .expect("member sleeping");
+    journal.sync().await.expect("journal sync");
+    drop(journal);
+
+    let options =
+        fixture.options_with_wake(&settings, OpenTarget::Resume(id), IdleWake::CallerDriven);
+    let (handle, mut events) = super::actor::open_with_capacity(options, 8)
+        .await
+        .expect("resumed session opens");
+    let _ = initial_session_id(&mut events).await;
+    let mut agents = handle.watch_agents();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        agents
+            .wait_for(|snapshot| snapshot.value.agents.iter().any(|agent| agent.id == "a1"))
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("restored member is published");
+    let snapshot = agents
+        .borrow()
+        .value
+        .agents
+        .iter()
+        .find(|agent| agent.id == "a1")
+        .cloned()
+        .expect("restored member row");
+    assert_eq!(snapshot.model, "vendor/model-a");
+    assert_eq!(snapshot.context_limit, Some(400_000));
+
+    // Changing the member's model updates the published snapshot and its
+    // normalized context window together.
+    let ticket = handle
+        .submit(Prompt::new("change the member model"))
+        .await
+        .expect("prompt admitted");
+    let mut received = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("turn completes");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        agents
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|agent| agent.id == "a1" && agent.model == "vendor/model-b")
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await
+    .expect("updated member is published");
+    let updated = agents
+        .borrow()
+        .value
+        .agents
+        .iter()
+        .find(|agent| agent.id == "a1")
+        .cloned()
+        .expect("updated member row");
+    assert_eq!(updated.model, "vendor/model-b");
+    assert_eq!(updated.context_limit, Some(settings.context_limit_fallback));
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn mcp_stop_under_publication_pressure_omits_disabled_tool_warning() {
+    let fixture = Fixture::new();
+    let server = TestServer::start(Vec::new()).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.lazy_mcp = false;
+    settings.tool_disabled.insert("mcp__A__env".to_owned());
+    settings.tool_disabled.insert("mcp__ghost__nope".to_owned());
+    settings.mcp_servers = vec![fake_mcp_config_named(&fixture, "A", &["ok"])];
+    let options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    let (handle, mut events) = super::actor::open_with_capacity(options, 1)
+        .await
+        .expect("open succeeds");
+    let (epoch, rows) = wait_mcp_rows(&handle, "A running", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Running)
+    })
+    .await;
+    let a_generation = mcp_row(&rows, "A").generation;
+
+    let mut injected = 0usize;
+    loop {
+        match handle
+            .inject_pressure_publication_for_test(format!("pressure-{injected}"))
+            .await
+        {
+            Ok(()) => injected += 1,
+            Err(SessionError::Busy(_)) => break,
+            Err(error) => panic!("unexpected pressure error: {error}"),
+        }
+    }
+    assert!(injected > 0, "the pressure hook filled no slots");
+
+    handle
+        .mcp_action(epoch, "A".into(), a_generation, McpAction::Stop)
+        .await
+        .expect("stop under a full publication outbox must not panic");
+
+    // Drain the blocked stream so the actor can publish the remaining outbox.
+    // The last injected pressure marker is a bounded sentinel: reaching it
+    // proves the startup ghost warning queued ahead of the pressure drained
+    // through the same path, while the configured tool never warned.
+    let sentinel = format!("pressure-{}", injected - 1);
+    let mut pressure_seen = 0usize;
+    let mut warnings = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && let AgentEvent::Warning { message } = event.as_ref()
+            {
+                if message.starts_with("pressure-") {
+                    pressure_seen += 1;
+                }
+                warnings.push(message.clone());
+                if message == &sentinel {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("all pressured warnings reach the sentinel");
+    assert_eq!(pressure_seen, injected, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("mcp__ghost__nope")),
+        "the unrelated ghost disabled tool still warned: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|message| !message.contains("mcp__A__env")),
+        "a configured-but-stopped disabled tool emitted a false warning: {warnings:?}"
+    );
+
+    // The stop retires only after the publication outbox drains enough for the
+    // discovery boundary, so the terminal stopped row is the final barrier.
+    let _ = wait_mcp_rows(&handle, "A stopped", |rows| {
+        rows.iter()
+            .any(|row| row.name == "A" && row.state == McpLifecycle::Stopped)
+    })
+    .await;
+    drop(handle);
+}
+
+async fn next_finished_turn_events(events: &mut SessionEvents) -> Vec<SessionEvent> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut records = Vec::new();
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let finished = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            records.push(record);
+            if finished {
+                return records;
+            }
+        }
+    })
+    .await
+    .expect("skill turn finishes")
+}
+
+fn skill_root(fixture: &Fixture, name: &str, body: &str) -> crate::config::SkillRoot {
+    let root = fixture.temp.path().join("skills");
+    let directory = root.join(name);
+    std::fs::create_dir_all(&directory).expect("skill dir");
+    std::fs::write(
+        directory.join("SKILL.md"),
+        format!("---\ndescription: {name} skill\n---\n{body}\n"),
+    )
+    .expect("skill document");
+    crate::config::SkillRoot {
+        path: root,
+        source: crate::config::SkillSource::Extra,
+    }
+}
+
+#[tokio::test]
+async fn session_idle_skill_sends_one_request_and_occurrence() {
+    let server = TestServer::start(vec![
+        text_reply("first skill reply"),
+        text_reply("second skill reply"),
+        text_reply("fake markup reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.\nKeep it short.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let catalog = handle.skills(None, 7).await.expect("root catalog");
+    assert_eq!(catalog.target, None);
+    assert_eq!(catalog.generation, 7);
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["review"]
+    );
+    assert!(
+        handle.skills(Some("worker".to_owned()), 8).await.is_err(),
+        "a non-root catalog target must not fall back to root"
+    );
+
+    // Without a value: one request, one formatted prompt, one SkillLoaded
+    // transition with the durable occurrence identity.
+    handle
+        .activate_skill(
+            1,
+            None,
+            dx_core::event::SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("skill activation");
+    let first = next_finished_turn_events(&mut events).await;
+    let chats = server.requests();
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    let first_body = body_text(&chats[0].body);
+    assert_eq!(
+        count_message_containing(&chats[0].body, "<skill name=\"review\""),
+        1,
+        "{first_body}"
+    );
+    assert!(first_body.contains("Review  for issues."), "{first_body}");
+    assert!(!first_body.contains("/skill:"), "{first_body}");
+    let first_skills: Vec<_> = first
+        .iter()
+        .filter_map(|record| match &record.kind {
+            EventKind::Transition(SessionTransition::SkillLoaded {
+                invocation,
+                occurrence,
+                content,
+                truncated,
+            }) => Some((invocation.clone(), *occurrence, content.clone(), *truncated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_skills.len(), 1, "{first:?}");
+    assert_eq!(
+        first_skills[0].0,
+        dx_core::event::SkillInvocation::new("review", None)
+    );
+    assert_eq!(
+        first_skills[0].1,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1)
+    );
+    assert!(first_skills[0].2.contains("Review  for issues."));
+    assert!(!first_skills[0].3);
+    assert!(
+        !first.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::UserMessage { .. })
+        )),
+        "the skill turn must not also publish a plain user message"
+    );
+
+    // With a value: same single-path behavior and the next occurrence ordinal.
+    handle
+        .activate_skill(
+            1,
+            None,
+            dx_core::event::SkillInvocation::new("review", Some("src/ui.rs".to_owned())),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("valued skill activation");
+    let second = next_finished_turn_events(&mut events).await;
+    let chats = server.requests();
+    assert_eq!(chats.len(), 2, "{chats:?}");
+    let second_body = body_text(&chats[1].body);
+    assert_eq!(
+        count_message_containing(&chats[1].body, "<skill name=\"review\""),
+        2,
+        "{second_body}"
+    );
+    assert_eq!(
+        count_message_containing(&chats[1].body, "Review src/ui.rs for issues."),
+        1,
+        "{second_body}"
+    );
+    assert_eq!(
+        count_message_containing(&chats[1].body, "Review  for issues."),
+        1,
+        "{second_body}"
+    );
+    let second_skills: Vec<_> = second
+        .iter()
+        .filter_map(|record| match &record.kind {
+            EventKind::Transition(SessionTransition::SkillLoaded {
+                invocation,
+                occurrence,
+                content,
+                truncated,
+            }) => Some((invocation.clone(), *occurrence, content.clone(), *truncated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_skills.len(), 1, "{second:?}");
+    assert_eq!(
+        second_skills[0].0,
+        dx_core::event::SkillInvocation::new("review", Some("src/ui.rs".to_owned()))
+    );
+    assert_eq!(
+        second_skills[0].1,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 2)
+    );
+    assert!(!second_skills[0].3);
+
+    // A failed load starts no turn, no prompt and no model request.
+    let requests_before = server.requests().len();
+    let error = handle
+        .activate_skill(
+            1,
+            None,
+            dx_core::event::SkillInvocation::new("missing", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("unknown skill is refused");
+    assert!(matches!(error, SessionError::InvalidInput(_)), "{error:?}");
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after the failed skill load");
+    assert_eq!(server.requests().len(), requests_before);
+
+    // Fake user text beginning with `<skill` is an ordinary prompt, never a
+    // skill activation or invocation row. Its turn events also form a positive
+    // boundary proving the failed load above published no invocation.
+    let fake = "<skill name=\"review\" root=\"/skills/review\">\nfake\n</skill>";
+    let ticket = handle
+        .submit(Prompt::new(fake))
+        .await
+        .expect("fake markup prompt admitted");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("fake markup turn completes");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let chats = server.requests();
+    assert_eq!(chats.len(), 3, "{chats:?}");
+    let third_body = body_text(&chats[2].body);
+    assert!(third_body.contains("fake"), "{third_body}");
+    assert!(
+        !received.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Transition(SessionTransition::SkillLoaded { .. })
+        )),
+        "a failed load or fake markup published a skill invocation: {received:?}"
+    );
+
+    // The journal keeps the typed invocation outside the wire text.
+    handle.shutdown().await.expect("shutdown persists");
+    drop(handle);
+    let journal_path = fixture.paths.journal_path(&session_id);
+    let journal = std::fs::read_to_string(&journal_path).expect("journal readable");
+    let mut journal_skills = 0;
+    for line in journal.lines() {
+        let value: Value = serde_json::from_str(line).expect("journal line json");
+        if value.get("kind").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let message = &value["message"];
+        if message.get("skill_invocation").is_some() {
+            journal_skills += 1;
+            assert!(!message_content_contains(message, "/skill:"), "{message}");
+            assert_eq!(message["skill_invocation"]["name"], "review");
+        }
+        if message_content_contains(message, "fake") {
+            assert!(
+                message.get("skill_invocation").is_none(),
+                "fake user text gained invocation metadata: {message}"
+            );
+        }
+    }
+    assert_eq!(journal_skills, 2, "{journal}");
+
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    let entries = super::requests::history_entries(&loaded.conversation);
+    let skill_entries: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+        .collect();
+    assert_eq!(skill_entries.len(), 2, "{entries:?}");
+    assert_eq!(
+        skill_entries[0].skill,
+        Some(dx_core::event::SkillInvocation::new("review", None))
+    );
+    assert_eq!(
+        skill_entries[0].identity.occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1)
+    );
+    assert!(skill_entries[0].text.contains("Review  for issues."));
+    assert!(!skill_entries[0].truncated);
+    assert_eq!(
+        skill_entries[1].skill,
+        Some(dx_core::event::SkillInvocation::new(
+            "review",
+            Some("src/ui.rs".to_owned())
+        ))
+    );
+    assert_eq!(
+        skill_entries[1].identity.occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 2)
+    );
+    assert!(
+        skill_entries[1]
+            .text
+            .contains("Review src/ui.rs for issues.")
+    );
+    let fake_entry = entries
+        .iter()
+        .find(|entry| entry.text.contains("fake"))
+        .expect("fake prompt in history");
+    assert_eq!(fake_entry.role, dx_core::event::HistoryRole::User);
+    assert_eq!(fake_entry.skill, None);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !(entry.role == dx_core::event::HistoryRole::Tool
+                && entry.tool.as_deref() == Some("skill"))),
+        "skill invocation was replayed as a tool: {entries:?}"
+    );
+
+    // Resume restores the same compact invocations with their occurrence IDs.
+    let resume_server = TestServer::start(Vec::new()).await;
+    let mut resume_settings = fixture.settings(resume_server.base_url(), Mode::Coding);
+    resume_settings.skill_roots = settings.skill_roots.clone();
+    let (resumed, mut resumed_events) = open(fixture.options(
+        &resume_settings,
+        OpenTarget::Resume(SessionId::parse(&session_id).unwrap()),
+    ))
+    .await
+    .expect("resume opens");
+    let restored = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = resumed_events.recv().await.expect("resume stream");
+            if let EventKind::Transition(SessionTransition::HistoryRestored { entries }) =
+                record.kind
+            {
+                return entries;
+            }
+        }
+    })
+    .await
+    .expect("resume publishes history");
+    let resumed_skills: Vec<_> = restored
+        .iter()
+        .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+        .collect();
+    assert_eq!(resumed_skills.len(), 2, "{restored:?}");
+    assert_eq!(
+        resumed_skills[0].identity.occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1)
+    );
+    assert_eq!(
+        resumed_skills[1].identity.occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 2)
+    );
+    assert!(resumed_skills[0].text.contains("Review  for issues."));
+    assert!(
+        resumed_skills[1]
+            .text
+            .contains("Review src/ui.rs for issues.")
+    );
+    let resumed_fake = restored
+        .iter()
+        .find(|entry| entry.text.contains("fake"))
+        .expect("fake prompt restored");
+    assert_eq!(resumed_fake.role, dx_core::event::HistoryRole::User);
+    resumed.shutdown().await.expect("resume shutdown");
+}
+
+fn message_content_contains(message: &Value, needle: &str) -> bool {
+    match &message["content"] {
+        Value::String(text) => text.contains(needle),
+        other => other.to_string().contains(needle),
+    }
+}
+
+fn count_message_containing(body: &Value, needle: &str) -> usize {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message_content_contains(message, needle))
+        .count()
+}
+
+/// Drain any synchronous events at test end; a failed load synchronously
+/// publishes nothing, so a short non-blocking poll is enough here.
+#[tokio::test]
+async fn session_idle_skill_preserves_truncation_metadata() {
+    let server = TestServer::start(vec![text_reply("truncated reply")]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.max_output_bytes = 256;
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "long",
+        &format!("LONG-BODY-SENTINEL {}", "x".repeat(2048)),
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    handle
+        .activate_skill(
+            1,
+            None,
+            dx_core::event::SkillInvocation::new("long", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("long skill activation");
+    let records = next_finished_turn_events(&mut events).await;
+    assert_eq!(server.requests().len(), 1);
+    let body = body_text(&server.requests()[0].body);
+    assert!(body.contains("LONG-BODY-SENTINEL"), "{body}");
+    assert!(body.contains("truncated to fit the output limit"), "{body}");
+    assert!(
+        records.iter().any(|record| matches!(
+            &record.kind,
+            EventKind::Agent { event, .. }
+                if matches!(event.as_ref(), AgentEvent::Warning { message }
+                    if message.contains("skill `long` was truncated to fit the output limit"))
+        )),
+        "truncation warning missing: {records:?}"
+    );
+    let loaded = records
+        .iter()
+        .find_map(|record| match &record.kind {
+            EventKind::Transition(SessionTransition::SkillLoaded {
+                content, truncated, ..
+            }) => Some((content.clone(), *truncated)),
+            _ => None,
+        })
+        .expect("skill transition");
+    assert!(loaded.1, "SkillLoaded truncated metadata lost");
+    assert!(loaded.0.contains("truncated to fit the output limit"));
+
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    let entries = super::requests::history_entries(&loaded.conversation);
+    let skill = entries
+        .iter()
+        .find(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+        .expect("skill entry");
+    assert!(skill.truncated, "truncation metadata lost on replay");
+    assert!(skill.text.contains("LONG-BODY-SENTINEL"));
+}
+
+fn skill_delivery_label(
+    record: &SessionEvent,
+) -> Option<(dx_core::event::UserMessageSource, String)> {
+    match &record.kind {
+        EventKind::Agent { event, .. } => match event.as_ref() {
+            AgentEvent::UserMessage {
+                text,
+                source,
+                skill,
+                ..
+            } => Some((
+                *source,
+                skill
+                    .as_ref()
+                    .map(SkillInvocation::label)
+                    .unwrap_or_else(|| text.clone()),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn skill_publications(records: &[SessionEvent]) -> Vec<String> {
+    let mut labels = Vec::new();
+
+    for record in records {
+        match &record.kind {
+            EventKind::Transition(SessionTransition::SkillLoaded { invocation, .. }) => {
+                labels.push(invocation.label());
+            }
+            EventKind::Agent { event, .. } => {
+                if let AgentEvent::UserMessage {
+                    skill: Some(skill), ..
+                } = event.as_ref()
+                {
+                    labels.push(skill.label());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    labels
+}
+
+fn user_contents(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == json!("user"))
+        .filter_map(|message| message["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn session_skill_occurrences_unique_across_idle_steer_queue_restore() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("idle skill reply"),
+        text_reply("active reply").with_gate(Arc::clone(&gate)),
+        text_reply("queued skill reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("skills");
+    for (name, body) in [
+        ("review", "Review $ARGUMENTS carefully."),
+        ("explain", "Explain $ARGUMENTS carefully."),
+    ] {
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory).expect("skill dir");
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!(
+                "---
+description: {name}
+---
+{body}
+"
+            ),
+        )
+        .expect("skill document");
+    }
+    let skill_root = crate::config::SkillRoot {
+        path: root.clone(),
+        source: crate::config::SkillSource::Extra,
+    };
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root.clone()];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("idle skill admitted");
+    let idle_records = next_finished_turn_events(&mut events).await;
+    let idle_occurrence = idle_records
+        .iter()
+        .find_map(|record| match &record.kind {
+            EventKind::Transition(SessionTransition::SkillLoaded {
+                invocation,
+                occurrence,
+                ..
+            }) if invocation.name == "review" => Some(*occurrence),
+            _ => None,
+        })
+        .expect("idle skill occurrence");
+
+    let ticket = handle
+        .submit(Prompt::new("active"))
+        .await
+        .expect("active prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("active request in flight");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("explain", None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("queued skill admitted");
+    gate.notify_one();
+    let mut records = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut records).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let done = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            records.push(record);
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("queued skill turn finishes");
+    let queued_occurrence = records
+        .iter()
+        .find_map(|record| match &record.kind {
+            EventKind::Agent { event, .. } => match event.as_ref() {
+                AgentEvent::UserMessage {
+                    skill: Some(skill), ..
+                } if skill.name == "explain" => record
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.occurrence),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("queued skill live occurrence");
+    assert_eq!(
+        idle_occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1)
+    );
+    assert_eq!(
+        queued_occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 2),
+        "queued skill reused the idle skill occurrence"
+    );
+    let live_occurrences = vec![idle_occurrence, queued_occurrence];
+
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    let restored_occurrences = |entries: &[dx_core::event::HistoryEntry]| {
+        entries
+            .iter()
+            .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+            .map(|entry| entry.identity.occurrence)
+            .collect::<Vec<_>>()
+    };
+    let entries = super::requests::history_entries(&loaded.conversation);
+    assert_eq!(restored_occurrences(&entries), live_occurrences);
+
+    // Restored history advances the skill ordinal before a later queued skill.
+    let server = TestServer::start(vec![text_reply("resumed skill reply")]).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root];
+    let (handle, mut events) = open(fixture.options(
+        &settings,
+        OpenTarget::Resume(SessionId::parse(&session_id).unwrap()),
+    ))
+    .await
+    .expect("resume opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let restored = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Transition(SessionTransition::HistoryRestored { entries }) =
+                record.kind
+            {
+                return entries;
+            }
+        }
+    })
+    .await
+    .expect("restored history transition");
+    assert_eq!(restored_occurrences(&restored), live_occurrences);
+    handle
+        .activate_skill(
+            handle.startup_info().epoch,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("resumed queued skill admitted");
+    let mut resumed_records = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let done = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            resumed_records.push(record);
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("resumed queued skill turn finishes");
+    let resumed_occurrence = resumed_records
+        .iter()
+        .find_map(|record| match &record.kind {
+            EventKind::Agent { event, .. } => match event.as_ref() {
+                AgentEvent::UserMessage {
+                    skill: Some(skill), ..
+                } if skill.name == "review" => record
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.occurrence),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("resumed queued skill live occurrence");
+    assert_eq!(
+        resumed_occurrence,
+        dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 3),
+        "restored history did not advance the queued skill ordinal"
+    );
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    let entries = super::requests::history_entries(&loaded.conversation);
+    assert_eq!(
+        restored_occurrences(&entries),
+        vec![
+            dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1),
+            dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 2),
+            dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 3),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn session_busy_steer_delivers_ordered_once_and_queues_cutover() {
+    // Block the mock model mid-step, send text, bare skill, valued skill and
+    // text, then release: one ordered steering delivery inside the same turn.
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("final reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let ticket = handle
+        .submit(Prompt::new("start"))
+        .await
+        .expect("initial prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("initial request reaches the blocked model");
+
+    handle
+        .steer("before".to_owned())
+        .await
+        .expect("plain steer admitted");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("bare skill steer admitted");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", Some("src/ui.rs".to_owned())),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("valued skill steer admitted");
+    handle
+        .steer("after".to_owned())
+        .await
+        .expect("final steer admitted");
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("steered turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let steer_labels: Vec<_> = received
+        .iter()
+        .filter_map(|record| {
+            skill_delivery_label(record)
+                .filter(|(source, _)| *source == dx_core::event::UserMessageSource::Steered)
+                .map(|(_, label)| label)
+        })
+        .collect();
+    assert_eq!(
+        steer_labels,
+        [
+            "before",
+            "/skill:review",
+            "/skill:review src/ui.rs",
+            "after"
+        ]
+    );
+    let turn_finishes = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            )
+        })
+        .count();
+    assert_eq!(turn_finishes, 1, "steering did not start a second turn");
+    assert!(
+        skill_publications(&received).len() == 2,
+        "each steered skill published once: {:?}",
+        skill_publications(&received)
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "one request before and one after steering"
+    );
+    let first_user = user_contents(&requests[0].body);
+    assert_eq!(first_user, ["start"], "{first_user:?}");
+    let second = requests[1].body.clone();
+    let second_text = body_text(&second);
+    assert!(!second_text.contains("/skill:"), "{second_text}");
+    let contents = user_contents(&second);
+    let index = |needle: &str| {
+        contents
+            .iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {contents:?}"))
+    };
+    let start = index("start");
+    let before = index("before");
+    let bare = index("Review  for issues.");
+    let valued = index("Review src/ui.rs for issues.");
+    let after = index("after");
+    assert!(
+        start < before && before < bare && bare < valued && valued < after,
+        "steering order changed: {contents:?}"
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.as_str() == "before")
+            .count(),
+        1
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.as_str() == "after")
+            .count(),
+        1
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.contains("Review  for issues."))
+            .count(),
+        1
+    );
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|text| text.contains("Review src/ui.rs for issues."))
+            .count(),
+        1
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    let messages = loaded.conversation.messages();
+    let skill_messages: Vec<_> = messages
+        .iter()
+        .filter_map(|message| {
+            message
+                .skill_invocation()
+                .map(|invocation| (invocation.clone(), message.text()))
+        })
+        .collect();
+    assert_eq!(skill_messages.len(), 2, "{skill_messages:?}");
+    assert_eq!(skill_messages[0].0, SkillInvocation::new("review", None));
+    assert_eq!(
+        skill_messages[1].0,
+        SkillInvocation::new("review", Some("src/ui.rs".to_owned()))
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.text() == "before")
+            .count(),
+        1
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.text() == "after")
+            .count(),
+        1
+    );
+    let live_occurrences: Vec<_> = received
+        .iter()
+        .filter_map(|record| match &record.kind {
+            EventKind::Agent { event, .. }
+                if matches!(
+                    event.as_ref(),
+                    AgentEvent::UserMessage { skill: Some(_), .. }
+                ) =>
+            {
+                record
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.occurrence)
+            }
+            _ => None,
+        })
+        .collect();
+    let entries = super::requests::history_entries(&loaded.conversation);
+    let restored_occurrences: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+        .map(|entry| entry.identity.occurrence)
+        .collect();
+    assert_eq!(live_occurrences, restored_occurrences);
+
+    // Idle cutover: block the final model settlement boundary, send an Enter
+    // skill while the turn still owns the boundary, then release so the skill
+    // settles as one durable queued follow-up and delivers once.
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("cutover first").with_gate(Arc::clone(&gate)),
+        text_reply("cutover second"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let ticket = handle
+        .submit(Prompt::new("cutover"))
+        .await
+        .expect("cutover prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("cutover request blocked");
+    let sync_hold = handle
+        .hold_journal_sync_for_test()
+        .await
+        .expect("final sync boundary held");
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), sync_hold.entered())
+        .await
+        .expect("agent reached its final settlement boundary");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("late Enter skill admitted");
+    sync_hold.release();
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("queued skill follow-up reaches the provider");
+    let mut records = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut records).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let done = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            records.push(record);
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("queued skill follow-up turn finishes");
+
+    let queued_labels: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.kind {
+            EventKind::Transition(SessionTransition::QueueUpdated { items, .. }) => {
+                let labels: Vec<_> = items
+                    .iter()
+                    .filter(|label| label.as_str() == "/skill:review")
+                    .cloned()
+                    .collect();
+                (!labels.is_empty()).then_some(labels)
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        queued_labels,
+        ["/skill:review"],
+        "late steering queued one labelled skill: {records:?}"
+    );
+    assert_eq!(
+        skill_publications(&records),
+        ["/skill:review"],
+        "late steering delivered the skill once: {records:?}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let second_user = user_contents(&requests[1].body);
+    assert_eq!(
+        second_user
+            .iter()
+            .filter(|text| text.contains("Review  for issues."))
+            .count(),
+        1,
+        "{second_user:?}"
+    );
+    assert!(
+        second_user.iter().all(|text| !text.contains("/skill:")),
+        "{second_user:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(loaded.queued.is_empty(), "late skill stayed queued");
+    assert_eq!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .filter(|message| message.skill_invocation().is_some())
+            .count(),
+        1,
+        "cutover skill was duplicated in the conversation"
+    );
+    let journal_text =
+        std::fs::read_to_string(fixture.paths.journal_path(&session_id)).expect("journal readable");
+    let queued_records: Vec<Value> = journal_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("kind").and_then(Value::as_str) == Some("queue_added"))
+        .collect();
+    assert_eq!(queued_records.len(), 1, "{queued_records:?}");
+    let record = &queued_records[0];
+    assert_eq!(
+        record["text"]
+            .as_str()
+            .map(|text| text.contains("Review  for issues.")),
+        Some(true)
+    );
+    assert_eq!(record["skill"]["invocation"]["name"], "review");
+    assert!(record["skill"].get("source").is_some(), "{record}");
+    assert!(record["skill"].get("version").is_some(), "{record}");
+
+    // Rejected admission while busy leaves the turn untouched.
+    let gate = Arc::new(Notify::new());
+    let server =
+        TestServer::start(vec![text_reply("only reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(&fixture, "review", "Review without arguments.")];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let ticket = handle
+        .submit(Prompt::new("busy"))
+        .await
+        .expect("busy prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("busy request reached the model");
+    let rejected = handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", Some("not allowed".to_owned())),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("value on a skill without $ARGUMENTS is rejected");
+    assert!(
+        matches!(rejected, SessionError::InvalidInput(_)),
+        "{rejected:?}"
+    );
+    let unknown = handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("missing", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("unknown skill is rejected");
+    assert!(
+        matches!(unknown, SessionError::InvalidInput(_)),
+        "{unknown:?}"
+    );
+    gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("turn still completes after rejected admissions");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "rejected admission ran a prompt"
+    );
+    assert!(
+        skill_publications(&received).is_empty(),
+        "rejected admission published a skill: {received:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| message.skill_invocation().is_none()),
+        "rejected admission journaled skill metadata"
+    );
+}
+
+#[tokio::test]
+async fn session_queued_skill_restores_binding_and_rejects_changed_document() {
+    // Ctrl+Q adds one separate follow-up turn; its pending label is visible
+    // and delivery publishes one expandable skill invocation.
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("follow-up reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut queue_rx = handle.watch_queue();
+    let ticket = handle
+        .submit(Prompt::new("active"))
+        .await
+        .expect("active prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("active request in flight");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", Some("src".to_owned())),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("skill follow-up admitted");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items == ["/skill:review src"])
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("queued skill label published");
+    assert!(
+        !queue_rx.borrow().value.paused,
+        "an admitted follow-up must not start paused"
+    );
+    gate.notify_one();
+    let mut received = Vec::new();
+    let first = collect_turn(ticket, &mut events, &mut received).await;
+    assert!(first.is_ok(), "{first:?}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            let done = matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            );
+            received.push(record);
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("queued skill follow-up turn finishes");
+    assert_eq!(
+        skill_publications(&received),
+        ["/skill:review src"],
+        "the follow-up published one invocation: {received:?}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let second_user = user_contents(&requests[1].body);
+    assert_eq!(
+        second_user
+            .iter()
+            .filter(|text| text.contains("Review src for issues."))
+            .count(),
+        1,
+        "{second_user:?}"
+    );
+    assert!(
+        second_user.iter().all(|text| !text.contains("/skill:")),
+        "{second_user:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(loaded.queued.is_empty());
+    assert_eq!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .filter(|message| message.skill_invocation().is_some())
+            .count(),
+        1
+    );
+    let live_occurrences: Vec<_> = received
+        .iter()
+        .filter_map(|record| match &record.kind {
+            EventKind::Agent { event, .. }
+                if matches!(
+                    event.as_ref(),
+                    AgentEvent::UserMessage { skill: Some(_), .. }
+                ) =>
+            {
+                record
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.occurrence)
+            }
+            _ => None,
+        })
+        .collect();
+    let entries = super::requests::history_entries(&loaded.conversation);
+    let restored_occurrences: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.role == dx_core::event::HistoryRole::Skill)
+        .map(|entry| entry.identity.occurrence)
+        .collect();
+    assert_eq!(live_occurrences, restored_occurrences);
+
+    // Ctrl+Q queues one follow-up; cancellation pauses it, dequeue exposes its
+    // compact invocation, and no turn runs it.
+    let gate = Arc::new(Notify::new());
+    let server =
+        TestServer::start(vec![text_reply("first reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut queue_rx = handle.watch_queue();
+    let ticket = handle
+        .submit(Prompt::new("active"))
+        .await
+        .expect("active prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("active request in flight");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", Some("src".to_owned())),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("skill follow-up admitted");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items == ["/skill:review src"])
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("queued skill label published");
+    assert!(!queue_rx.borrow().value.paused);
+
+    handle.cancel().await.expect("cancel active turn");
+    gate.notify_one();
+    let mut received = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut received).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.paused)
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("cancellation pauses the pending skill queue");
+    assert_eq!(queue_rx.borrow().value.items, ["/skill:review src"]);
+    assert_eq!(server.requests().len(), 1, "queued skill ran after cancel");
+
+    handle.dequeue().await.expect("dequeue succeeds");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items.is_empty())
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("dequeue empties the queue");
+    let mut retracted = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Transition(SessionTransition::PendingInputRetracted {
+                follow_ups,
+                ..
+            }) = record.kind
+            {
+                retracted = Some(follow_ups);
+                return;
+            }
+        }
+    })
+    .await
+    .expect("retraction published");
+    assert_eq!(retracted, Some(vec!["/skill:review src".to_owned()]));
+    assert_eq!(server.requests().len(), 1, "dequeue ran the queued skill");
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(loaded.queued.is_empty(), "dequeued item is still pending");
+    assert!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| message.skill_invocation().is_none()),
+        "cancelled/dequeued skill entered the conversation"
+    );
+
+    // Journal replay: a pending queued skill restores with its invocation and
+    // binding, stays paused, and dequeue exposes the label without running it.
+    let fixture = Fixture::new();
+    let server = TestServer::start(Vec::new()).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let options = fixture.options_with_wake(
+        &settings,
+        OpenTarget::New { lazy: true },
+        IdleWake::CallerDriven,
+    );
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("caller-driven skill queued");
+    let mut queue_rx = handle.watch_queue();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items == ["/skill:review"])
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("caller-driven queue publishes label");
+    assert!(server.requests().is_empty());
+    handle
+        .shutdown()
+        .await
+        .expect("shutdown keeps pending queue");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert_eq!(loaded.queued.len(), 1);
+    assert_eq!(loaded.queued[0].label(), "/skill:review");
+    let binding = loaded.queued[0]
+        .skill
+        .as_ref()
+        .expect("queued skill metadata persisted");
+    assert_eq!(binding.invocation, SkillInvocation::new("review", None));
+    assert_eq!(binding.target, None);
+    assert!(binding.version.is_some());
+
+    let server = TestServer::start(vec![text_reply("resumed skill reply")]).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        "review",
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(
+        &settings,
+        OpenTarget::Resume(SessionId::parse(&session_id).unwrap()),
+    ))
+    .await
+    .expect("resume opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut queue_rx = handle.watch_queue();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items == ["/skill:review"])
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("restored queue exposes the invocation label");
+    assert!(
+        queue_rx.borrow().value.paused,
+        "a restored pending queue stays paused"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "restored paused queued skill ran without user resume"
+    );
+    handle.dequeue().await.expect("dequeue restored skill");
+    let mut retracted = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Transition(SessionTransition::PendingInputRetracted {
+                follow_ups,
+                ..
+            }) = record.kind
+            {
+                retracted = Some(follow_ups);
+                return;
+            }
+        }
+    })
+    .await
+    .expect("restored dequeue published retraction");
+    assert_eq!(retracted, Some(vec!["/skill:review".to_owned()]));
+    assert!(server.requests().is_empty());
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(loaded.queued.is_empty());
+    assert!(
+        loaded
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| message.skill_invocation().is_none()),
+        "restored queued skill entered the conversation"
+    );
+
+    // Changed on-disk skill: delivery pauses and reports without running the
+    // new document or substituting another one.
+    let gate = Arc::new(Notify::new());
+    let server =
+        TestServer::start(vec![text_reply("first reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let root = fixture.temp.path().join("skills");
+    let directory = root.join("review");
+    std::fs::create_dir_all(&directory).expect("skill dir");
+    let skill_file = directory.join("SKILL.md");
+    std::fs::write(
+        &skill_file,
+        "---\ndescription: review\n---\nReview $ARGUMENTS OLD-MARKER.\n",
+    )
+    .expect("skill document");
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![crate::config::SkillRoot {
+        path: root.clone(),
+        source: crate::config::SkillSource::Extra,
+    }];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let session_id = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let mut queue_rx = handle.watch_queue();
+    let ticket = handle
+        .submit(Prompt::new("active"))
+        .await
+        .expect("active prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("active request in flight");
+    handle
+        .activate_skill(
+            1,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("skill follow-up admitted");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.items == ["/skill:review"])
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("queued skill label published");
+    std::fs::write(
+        &skill_file,
+        "---\ndescription: review\n---\nReview $ARGUMENTS NEW-MARKER.\n",
+    )
+    .expect("changed skill document");
+    gate.notify_one();
+    let mut received = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut received).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.paused)
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("changed skill pauses the queue");
+    assert_eq!(queue_rx.borrow().value.items, ["/skill:review"]);
+    let mut warning = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = &record.kind
+                && let AgentEvent::Warning { message } = event.as_ref()
+                && message.contains("queued invocation was not run")
+            {
+                warning = Some(message.clone());
+                return;
+            }
+        }
+    })
+    .await
+    .expect("changed skill warning published");
+    let warning = warning.expect("warning text");
+    assert!(warning.contains("changed"), "warning: {warning:?}");
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "changed queued skill reached the model: {requests:?}"
+    );
+    assert!(!body_text(&requests[0].body).contains("MARKER"));
+    handle
+        .dequeue()
+        .await
+        .expect("dequeue restores changed skill");
+    assert!(server.requests().len() == 1);
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+    let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())
+        .expect("journal loads");
+    assert!(
+        loaded.conversation.messages().iter().all(|message| {
+            !message.text().contains("NEW-MARKER")
+                && !message.text().contains("OLD-MARKER")
+                && message.skill_invocation().is_none()
+        }),
+        "changed skill content reached the journal"
+    );
+}
+
+fn write_review_skill_fixture(project: &std::path::Path, marker: &str) {
+    let directory = project.join(".dx/skills/review");
+    std::fs::create_dir_all(&directory).expect("skill directory");
+    std::fs::write(
+        directory.join("SKILL.md"),
+        format!("---\ndescription: {marker} skill\n---\nReview {marker} carefully.\n"),
+    )
+    .expect("skill document");
+}
+
+fn skill_target_member_request(
+    id: &str,
+    name: &str,
+    workspace: &std::path::Path,
+) -> dx_core::subagent::SpawnRequest {
+    let mut request = restored_member_request(id);
+    request.name = Some(name.to_owned());
+    request.isolation = dx_core::subagent::Isolation::Worktree;
+    request.worktree = Some(dx_core::subagent::Worktree {
+        path: workspace.to_path_buf(),
+        branch: None,
+        base_commit: None,
+        ignored_paths: Vec::new(),
+    });
+    request
+}
+
+async fn create_skill_target_session(
+    fixture: &Fixture,
+    members: Vec<(
+        dx_core::subagent::SpawnRequest,
+        dx_core::subagent::ChildStatus,
+    )>,
+) -> SessionId {
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("member test journal");
+    let id = journal.id().clone();
+
+    for (mut member, status) in members {
+        let agent = member.id.to_string();
+        member.session_id = id.as_str().to_owned();
+        journal
+            .append(JournalRecord::MemberAdded {
+                request: Box::new(member),
+            })
+            .await
+            .expect("member added");
+        journal
+            .append(JournalRecord::MemberState { agent, status })
+            .await
+            .expect("member state");
+    }
+
+    journal.sync().await.expect("journal sync");
+    drop(journal);
+    id
+}
+
+async fn wait_member_status(
+    watch: &mut watch::Receiver<Versioned<AgentsSnapshot>>,
+    agent: &str,
+    status: dx_core::subagent::ChildStatus,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        watch
+            .wait_for(|snapshot| {
+                snapshot
+                    .value
+                    .agents
+                    .iter()
+                    .any(|row| row.id == agent && row.status == status)
+            })
+            .await
+            .expect("agent watcher stays open");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{agent} did not reach {status:?}"));
+}
+
+#[tokio::test]
+async fn session_skill_target_routes_only_to_resolved_member() {
+    use dx_core::event::{HistoryRole, SkillInvocation};
+    use dx_core::subagent::ChildStatus;
+
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("A idle reply"),
+        text_reply("A busy start").with_gate(Arc::clone(&gate)),
+        text_reply("A busy after steer"),
+        text_reply("A wake after idle"),
+        text_reply("B idle reply"),
+        text_reply("A parked transition reply"),
+        text_reply("A parked after resume"),
+        text_reply("root reply after reset"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    write_review_skill_fixture(&fixture.project, "ROOT_MARKER");
+    let root_only = fixture.project.join(".dx/skills/root-only");
+    std::fs::create_dir_all(&root_only).expect("root-only skill dir");
+    std::fs::write(
+        root_only.join("SKILL.md"),
+        "---\ndescription: root only\n---\nROOT_ONLY_MARKER\n",
+    )
+    .expect("root-only document");
+
+    let work_a = fixture.temp.path().join("work/a");
+    let work_b = fixture.temp.path().join("work/b");
+    let work_untrusted = fixture.temp.path().join("work/untrusted");
+    write_review_skill_fixture(&work_a, "A_MEMBER_MARKER");
+    write_review_skill_fixture(&work_b, "B_MEMBER_MARKER");
+    write_review_skill_fixture(&work_untrusted, "UNTRUSTED_MARKER");
+    let conventional_a = work_a.join(".agents/skills/conventional");
+    std::fs::create_dir_all(&conventional_a).expect("conventional skill directory");
+    std::fs::write(
+        conventional_a.join("SKILL.md"),
+        "---\ndescription: A_MEMBER_MARKER conventional\n---\nCONVENTIONAL_A_MARKER\n",
+    )
+    .expect("conventional skill document");
+    crate::trust::record(&fixture.paths, &work_a, None, 1).expect("A trusted");
+    crate::trust::record(&fixture.paths, &work_b, None, 1).expect("B trusted");
+
+    let mut plan_request = skill_target_member_request("a6", "planner", &work_a);
+    plan_request.mode = Mode::Plan;
+    let members = vec![
+        (
+            skill_target_member_request("a1", "alpha", &work_a),
+            ChildStatus::Sleeping,
+        ),
+        (
+            skill_target_member_request("a2", "beta", &work_b),
+            ChildStatus::Sleeping,
+        ),
+        (
+            skill_target_member_request("a3", "untrusted", &work_untrusted),
+            ChildStatus::Sleeping,
+        ),
+        (
+            skill_target_member_request("a4", "gone", &work_b),
+            ChildStatus::Removed,
+        ),
+        (
+            skill_target_member_request("a5", "broken", &work_b),
+            ChildStatus::Failed,
+        ),
+        (plan_request, ChildStatus::Sleeping),
+    ];
+    let session_id = create_skill_target_session(&fixture, members).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let (handle, mut events) =
+        open(fixture.options(&settings, OpenTarget::Resume(session_id.clone())))
+            .await
+            .expect("resumed member session opens");
+    let opened_id = initial_session_id(&mut events).await;
+    assert_eq!(opened_id, session_id.as_str());
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let mut watch_agents = handle.watch_agents();
+
+    // Per-member catalogs resolve different documents from each workspace.
+    let root_catalog = handle.skills(None, 1).await.expect("root catalog");
+    let root_review = root_catalog
+        .skills
+        .iter()
+        .find(|skill| skill.name == "review")
+        .expect("root review");
+    assert_eq!(root_review.description, "ROOT_MARKER skill");
+    let root_only_summary = root_catalog
+        .skills
+        .iter()
+        .find(|skill| skill.name == "root-only")
+        .expect("root-only listed");
+    assert_eq!(root_only_summary.name, "root-only");
+
+    let a_catalog = handle
+        .skills(Some("a1".to_owned()), 2)
+        .await
+        .expect("A catalog");
+    assert_eq!(a_catalog.target.as_deref(), Some("a1"));
+    assert_eq!(
+        a_catalog
+            .skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("review", "A_MEMBER_MARKER skill"),
+            ("conventional", "A_MEMBER_MARKER conventional")
+        ]
+    );
+    let b_catalog = handle
+        .skills(Some("a2".to_owned()), 3)
+        .await
+        .expect("B catalog");
+    assert_eq!(
+        b_catalog
+            .skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+            .collect::<Vec<_>>(),
+        [("review", "B_MEMBER_MARKER skill")]
+    );
+    assert!(
+        handle.skills(Some("unknown".to_owned()), 4).await.is_err(),
+        "an unknown target must not fall back to root"
+    );
+    assert!(
+        handle.skills(Some("a4".to_owned()), 5).await.is_err(),
+        "a removed target is refused without a root fallback"
+    );
+    assert!(
+        handle.skills(Some("a5".to_owned()), 7).await.is_err(),
+        "a failed target is refused without a root fallback"
+    );
+    let untrusted_catalog = handle
+        .skills(Some("a3".to_owned()), 6)
+        .await
+        .expect("untrusted workspace still resolves configured roots");
+    assert!(
+        !untrusted_catalog
+            .skills
+            .iter()
+            .any(|skill| skill.name == "review"),
+        "an untrusted workspace must not expose its project skill root"
+    );
+
+    // T19 mode coverage: a coding member includes the trusted conventional
+    // project skills root, while a plan-mode member excludes it and keeps its
+    // own .dx/skills catalog.
+    for (target, generation, expected) in [
+        (
+            "a1",
+            8,
+            vec![
+                ("review", "A_MEMBER_MARKER skill"),
+                ("conventional", "A_MEMBER_MARKER conventional"),
+            ],
+        ),
+        ("a6", 9, vec![("review", "A_MEMBER_MARKER skill")]),
+    ] {
+        let catalog = handle
+            .skills(Some(target.to_owned()), generation)
+            .await
+            .unwrap_or_else(|error| panic!("{target} catalog: {error}"));
+        assert_eq!(
+            catalog
+                .skills
+                .iter()
+                .map(|skill| (skill.name.as_str(), skill.description.as_str()))
+                .collect::<Vec<_>>(),
+            expected,
+            "{target} catalog did not follow its spawn mode"
+        );
+    }
+
+    // Idle member wake: only A receives A's resolved review document.
+    handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("idle A skill activation");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Working).await;
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Sleeping).await;
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("A idle skill reaches the model");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let first = body_text(&requests[0].body);
+    assert_eq!(first.matches("A_MEMBER_MARKER skill").count(), 1, "{first}");
+    assert!(
+        first.contains("Review A_MEMBER_MARKER carefully."),
+        "{first}"
+    );
+    assert!(!first.contains("root-only"), "{first}");
+    assert!(!first.contains("ROOT_MARKER"), "{first}");
+    assert!(!first.contains("B_MEMBER_MARKER"), "{first}");
+
+    // Busy steer: the gated A turn receives the skill at its next step
+    // boundary without starting a second turn.
+    handle
+        .message_member("a1".to_owned(), "start busy".to_owned())
+        .await
+        .expect("busy start message");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(2))
+        .await
+        .expect("busy A turn blocked at the model");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Working).await;
+    handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("busy A skill steer");
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(3))
+        .await
+        .expect("steered skill reaches A's running turn");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Sleeping).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(
+        body_text(&requests[1].body)
+            .matches("Review A_MEMBER_MARKER carefully.")
+            .count(),
+        1,
+        "the busy turn started without the steered skill"
+    );
+    let busy_second = body_text(&requests[2].body);
+    assert_eq!(
+        busy_second
+            .matches("Review A_MEMBER_MARKER carefully.")
+            .count(),
+        2,
+        "one delivery for the idle wake and one for the busy steer: {busy_second}"
+    );
+    assert!(!busy_second.contains("ROOT_MARKER"), "{busy_second}");
+    assert!(!busy_second.contains("B_MEMBER_MARKER"), "{busy_second}");
+
+    // Immediately after the idle transition: A is sleeping and wakes once.
+    handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("idle wake after transition");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Working).await;
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Sleeping).await;
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(4))
+        .await
+        .expect("wake-after-idle skill reaches A");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    let wake_after = body_text(&requests[3].body);
+    assert_eq!(
+        wake_after
+            .matches("Review A_MEMBER_MARKER carefully.")
+            .count(),
+        3,
+        "{wake_after}"
+    );
+    assert!(!wake_after.contains("ROOT_MARKER"), "{wake_after}");
+
+    // Trusted B has its own different review document and catalog; activating
+    // it delivers only B's resolved document.
+    handle
+        .activate_skill(
+            epoch,
+            Some("a2".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("idle B skill activation");
+    wait_member_status(&mut watch_agents, "a2", ChildStatus::Working).await;
+    wait_member_status(&mut watch_agents, "a2", ChildStatus::Sleeping).await;
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(5))
+        .await
+        .expect("B idle skill reaches the model");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5, "{requests:?}");
+    let b_request = body_text(&requests[4].body);
+    assert_eq!(
+        b_request
+            .matches("Review B_MEMBER_MARKER carefully.")
+            .count(),
+        1,
+        "{b_request}"
+    );
+    assert!(b_request.contains("B_MEMBER_MARKER skill"), "{b_request}");
+    assert!(!b_request.contains("A_MEMBER_MARKER"), "{b_request}");
+    assert!(!b_request.contains("ROOT_MARKER"), "{b_request}");
+    assert!(!b_request.contains("root-only"), "{b_request}");
+
+    // Deterministically park A at step completion immediately before its idle
+    // transition, activate while the turn is still Working, then release: the
+    // activation is delivered exactly once through the transition, never as
+    // both a wake and a steer.
+    let (entered, release) = crate::children::member_turn_gate::arm(session_id.as_str(), "a1");
+    handle
+        .message_member("a1".to_owned(), "transition".to_owned())
+        .await
+        .expect("transition start message");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(6))
+        .await
+        .expect("parked A turn reaches the model");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Working).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("A parks immediately before the idle transition");
+    handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("transition activation accepted");
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(7))
+        .await
+        .expect("transition skill reaches A exactly once");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Sleeping).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 7, "{requests:?}");
+    let marker_counts: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            body_text(&request.body)
+                .matches("Review A_MEMBER_MARKER carefully.")
+                .count()
+        })
+        .collect();
+    assert_eq!(
+        marker_counts,
+        [1, 1, 2, 3, 0, 3, 4],
+        "each activation was delivered exactly once: {requests:?}"
+    );
+    for request in &requests {
+        let text = body_text(&request.body);
+        assert!(!text.contains("ROOT_MARKER"), "{text}");
+        assert!(!text.contains("UNTRUSTED_MARKER"), "{text}");
+    }
+
+    // Rejections never fall back to root and never reach the model.
+    let before_rejections = server.requests().len();
+    for (label, agent, invocation, delivery, needle) in [
+        (
+            "unknown member skill",
+            "a1",
+            SkillInvocation::new("root-only", None),
+            crate::runtime::SkillDelivery::Enter,
+            "root-only",
+        ),
+        (
+            "untrusted target",
+            "a3",
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+            "not trusted",
+        ),
+        (
+            "removed target",
+            "a4",
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+            "removed",
+        ),
+        (
+            "failed target",
+            "a5",
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+            "failed",
+        ),
+        (
+            "unsupported Ctrl+Q",
+            "a1",
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::FollowUp,
+            "follow-up",
+        ),
+        (
+            "stale epoch",
+            "a1",
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+            "earlier session",
+        ),
+    ] {
+        let epoch_to_use = if label == "stale epoch" {
+            epoch + 1
+        } else {
+            epoch
+        };
+        let error = handle
+            .activate_skill(epoch_to_use, Some(agent.to_owned()), invocation, delivery)
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(error, SessionError::InvalidInput(_)),
+            "{label}: {error:?}"
+        );
+        assert!(error.to_string().contains(needle), "{label}: {error}");
+    }
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after rejected skill activations");
+    assert_eq!(
+        server.requests().len(),
+        before_rejections,
+        "a rejected activation reached the model"
+    );
+
+    // Session reset advances the epoch: old-epoch invocations are stale even
+    // for the root, while the new epoch's root catalog still resolves root.
+    handle
+        .new_session(None, None)
+        .await
+        .expect("new session starts");
+    let new_epoch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if matches!(
+                &record.kind,
+                EventKind::Transition(SessionTransition::SessionChanged { .. })
+            ) {
+                return record.epoch;
+            }
+        }
+    })
+    .await
+    .expect("new session announces its epoch");
+    assert!(new_epoch > epoch, "session reset advances the epoch");
+    let stale = handle
+        .activate_skill(
+            epoch,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("old epoch is rejected after reset");
+    assert!(matches!(stale, SessionError::InvalidInput(_)), "{stale:?}");
+    let stale_member = handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("old member epoch is rejected after reset");
+    assert!(
+        matches!(stale_member, SessionError::InvalidInput(_)),
+        "{stale_member:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        before_rejections,
+        "stale epoch activation reached the model"
+    );
+
+    handle
+        .activate_skill(
+            new_epoch,
+            None,
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("root skill in new session");
+    let root_events = next_finished_turn_events(&mut events).await;
+    assert!(!root_events.is_empty(), "root skill turn published events");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(8))
+        .await
+        .expect("root skill reaches the model");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 8, "{requests:?}");
+    let root_request = body_text(&requests[7].body);
+    assert_eq!(
+        root_request
+            .matches("Review ROOT_MARKER carefully.")
+            .count(),
+        1,
+        "{root_request}"
+    );
+    assert!(!root_request.contains("A_MEMBER_MARKER"), "{root_request}");
+    assert!(!root_request.contains("B_MEMBER_MARKER"), "{root_request}");
+
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+
+    let session_dir = fixture.paths.session_dir(session_id.as_str());
+    let view = crate::child_journal::ChildJournal::load_view(&session_dir, "a1", false)
+        .expect("A child journal");
+    let entries = crate::runtime::requests::history_entries(&view.conversation);
+    let a_skills: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.role == HistoryRole::Skill)
+        .collect();
+    assert_eq!(a_skills.len(), 4, "{entries:?}");
+    for entry in &a_skills {
+        assert_eq!(entry.skill, Some(SkillInvocation::new("review", None)));
+        assert!(entry.text.contains("A_MEMBER_MARKER"), "{}", entry.text);
+        assert!(!entry.text.contains("ROOT_MARKER"), "{}", entry.text);
+        assert!(!entry.text.contains("B_MEMBER_MARKER"), "{}", entry.text);
+    }
+
+    let old_root = load_read_only(
+        &fixture.paths,
+        &SessionId::parse(session_id.as_str()).unwrap(),
+    )
+    .expect("old root journal loads");
+    assert!(
+        old_root
+            .conversation
+            .messages()
+            .iter()
+            .all(|message| message.skill_invocation().is_none()),
+        "a member-targeted skill reached the root conversation"
+    );
+
+    let mut recipients = Vec::new();
+    for (id, name) in [("a1", "alpha"), ("a2", "beta"), ("a3", "untrusted")] {
+        if let Ok(view) = crate::child_journal::ChildJournal::load_view(&session_dir, id, false)
+            && crate::runtime::requests::history_entries(&view.conversation)
+                .iter()
+                .any(|entry| entry.role == HistoryRole::Skill)
+        {
+            recipients.push(name);
+        }
+    }
+    assert_eq!(recipients, ["alpha", "beta"]);
+    let b_view = crate::child_journal::ChildJournal::load_view(&session_dir, "a2", false)
+        .expect("B child journal");
+    let b_entries = crate::runtime::requests::history_entries(&b_view.conversation);
+    let b_skills: Vec<_> = b_entries
+        .iter()
+        .filter(|entry| entry.role == HistoryRole::Skill)
+        .collect();
+    assert_eq!(b_skills.len(), 1, "{b_entries:?}");
+    assert!(
+        b_skills[0].text.contains("B_MEMBER_MARKER"),
+        "{}",
+        b_skills[0].text
+    );
+    assert!(
+        !b_skills[0].text.contains("A_MEMBER_MARKER"),
+        "{}",
+        b_skills[0].text
+    );
+}
+
+#[tokio::test]
+async fn resumed_member_skill_occurrence_advances_after_restore() {
+    use dx_core::AgentJournal;
+    use dx_core::event::{HistoryRole, OccurrenceId, SkillInvocation};
+    use dx_core::subagent::ChildStatus;
+
+    let server = TestServer::start(vec![text_reply("resumed live skill reply")]).await;
+    let fixture = Fixture::new();
+    let work_a = fixture.temp.path().join("work/resume-a");
+    write_review_skill_fixture(&work_a, "LIVE_RESUME_MARKER");
+    crate::trust::record(&fixture.paths, &work_a, None, 1).expect("A trusted");
+    let session_id = create_skill_target_session(
+        &fixture,
+        vec![(
+            skill_target_member_request("a1", "alpha", &work_a),
+            ChildStatus::Sleeping,
+        )],
+    )
+    .await;
+
+    // Pre-existing child journal skill row at turn 0, occurrence (0, Skill, 1).
+    let session_dir = fixture.paths.session_dir(session_id.as_str());
+    let child = crate::child_journal::ChildJournal::new(
+        &session_dir,
+        session_id.as_str(),
+        "a1",
+        Some(Arc::clone(&fixture.ledger)),
+    );
+    child.materialize().expect("child journal materializes");
+    let old_invocation = SkillInvocation::new("review", None);
+    let old_message = dx_core::message::Message::user_text("Review OLD_RESUME_MARKER carefully.")
+        .with_skill_invocation(old_invocation.clone(), false);
+    AgentJournal::record_message(&child, &old_message)
+        .await
+        .expect("journal old member skill");
+    AgentJournal::sync(&child)
+        .await
+        .expect("child journal syncs");
+    drop(child);
+
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.agents.wake_on_finish = false;
+    settings.notify_on_exit = false;
+    let (handle, mut events) =
+        open(fixture.options(&settings, OpenTarget::Resume(session_id.clone())))
+            .await
+            .expect("resumed member session opens");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let mut watch_agents = handle.watch_agents();
+
+    // Opening member history seeds the member scope's durable skill ordinals.
+    let history = handle
+        .member_history("a1".to_owned(), epoch, 1)
+        .await
+        .expect("member history loads");
+    let history_skills: Vec<_> = history
+        .entries
+        .iter()
+        .filter(|entry| entry.role == HistoryRole::Skill)
+        .collect();
+    assert_eq!(history_skills.len(), 1, "{:?}", history.entries);
+    assert_eq!(
+        history_skills[0].identity.occurrence,
+        OccurrenceId::new(0, HistoryRole::Skill, 1)
+    );
+    assert!(history_skills[0].text.contains("OLD_RESUME_MARKER"));
+
+    // The first live skill event after resume must get the next occurrence,
+    // not collide with the journaled (0, Skill, 1) row the view already shows.
+    handle
+        .activate_skill(
+            epoch,
+            Some("a1".to_owned()),
+            SkillInvocation::new("review", None),
+            crate::runtime::SkillDelivery::Enter,
+        )
+        .await
+        .expect("live skill after resume");
+    let live_occurrence = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent {
+                event,
+                origin: crate::runtime::stream::Origin::Member { agent },
+                ..
+            } = &record.kind
+                && agent.as_ref() == "a1"
+                && let AgentEvent::AgentEvent { agent, event } = event.as_ref()
+                && agent == "a1"
+                && matches!(
+                    event.as_ref(),
+                    AgentEvent::UserMessage { skill: Some(invocation), .. }
+                        if invocation.name == "review"
+                )
+            {
+                return record.identity.and_then(|identity| identity.occurrence);
+            }
+        }
+    })
+    .await
+    .expect("live member skill event published");
+    assert_eq!(
+        live_occurrence,
+        Some(OccurrenceId::new(0, HistoryRole::Skill, 2)),
+        "live skill reused the journaled occurrence"
+    );
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("live skill reaches the model");
+    wait_member_status(&mut watch_agents, "a1", ChildStatus::Sleeping).await;
+
+    handle.shutdown().await.expect("shutdown");
+    drop(handle);
+
+    let view = crate::child_journal::ChildJournal::load_view(&session_dir, "a1", false)
+        .expect("child journal view");
+    let entries = crate::runtime::requests::history_entries(&view.conversation);
+    let skills: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.role == HistoryRole::Skill)
+        .collect();
+    assert_eq!(skills.len(), 2, "{entries:?}");
+    assert_eq!(
+        skills[0].identity.occurrence,
+        OccurrenceId::new(0, HistoryRole::Skill, 1)
+    );
+    assert_eq!(
+        skills[1].identity.occurrence,
+        OccurrenceId::new(0, HistoryRole::Skill, 2)
+    );
+    assert!(skills[0].text.contains("OLD_RESUME_MARKER"));
+    assert!(skills[1].text.contains("LIVE_RESUME_MARKER"));
+}
+
+#[tokio::test]
+async fn session_idle_skill_without_model_refuses_locally() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    settings.skill_roots = vec![skill_root(&fixture, "review", "Review $ARGUMENTS.")];
+
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let error = handle
+        .activate_skill(
+            handle.startup_info().epoch,
+            None,
+            dx_core::event::SkillInvocation::new("review", None),
+            super::SkillDelivery::Enter,
+        )
+        .await
+        .expect_err("a model-less session refuses a scheduled skill");
+    assert!(
+        matches!(error, SessionError::InvalidInput(_)),
+        "unexpected error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("no model is selected"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+
+    let _ = handle
+        .observe_state()
+        .await
+        .expect("state observed after the model-less refusal");
+    assert!(
+        server.requests().is_empty(),
+        "a refused skill reached the provider: {:?}",
+        server.requests()
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn member_history_rejects_a_stale_epoch_while_idle() {
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let error = handle
+        .member_history("ghost".to_owned(), epoch + 1, 0)
+        .await
+        .expect_err("a stale epoch must be refused");
+    assert!(
+        matches!(error, SessionError::Locked(_)),
+        "unexpected error: {error:?}"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn member_history_during_a_turn_rejects_a_stale_epoch() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![text_reply("reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let ticket = handle
+        .submit(Prompt::new("active turn"))
+        .await
+        .expect("turn admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("turn reaches the model");
+
+    let error = handle
+        .member_history("ghost".to_owned(), epoch + 1, 1)
+        .await
+        .expect_err("a stale epoch during an active turn must be refused");
+    assert!(
+        matches!(error, SessionError::Locked(_)),
+        "unexpected error: {error:?}"
+    );
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("turn completes");
+    handle.shutdown().await.expect("shutdown");
+}
+
+async fn wait_skill_prep_gate_entered(entered: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || {
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("skill preparation reached its gate")
+    })
+    .await
+    .expect("skill preparation gate waiter joined");
+}
+
+#[tokio::test]
+async fn busy_steer_and_skill_keep_submission_order_without_awaiting_each_call() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("final reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-busy-review";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let ticket = handle
+        .submit(Prompt::new("start"))
+        .await
+        .expect("initial prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("initial request reaches the blocked model");
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut before = Box::pin(handle.steer("before".to_owned()));
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut after = Box::pin(handle.steer("after".to_owned()));
+    assert!(futures_util::poll!(before.as_mut()).is_pending());
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(after.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred steering command");
+    release.send(()).expect("release skill preparation");
+    before.await.expect("before steer admitted");
+    skill.await.expect("skill steer admitted");
+    after.await.expect("after steer admitted");
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("steered turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let steer_labels: Vec<_> = received
+        .iter()
+        .filter_map(|record| {
+            skill_delivery_label(record)
+                .filter(|(source, _)| *source == dx_core::event::UserMessageSource::Steered)
+                .map(|(_, label)| label)
+        })
+        .collect();
+    assert_eq!(
+        steer_labels,
+        [
+            "before".to_owned(),
+            format!("/skill:{skill_name}"),
+            "after".to_owned()
+        ]
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let contents = user_contents(&requests[1].body);
+    let position = |needle: &str| {
+        contents
+            .iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {contents:?}"))
+    };
+    assert!(
+        position("before") < position("Review  for issues.")
+            && position("Review  for issues.") < position("after"),
+        "steering order changed: {contents:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn idle_skill_turn_runs_before_immediate_prompt_submission() {
+    let server = TestServer::start(vec![
+        text_reply("skill turn reply"),
+        text_reply("prompt turn reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-idle-review";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut prompt = Box::pin(handle.submit(Prompt::new("after skill prompt")));
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(prompt.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred prompt");
+    release.send(()).expect("release skill preparation");
+    let (skill_result, prompt_result) = tokio::join!(skill, prompt);
+    skill_result.expect("skill activation admitted");
+    let ticket = prompt_result.expect("deferred prompt queued behind the skill turn");
+
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("prompt turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let first = body_text(&requests[0].body);
+    assert!(first.contains("Review  for issues."), "{first}");
+    assert!(!first.contains("after skill prompt"), "{first}");
+    let second = body_text(&requests[1].body);
+    assert!(second.contains("after skill prompt"), "{second}");
+    assert_eq!(
+        skill_publications(&received),
+        [format!("/skill:{skill_name}")],
+        "the idle skill ran exactly one turn before the prompt: {received:?}"
+    );
+    let turn_finishes = received
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.kind,
+                EventKind::Agent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { .. })
+            )
+        })
+        .count();
+    assert_eq!(turn_finishes, 2, "{received:?}");
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn concurrent_skill_activations_deliver_in_submission_order() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("final reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let first_name = "ordered-skill-first";
+    let second_name = "ordered-skill-second";
+    let root = skill_root(&fixture, first_name, "First $ARGUMENTS marker.");
+    skill_root(&fixture, second_name, "Second $ARGUMENTS marker.");
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![root];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let ticket = handle
+        .submit(Prompt::new("start"))
+        .await
+        .expect("initial prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("initial request reaches the blocked model");
+
+    let (first_entered, first_release) = super::actor::skill_prep_gate::arm(first_name);
+    let (_second_entered, second_release) = super::actor::skill_prep_gate::arm(second_name);
+    let mut first = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(first_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut second = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(second_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(first_entered).await;
+    // Release the later skill first: submission order must still win.
+    second_release.send(()).expect("release second skill gate");
+    first_release.send(()).expect("release first skill gate");
+    first.await.expect("first skill admitted");
+    second.await.expect("second skill admitted");
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("steered turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let steer_labels: Vec<_> = received
+        .iter()
+        .filter_map(|record| {
+            skill_delivery_label(record)
+                .filter(|(source, _)| *source == dx_core::event::UserMessageSource::Steered)
+                .map(|(_, label)| label)
+        })
+        .collect();
+    assert_eq!(
+        steer_labels,
+        [
+            format!("/skill:{first_name}"),
+            format!("/skill:{second_name}")
+        ]
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn queued_skill_and_ctrl_q_followup_keep_submission_order() {
+    let gate = Arc::new(Notify::new());
+    let server =
+        TestServer::start(vec![text_reply("first reply").with_gate(Arc::clone(&gate))]).await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-queue-review";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let mut queue_rx = handle.watch_queue();
+
+    let ticket = handle
+        .submit(Prompt::new("start"))
+        .await
+        .expect("initial prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("initial request reaches the blocked model");
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::FollowUp,
+    ));
+    let mut follow_up = Box::pin(handle.queue("ctrl-q-followup".to_owned()));
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(follow_up.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred follow-up");
+    assert!(
+        queue_rx.borrow().value.items.is_empty(),
+        "follow-up was applied ahead of the queued skill"
+    );
+    release.send(()).expect("release skill preparation");
+    skill.await.expect("queued skill admitted");
+    follow_up.await.expect("follow-up admitted");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| {
+                snapshot.value.items
+                    == [format!("/skill:{skill_name}"), "ctrl-q-followup".to_owned()]
+            })
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("queue exposes the skill before the follow-up");
+
+    handle.cancel().await.expect("cancel active turn");
+    gate.notify_one();
+    let mut received = Vec::new();
+    let _ = collect_turn(ticket, &mut events, &mut received).await;
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn failed_skill_preparation_releases_deferred_steering() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("first reply").with_gate(Arc::clone(&gate)),
+        text_reply("final reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-failing-skill";
+    let root = skill_root(&fixture, skill_name, "Review $ARGUMENTS for issues.");
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![root.clone()];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let ticket = handle
+        .submit(Prompt::new("start"))
+        .await
+        .expect("initial prompt admitted");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("initial request reaches the blocked model");
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut after = Box::pin(handle.steer("after failure".to_owned()));
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(after.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred steer");
+    std::fs::remove_file(root.path.join(skill_name).join("SKILL.md"))
+        .expect("remove skill document before it is read");
+    release.send(()).expect("release failed skill preparation");
+    let skill_error = skill.await.expect_err("failed preparation is reported");
+    assert!(
+        matches!(skill_error, SessionError::InvalidInput(_)),
+        "{skill_error:?}"
+    );
+    after
+        .await
+        .expect("deferred steer still applies after the failed preparation");
+
+    gate.notify_one();
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("turn still settles after the failed skill");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    let steer_labels: Vec<_> = received
+        .iter()
+        .filter_map(|record| {
+            skill_delivery_label(record)
+                .filter(|(source, _)| *source == dx_core::event::UserMessageSource::Steered)
+                .map(|(_, label)| label)
+        })
+        .collect();
+    assert_eq!(steer_labels, ["after failure"]);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn session_switch_rejects_deferred_commands_from_earlier_epoch() {
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-stale-skill";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut steer = Box::pin(handle.steer("old session steer".to_owned()));
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(steer.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred steer");
+
+    handle
+        .new_session(None, None)
+        .await
+        .expect("session switch succeeds");
+    let steer_error = steer
+        .await
+        .expect_err("deferred steer from the old session is rejected");
+    assert!(
+        matches!(steer_error, SessionError::InvalidInput(_)),
+        "{steer_error:?}"
+    );
+    assert!(
+        steer_error.to_string().contains("earlier session"),
+        "{steer_error}"
+    );
+
+    release.send(()).expect("release stale skill preparation");
+    let skill_error = skill.await.expect_err("stale skill completion is rejected");
+    assert!(
+        matches!(skill_error, SessionError::InvalidInput(_)),
+        "{skill_error:?}"
+    );
+    assert!(
+        skill_error.to_string().contains("earlier session"),
+        "{skill_error}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "stale commands reached the model: {:?}",
+        server.requests()
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_releases_deferred_commands_without_waiting_for_skill_preparation() {
+    let server = TestServer::start(vec![text_reply("unused")]).await;
+    let fixture = Fixture::new();
+    let skill_name = "ordered-shutdown-skill";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let (entered, release) = super::actor::skill_prep_gate::arm(skill_name);
+    let mut skill = Box::pin(handle.activate_skill(
+        epoch,
+        None,
+        SkillInvocation::new(skill_name, None),
+        crate::runtime::SkillDelivery::Enter,
+    ));
+    let mut steer = Box::pin(handle.steer("deferred during shutdown".to_owned()));
+    assert!(futures_util::poll!(skill.as_mut()).is_pending());
+    assert!(futures_util::poll!(steer.as_mut()).is_pending());
+    wait_skill_prep_gate_entered(entered).await;
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred steer");
+
+    tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown does not wait for blocked skill preparation")
+        .expect("shutdown succeeds");
+    let steer_error = tokio::time::timeout(Duration::from_secs(5), steer)
+        .await
+        .expect("deferred steer is released by shutdown")
+        .expect_err("deferred steer cannot run after shutdown");
+    assert!(
+        matches!(steer_error, SessionError::Closed),
+        "{steer_error:?}"
+    );
+
+    release.send(()).expect("release blocked skill preparation");
+    let skill_error = tokio::time::timeout(Duration::from_secs(5), skill)
+        .await
+        .expect("blocked skill preparation finishes after release")
+        .expect_err("skill activation cannot complete after shutdown");
+    assert!(
+        matches!(skill_error, SessionError::Closed),
+        "{skill_error:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "shutdown released commands reached the model: {:?}",
+        server.requests()
+    );
+}
+
+async fn wait_queued_skill_validation_gate_entered(entered: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || {
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queued skill validation reached its gate")
+    })
+    .await
+    .expect("queued skill validation gate waiter joined");
+}
+
+#[tokio::test]
+async fn queued_skill_validation_orders_newer_submission_after_skill_turn() {
+    let server = TestServer::start(vec![
+        text_reply("skill turn reply"),
+        text_reply("newer prompt reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let skill_name = "validation-submit-skill";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let (entered, release) = super::actor::queued_skill_validation_gate::arm(skill_name);
+    handle
+        .activate_skill(
+            epoch,
+            None,
+            SkillInvocation::new(skill_name, None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("queued skill admitted");
+    wait_queued_skill_validation_gate_entered(entered).await;
+    let mut newer = Box::pin(handle.submit(Prompt::new("newer prompt after validation")));
+    assert!(futures_util::poll!(newer.as_mut()).is_pending());
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred submission");
+    assert!(
+        server.requests().is_empty(),
+        "newer submission ran before queued skill validation finished: {:?}",
+        server.requests()
+    );
+
+    release
+        .send(())
+        .expect("release queued skill validation gate");
+    let ticket = newer
+        .await
+        .expect("newer prompt admitted after the queued skill turn starts");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("newer prompt turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let first = body_text(&requests[0].body);
+    assert!(first.contains("Review  for issues."), "{first}");
+    assert!(!first.contains("newer prompt after validation"), "{first}");
+    let second = body_text(&requests[1].body);
+    assert!(second.contains("newer prompt after validation"), "{second}");
+    assert_eq!(
+        skill_publications(&received),
+        [format!("/skill:{skill_name}")],
+        "queued skill ran once before the newer prompt: {received:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn queued_skill_validation_orders_newer_steer_after_skill_message() {
+    let server = TestServer::start(vec![text_reply("skill turn reply")]).await;
+    let fixture = Fixture::new();
+    let skill_name = "validation-steer-skill";
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![skill_root(
+        &fixture,
+        skill_name,
+        "Review $ARGUMENTS for issues.",
+    )];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+
+    let (entered, release) = super::actor::queued_skill_validation_gate::arm(skill_name);
+    handle
+        .activate_skill(
+            epoch,
+            None,
+            SkillInvocation::new(skill_name, None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("queued skill admitted");
+    wait_queued_skill_validation_gate_entered(entered).await;
+    let mut newer = Box::pin(handle.steer("newer steer after validation".to_owned()));
+    assert!(futures_util::poll!(newer.as_mut()).is_pending());
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred steer");
+    assert!(
+        server.requests().is_empty(),
+        "newer steer ran before queued skill validation finished: {:?}",
+        server.requests()
+    );
+
+    release
+        .send(())
+        .expect("release queued skill validation gate");
+    newer
+        .await
+        .expect("newer steer admitted after the queued skill turn starts");
+    let received = next_finished_turn_events(&mut events).await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let contents = user_contents(&requests[0].body);
+    let skill_index = contents
+        .iter()
+        .position(|text| text.contains("Review  for issues."))
+        .unwrap_or_else(|| panic!("missing queued skill prompt: {contents:?}"));
+    let steer_index = contents
+        .iter()
+        .position(|text| text == "newer steer after validation")
+        .unwrap_or_else(|| panic!("missing newer steer: {contents:?}"));
+    assert!(
+        skill_index < steer_index,
+        "newer steer preceded the queued skill message: {contents:?}"
+    );
+    assert_eq!(
+        skill_publications(&received),
+        [format!("/skill:{skill_name}")],
+        "queued skill ran once: {received:?}"
+    );
+    let steer_labels: Vec<_> = received
+        .iter()
+        .filter_map(|record| {
+            skill_delivery_label(record)
+                .filter(|(source, _)| *source == dx_core::event::UserMessageSource::Steered)
+                .map(|(_, label)| label)
+        })
+        .collect();
+    assert_eq!(steer_labels, ["newer steer after validation"]);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn queued_skill_validation_failure_still_pauses_without_running_changed_document() {
+    let server = TestServer::start(vec![text_reply("newer prompt reply")]).await;
+    let fixture = Fixture::new();
+    let skill_name = "validation-changed-skill";
+    let root = skill_root(&fixture, skill_name, "Review $ARGUMENTS OLD-MARKER.");
+    let skill_file = root.path.join(skill_name).join("SKILL.md");
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.skill_roots = vec![root];
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
+        .await
+        .expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    let epoch = handle.startup_info().epoch;
+    let mut queue_rx = handle.watch_queue();
+
+    let (entered, release) = super::actor::queued_skill_validation_gate::arm(skill_name);
+    handle
+        .activate_skill(
+            epoch,
+            None,
+            SkillInvocation::new(skill_name, None),
+            crate::runtime::SkillDelivery::FollowUp,
+        )
+        .await
+        .expect("queued skill admitted");
+    wait_queued_skill_validation_gate_entered(entered).await;
+    std::fs::write(
+        &skill_file,
+        format!("---\ndescription: {skill_name}\n---\nReview $ARGUMENTS NEW-MARKER.\n"),
+    )
+    .expect("changed skill document");
+    let mut newer = Box::pin(handle.submit(Prompt::new("newer prompt after changed skill")));
+    assert!(futures_util::poll!(newer.as_mut()).is_pending());
+    let _ = handle
+        .catalog_snapshot()
+        .await
+        .expect("actor observed the deferred submission");
+    assert!(server.requests().is_empty());
+
+    release
+        .send(())
+        .expect("release queued skill validation gate");
+    let ticket = newer
+        .await
+        .expect("newer prompt admitted after changed validation pauses the queue");
+    let mut received = Vec::new();
+    let outcome = collect_turn(ticket, &mut events, &mut received)
+        .await
+        .expect("newer prompt turn settles");
+    assert_eq!(outcome.finish, TurnFinish::Stop);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        queue_rx
+            .wait_for(|snapshot| snapshot.value.paused)
+            .await
+            .expect("queue watcher stays open")
+    })
+    .await
+    .expect("changed queued skill pauses the queue");
+    assert_eq!(
+        queue_rx.borrow().value.items,
+        [format!("/skill:{skill_name}")]
+    );
+    let warning = received
+        .iter()
+        .find_map(|record| match &record.kind {
+            EventKind::Agent { event, .. } => match event.as_ref() {
+                AgentEvent::Warning { message }
+                    if message.contains("queued invocation was not run") =>
+                {
+                    Some(message.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("changed queued skill warning published");
+    assert!(warning.contains("changed"), "warning: {warning:?}");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let body = body_text(&requests[0].body);
+    assert!(body.contains("newer prompt after changed skill"), "{body}");
+    assert!(!body.contains("NEW-MARKER"), "{body}");
+    assert!(!body.contains("OLD-MARKER"), "{body}");
     handle.shutdown().await.expect("shutdown");
 }

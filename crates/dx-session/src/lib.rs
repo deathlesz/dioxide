@@ -44,8 +44,9 @@ pub use listing::{SessionRow, session_rows};
 pub use metrics::load_snapshot;
 pub use model_select::ModelPin;
 pub use runtime::{
-    Capabilities, IdleWake, OpenOptions, OpenTarget, Prompt, ResumeRestrictions, Services,
-    SessionError, SessionEvents, SessionHandle, StartupInfo, TurnTicket, open,
+    Capabilities, IdleWake, McpAction, OpenOptions, OpenTarget, Prompt, ResumeRestrictions,
+    Services, SessionError, SessionEvents, SessionHandle, SkillDelivery, StartupInfo, TurnTicket,
+    open,
 };
 pub use session::SessionId;
 pub use usage::rebuild_usage;

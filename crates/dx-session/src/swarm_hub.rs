@@ -315,11 +315,10 @@ impl SwarmHub {
         {
             let mut swarm = self.lock_swarm();
 
-            if let Some(active) = swarm.as_ref().filter(|swarm| swarm.is_active()) {
-                return Err(format!(
-                    "swarm `{}` is already active; finish it with /swarm finish first",
-                    active.name()
-                ));
+            if swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
+                return Err(
+                    "a swarm is already active; finish it with /swarm finish first".to_owned(),
+                );
             }
 
             *swarm = Some(Swarm::start(&name, task, budget, now_ms()));
@@ -737,10 +736,10 @@ impl SwarmHub {
                 self.registry.soft_stop(&working);
 
                 let text = format!(
-                    "@all budget of ${} exhausted (${} spent); working members pause after their \
+                    "@all budget of {} exhausted ({} spent); working members pause after their \
                      current step; raise it with /swarm budget <usd>",
-                    budget.render(),
-                    spent.render()
+                    dx_core::usage::format_usd(budget),
+                    dx_core::usage::format_usd(spent)
                 );
 
                 // Nobody is woken by this one: at exhaustion a wake would be the
@@ -769,8 +768,8 @@ impl SwarmHub {
 
             if budget < swarm.spent() {
                 return Err(format!(
-                    "the swarm already spent ${}; the budget cannot go below that",
-                    swarm.spent().render()
+                    "the swarm already spent {}; the budget cannot go below that",
+                    dx_core::usage::format_usd(swarm.spent())
                 ));
             }
 
@@ -797,7 +796,8 @@ impl SwarmHub {
             })
             .collect::<Vec<_>>();
         let text = format!(
-            "@coordinator budget raised to ${budget_usd}; paused: {}",
+            "@coordinator budget raised to {}; paused: {}",
+            dx_core::usage::format_usd(budget),
             if paused.is_empty() {
                 "nobody".to_owned()
             } else {
@@ -3065,7 +3065,7 @@ mod tests {
         let notices = fixture.hub.drain_notices();
 
         assert_eq!(notices.len(), 1, "the coordinator is handed the note");
-        assert!(notices[0].text.contains("budget raised to $6"));
+        assert!(notices[0].text.contains("budget raised to $6.00"));
         assert!(
             !fixture.hub.watchdog_step().await,
             "a dx post does not re-arm the watchdog"
@@ -3237,7 +3237,7 @@ mod tests {
         assert!(
             exhausted[0]
                 .text
-                .contains("budget of $1 exhausted ($1.2 spent)"),
+                .contains("budget of $1.00 exhausted ($1.20 spent)"),
             "{}",
             exhausted[0].text
         );
@@ -3480,7 +3480,7 @@ mod tests {
             .await
             .expect_err("below the spend");
 
-        assert!(error.contains("already spent $3"), "{error}");
+        assert!(error.contains("already spent $3.00"), "{error}");
         assert_eq!(fixture.spent(), Some(dollars("3")));
 
         // Raising it is fine, and so is lowering it to exactly the spend.
@@ -3494,7 +3494,7 @@ mod tests {
 
         assert_eq!(notices.len(), 1, "the coordinator is told");
         assert!(
-            notices[0].text.contains("budget raised to $9"),
+            notices[0].text.contains("budget raised to $9.00"),
             "{}",
             notices[0].text
         );

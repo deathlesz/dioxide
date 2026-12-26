@@ -2,14 +2,42 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dx_core::tool::ToolCall;
 use dx_core::usage::Usage;
-use dx_core::{FinishReason, ProviderError, ProviderEvent};
-use serde_json::Value;
+use dx_core::{Continuation, FinishReason, ProviderError, ProviderEvent};
+use serde_json::{Map, Value, json};
 
-#[derive(Default)]
+use crate::request::{parse_arguments, sanitize_summary};
+
 pub struct Assembler {
+    model: String,
     calls: HashMap<String, Pending>,
     call_ids: HashSet<String>,
     completed: BTreeMap<u64, (String, ToolCall)>,
+    summaries: HashMap<(String, u64), String>,
+    captured: Vec<CapturedItem>,
+    next_seq: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Reasoning,
+    Message,
+    FunctionCall,
+}
+
+struct CapturedItem {
+    kind: ItemKind,
+    id: String,
+    output_index: Option<u64>,
+    seq: u64,
+    status: Option<String>,
+    encrypted_content: Option<String>,
+    summary: Option<Vec<Value>>,
+    phase: Option<String>,
+    text: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+    namespace: Option<String>,
 }
 
 struct Pending {
@@ -39,16 +67,66 @@ fn index(value: &Value) -> Result<u64, ProviderError> {
 }
 
 impl Assembler {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            calls: HashMap::new(),
+            call_ids: HashSet::new(),
+            completed: BTreeMap::new(),
+            summaries: HashMap::new(),
+            captured: Vec::new(),
+            next_seq: 0,
+        }
+    }
+
     pub fn event(&mut self, data: &str) -> Result<(Vec<ProviderEvent>, bool), ProviderError> {
         let value: Value =
             serde_json::from_str(data).map_err(|_| malformed("invalid event JSON"))?;
-        let event = match field(&value, "type")? {
+        let mut events = Vec::new();
+        match field(&value, "type")? {
             "response.output_text.delta" | "response.refusal.delta" => {
-                Some(ProviderEvent::TextDelta(field(&value, "delta")?.to_owned()))
+                events.push(ProviderEvent::TextDelta(field(&value, "delta")?.to_owned()));
             }
-            "response.reasoning_summary_text.delta" => Some(ProviderEvent::ReasoningDelta(
-                field(&value, "delta")?.to_owned(),
-            )),
+            "response.reasoning_summary_text.delta" => {
+                let delta = field(&value, "delta")?;
+                if !delta.is_empty() {
+                    let summary_index = value["summary_index"].as_u64().unwrap_or(0);
+                    self.record_summary_delta(
+                        value["item_id"].as_str(),
+                        value["output_index"].as_u64(),
+                        summary_index,
+                        delta,
+                    );
+                    events.push(ProviderEvent::ReasoningDelta(delta.to_owned()));
+                }
+            }
+            "response.reasoning_summary_text.done" => {
+                let text = field(&value, "text")?;
+                let summary_index = value["summary_index"].as_u64().unwrap_or(0);
+                self.completed_summary(
+                    value["item_id"].as_str(),
+                    value["output_index"].as_u64(),
+                    summary_index,
+                    text,
+                    &mut events,
+                );
+            }
+            "response.reasoning_summary_part.done" => {
+                let part = &value["part"];
+                let is_summary = part["type"].is_null() || part["type"] == "summary_text";
+                if is_summary
+                    && let Some(text) = part["text"].as_str().or_else(|| value["text"].as_str())
+                {
+                    let summary_index = value["summary_index"].as_u64().unwrap_or(0);
+                    self.completed_summary(
+                        value["item_id"].as_str(),
+                        value["output_index"].as_u64(),
+                        summary_index,
+                        text,
+                        &mut events,
+                    );
+                }
+            }
             "response.output_item.added" if value["item"]["type"] == "function_call" => {
                 let item = &value["item"];
                 let id = field(item, "id")?;
@@ -72,7 +150,6 @@ impl Assembler {
                         arguments: field(item, "arguments")?.to_owned(),
                     },
                 );
-                None
             }
             "response.function_call_arguments.delta" => {
                 let call = self
@@ -86,7 +163,6 @@ impl Assembler {
                     return Err(malformed("function arguments exceed the size limit"));
                 }
                 call.arguments.push_str(delta);
-                None
             }
             "response.output_item.done" if value["item"]["type"] == "function_call" => {
                 let item = &value["item"];
@@ -99,7 +175,7 @@ impl Assembler {
                 // Incomplete items are not dispatchable. A terminal length
                 // event may legitimately follow one with partial arguments.
                 if !completed_item(item) {
-                    return Ok((Vec::new(), false));
+                    return Ok((events, false));
                 }
 
                 if call.index != index(&value)?
@@ -109,7 +185,7 @@ impl Assembler {
                 {
                     return Err(malformed("inconsistent function call"));
                 }
-                let arguments = parse_arguments(final_arguments)?;
+                let arguments = parse_arguments(final_arguments, malformed_arguments)?;
                 let tool = ToolCall::new(call.call_id, call.name, arguments);
                 if self
                     .completed
@@ -118,7 +194,20 @@ impl Assembler {
                 {
                     return Err(malformed("duplicate function output index"));
                 }
-                None
+                self.capture_item(item, Some(call.index));
+            }
+            "response.output_item.done" if value["item"]["type"] == "reasoning" => {
+                let item = &value["item"];
+                self.completed_summary_item(
+                    item["id"].as_str(),
+                    value["output_index"].as_u64(),
+                    item,
+                    &mut events,
+                );
+                self.capture_item(item, value["output_index"].as_u64());
+            }
+            "response.output_item.done" if value["item"]["type"] == "message" => {
+                self.capture_item(&value["item"], value["output_index"].as_u64());
             }
             "response.completed" if value["response"]["status"] == "completed" => {
                 return self.complete(&value["response"]);
@@ -160,10 +249,89 @@ impl Assembler {
             "response.completed" | "response.incomplete" => {
                 return Err(malformed("invalid terminal status"));
             }
-            _ => None,
+            _ => {}
+        }
+
+        Ok((events, false))
+    }
+
+    fn record_summary_delta(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        summary_index: u64,
+        delta: &str,
+    ) {
+        for key in summary_keys(item_id, output_index) {
+            self.summaries
+                .entry((key, summary_index))
+                .or_default()
+                .push_str(delta);
+        }
+    }
+
+    fn completed_summary(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        summary_index: u64,
+        text: &str,
+        events: &mut Vec<ProviderEvent>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+
+        let keys = summary_keys(item_id, output_index);
+        let existing: Vec<String> = keys
+            .iter()
+            .filter_map(|key| self.summaries.get(&(key.clone(), summary_index)).cloned())
+            .collect();
+        let mut emitted = if existing.is_empty() {
+            String::new()
+        } else {
+            let Some(emitted) = existing
+                .iter()
+                .filter(|emitted| text.starts_with(emitted.as_str()))
+                .max_by_key(|emitted| emitted.len())
+                .cloned()
+            else {
+                return;
+            };
+
+            emitted
         };
 
-        Ok((event.into_iter().collect(), false))
+        let remaining = &text[emitted.len()..];
+        if !remaining.is_empty() {
+            events.push(ProviderEvent::ReasoningDelta(remaining.to_owned()));
+            emitted.push_str(remaining);
+        }
+
+        for key in keys {
+            self.summaries.insert((key, summary_index), emitted.clone());
+        }
+    }
+
+    fn completed_summary_item(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        item: &Value,
+        events: &mut Vec<ProviderEvent>,
+    ) {
+        let Some(parts) = item["summary"].as_array() else {
+            return;
+        };
+
+        for (summary_index, part) in parts.iter().enumerate() {
+            if !part["type"].is_null() && part["type"] != "summary_text" {
+                continue;
+            }
+            if let Some(text) = part["text"].as_str() {
+                self.completed_summary(item_id, output_index, summary_index as u64, text, events);
+            }
+        }
     }
 
     fn complete(&mut self, response: &Value) -> Result<(Vec<ProviderEvent>, bool), ProviderError> {
@@ -175,38 +343,271 @@ impl Assembler {
             .as_array()
             .ok_or_else(|| malformed("missing terminal output"))?;
         let mut events = Vec::new();
-        for (index, item) in output
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item["type"] == "function_call")
-        {
-            let (id, call) = self.completed.remove(&(index as u64)).ok_or_else(|| {
-                malformed("terminal output contains an unassembled function call")
-            })?;
-            if id != field(item, "id")?
-                || call.id.as_str() != field(item, "call_id")?
-                || call.name != field(item, "name")?
-                || call.arguments != parse_arguments(field(item, "arguments")?)?
-                || !completed_item(item)
-            {
-                return Err(malformed(
-                    "terminal output does not match the assembled function call",
-                ));
+        let mut had_call = false;
+        for (index, item) in output.iter().enumerate() {
+            match item["type"].as_str() {
+                Some("function_call") => {
+                    let (id, call) = self.completed.remove(&(index as u64)).ok_or_else(|| {
+                        malformed("terminal output contains an unassembled function call")
+                    })?;
+                    if id != field(item, "id")?
+                        || call.id.as_str() != field(item, "call_id")?
+                        || call.name != field(item, "name")?
+                        || call.arguments
+                            != parse_arguments(field(item, "arguments")?, malformed_arguments)?
+                        || !completed_item(item)
+                    {
+                        return Err(malformed(
+                            "terminal output does not match the assembled function call",
+                        ));
+                    }
+                    self.capture_item(item, Some(index as u64));
+                    events.push(ProviderEvent::ToolCallComplete(call));
+                    had_call = true;
+                }
+                Some("reasoning") => {
+                    self.completed_summary_item(
+                        item["id"].as_str(),
+                        Some(index as u64),
+                        item,
+                        &mut events,
+                    );
+                    self.capture_item(item, Some(index as u64));
+                }
+                Some("message") => {
+                    self.capture_item(item, Some(index as u64));
+                }
+                _ => {}
             }
-            events.push(ProviderEvent::ToolCallComplete(call));
         }
         if !self.completed.is_empty() {
             return Err(malformed("terminal output omitted a function call"));
         }
 
-        let reason = if events.is_empty() {
-            FinishReason::Stop
-        } else {
+        if let Some(continuation) = self.continuation() {
+            events.push(ProviderEvent::Continuation(continuation));
+        }
+        let reason = if had_call {
             FinishReason::ToolCalls
+        } else {
+            FinishReason::Stop
         };
         events.extend(finish(response, reason));
         Ok((events, true))
     }
+
+    fn capture_item(&mut self, item: &Value, output_index: Option<u64>) {
+        if !completed_item(item) {
+            return;
+        }
+        let Some(id) = item["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        match item["type"].as_str() {
+            Some("reasoning") => {
+                let Some(summary) = sanitize_summary(item.get("summary"), true) else {
+                    return;
+                };
+                let encrypted_content = item["encrypted_content"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let entry = self.capture(ItemKind::Reasoning, &id, output_index);
+                entry.status = Some("completed".to_owned());
+                if let Some(encrypted_content) = encrypted_content {
+                    entry.encrypted_content = Some(encrypted_content);
+                }
+                if !summary.is_empty() || entry.summary.is_none() {
+                    entry.summary = Some(summary);
+                }
+            }
+            Some("message") => {
+                let phase = item["phase"]
+                    .as_str()
+                    .filter(|phase| !phase.is_empty())
+                    .map(str::to_owned);
+                let text = message_content_text(item);
+                let entry = self.capture(ItemKind::Message, &id, output_index);
+                entry.status = Some("completed".to_owned());
+                if let Some(phase) = phase {
+                    entry.phase = Some(phase);
+                }
+                if let Some(text) = text {
+                    entry.text = Some(text);
+                }
+            }
+            Some("function_call") => {
+                let Some(call_id) = item["call_id"]
+                    .as_str()
+                    .filter(|call_id| !call_id.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let Some(name) = item["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let Some(arguments) = item["arguments"].as_str().map(str::to_owned) else {
+                    return;
+                };
+                if parse_arguments(&arguments, malformed_arguments).is_err() {
+                    return;
+                }
+                let namespace = item["namespace"]
+                    .as_str()
+                    .filter(|namespace| !namespace.is_empty())
+                    .map(str::to_owned);
+                let entry = self.capture(ItemKind::FunctionCall, &id, output_index);
+                entry.status = Some("completed".to_owned());
+                entry.call_id = Some(call_id);
+                entry.name = Some(name);
+                entry.arguments = Some(arguments);
+                if let Some(namespace) = namespace {
+                    entry.namespace = Some(namespace);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn capture(
+        &mut self,
+        kind: ItemKind,
+        id: &str,
+        output_index: Option<u64>,
+    ) -> &mut CapturedItem {
+        let existing = self
+            .captured
+            .iter()
+            .position(|item| item.kind == kind && item.id == id);
+        if let Some(index) = existing {
+            let item = &mut self.captured[index];
+            if output_index.is_some() {
+                item.output_index = output_index;
+            }
+            return item;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.captured.push(CapturedItem {
+            kind,
+            id: id.to_owned(),
+            output_index,
+            seq,
+            status: None,
+            encrypted_content: None,
+            summary: None,
+            phase: None,
+            text: None,
+            call_id: None,
+            name: None,
+            arguments: None,
+            namespace: None,
+        });
+        self.captured.last_mut().expect("just pushed")
+    }
+
+    fn continuation(&self) -> Option<Continuation> {
+        let mut ordered: Vec<&CapturedItem> = self.captured.iter().collect();
+        ordered.sort_by_key(|item| (item.output_index.unwrap_or(u64::MAX), item.seq));
+
+        let mut items = Vec::new();
+        for item in ordered {
+            if item.status.as_deref() != Some("completed") {
+                continue;
+            }
+            match item.kind {
+                ItemKind::Reasoning => {
+                    let Some(encrypted_content) = item.encrypted_content.as_deref() else {
+                        continue;
+                    };
+                    let summary = item.summary.clone().unwrap_or_default();
+                    let mut object = Map::new();
+                    object.insert("type".to_owned(), json!("reasoning"));
+                    object.insert("id".to_owned(), Value::String(item.id.clone()));
+                    object.insert(
+                        "encrypted_content".to_owned(),
+                        Value::String(encrypted_content.to_owned()),
+                    );
+                    object.insert("summary".to_owned(), Value::Array(summary));
+                    object.insert("status".to_owned(), json!("completed"));
+                    items.push(Value::Object(object));
+                }
+                ItemKind::Message => {
+                    let mut object = Map::new();
+                    object.insert("type".to_owned(), json!("message"));
+                    object.insert("id".to_owned(), Value::String(item.id.clone()));
+                    object.insert("status".to_owned(), json!("completed"));
+                    if let Some(phase) = &item.phase {
+                        object.insert("phase".to_owned(), Value::String(phase.clone()));
+                    }
+                    if let Some(text) = &item.text {
+                        object.insert("text".to_owned(), Value::String(text.clone()));
+                    }
+                    items.push(Value::Object(object));
+                }
+                ItemKind::FunctionCall => {
+                    let Some(call_id) = &item.call_id else {
+                        continue;
+                    };
+                    let Some(name) = &item.name else {
+                        continue;
+                    };
+                    let Some(arguments) = &item.arguments else {
+                        continue;
+                    };
+                    let mut object = Map::new();
+                    object.insert("type".to_owned(), json!("function_call"));
+                    object.insert("id".to_owned(), Value::String(item.id.clone()));
+                    object.insert("call_id".to_owned(), Value::String(call_id.clone()));
+                    object.insert("name".to_owned(), Value::String(name.clone()));
+                    object.insert("arguments".to_owned(), Value::String(arguments.clone()));
+                    object.insert("status".to_owned(), json!("completed"));
+                    if let Some(namespace) = &item.namespace {
+                        object.insert("namespace".to_owned(), Value::String(namespace.clone()));
+                    }
+                    items.push(Value::Object(object));
+                }
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let mut payload = Map::new();
+        payload.insert("v".to_owned(), json!(1));
+        payload.insert("items".to_owned(), Value::Array(items));
+        Some(Continuation::new(
+            crate::PROVIDER_ID,
+            self.model.clone(),
+            Value::Object(payload),
+        ))
+    }
+}
+
+fn message_content_text(item: &Value) -> Option<String> {
+    let parts = item.get("content")?.as_array()?;
+    let mut text = String::new();
+    let mut saw = false;
+    for part in parts {
+        let value = match part["type"].as_str() {
+            Some("output_text" | "text") => part["text"].as_str(),
+            Some("refusal") => part["refusal"].as_str().or_else(|| part["text"].as_str()),
+            _ => None,
+        };
+        if let Some(value) = value {
+            saw = true;
+            text.push_str(value);
+        }
+    }
+    saw.then_some(text)
 }
 
 // Status is optional on a function-call item. Accept its absence only in
@@ -215,11 +616,30 @@ fn completed_item(item: &Value) -> bool {
     item["status"].is_null() || item["status"] == "completed"
 }
 
-fn parse_arguments(input: &str) -> Result<Value, ProviderError> {
-    serde_json::from_str::<Value>(input)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| malformed("function arguments must be a JSON object"))
+fn summary_keys(item_id: Option<&str>, output_index: Option<u64>) -> Vec<String> {
+    let mut keys = Vec::new();
+
+    if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
+        keys.push(item_id.to_owned());
+    }
+
+    if let Some(index) = output_index {
+        let fallback = format!("#{index}");
+
+        if !keys.contains(&fallback) {
+            keys.push(fallback);
+        }
+    }
+
+    if keys.is_empty() {
+        keys.push("reasoning".to_owned());
+    }
+
+    keys
+}
+
+fn malformed_arguments() -> ProviderError {
+    malformed("function arguments must be a JSON object")
 }
 
 fn finish(response: &Value, reason: FinishReason) -> Vec<ProviderEvent> {
@@ -239,4 +659,122 @@ fn finish(response: &Value, reason: FinishReason) -> Vec<ProviderEvent> {
     }
     events.push(ProviderEvent::Finished(reason));
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::Assembler;
+    use crate::ProviderEvent;
+
+    fn send(assembler: &mut Assembler, event: &Value) -> (Vec<ProviderEvent>, bool) {
+        assembler
+            .event(&event.to_string())
+            .expect("valid response event")
+    }
+
+    fn continuation(events: &[ProviderEvent]) -> dx_core::Continuation {
+        events
+            .iter()
+            .find_map(|event| match event {
+                ProviderEvent::Continuation(continuation) => Some(continuation.clone()),
+                _ => None,
+            })
+            .expect("continuation event")
+    }
+
+    #[test]
+    fn chatgpt_continuation_done_items_keep_output_order() {
+        let mut assembler = Assembler::new("gpt-5-mini");
+        let reasoning = json!({
+            "type":"reasoning","id":"rs_order","status":"completed",
+            "summary":[{"type":"summary_text","text":"plan"}],
+            "encrypted_content":"ENC-ORDER"
+        });
+        let message = json!({
+            "type":"message","id":"msg_order","phase":"final_answer","status":"completed",
+            "content":[{"type":"output_text","text":"answer","annotations":[]}]
+        });
+        let call = json!({
+            "type":"function_call","id":"fc_order","call_id":"call_order",
+            "namespace":"dx","name":"read_file","arguments":"{\"path\":\"a\"}","status":"completed"
+        });
+        let mut events = Vec::new();
+
+        for event in [
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.output_item.done","output_index":1,"item":message}),
+            json!({"type":"response.output_item.added","output_index":2,"item":call.clone()}),
+            json!({"type":"response.output_item.done","output_index":2,"item":call.clone()}),
+        ] {
+            let (mut batch, done) = send(&mut assembler, &event);
+
+            assert!(!done);
+            events.append(&mut batch);
+        }
+
+        // The terminal response lists only the function call at index 2, while
+        // reasoning and message metadata arrived only from output_item.done.
+        let (mut batch, done) = send(
+            &mut assembler,
+            &json!({"type":"response.completed","response":{"status":"completed","output":[null, null, call]}}),
+        );
+
+        assert!(done);
+        events.append(&mut batch);
+
+        let continuation = continuation(&events);
+        let items = continuation.payload["items"].as_array().unwrap();
+        let kinds: Vec<_> = items
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(kinds, ["reasoning", "message", "function_call"]);
+        assert_eq!(items[0]["id"], json!("rs_order"));
+        assert_eq!(items[1]["id"], json!("msg_order"));
+        assert_eq!(items[2]["id"], json!("fc_order"));
+    }
+
+    #[test]
+    fn chatgpt_continuation_terminal_preserves_done_summary() {
+        let mut assembler = Assembler::new("gpt-5-mini");
+        let done = json!({
+            "type":"reasoning","id":"rs_keep","status":"completed",
+            "summary":[{"type":"summary_text","text":"plan"}],
+            "encrypted_content":"ENC-KEEP"
+        });
+        let terminal = json!({
+            "type":"reasoning","id":"rs_keep","status":"completed",
+            "encrypted_content":"ENC-KEEP"
+        });
+        let mut events = Vec::new();
+
+        let (mut batch, done_flag) = send(
+            &mut assembler,
+            &json!({"type":"response.output_item.done","output_index":0,"item":done}),
+        );
+
+        assert!(!done_flag);
+        events.append(&mut batch);
+
+        let (mut batch, done_flag) = send(
+            &mut assembler,
+            &json!({"type":"response.completed","response":{"status":"completed","output":[terminal]}}),
+        );
+
+        assert!(done_flag);
+        events.append(&mut batch);
+
+        let continuation = continuation(&events);
+        let items = continuation.payload["items"].as_array().unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], json!("rs_keep"));
+        assert_eq!(
+            items[0]["summary"],
+            json!([{"type":"summary_text","text":"plan"}])
+        );
+    }
 }

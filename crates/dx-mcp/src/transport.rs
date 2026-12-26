@@ -140,7 +140,9 @@ async fn spawn_sandboxed(
     let values = ["PATH", "HOME", "TMPDIR"]
         .into_iter()
         .filter(|name| {
-            !credentials.contains(name) && !ctx.deny_env.iter().any(|denied| denied == name)
+            !dx_core::is_credential_variable(name)
+                && !credentials.contains(name)
+                && !ctx.deny_env.iter().any(|denied| denied == name)
         })
         .filter_map(|name| env.get(name).map(|value| (name.to_owned(), value)))
         .collect();

@@ -8,6 +8,7 @@ use dx_core::tool::{
 use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool as McpToolDef};
 use serde_json::{Map, Value};
 
+use crate::admission::Admission;
 use crate::client::ClientHandle;
 use crate::config::{ServerConfig, Transport};
 use crate::render;
@@ -15,9 +16,9 @@ use crate::transport::SpawnMode;
 
 /// One model-visible tool backed by an MCP server.
 ///
-/// Cloning is cheap and shares nothing mutable: the hub clones the adapter into
-/// one `Arc` per call to [`McpHub::tools`], and every clone talks to the same
-/// server through the same [`ClientHandle`].
+/// Cloning is cheap: the hub clones the adapter into one `Arc` per call to
+/// [`McpHub::tools`], and every clone talks to the same server through the same
+/// [`ClientHandle`] and connection-generation [`Admission`].
 #[derive(Clone)]
 pub struct McpTool {
     /// The model-visible name, `mcp__server__tool`.
@@ -37,6 +38,8 @@ pub struct McpTool {
     local: bool,
     spawn: SpawnMode,
     client: ClientHandle,
+    /// Shared by every clone of this server generation's tools.
+    admission: Admission,
 }
 
 impl McpTool {
@@ -45,6 +48,7 @@ impl McpTool {
         server: &ServerConfig,
         definition: &McpToolDef,
         client: ClientHandle,
+        admission: Admission,
         spawn: SpawnMode,
     ) -> Self {
         let remote_name = definition.name.to_string();
@@ -69,6 +73,7 @@ impl McpTool {
             local: matches!(server.transport, Transport::Stdio { .. }),
             spawn,
             client,
+            admission,
         }
     }
 
@@ -132,10 +137,11 @@ impl Tool for McpTool {
     }
 
     fn availability(&self, _caller: &AgentId) -> Availability {
-        if self
-            .client
-            .current()
-            .is_some_and(|peer| !peer.is_transport_closed())
+        if self.admission.is_open()
+            && self
+                .client
+                .current()
+                .is_some_and(|peer| !peer.is_transport_closed())
         {
             Availability::Always
         } else {
@@ -170,6 +176,14 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        // Keep the permit alive across the real transport call; every return
+        // and cancellation releases it through `Permit::drop`.
+        let _permit = self.admission.try_enter().ok_or_else(|| {
+            ToolError::Failed(format!(
+                "MCP server `{}` is not running, so `{}` cannot be called",
+                self.server, self.remote_name
+            ))
+        })?;
         let arguments = arguments_object(&call.arguments)?;
         let client = self.client.current().ok_or_else(|| {
             ToolError::Failed(format!(

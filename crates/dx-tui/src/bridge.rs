@@ -6,7 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
-use dx_core::event::{AgentEvent, HistoryEntry, ProcessState};
+use dx_core::event::{
+    AgentEvent, EventIdentity, HistoryEntry, OccurrenceId, ProcessState, SkillInvocation,
+};
+use dx_session::runtime::SkillDelivery;
+use dx_session::runtime::requests::MemberHistoryContext;
+
+use crate::state::ViewKey;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::route;
@@ -54,10 +60,16 @@ pub enum TuiCommand {
         url: Option<String>,
         key: Secret,
     },
-    ChatGptLogin,
-    ChatGptOpenBrowser,
-    ChatGptPaste(Secret),
-    ChatGptCancel,
+    ChatGptLogin {
+        generation: u64,
+    },
+    ChatGptPaste {
+        generation: u64,
+        key: Secret,
+    },
+    ChatGptCancel {
+        generation: u64,
+    },
     /// Remove the stored API key for one provider.
     Logout {
         provider: String,
@@ -109,28 +121,37 @@ pub enum TuiCommand {
     BtwCancel(BtwRequestId),
     /// Refresh the saved-session snapshot the TUI lists and completes from.
     ListSessions,
-    /// Load a discovered skill's instructions into the conversation, with
-    /// `value` substituted for every `$ARGUMENTS` and one model turn started
-    /// when a value is attached.
+    /// Load a discovered skill's instructions into the target view's session
+    /// or member, keeping the typed invocation beside the formatted prompt.
+    /// The epoch and agent id are captured before crossing the bridge so a
+    /// later view switch cannot reroute the invocation.
     ActivateSkill {
         admission: Option<u64>,
-        name: String,
-        value: Option<String>,
+        epoch: u64,
+        agent: Option<String>,
+        invocation: SkillInvocation,
+        delivery: SkillDelivery,
     },
     /// Refresh the TUI-only background-process snapshot.
     ProcessList,
-    /// Print the collected output of one managed process.
-    ProcessView(String),
     InspectProcess {
         request: u64,
         id: String,
     },
     /// Terminate one managed process.
     ProcessStop(String),
+    /// Stop or resume one MCP server for the current session generation.
+    McpAction {
+        epoch: u64,
+        server: String,
+        generation: u64,
+        action: McpAction,
+    },
     /// Show one member's conversation: the driver answers with
     /// [`UiControl::MemberHistory`].
     OpenMember {
-        agent: String,
+        view: ViewKey,
+        open_generation: u64,
     },
     /// Read the selected subscription provider's current usage limits.
     ///
@@ -190,15 +211,16 @@ pub enum ProcessReply {
     },
 }
 
-/// One background process row for the `/process` report.
+/// One background process row for the process drawer and detail panel.
 pub use dx_session::runtime::subscriptions::ProcessSnapshot as ProcessView;
 
 pub use dx_session::runtime::requests::{
     SessionSummary, SideAnswerUpdate as BtwUpdate, SkillSummary as SkillView,
 };
 pub use dx_session::runtime::subscriptions::{
-    AgentSnapshot as AgentView, AgentsSnapshot, AuthKind, AuthSnapshot, LimitStatus, LimitUnit,
-    LimitWindow, LimitsSnapshot, LimitsView, McpServerRow, McpSnapshot, ReasoningSnapshot,
+    AgentSnapshot as AgentView, AgentsSnapshot, AuthKind, AuthSnapshot, ChatGptLoginAttempt,
+    ChatGptLoginSnapshot, ChatGptLoginUpdate, LimitStatus, LimitUnit, LimitWindow, LimitsSnapshot,
+    LimitsView, McpAction, McpActions, McpLifecycle, McpServerRow, McpSnapshot, ReasoningSnapshot,
     Versioned,
 };
 pub trait AgentViewExt {
@@ -349,10 +371,16 @@ pub struct HistorySnapshot {
     pub prompts: Vec<String>,
 }
 
-/// TUI-only skill state, published once when the driver starts.
+/// TUI-only skill state, published for one target and request generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillsSnapshot {
     pub loaded: bool,
+    /// Session epoch this catalog was computed for.
+    pub epoch: u64,
+    /// The agent id this catalog belongs to; `None` is the root session.
+    pub target: Option<String>,
+    /// Generation the request carried, so a stale reply is rejected.
+    pub generation: u64,
     pub skills: Vec<SkillView>,
 }
 
@@ -362,20 +390,6 @@ pub struct SkillsSnapshot {
 pub struct ProjectFilesSnapshot {
     pub loaded: bool,
     pub files: Vec<String>,
-}
-
-pub trait AuthKindExt {
-    fn label(self) -> &'static str;
-}
-impl AuthKindExt for AuthKind {
-    /// The wording the login modal shows for this source.
-    fn label(self) -> &'static str {
-        match self {
-            Self::Environment => "environment",
-            Self::Stored => "stored in auth.json",
-            Self::Missing => "not connected",
-        }
-    }
 }
 
 pub trait AuthSnapshotExt {
@@ -519,6 +533,11 @@ impl<T> EpochGate<T> {
         Self::default()
     }
 
+    /// The session epoch this gate has adopted so far.
+    pub(crate) fn applied(&self) -> u64 {
+        self.applied
+    }
+
     pub(crate) fn accepts(&self, epoch: u64) -> bool {
         epoch == self.applied
     }
@@ -570,9 +589,12 @@ impl<T> EpochGate<T> {
 /// feature never touches the public event schema in `dx-core`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiControl {
-    /// A specific optimistic turn request never reached admission.
+    /// A specific optimistic turn request never reached admission. The epoch
+    /// and target identify the view whose draft may be restored.
     TurnRejected {
         admission: u64,
+        epoch: u64,
+        agent: Option<String>,
         message: String,
     },
     /// A managed process's most recent display rows, preformatted.
@@ -598,18 +620,21 @@ pub enum UiControl {
     ReasoningEffortChanged {
         effort: ReasoningEffort,
     },
-    /// A skill was loaded on explicit user request. It carries the same body the
-    /// `skill` tool returns so every activation path renders one card.
+    /// A skill was loaded on explicit user request. The occurrence identity
+    /// matches the row a restored journal projects, and the content is the
+    /// safely retained formatted prompt with its truncation metadata.
     SkillLoaded {
-        name: String,
+        invocation: SkillInvocation,
+        occurrence: OccurrenceId,
         content: String,
         truncated: bool,
     },
-    /// Display-only output of one running process, for its detail panel.
-    ProcessOutput {
-        process_id: String,
-        chunk: String,
-        truncated: bool,
+    /// A failed MCP lifecycle action for the server row generation the caller
+    /// captured. The interface warns only while that row is still current.
+    McpActionFailed {
+        server: String,
+        generation: u64,
+        message: String,
     },
     /// The session's mode, and the mode a user-initiated switch left.
     ModeChanged {
@@ -666,6 +691,9 @@ pub enum UiControl {
         /// The member's recorded usage, in journal order. A live event for a
         /// request id already in here is not counted again.
         usage: Vec<dx_core::journal::UsageRecord>,
+        /// Epoch, open-request generation and snapshot boundary the reply was
+        /// produced for.
+        context: MemberHistoryContext,
     },
     /// A user message dispatched at a named member. It is not the session's own
     /// prompt, so it is drawn as a card instead of a user turn.
@@ -675,7 +703,7 @@ pub enum UiControl {
     },
     /// The instructions a `/swarm` submitted on the user's behalf. It is not a
     /// prompt the user typed, so the transcript draws it as a card with the
-    /// swarm's name and the task, while the whole instruction block stays in the
+    /// swarm label and the task, while the whole instruction block stays in the
     /// journal and the conversation.
     SwarmCard {
         name: String,
@@ -711,6 +739,13 @@ pub enum UiEvent {
     Agent(AgentEvent),
     /// Frontend state only the driver knows.
     Control(UiControl),
+    /// One live event stamped with the view and occurrence identity its
+    /// session producer assigned.
+    Scoped {
+        view: ViewKey,
+        identity: Option<EventIdentity>,
+        event: AgentEvent,
+    },
 }
 
 impl From<AgentEvent> for UiEvent {
@@ -826,7 +861,7 @@ pub struct TuiBridge {
     pub limits_rx: watch::Receiver<LimitsSnapshot>,
     pub reasoning_rx: watch::Receiver<Versioned<ReasoningSnapshot>>,
     pub auth_rx: watch::Receiver<AuthSnapshot>,
-    pub chatgpt_login_rx: watch::Receiver<Option<Secret>>,
+    pub chatgpt_login_rx: watch::Receiver<Option<ChatGptLoginSnapshot>>,
     pub sessions_rx: watch::Receiver<SessionSnapshot>,
     pub skills_rx: watch::Receiver<SkillsSnapshot>,
     pub files_rx: watch::Receiver<ProjectFilesSnapshot>,
@@ -853,7 +888,7 @@ pub fn bridge() -> (TuiBridge, TuiEndpoints) {
     let session_epoch = SessionEpoch::new();
     let (reasoning_tx, reasoning_rx) = session_epoch.scoped(ReasoningSnapshot::Pending);
     let (auth_tx, auth_rx) = watch::channel(AuthSnapshot::default());
-    let (chatgpt_login_tx, chatgpt_login_rx) = watch::channel(None);
+    let (chatgpt_login_tx, chatgpt_login_rx) = watch::channel::<Option<ChatGptLoginSnapshot>>(None);
     let (sessions_tx, sessions_rx) = watch::channel(SessionSnapshot::Pending);
     let (skills_tx, skills_rx) = watch::channel(SkillsSnapshot::default());
     let (files_tx, files_rx) = watch::channel(ProjectFilesSnapshot::default());
@@ -926,7 +961,7 @@ pub struct TuiEndpoints {
     pub limits_tx: watch::Sender<LimitsSnapshot>,
     pub reasoning_tx: ScopedSender<ReasoningSnapshot>,
     pub auth_tx: watch::Sender<AuthSnapshot>,
-    pub chatgpt_login_tx: watch::Sender<Option<Secret>>,
+    pub chatgpt_login_tx: watch::Sender<Option<ChatGptLoginSnapshot>>,
     pub sessions_tx: watch::Sender<SessionSnapshot>,
     pub skills_tx: watch::Sender<SkillsSnapshot>,
     pub files_tx: watch::Sender<ProjectFilesSnapshot>,

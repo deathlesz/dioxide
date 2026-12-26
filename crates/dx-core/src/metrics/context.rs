@@ -41,6 +41,10 @@ pub fn openai(body: &Value) -> ContextBucketCounts {
 }
 
 /// Estimate context buckets for a finished ChatGPT Responses body.
+///
+/// The stable system prompt is the leading `developer` input item; a summary
+/// marker inside it stays in the separate summary bucket, while top-level
+/// `instructions` remains recognized for older bodies.
 pub fn chatgpt(body: &Value) -> ContextBucketCounts {
     let mut counts = ContextBucketCounts::default();
 
@@ -477,6 +481,32 @@ mod tests {
                 + "Previous conversation summary:\nolder".len() as u64
         );
         assert_eq!(counts.conversation, "next".len() as u64);
+        assert_eq!(counts.get(ContextBucket::Other), 0);
+    }
+    #[test]
+    fn metrics_context_leading_developer_prompt_counts_as_instructions() {
+        let system = "base prompt\n\n[earlier conversation summary]\nremembered";
+        let counts = chatgpt(&json!({
+            "input": [
+                {"role": "developer", "content": system},
+                {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+                {"type": "function_call", "name": "read_file", "arguments": "{\"path\":\"a\"}"},
+                {"type": "function_call_output", "output": "file body"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}
+            ]
+        }));
+
+        assert_eq!(counts.instructions, "base prompt\n\n".len() as u64);
+        assert_eq!(
+            counts.summary,
+            "[earlier conversation summary]\nremembered".len() as u64
+        );
+        assert_eq!(counts.conversation, ("next".len() + "answer".len()) as u64);
+        assert_eq!(
+            counts.tool_calls,
+            ("read_file".len() + "{\"path\":\"a\"}".len()) as u64
+        );
+        assert_eq!(counts.tool_results, "file body".len() as u64);
         assert_eq!(counts.get(ContextBucket::Other), 0);
     }
 }

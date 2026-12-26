@@ -26,7 +26,7 @@ pub mod policy;
 pub mod prompt;
 pub mod provider;
 pub mod secret;
-pub use secret::{CREDENTIAL_VARIABLES, Secret};
+pub use secret::{CREDENTIAL_VARIABLES, Secret, is_credential_variable};
 pub mod question;
 pub mod readscope;
 pub mod route;

@@ -101,7 +101,6 @@ type LiteLlmClientEntry = (
 pub(crate) enum RouteLimits {
     /// The provider returned its current usage windows.
     Available(dx_opencode::UsageLimits),
-    ChatGpt(Vec<dx_chatgpt::UsageWindow>),
     Litellm(KeyInfo),
     /// The route has no documented read-only subscription quota source.
     Unavailable(&'static str),
@@ -115,12 +114,14 @@ pub(crate) enum RouteLimits {
 const OPENROUTER_LIMITS_UNAVAILABLE: &str =
     "OpenRouter is not a subscription route; subscription limits are not queried";
 
+/// Why ChatGPT has no provider limits read.
+const CHATGPT_LIMITS_UNAVAILABLE: &str = "ChatGPT provider usage is not available";
+
 struct Clients {
     entries: BTreeMap<Route, Arc<dyn Provider>>,
     scopes: BTreeMap<Route, PathBuf>,
     generation: u64,
     go_usage: Option<Arc<OpenCodeGoClient>>,
-    chatgpt_usage: Option<Arc<ChatGptClient>>,
     litellm_usage: Option<Arc<LiteLlmClient>>,
     /// The canonical LiteLLM endpoint installed with the current client. It
     /// lives beside the entries so the URL and its client can never disagree.
@@ -134,7 +135,6 @@ impl Default for Clients {
             scopes: BTreeMap::new(),
             generation: 0,
             go_usage: None,
-            chatgpt_usage: None,
             litellm_usage: None,
             litellm_base_url: dx_litellm::DEFAULT_BASE_URL.to_owned(),
         }
@@ -146,8 +146,6 @@ pub struct RoutingProvider {
     publication: Arc<Mutex<()>>,
     cache_root: Option<PathBuf>,
     opencode_base_url: String,
-    usage_token: Option<dx_core::Secret>,
-    usage_account: Option<dx_core::Secret>,
     proxy: ProxyPolicy,
 }
 
@@ -167,8 +165,6 @@ impl RoutingProvider {
             publication: Arc::default(),
             cache_root: settings.catalog_cache_root.clone(),
             opencode_base_url: crate::config::DEFAULT_OPENCODE_GO_BASE_URL.to_owned(),
-            usage_token: settings.chatgpt_usage_token.clone(),
-            usage_account: settings.chatgpt_account_id.clone(),
             proxy: settings.proxy.clone(),
         };
         for (route, key) in [
@@ -267,7 +263,7 @@ impl RoutingProvider {
         path: &std::path::Path,
         connected: bool,
     ) -> Result<(), ProviderError> {
-        let (entry, chatgpt_usage) = if connected {
+        let entry = if connected {
             let revision = crate::auth::read_chatgpt(path)
                 .ok()
                 .flatten()
@@ -290,12 +286,12 @@ impl RoutingProvider {
                 Arc::new(source),
                 &self.proxy,
             )?);
-            let provider: Arc<dyn Provider> = client.clone();
-            (Some((provider, scope)), Some(client))
+            let provider: Arc<dyn Provider> = client;
+            Some((provider, scope))
         } else {
-            (None, None)
+            None
         };
-        self.replace_entry(Route::ChatGpt, entry, None, chatgpt_usage, None);
+        self.replace_entry(Route::ChatGpt, entry, None, None);
         Ok(())
     }
 
@@ -318,8 +314,6 @@ impl RoutingProvider {
             publication: Arc::default(),
             cache_root: None,
             opencode_base_url: dx_opencode::DEFAULT_BASE_URL.to_owned(),
-            usage_token: None,
-            usage_account: None,
             proxy: ProxyPolicy::default(),
         }
     }
@@ -398,7 +392,6 @@ impl RoutingProvider {
             route,
             client.map(|client| (client, scope)),
             go_usage,
-            None,
             litellm_usage,
         );
         Ok(())
@@ -410,7 +403,7 @@ impl RoutingProvider {
         route: Route,
         entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
     ) {
-        self.replace_entry(route, entry, None, None, None);
+        self.replace_entry(route, entry, None, None);
     }
 
     fn replace_entry(
@@ -418,7 +411,6 @@ impl RoutingProvider {
         route: Route,
         entry: Option<(Arc<dyn Provider>, Option<PathBuf>)>,
         go_usage: Option<Arc<OpenCodeGoClient>>,
-        chatgpt_usage: Option<Arc<ChatGptClient>>,
         litellm_usage: Option<Arc<LiteLlmClient>>,
     ) {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -433,9 +425,8 @@ impl RoutingProvider {
         }
         match route {
             Route::OpencodeGo => clients.go_usage = go_usage,
-            Route::ChatGpt => clients.chatgpt_usage = chatgpt_usage,
             Route::Litellm => clients.litellm_usage = litellm_usage,
-            Route::OpenRouter => {}
+            Route::OpenRouter | Route::ChatGpt => {}
         }
     }
 
@@ -445,27 +436,9 @@ impl RoutingProvider {
     pub(crate) async fn usage_limits(&self, route: Route) -> RouteLimits {
         match route {
             Route::OpenRouter => RouteLimits::Unavailable(OPENROUTER_LIMITS_UNAVAILABLE),
-            Route::ChatGpt => {
-                let client = self
-                    .clients
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .chatgpt_usage
-                    .clone();
-                let Some(client) = client else {
-                    return RouteLimits::NotConnected;
-                };
-                let Some(token) = &self.usage_token else {
-                    return RouteLimits::Unavailable(
-                        "ChatGPT usage requires DX_CHATGPT_USAGE_TOKEN",
-                    );
-                };
-                let account = self.usage_account.as_ref().map(dx_core::Secret::expose);
-                match client.subscription_limits(token, account).await {
-                    Ok(windows) => RouteLimits::ChatGpt(windows),
-                    Err(error) => RouteLimits::Failed(error),
-                }
-            }
+            // ChatGPT has no provider limits read: the retired backend meter
+            // required a separate credential that dx no longer supports.
+            Route::ChatGpt => RouteLimits::Unavailable(CHATGPT_LIMITS_UNAVAILABLE),
             Route::OpencodeGo => {
                 let client = self
                     .clients
@@ -819,7 +792,7 @@ mod tests {
     use dx_core::error::ProviderError;
     use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
 
-    use super::{Catalog, OPENCODE_GO, Route, RoutingProvider};
+    use super::{Catalog, OPENCODE_GO, Route, RouteLimits, RoutingProvider};
 
     /// A provider that serves a fixed catalog and reports which model a stream
     /// was asked for.
@@ -1169,6 +1142,52 @@ mod tests {
                 "a missing key must name its own route instead of substituting another: {missing:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_usage_unavailable_never_fetches() {
+        use dx_http::test_support::FakeServer;
+
+        let loopback = FakeServer::start(vec![]).await;
+        let mut settings = crate::compose::tests::settings();
+        settings.openrouter_api_key = None;
+        settings.proxy = dx_http::ProxyPolicy::parse(&loopback.base_url()).unwrap();
+
+        let logged_out = RoutingProvider::new(&settings).unwrap();
+        assert!(matches!(
+            logged_out.usage_limits(Route::ChatGpt).await,
+            RouteLimits::Unavailable(_)
+        ));
+        assert!(loopback.requests().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let pending = crate::auth::begin_chatgpt_login(&auth_path).unwrap();
+        crate::auth::finish_chatgpt_login(
+            &auth_path,
+            &pending,
+            crate::auth::ChatGptGrant {
+                client_id: "synthetic".into(),
+                subject: "subject".into(),
+                revision: "revision".into(),
+                tokens: Some(crate::auth::ChatGptTokens {
+                    access_token: dx_core::Secret::new("synthetic-access"),
+                    refresh_token: dx_core::Secret::new("synthetic-refresh"),
+                    scopes: Vec::new(),
+                    expires_at: u64::MAX,
+                }),
+            },
+        )
+        .unwrap();
+        settings.chatgpt_auth_path = Some(auth_path);
+
+        let logged_in = RoutingProvider::new(&settings).unwrap();
+        assert!(logged_in.provider_authenticated(Route::ChatGpt));
+        assert!(matches!(
+            logged_in.usage_limits(Route::ChatGpt).await,
+            RouteLimits::Unavailable(_)
+        ));
+        assert!(loopback.requests().is_empty());
     }
 
     #[tokio::test]

@@ -641,6 +641,8 @@ impl<'a> Broker<'a> {
         Outcome {
             audit: AuditCall {
                 parent_call_id: self.parent.clone(),
+                turn: 0,
+                parent_occurrence: 0,
                 pending: false,
                 call: work.call,
                 result,

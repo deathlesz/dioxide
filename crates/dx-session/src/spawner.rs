@@ -484,13 +484,12 @@ impl SpawnerState {
     /// paragraph, and each member is a table row, so the summary reads as a
     /// report instead of one long line.
     fn swarm_summary(&self, view: &crate::swarm_hub::SwarmView) -> String {
+        let spent = dx_core::usage::format_usd_str(&view.spent_usd);
+        let budget = dx_core::usage::format_usd_str(&view.budget_usd);
         let mut text = format!(
-            "@user **swarm `{}` finished** · {} post{} · ${} of ${}",
-            view.name,
+            "@user **Swarm finished** · {} post{} · {spent} of {budget}",
             view.posts.len(),
             if view.posts.len() == 1 { "" } else { "s" },
-            view.spent_usd,
-            view.budget_usd
         );
         let statuses = self.swarm.members_by_status();
 
@@ -591,9 +590,19 @@ impl MemberLauncher for SpawnerLauncher {
                     ),
                     false => (
                         ChildStatus::Failed,
-                        format!("the agent task stopped unexpectedly: {error}"),
+                        crate::children::bounded_failure_diagnostic(&format!(
+                            "the agent task stopped unexpectedly: {error}"
+                        )),
                     ),
                 };
+                let failure =
+                    (status == ChildStatus::Failed).then(|| dx_core::event::MemberFailureRecord {
+                        agent: unreported.id.to_string(),
+                        turn: 0,
+                        message: summary.clone(),
+                        position: 0,
+                        launch: false,
+                    });
 
                 let events = crate::children::exceptional_member_emitter(
                     &reported,
@@ -616,6 +625,7 @@ impl MemberLauncher for SpawnerLauncher {
                     },
                     status,
                     &events,
+                    failure.as_ref(),
                 )
                 .await;
             }
@@ -1495,6 +1505,7 @@ mod tests {
             publisher: crate::runtime::stream::Publisher::open(1).0,
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -2733,6 +2744,7 @@ mod member_tests {
             publisher,
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -2826,6 +2838,7 @@ mod member_tests {
             publisher: publisher.clone(),
             wake: Arc::new(std::sync::Mutex::new(None)),
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -3756,6 +3769,7 @@ mod member_tests {
             publisher,
             wake,
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -4046,6 +4060,7 @@ mod member_tests {
             publisher,
             wake,
             swarm: Arc::clone(&swarm),
+            member_failures: Default::default(),
         };
         let state = Arc::new(SpawnerState {
             registry,
@@ -4586,7 +4601,7 @@ mod member_tests {
 
         let summary = state.finish_swarm().await.expect("the swarm finished");
 
-        assert!(summary.contains("swarm `"), "{summary}");
+        assert!(summary.contains("Swarm finished"), "{summary}");
         assert!(summary.contains(&branch), "{summary}");
         assert!(summary.contains("nothing was deleted"), "{summary}");
         assert!(
@@ -4600,8 +4615,11 @@ mod member_tests {
         let lines = summary.lines().collect::<Vec<_>>();
 
         assert!(
-            lines[0].starts_with("@user **swarm `") && lines[0].contains(&swarm_name),
-            "the headline is its own line: {summary}"
+            lines[0].starts_with("@user **Swarm finished** · ")
+                && lines[0].contains("$0.00 of $5.00")
+                && lines[0].contains(" post")
+                && !lines[0].contains(&swarm_name),
+            "the headline is its own line and hides the generated name: {summary}"
         );
         assert!(
             lines.contains(&"| member | state | branch |"),
@@ -4699,12 +4717,142 @@ mod member_tests {
             "the summary is the user's, not an address to the members its table names"
         );
         assert!(
-            posted
-                .text
-                .starts_with(&format!("@user **swarm `{swarm_name}` finished**")),
+            posted.text.starts_with("@user **Swarm finished** · ")
+                && posted.text.contains("$0.00 of $5.00")
+                && !posted
+                    .text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .contains(&swarm_name),
             "{}",
             posted.text
         );
+    }
+
+    /// The completion post uses the shared USD formatter while the event and
+    /// journal fields keep their exact decimal values.
+    #[tokio::test]
+    async fn swarm_completion_post_formats_shared_usd() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+
+        state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+        state
+            .swarm
+            .record_spend(
+                &AgentId::root(),
+                Some(dx_core::usage::Decimal::parse("2.17543351").expect("spend")),
+            )
+            .await;
+
+        let view = state.swarm.view().expect("a swarm");
+        assert_eq!(view.spent_usd, "2.17543351");
+        assert_eq!(view.budget_usd, "5");
+
+        let summary = state.swarm_summary(&view);
+
+        assert!(summary.contains("$2.18 of $5.00"), "{summary}");
+
+        let mut malformed = view.clone();
+        malformed.spent_usd = "n/a".to_owned();
+        malformed.budget_usd = "$n/a".to_owned();
+        let summary = state.swarm_summary(&malformed);
+
+        assert!(summary.contains("$n/a of $n/a"), "{summary}");
+        assert!(!summary.contains("$$n/a"), "{summary}");
+    }
+
+    /// Generated reports hide the swarm name while keeping the exact spent
+    /// status, user posts, and internal identifier.
+    #[tokio::test]
+    async fn session_swarm_reports_omit_generated_name() {
+        let project = tempfile::tempdir().expect("project");
+        let state_dir = tempfile::tempdir().expect("state");
+
+        crate::worktrees::tests::commit_project(project.path());
+
+        let (state, _worktrees) = landing_spawner(project.path(), state_dir.path());
+        let name = state
+            .swarm
+            .start(
+                "audit the parser",
+                dx_core::usage::Decimal::parse("5").expect("budget"),
+            )
+            .await
+            .expect("the swarm starts");
+
+        assert_eq!(name, "audit-the-parser");
+
+        let user_post = format!("the swarm {name} stays in this user post");
+        state
+            .swarm
+            .post(dx_core::board::USER, user_post.clone(), false)
+            .await
+            .expect("user post");
+
+        state
+            .swarm
+            .record_spend(
+                &AgentId::root(),
+                Some(dx_core::usage::Decimal::parse("2.17543351").expect("spend")),
+            )
+            .await;
+
+        let view = state.swarm.view().expect("a swarm");
+        assert_eq!(view.name, name, "structured view keeps the identifier");
+        assert_eq!(view.spent_usd, "2.17543351");
+        assert_eq!(view.budget_usd, "5");
+
+        let summary = state.swarm_summary(&view);
+        let headline = summary.lines().next().expect("headline");
+
+        assert!(
+            headline.starts_with("@user **Swarm finished** · 1 post · $2.18 of $5.00"),
+            "{summary}"
+        );
+        assert!(!headline.contains(&name), "{headline}");
+
+        let posts = state.swarm.read(None, None, None);
+        assert!(
+            posts.iter().any(|post| post.text == user_post),
+            "a user post containing the name survives: {posts:?}"
+        );
+
+        state
+            .swarm
+            .record_spend(
+                &AgentId::root(),
+                Some(dx_core::usage::Decimal::parse("2.82456649").expect("rest of budget")),
+            )
+            .await;
+
+        let exhausted = state
+            .swarm
+            .read(None, None, None)
+            .into_iter()
+            .find(|post| post.from == dx_core::board::DX && post.text.contains("exhausted"))
+            .expect("the budget notice");
+
+        assert!(
+            exhausted
+                .text
+                .contains("budget of $5.00 exhausted ($5.00 spent)"),
+            "{}",
+            exhausted.text
+        );
+        assert!(!exhausted.text.contains(&name), "{}", exhausted.text);
     }
 
     /// The summary reads as a report before anyone joins it: no table to draw,

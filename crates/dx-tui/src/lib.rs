@@ -20,7 +20,7 @@ pub mod notify;
 pub mod question;
 pub mod run;
 mod session;
-pub use session::{open_browser, spawn_session};
+pub use session::{BrowserOpener, SystemBrowser, open_browser, spawn_session};
 pub mod spinner;
 pub mod state;
 pub mod terminal;
@@ -30,8 +30,8 @@ pub mod ui;
 
 pub use board::{Board, open_board};
 pub use bridge::{
-    AuthKind, AuthSnapshot, CatalogSnapshot, ContextSnapshot, McpServerRow, McpSnapshot, ModelRow,
-    TuiBridge, TuiCommand, TuiEndpoints, bridge,
+    AuthKind, AuthSnapshot, CatalogSnapshot, ContextSnapshot, McpAction, McpActions, McpLifecycle,
+    McpServerRow, McpSnapshot, ModelRow, TuiBridge, TuiCommand, TuiEndpoints, bridge,
 };
 pub use clipboard::{ClipboardError, ClipboardImage, ClipboardImageSource, SystemClipboard};
 pub use commands::{COMMANDS, CommandSpec, Completion, ValueSpec, suggestions};

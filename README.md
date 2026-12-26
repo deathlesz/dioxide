@@ -140,7 +140,7 @@ Set `network.proxy` to `"env"` (default), `"direct"` (ignore proxy variables), o
 
 ## Tools
 
-- **Skills:** Put `SKILL.md` in a named directory under `.dx/skills` or `~/.config/dx/skills`. Run `/skill <name> [value]`; the value replaces `$ARGUMENTS`. dx also reads project `.agents/skills` but never installs there.
+- **Skills:** Put `SKILL.md` in a named directory under `.dx/skills` or `~/.config/dx/skills`. Installed skills appear as `/skill:<name>` in the palette and composer suggestions; run `/skill:<name> [value]` and the value replaces `$ARGUMENTS`. dx also reads project `.agents/skills` but never installs there.
 - **MCP:** `/mcp` lists tools. Servers start at launch. By default, the model gets their schemas after calling `tool_search`. Set `tools.lazy_mcp = false` in user config or `--config` to send them up front.
 - **Codemode:** The model can combine tool calls in a sandboxed script. The calls keep the caller's permissions. Without Bubblewrap or the worker, use direct tools. Disable it with `tools.disabled = ["codemode"]`.
 - **Subagents:** `spawn_agents` starts members with separate contexts. They keep their starting mode and sleep between turns. Override roles under `[agents.roles.<name>]`.

@@ -189,6 +189,21 @@ impl ServerConfig {
         names
     }
 
+    /// Reject an environment variable that holds a dx provider credential.
+    fn reject_protected_credential(&self, name: &EnvName) -> Result<(), ConfigError> {
+        if dx_core::is_credential_variable(name.as_str()) {
+            return Err(ConfigError::server(
+                &self.name,
+                format!(
+                    "environment variable `{}` is a protected credential",
+                    name.as_str()
+                ),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// The environment a stdio child receives.
     ///
     /// The child does not inherit dx's environment: only `PATH` (so a
@@ -205,6 +220,7 @@ impl ServerConfig {
         }
 
         for name in &self.pass_env {
+            self.reject_protected_credential(name)?;
             values.insert(name.as_str().to_owned(), name.value(env)?);
         }
 
@@ -224,6 +240,13 @@ impl ServerConfig {
         else {
             return Ok((None, BTreeMap::new()));
         };
+
+        if let Some(name) = bearer_token_env {
+            self.reject_protected_credential(name)?;
+        }
+        for name in headers.values() {
+            self.reject_protected_credential(name)?;
+        }
 
         let token = match bearer_token_env {
             Some(name) => Some(name.value(env)?),
@@ -416,6 +439,47 @@ mod tests {
             headers.get("X-Org").map(String::as_str),
             Some("header-value")
         );
+    }
+
+    #[test]
+    fn mcp_config_refuses_synthetic_provider_token_in_pass_env() {
+        let synthetic = "DX_CHATGPT_SAMPLE_TOKEN";
+        let secret = "synthetic-secret-value";
+        let env = MapEnv::from_pairs(&[(synthetic, secret)]);
+        let error = stdio("local", &[synthetic])
+            .stdio_env(&env)
+            .expect_err("a protected namespace credential must not be forwarded");
+        let message = error.for_server("local").to_string();
+
+        assert!(message.contains(synthetic), "{message}");
+        assert!(!message.contains(secret), "{message}");
+    }
+
+    #[test]
+    fn http_credentials_refuse_protected_credentials_in_bearer_and_headers() {
+        let synthetic = "DX_CHATGPT_SAMPLE_TOKEN";
+        let secret = "synthetic-secret-value";
+        let env = MapEnv::from_pairs(&[(synthetic, secret)]);
+
+        for (label, server) in [
+            ("bearer", http("remote", Some(synthetic), &[])),
+            (
+                "header",
+                http("remote", None, &[("Authorization", synthetic)]),
+            ),
+        ] {
+            let error = server
+                .http_credentials(&env)
+                .expect_err("a protected namespace credential must not be sent");
+            let message = error.for_server("remote").to_string();
+
+            assert!(message.contains(synthetic), "{label}: {message}");
+            assert!(
+                message.contains("protected credential"),
+                "{label}: {message}"
+            );
+            assert!(!message.contains(secret), "{label}: {message}");
+        }
     }
 
     #[test]

@@ -25,9 +25,10 @@ impl Queue {
         }
     }
 
-    /// What the queue panel shows.
+    /// What the queue panel shows: each item's compact invocation label, or
+    /// its text when it carries no skill.
     pub(crate) fn texts(&self) -> Vec<String> {
-        self.items.iter().map(|item| item.text.clone()).collect()
+        self.items.iter().map(QueuedInput::label).collect()
     }
 
     /// The next item a turn may start with, unless the queue is held.
@@ -80,11 +81,12 @@ impl Queue {
         self.paused = false;
     }
 
-    /// Take every queued follow-up out for a retraction.
+    /// Take every queued follow-up out for a retraction, exposing the label
+    /// the user edits rather than a prepared skill prompt.
     pub(crate) fn drain_texts(&mut self) -> Vec<String> {
         self.paused = false;
 
-        self.items.drain(..).map(|item| item.text).collect()
+        self.items.drain(..).map(|item| item.label()).collect()
     }
 }
 

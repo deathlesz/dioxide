@@ -107,14 +107,19 @@ impl PreparedTurn {
             agents.swarm.set_root_turn(false);
         }
 
-        let late_steering = session.agent.take_pending_steering();
+        let late_steering = session.agent.take_pending_steering_entries();
         let mut late_queued_ids = Vec::new();
 
-        for text in late_steering.into_iter().filter(|text| !text.is_empty()) {
+        for entry in late_steering
+            .into_iter()
+            .filter(|entry| !entry.text.is_empty())
+        {
             let id = uuid::Uuid::new_v4().to_string();
 
             if let Some(journal) = &session.journal
-                && let Err(error) = journal.queue_add(id.clone(), text.clone()).await
+                && let Err(error) = journal
+                    .queue_add_skill(id.clone(), entry.text.clone(), entry.skill.clone())
+                    .await
             {
                 queue.pause();
 
@@ -123,7 +128,8 @@ impl PreparedTurn {
 
             queue.commit_add(crate::session::QueuedInput {
                 id: id.clone(),
-                text,
+                text: entry.text,
+                skill: entry.skill,
             });
             late_queued_ids.push(id);
         }
@@ -163,9 +169,63 @@ pub(crate) async fn commit_prompt_message(
     queue_id: Option<String>,
     source: UserMessageSource,
 ) -> Result<Message, crate::session::SessionError> {
+    commit_prompt_message_with_skill(session, text, images, queue_id, source, None).await
+}
+
+/// Journal one explicit user skill invocation and put its formatted prompt in
+/// the live conversation, keeping the typed invocation beside the content.
+pub(crate) async fn commit_skill_message(
+    session: &mut Session,
+    text: &str,
+    invocation: dx_core::event::SkillInvocation,
+    truncated: bool,
+) -> Result<Message, crate::session::SessionError> {
+    commit_prompt_message_with_skill(
+        session,
+        text,
+        Vec::new(),
+        None,
+        UserMessageSource::Submitted,
+        Some((invocation, truncated)),
+    )
+    .await
+}
+
+/// Journal one delivered queued skill prompt, keeping its typed invocation
+/// beside the prepared message and replacing its queue entry in one record.
+pub(crate) async fn commit_queued_skill_message(
+    session: &mut Session,
+    text: &str,
+    images: Vec<ImageInput>,
+    queue_id: String,
+    source: UserMessageSource,
+    activation: &dx_core::event::SkillActivation,
+) -> Result<Message, crate::session::SessionError> {
+    commit_prompt_message_with_skill(
+        session,
+        text,
+        images,
+        Some(queue_id),
+        source,
+        Some((activation.invocation.clone(), activation.truncated)),
+    )
+    .await
+}
+
+async fn commit_prompt_message_with_skill(
+    session: &mut Session,
+    text: &str,
+    images: Vec<ImageInput>,
+    queue_id: Option<String>,
+    source: UserMessageSource,
+    skill: Option<(dx_core::event::SkillInvocation, bool)>,
+) -> Result<Message, crate::session::SessionError> {
     let mut message = Message::user_with_images(Some(text.to_owned()), images);
     if source == UserMessageSource::Swarm {
         message = message.with_source(dx_core::message::MessageSource::Swarm);
+    }
+    if let Some((invocation, truncated)) = skill {
+        message = message.with_skill_invocation(invocation, truncated);
     }
     let queued = queue_id.is_some();
 
@@ -181,7 +241,7 @@ pub(crate) async fn commit_prompt_message(
         }
     }
 
-    session.conversation.push(message.clone());
+    session.conversation.push_at_turn(message.clone(), 0);
 
     Ok(message)
 }

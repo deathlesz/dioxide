@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use dx_core::policy::Mode;
 use dx_core::sandbox::SandboxedCommand;
 use dx_core::tool::{
-    ProgressReporter, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
-    Utf8Progress,
+    ProgressReporter, ShellFacts, Tool, ToolCall, ToolContext, ToolDisplayFacts, ToolEffect,
+    ToolError, ToolOutput, ToolSpec, Utf8Progress,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -116,6 +116,7 @@ impl Tool for BashTool {
                 truncated: false,
                 metadata: Some(json!({ "process_id": id, "background": true })),
                 images: Vec::new(),
+                facts: None,
             });
         }
 
@@ -127,15 +128,13 @@ impl Tool for BashTool {
             .processes
             .run_foreground_with_progress(command, timeout, ctx.progress.clone())
             .await?;
-        let line = status_line(
-            &output_status(
-                outcome.timed_out,
-                outcome.cancelled,
-                outcome.exit_code,
-                outcome.signal,
-            ),
-            outcome.elapsed,
+        let status = output_status(
+            outcome.timed_out,
+            outcome.cancelled,
+            outcome.exit_code,
+            outcome.signal,
         );
+        let line = status_line(&status, outcome.elapsed);
         let head = format!("{line}\n");
         let mut extra = String::new();
 
@@ -174,6 +173,12 @@ impl Tool for BashTool {
                 "sandboxed": false,
             })),
             images: Vec::new(),
+            facts: Some(shell_facts(
+                outcome.timed_out,
+                outcome.cancelled,
+                outcome.exit_code,
+                outcome.signal,
+            )),
         })
     }
 }
@@ -615,6 +620,7 @@ async fn execute_sandboxed(
             "command": label,
         })),
         images: Vec::new(),
+        facts: Some(shell_facts(timed_out, false, exit_code, signal)),
     })
 }
 
@@ -797,6 +803,24 @@ fn status_line(status: &(&'static str, Option<i32>), elapsed: Duration) -> Strin
         ("signal", Some(signal)) => format!("[terminated by signal {signal}, {seconds:.1}s]"),
         ("exit", Some(code)) => format!("[exit code {code}, {seconds:.1}s]"),
         _ => format!("[finished, {seconds:.1}s]"),
+    }
+}
+
+/// Typed outcome facts for one shell result.
+fn shell_facts(
+    timed_out: bool,
+    cancelled: bool,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+) -> ToolDisplayFacts {
+    ToolDisplayFacts {
+        shell: Some(Box::new(ShellFacts {
+            exit_code,
+            signal,
+            timed_out,
+            cancelled,
+        })),
+        ..ToolDisplayFacts::default()
     }
 }
 

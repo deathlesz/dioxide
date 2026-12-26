@@ -5,64 +5,123 @@ use crate::bridge::AgentViewExt;
 use dx_core::policy::Mode;
 use dx_core::provider::ReasoningEffort;
 use dx_core::route;
+use dx_core::subagent::ChildStatus;
 
 use crate::bridge::{SkillsSnapshot, TuiCommand};
-use crate::state::{AppState, DownView};
+use crate::commands::CommandDecision;
+use crate::state::{AppState, DownView, SkillTarget};
+use dx_session::runtime::SkillDelivery;
 
 use super::modals::{open_palette, set_reasoning_effort};
 
-/// Run one slash command typed into the composer.
-///
-/// The preamble resolves the command and validates its argument against the
-/// shared argument rule, then the match routes every documented command to
-/// the handler that owns it. Only a name that is not a command reaches the
-/// unknown-command arm.
+/// Run one slash command typed into the composer, for tests and local actions.
+#[cfg(test)]
 pub(super) fn run_command(
     state: &mut AppState,
     commands: &crate::bridge::TuiCommandSender,
     text: &str,
 ) {
+    let decision = crate::commands::resolve_command(state, text, None);
+
+    activate_command(state, commands, decision);
+}
+
+/// Apply one resolved command decision shared by keyboard, palette and mouse
+/// activation.
+pub(super) fn activate_command(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    decision: CommandDecision,
+) {
+    activate_command_with_delivery(state, commands, decision, SkillDelivery::Enter);
+}
+
+/// Apply one resolved command decision with the delivery an explicit skill
+/// activation requested.
+pub(super) fn activate_command_with_delivery(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    decision: CommandDecision,
+    delivery: SkillDelivery,
+) {
+    match decision {
+        // Revalidate the canonical command at the dispatch boundary.
+        CommandDecision::Run(command) => {
+            match crate::commands::resolve_command(state, &command, None) {
+                CommandDecision::Run(command) => {
+                    for id in state.finish_prefill() {
+                        let _ = commands.send(TuiCommand::RemoveAttachment { id });
+                    }
+                    state.clear_notice();
+                    dispatch_command_with_delivery(state, commands, &command, delivery);
+                }
+                CommandDecision::Prefill(prefix) => prefill_command(state, &prefix),
+                CommandDecision::Invalid { hint, .. } => state.refuse(hint),
+            }
+        }
+        CommandDecision::Prefill(prefix) => prefill_command(state, &prefix),
+        CommandDecision::Invalid { hint, .. } => state.refuse(hint),
+    }
+}
+
+/// Put a canonical command prefix in the composer for its missing argument.
+pub(super) fn prefill_command(state: &mut AppState, prefix: &str) {
+    state.begin_prefill(prefix);
+    state.set_input(prefix.to_owned());
+
+    if let Some(spec) =
+        crate::commands::canonical_spec(prefix.split_whitespace().next().unwrap_or_default())
+    {
+        state.refuse(format!("usage: {}", spec.usage));
+    }
+}
+
+fn dispatch_command_with_delivery(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    text: &str,
+    delivery: SkillDelivery,
+) {
     let text = text.trim();
     let (command, rest) = crate::commands::split_slash_input(text);
     let argument = rest.unwrap_or("");
 
-    let Some(spec) = crate::commands::canonical_spec(command) else {
-        state.set_status(format!("unknown command {command}; try /help"));
-        return;
-    };
+    if command == "/skill" || command.starts_with("/skill:") {
+        activate_skill(state, commands, text, delivery);
 
-    if let Err(message) = crate::commands::validate_command_argument(spec, argument) {
-        state.set_status(message);
         return;
     }
+
+    let Some(spec) = crate::commands::canonical_spec(command) else {
+        state.refuse(format!("unknown command {command}; try /help"));
+
+        return;
+    };
 
     match spec.name {
         "/plan" => set_mode(state, commands, Mode::Plan),
         "/code" => set_mode(state, commands, Mode::Coding),
         "/agents" => open_down_view(state, commands, DownView::Agents),
-        "/tasks" => report_tasks(state),
-        "/mcp" => report_mcp(state),
+        "/tasks" => open_down_view(state, commands, DownView::Tasks),
+        "/mcp" => open_down_view(state, commands, DownView::Mcp),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
-        "/sidebar" => state.sidebar_visible = !state.sidebar_visible,
         "/latest" => state.jump_to_latest(),
         "/model" => select_model(state, commands, argument),
         "/attach" => attach_file(state, commands, argument),
         "/new" => new_session(commands),
         "/fork" => fork_session(state, commands),
-        "/sessions" => list_sessions(state, commands),
         "/resume" => resume_session(state, commands, argument),
-        "/skill" => load_skill(state, commands, argument),
         "/reasoning" => choose_reasoning(state, commands, argument),
         "/show-reasoning" => toggle_reasoning(state),
-        "/process" => process_command(state, commands, argument),
+        "/process" => open_down_view(state, commands, DownView::Processes),
         "/usage" => state.open_usage_panel(commands),
         "/swarm" => swarm_command(state, commands, argument),
         "/quit" => state.should_quit = true,
-        "/help" => open_palette(state),
-        other => state.set_status(format!("unknown command {other}; try /help")),
+        "/help" => open_palette(state, commands),
+        other => state.refuse(format!("unknown command {other}; try /help")),
     }
 }
 
@@ -70,47 +129,12 @@ pub(super) fn run_command(
 fn set_mode(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, mode: Mode) {
     // A live swarm locks the mode in the driver; the interface does not ask.
     if let Some(message) = state.swarm_mode_lock() {
-        state.set_status(message);
+        state.refuse(message);
         return;
     }
 
     let _ = commands.send(TuiCommand::SetMode(mode));
     state.set_status(format!("{} mode requested", mode.label()));
-}
-
-fn report_tasks(state: &mut AppState) {
-    if state.agents.tasks.is_empty() {
-        state.push_info("no tasks have been recorded in this session");
-    } else {
-        let lines = state
-            .agents
-            .tasks
-            .iter()
-            .map(|task| {
-                let (icon, _) = crate::ui::task_icon(task, &state.theme);
-                let blocked = if task.blocked { " [blocked]" } else { "" };
-                let deps = if task.deps.is_empty() {
-                    String::new()
-                } else {
-                    format!(" after {}", task.deps.join(", "))
-                };
-
-                format!("{icon} {} {}{}{}", task.id, task.title, deps, blocked)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        state.push_info(lines);
-    }
-}
-
-fn report_mcp(state: &mut AppState) {
-    if state.mcp_pending() {
-        state.set_status("starting MCP servers…".to_owned());
-    } else {
-        state.push_info(state.mcp_report());
-        state.set_status(format!("{} MCP server(s)", state.discovery.mcp.len()));
-    }
 }
 
 fn ask_side_question(
@@ -119,7 +143,7 @@ fn ask_side_question(
     argument: &str,
 ) {
     if argument.is_empty() {
-        state.set_status("usage: /btw <question>".to_owned());
+        state.refuse("usage: /btw <question>");
     } else {
         // Allowed mid-turn: the side request reads what the turn last
         // sent instead of competing for the conversation.
@@ -133,10 +157,10 @@ fn ask_side_question(
 
 fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     if state.busy {
-        state.push_info("finish the current turn before handing off");
+        state.refuse("finish the current turn before handing off");
     } else if state.header.model.trim().is_empty() {
         let message = state.no_model_message();
-        state.set_status(message);
+        state.refuse(message);
     } else {
         let _ = commands.send(TuiCommand::Handoff);
         state.set_status("writing the handoff…".to_owned());
@@ -150,43 +174,44 @@ pub(super) fn log_in(
 ) {
     if argument.is_empty() {
         if state.busy || state.login.modal.is_some() {
-            state.push_info("Sign-in requires an idle session");
+            state.refuse("Sign-in requires an idle session");
         } else {
             state.login.picker = Some(Default::default());
         }
         return;
     }
     if let Some(provider) = route::resolve(argument) {
-        if state.busy || state.login.modal.is_some() {
-            state.push_info(if provider == route::CHATGPT {
-                "ChatGPT sign-in requires an idle session"
-            } else {
-                "API-key sign-in requires an idle session"
-            });
-        } else if provider == route::LITELLM {
-            state.login.modal = Some(crate::state::LoginModal {
-                api_key_provider: Some(provider),
-                litellm_stage: Some(crate::state::LitellmLoginStage::Url),
-                ..Default::default()
-            });
-        } else {
-            state.login.modal = Some(crate::state::LoginModal {
-                api_key_provider: (provider != route::CHATGPT).then_some(provider),
-                ..Default::default()
-            });
-            if provider == route::CHATGPT {
-                let _ = commands.send(TuiCommand::ChatGptLogin);
-            }
-        }
+        launch_login(state, commands, provider, crate::state::LoginOrigin::Direct);
     } else {
-        state.set_status("usage: /login <litellm|openrouter|opencode-go|chatgpt>".to_owned());
+        state.refuse("usage: /login <litellm|openrouter|opencode-go|chatgpt>");
+    }
+}
+
+/// Open one provider form from either `/login <provider>` or the picker.
+pub(super) fn launch_login(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    provider: &'static str,
+    origin: crate::state::LoginOrigin,
+) {
+    if state.busy || state.login.modal.is_some() {
+        state.refuse(if provider == route::CHATGPT {
+            "ChatGPT sign-in requires an idle session"
+        } else {
+            "API-key sign-in requires an idle session"
+        });
+
+        return;
+    }
+    if let Some(generation) = state.begin_login(provider, origin) {
+        let _ = commands.send(TuiCommand::ChatGptLogin { generation });
     }
 }
 
 fn log_out(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if let Some(provider) = route::resolve(argument) {
         if provider == route::CHATGPT && state.busy {
-            state.push_info("ChatGPT sign-out requires an idle session");
+            state.refuse("ChatGPT sign-out requires an idle session");
         } else {
             let _ = commands.send(TuiCommand::Logout {
                 provider: provider.to_owned(),
@@ -194,9 +219,8 @@ fn log_out(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, arg
             state.set_status("logging out…".to_owned());
         }
     } else {
-        state.set_status(
-            "usage: /logout <litellm|openrouter|opencode-go|chatgpt> (litellm removes its saved URL too)"
-                .to_owned(),
+        state.refuse(
+            "usage: /logout <litellm|openrouter|opencode-go|chatgpt> (litellm removes its saved URL too)",
         );
     }
 }
@@ -208,11 +232,12 @@ pub(super) fn open_down_view(
     commands: &crate::bridge::TuiCommandSender,
     view: DownView,
 ) {
+    state.clear_notice();
     match view {
         DownView::Board => crate::board::open_board(state),
-        DownView::Agents => crate::activity::Activity::open(state, false),
+        DownView::Agents | DownView::Tasks | DownView::Mcp => state.open_activity(view),
         DownView::Processes => {
-            crate::activity::Activity::open(state, true);
+            state.open_activity(view);
             let _ = commands.send(TuiCommand::ProcessList);
         }
     }
@@ -223,7 +248,7 @@ fn select_model(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
         state.close_picker();
 
         if state.catalog.models.is_empty() && !state.catalog_pending() {
-            state.set_status("no discovered models; use /model <id>".to_owned());
+            state.refuse("no discovered models; use /model <id>");
         } else {
             state.catalog.picker = Some(0);
 
@@ -244,7 +269,7 @@ fn select_model(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
 
 fn attach_file(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
     if argument.is_empty() {
-        state.set_status("usage: /attach <path>".to_owned());
+        state.refuse("usage: /attach <path>");
     } else {
         let _ = commands.send(TuiCommand::Attach {
             path: Some(argument.to_owned()),
@@ -264,15 +289,12 @@ fn new_session(commands: &crate::bridge::TuiCommandSender) {
 
 fn fork_session(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     if state.busy {
-        state.push_info("finish the current turn before forking");
+        state.refuse("finish the current turn before forking");
         return;
     }
 
-    if let Some(swarm) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
-        state.push_info(format!(
-            "cannot fork while swarm `{}` is active; finish it with /swarm finish",
-            swarm.name
-        ));
+    if state.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
+        state.refuse("cannot fork while a swarm is active; finish it with /swarm finish");
         return;
     }
 
@@ -281,32 +303,17 @@ fn fork_session(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
     }
 
     if !state.queue.items.is_empty() {
-        state.push_info("cannot fork while follow-up messages are queued; dequeue them first");
+        state.refuse("cannot fork while follow-up messages are queued; dequeue them first");
         return;
     }
 
     if !state.pending_steering().is_empty() {
-        state.push_info("wait for pending steering messages before forking");
+        state.refuse("wait for pending steering messages before forking");
         return;
     }
 
     let _ = commands.send(TuiCommand::Fork);
     state.set_status("forking session…");
-}
-
-fn list_sessions(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
-    // Print the snapshot immediately, then refresh it for the next call.
-    if state.sessions_loaded() {
-        state
-            .transcript
-            .entries
-            .push(crate::state::Entry::Info(state.session_report()));
-        state.set_status(format!("{} saved session(s)", state.sessions.items.len()));
-    } else {
-        state.set_status("loading sessions…".to_owned());
-    }
-
-    let _ = commands.send(TuiCommand::ListSessions);
 }
 
 fn resume_session(
@@ -323,8 +330,59 @@ fn resume_session(
     }
 }
 
-/// Apply the driver's skill snapshot, finishing a `/skill` command that was
-/// typed before the snapshot arrived.
+/// Shared refusal wording for `/skill:<name>` targets.
+const SKILL_REMOVED_PREFIX: &str = "cannot invoke skill: @";
+const SKILL_REMOVED_SUFFIX: &str = " is no longer available; nothing was sent";
+const SKILL_FOLLOW_UP_PREFIX: &str = "follow-up queue is not supported for @";
+const SKILL_FOLLOW_UP_SUFFIX: &str = "; press Enter to send the skill";
+
+fn skill_target_removed_message(target: &str) -> String {
+    format!("{SKILL_REMOVED_PREFIX}{target}{SKILL_REMOVED_SUFFIX}")
+}
+
+fn skill_follow_up_message(name: &str) -> String {
+    format!("{SKILL_FOLLOW_UP_PREFIX}{name}{SKILL_FOLLOW_UP_SUFFIX}")
+}
+
+/// A member's name for refusal messages, falling back to its id when the
+/// roster no longer carries a name.
+fn skill_member_name(state: &AppState, id: &str) -> String {
+    state
+        .agents
+        .views
+        .iter()
+        .find(|agent| agent.id == id)
+        .and_then(|agent| agent.name.clone())
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// Validate the destination of a `/skill:<name>` activation.
+///
+/// `captured_target` lets a deferred command validate the target it was
+/// submitted for even after the view changed; `None` validates the current
+/// view's target. Returns the target member id for a member, `None` for root.
+pub(super) fn validate_skill_target(
+    state: &AppState,
+    delivery: SkillDelivery,
+    captured_target: Option<SkillTarget>,
+) -> Result<Option<String>, String> {
+    let target = captured_target.unwrap_or_else(|| state.skill_target());
+
+    match target {
+        SkillTarget::Stale { target } => Err(skill_target_removed_message(&target)),
+        SkillTarget::Member { name, .. } if delivery == SkillDelivery::FollowUp => {
+            Err(skill_follow_up_message(&name))
+        }
+        SkillTarget::Member { id, .. } => Ok(Some(id)),
+        SkillTarget::Root if state.header.model.trim().is_empty() => {
+            Err(state.no_model_message().to_owned())
+        }
+        SkillTarget::Root => Ok(None),
+    }
+}
+
+/// Apply the driver's skill snapshot, finishing a `/skill:<name>` command that
+/// was typed before its target's snapshot arrived.
 pub(super) fn apply_skill_snapshot(
     state: &mut AppState,
     commands: &crate::bridge::TuiCommandSender,
@@ -332,51 +390,90 @@ pub(super) fn apply_skill_snapshot(
 ) {
     state.apply_skills(snapshot);
 
-    if let Some(argument) = state.take_deferred_skill_command() {
-        load_skill(state, commands, &argument);
+    while let Some(pending) = state.take_deferred_skill_command() {
+        if pending.epoch != state.session_epoch() {
+            continue;
+        }
+        let current = state.view_key() == pending.view;
+        let captured_target = match pending.target.as_deref() {
+            None => SkillTarget::Root,
+            Some(id) => {
+                let live = state.agents.views.iter().any(|agent| {
+                    agent.id == id
+                        && agent.status != ChildStatus::Removed
+                        && agent.status != ChildStatus::Failed
+                });
+
+                if live {
+                    SkillTarget::Member {
+                        id: id.to_owned(),
+                        name: skill_member_name(state, id),
+                    }
+                } else {
+                    SkillTarget::Stale {
+                        target: skill_member_name(state, id),
+                    }
+                }
+            }
+        };
+
+        if let Err(message) = validate_skill_target(state, pending.delivery, Some(captured_target))
+        {
+            if current {
+                state.restore_skill_draft(pending.draft);
+            }
+            state.refuse(message);
+            continue;
+        }
+        let skills = state.skills_for_target(pending.target.as_deref()).to_vec();
+        match crate::commands::resolve_deferred_skill(&skills, &pending.text) {
+            Ok(invocation) => {
+                let command = invocation.label();
+                let accepted = state.send_skill_in_view(
+                    commands,
+                    pending.view,
+                    invocation,
+                    &command,
+                    pending.delivery,
+                );
+                if accepted {
+                    state.clear_deferred_skill_draft(&pending.draft);
+                }
+            }
+            Err(hint) => {
+                if current {
+                    state.restore_skill_draft(pending.draft);
+                }
+                state.refuse(hint);
+            }
+        }
     }
 }
 
-fn load_skill(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
-    if state.busy {
-        state.push_info("finish the current turn before loading a skill");
-    } else if !state.skills_loaded() {
-        state.defer_skill_command(argument);
-    } else if argument.is_empty() {
-        state
-            .transcript
-            .entries
-            .push(crate::state::Entry::Info(state.skill_report()));
-        state.set_status(format!("{} skill(s)", state.discovery.skills.len()));
-    } else {
-        let (name, rest) = crate::commands::split_slash_input(argument);
-        let value = rest
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let Some(accepts_value) = state
-            .discovery
-            .skills
-            .iter()
-            .find(|skill| skill.name == name)
-            .map(|skill| skill.accepts_value)
-        else {
-            state.push_info(format!(
-                "unknown skill {name}; use /skill to list the installed skills"
-            ));
+fn activate_skill(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    text: &str,
+    delivery: SkillDelivery,
+) {
+    if let Err(message) = validate_skill_target(state, delivery, None) {
+        state.refuse(message);
 
-            return;
-        };
+        return;
+    }
 
-        if value.is_some() && !accepts_value {
-            state.set_status(format!(
-                "usage: /skill <skill> [value] — skill `{name}` takes no value (no $ARGUMENTS placeholder)"
-            ));
+    if !state.skills_loaded() {
+        state.defer_skill_command(text, delivery);
 
-            return;
+        return;
+    }
+
+    match crate::commands::parse_skill_invocation(state, text) {
+        Ok(invocation) => {
+            let command = invocation.label();
+            state.send_skill(commands, invocation, &command, delivery);
         }
-
-        state.send_skill(commands, name, value, argument);
+        Err(hint) => state.refuse(hint),
     }
 }
 
@@ -391,7 +488,7 @@ fn choose_reasoning(
     } else if let Some(effort) = ReasoningEffort::parse(argument) {
         set_reasoning_effort(state, commands, effort);
     } else {
-        state.set_status(format!(
+        state.refuse(format!(
             "invalid reasoning level; this model offers {}",
             state
                 .reasoning_options()
@@ -420,7 +517,7 @@ fn swarm_command(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
     let parsed = match crate::commands::parse_swarm(argument) {
         Ok(parsed) => parsed,
         Err(message) => {
-            state.set_status(message);
+            state.refuse(message);
 
             return;
         }
@@ -444,7 +541,7 @@ fn swarm_command(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
 /// work lands on.
 fn report_swarm(state: &mut AppState) {
     let Some(swarm) = &state.swarm else {
-        state.set_status("no swarm in this session".to_owned());
+        state.refuse("no swarm in this session");
 
         return;
     };
@@ -457,7 +554,7 @@ fn report_swarm(state: &mut AppState) {
         .map(|agent| (agent.address(), agent.status_label().to_owned()))
         .collect::<Vec<_>>();
     let report = swarm.status_report(&members);
-    let status = format!("swarm {} · {}", swarm.name, swarm.phase_label());
+    let status = format!("swarm · {}", swarm.phase_label());
 
     state.push_info(report);
     state.set_status(status);
@@ -475,7 +572,7 @@ fn start_swarm(
         Some(usd) => match dx_core::swarm::parse_usd(usd) {
             Ok(amount) => Some(amount.render()),
             Err(error) => {
-                state.set_status(format!("usage: /swarm --budget <usd> <task> ({error})"));
+                state.refuse(format!("usage: /swarm --budget <usd> <task> ({error})"));
 
                 return;
             }
@@ -483,13 +580,10 @@ fn start_swarm(
         None => None,
     };
 
-    if let Some(active) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
-        state.set_status(format!(
-            "swarm {} is active; finish it with /swarm finish first",
-            active.name
-        ));
+    if state.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
+        state.refuse("a swarm is active; finish it with /swarm finish first");
     } else if state.busy {
-        state.push_info("finish the current turn before starting a swarm");
+        state.refuse("finish the current turn before starting a swarm");
     } else {
         let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Start {
             task,
@@ -503,14 +597,14 @@ fn raise_budget(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
     let amount = match dx_core::swarm::parse_usd(usd) {
         Ok(amount) => amount,
         Err(error) => {
-            state.set_status(format!("usage: /swarm budget <usd> ({error})"));
+            state.refuse(format!("usage: /swarm budget <usd> ({error})"));
 
             return;
         }
     };
 
     let Some(swarm) = state.swarm.as_ref().filter(|swarm| swarm.is_active()) else {
-        state.set_status("no active swarm to budget".to_owned());
+        state.refuse("no active swarm to budget");
 
         return;
     };
@@ -519,9 +613,9 @@ fn raise_budget(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
     if let Some(spent) = dx_core::usage::Decimal::parse(&swarm.spent_usd)
         && amount < spent
     {
-        state.set_status(format!(
-            "the swarm already spent ${}; the budget cannot go below that",
-            swarm.spent_usd
+        state.refuse(format!(
+            "the swarm already spent {}; the budget cannot go below that",
+            dx_core::usage::format_usd(spent)
         ));
 
         return;
@@ -530,73 +624,19 @@ fn raise_budget(state: &mut AppState, commands: &crate::bridge::TuiCommandSender
     let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Budget {
         usd: amount.render(),
     }));
-    state.set_status(format!("swarm budget → ${}", amount.render()));
+    state.set_status(format!(
+        "swarm budget → {}",
+        dx_core::usage::format_usd(amount)
+    ));
 }
 
 fn finish_swarm(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
     match state.swarm.as_ref().filter(|swarm| swarm.is_active()) {
-        Some(swarm) => {
-            let name = swarm.name.clone();
-
+        Some(_) => {
             let _ = commands.send(TuiCommand::Swarm(crate::bridge::SwarmCommand::Finish));
-            state.set_status(format!("finishing swarm {name}…"));
+            state.set_status("finishing swarm…".to_owned());
         }
-        None => state.set_status("no active swarm to finish".to_owned()),
-    }
-}
-
-fn process_command(
-    state: &mut AppState,
-    commands: &crate::bridge::TuiCommandSender,
-    argument: &str,
-) {
-    let (action, rest) = crate::commands::split_slash_input(argument);
-    let id = rest.unwrap_or("");
-
-    match action {
-        "" => open_down_view(state, commands, DownView::Processes),
-        "list" => {
-            if !id.is_empty() {
-                state.set_status("usage: /process list".to_owned());
-                return;
-            }
-
-            if state.processes_loaded() {
-                state
-                    .transcript
-                    .entries
-                    .push(crate::state::Entry::Info(state.process_report()));
-                state.set_status(format!(
-                    "{} background process(es)",
-                    state.processes.views.len()
-                ));
-            } else {
-                state.set_status("loading processes…".to_owned());
-            }
-
-            let _ = commands.send(TuiCommand::ProcessList);
-        }
-        "view" | "stop" => {
-            if id.split_whitespace().count() != 1 {
-                state.set_status(format!("usage: /process {action} <id>"));
-
-                return;
-            }
-
-            if action == "view" {
-                let _ = commands.send(TuiCommand::ProcessView(id.to_owned()));
-                state.set_status(format!("reading {id}…"));
-            } else {
-                state.expect_process_stop(id);
-                let _ = commands.send(TuiCommand::ProcessStop(id.to_owned()));
-                state.set_status(format!("stopping {id}…"));
-            }
-        }
-        other => {
-            state.set_status(format!(
-                "unknown /process action {other}; use list, view, or stop"
-            ));
-        }
+        None => state.refuse("no active swarm to finish"),
     }
 }
 
@@ -612,7 +652,7 @@ mod tests {
     use crate::run::test_support::{
         live_swarm, load_sessions, load_skills, session, skill, state, value_skill,
     };
-    use crate::state::{AppState, Entry};
+    use crate::state::Entry;
     use dx_core::task::TaskState;
 
     #[test]
@@ -652,6 +692,11 @@ mod tests {
             assert!(
                 state.status.contains("mode is locked"),
                 "{command}: {}",
+                state.status
+            );
+            assert!(
+                !state.status.contains("audit"),
+                "{command} leaked the generated swarm name: {}",
                 state.status
             );
         }
@@ -782,11 +827,19 @@ mod tests {
 
         assert!(received.try_recv().is_err(), "a fork was requested");
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("finish the current turn before forking"))
-            ),
-            "the user was not told why: {:?}",
-            state.transcript.entries
+            state
+                .status
+                .contains("finish the current turn before forking"),
+            "{}",
+            state.status
+        );
+        assert!(
+            state
+                .refusal_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("finish the current turn before forking")),
+            "{:?}",
+            state.refusal_notice
         );
     }
 
@@ -799,12 +852,15 @@ mod tests {
         run_command(&mut state, &commands, "/fork");
 
         assert!(received.try_recv().is_err(), "a fork was requested");
+        let reason = state.refusal_notice.clone().expect("the user was told why");
+
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("swarm `audit` is active"))
-            ),
-            "the user was not told why: {:?}",
-            state.transcript.entries
+            reason.contains("swarm is active"),
+            "the user was not told why: {reason}"
+        );
+        assert!(
+            !reason.contains("audit"),
+            "the generated swarm name leaked into the refusal: {reason}"
         );
     }
 
@@ -825,11 +881,12 @@ mod tests {
         run_command(&mut state, &commands, "/fork");
         assert!(received.try_recv().is_err(), "a fork was requested");
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("normal coordinator prompt"))
-            ),
+            state
+                .refusal_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("normal coordinator prompt")),
             "the user was not told why: {:?}",
-            state.transcript.entries
+            state.refusal_notice
         );
         assert!(!state.input_editor().attachments().is_empty());
 
@@ -842,11 +899,12 @@ mod tests {
         run_command(&mut state, &commands, "/fork");
         assert!(received.try_recv().is_err(), "a fork was requested");
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("follow-up messages are queued"))
-            ),
+            state
+                .refusal_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("follow-up messages are queued")),
             "the user was not told why: {:?}",
-            state.transcript.entries
+            state.refusal_notice
         );
 
         // Steering not yet delivered is still pending input for the source.
@@ -857,69 +915,77 @@ mod tests {
         run_command(&mut state, &commands, "/fork");
         assert!(received.try_recv().is_err(), "a fork was requested");
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("pending steering"))
-            ),
+            state
+                .refusal_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("pending steering")),
             "the user was not told why: {:?}",
-            state.transcript.entries
+            state.refusal_notice
         );
     }
 
     #[test]
-    fn the_mcp_command_prints_the_report() {
+    fn the_mcp_command_opens_the_drawer_without_a_transcript_report() {
         let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.apply_mcp(crate::bridge::McpSnapshot::Ready {
             servers: vec![
                 crate::bridge::McpServerRow {
                     name: "github".to_owned(),
-                    state: "ready".to_owned(),
+                    state: crate::bridge::McpLifecycle::Running,
                     tools: vec!["mcp__github__create_issue".to_owned()],
                     detail: String::new(),
+                    generation: 1,
+                    actions: crate::bridge::McpActions {
+                        stop: true,
+                        resume: false,
+                    },
                 },
                 crate::bridge::McpServerRow {
                     name: "slow".to_owned(),
-                    state: "failed".to_owned(),
+                    state: crate::bridge::McpLifecycle::Failed,
                     tools: Vec::new(),
                     detail: "start timed out after 12s".to_owned(),
+                    generation: 1,
+                    actions: crate::bridge::McpActions::default(),
                 },
             ],
         });
 
-        let expected = state.mcp_report();
         run_command(&mut state, &commands, "/mcp");
 
-        let infos = state
-            .transcript
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Info(text) => Some(text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(infos, vec![expected]);
-        assert!(state.status.contains('2'), "{}", state.status);
+        assert!(state.activity.open);
+        assert_eq!(state.activity.view, crate::state::DownView::Mcp);
+        assert!(
+            state.transcript.entries.is_empty(),
+            "/mcp wrote a transcript report: {:?}",
+            state.transcript.entries
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "/mcp sent an unsolicited command"
+        );
     }
 
     #[test]
     fn the_mcp_command_reports_startup_in_progress() {
         let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         state.apply_mcp(crate::bridge::McpSnapshot::Pending);
         run_command(&mut state, &commands, "/mcp");
 
-        assert_eq!(state.status, "starting MCP servers…");
+        assert!(state.activity.open);
+        assert_eq!(state.activity.view, crate::state::DownView::Mcp);
+        assert!(state.mcp_pending());
         assert!(
-            !state
-                .transcript
-                .entries
-                .iter()
-                .any(|entry| matches!(entry, Entry::Info(_))),
+            state.transcript.entries.is_empty(),
             "/mcp reported before startup settled"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "/mcp sent an unsolicited command"
         );
     }
 
@@ -1074,10 +1140,10 @@ mod tests {
     fn commands_reject_stray_tokens_with_a_visible_usage_and_send_nothing() {
         let cases = [
             ("/model a b", "usage: /model [route:model-id]"),
-            ("/resume id extra", "usage: /resume <session-id>"),
-            ("/process list extra", "usage: /process list"),
-            ("/process view id extra", "usage: /process view <id>"),
-            ("/process stop id extra", "usage: /process stop <id>"),
+            ("/resume id extra", "usage: /resume [session-id]"),
+            ("/process list", "usage: /process"),
+            ("/process view id extra", "usage: /process"),
+            ("/process stop id extra", "usage: /process"),
             ("/reasoning high extra", "usage: /reasoning [level]"),
             ("/plan foo", "usage: /plan"),
             ("/coding alias policy", "usage: /code"),
@@ -1126,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_prints_the_snapshot_and_requests_a_refresh() {
+    fn sessions_is_removed_but_resume_still_refreshes_the_picker() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
         let now = std::time::SystemTime::now()
@@ -1136,94 +1202,21 @@ mod tests {
 
         load_sessions(
             &mut state,
-            vec![
-                session("session-1", "current session", now),
-                session("session-old", "write the docs", now - 90),
-            ],
+            vec![session("session-old", "write the docs", now - 90)],
         );
-        run_command(&mut state, &commands, "/sessions");
-
-        assert_eq!(state.status, "2 saved session(s)");
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
-
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-
-        assert!(report.lines().next().unwrap().starts_with("→ session-1"));
-        assert!(report.contains("write the docs"), "{report}");
-        assert!(report.contains("project"), "{report}");
-        assert!(report.contains(" just now"), "{report}");
-    }
-
-    #[test]
-    fn sessions_report_shows_the_newest_message_age() {
-        let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        load_sessions(
-            &mut state,
-            vec![
-                // Three hours since the newest message, but only a minute since
-                // the session started: the report shows the message age.
-                session("session-quiet", "left it running", now - 3 * 3_600),
-                session("session-chatty", "just wrote", now - 60),
-            ],
-        );
-        run_command(&mut state, &commands, "/sessions");
-
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-        let rows = report.lines().collect::<Vec<_>>();
-
-        assert!(rows[0].contains("session-chatty"), "{report}");
-        assert!(rows[0].contains(" 1m "), "the age column: {}", rows[0]);
-        assert!(rows[1].contains("session-quiet"), "{report}");
-        assert!(rows[1].contains(" 3h "), "the age column: {}", rows[1]);
-    }
-
-    #[test]
-    fn sessions_waits_for_the_first_scan() {
-        let mut state = state();
-        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/sessions");
 
-        assert_eq!(state.status, "loading sessions…");
+        assert!(state.status.starts_with("unknown command /sessions"));
         assert!(state.transcript.entries.is_empty());
+        assert!(received.try_recv().is_err());
+
+        run_command(&mut state, &commands, "/resume");
+
+        assert_eq!(state.sessions.picker, Some(0));
+        assert_eq!(state.status, "resume session");
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
-    }
-
-    #[test]
-    fn skill_lists_the_catalog_with_source_and_commit() {
-        let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
-
-        load_skills(
-            &mut state,
-            vec![skill(
-                "review",
-                "Review a change.",
-                Some("0123456789abcdef"),
-            )],
-        );
-        run_command(&mut state, &commands, "/skill");
-
-        assert_eq!(state.status, "1 skill(s)");
-
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-
-        assert!(
-            report.contains("review — Review a change. — user — 01234567"),
-            "{report}"
-        );
+        assert!(state.transcript.entries.is_empty());
     }
 
     #[test]
@@ -1232,13 +1225,14 @@ mod tests {
         let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
-        run_command(&mut state, &commands, "/skill review");
+        run_command(&mut state, &commands, "/skill:review");
 
         assert_eq!(state.status, "loading skill review…");
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: None, .. }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { invocation, .. })
+                if invocation == dx_core::event::SkillInvocation::new("review", None)
         ));
     }
 
@@ -1248,10 +1242,10 @@ mod tests {
         let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
-        run_command(&mut state, &commands, "/skill review check the diff");
+        run_command(&mut state, &commands, "/skill:review check the diff");
 
         assert!(
-            state.status.starts_with("usage: /skill"),
+            state.status.starts_with("usage: /skill:review"),
             "{}",
             state.status
         );
@@ -1273,26 +1267,32 @@ mod tests {
             &mut state,
             vec![value_skill("review", "Review a change.", None)],
         );
-        run_command(&mut state, &commands, "/skill review check the diff");
+        run_command(&mut state, &commands, "/skill:review check the diff");
 
         assert_eq!(state.status, "loading skill review…");
         assert!(state.busy);
         assert!(state.transcript.entries.is_empty());
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: Some(value), .. })
-                if name == "review" && value == "check the diff"
+            Ok(TuiCommand::ActivateSkill { invocation, .. })
+                if invocation
+                    == dx_core::event::SkillInvocation::new(
+                        "review",
+                        Some("check the diff".into())
+                    )
         ));
 
-        // Only the skill card is rendered: the value lives inside the skill
-        // body rather than being echoed as a separate plain prompt.
         state.apply_event(UiControl::SkillLoaded {
-            name: "review".to_owned(),
+            invocation: dx_core::event::SkillInvocation::new(
+                "review",
+                Some("check the diff".into()),
+            ),
+            occurrence: dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1),
             content: "SKILL-BODY: check the diff".to_owned(),
             truncated: false,
         });
 
-        assert!(matches!(state.transcript.entries[0], Entry::Tool { .. }));
+        assert!(matches!(state.transcript.entries[0], Entry::Skill { .. }));
         assert_eq!(state.transcript.entries.len(), 1);
         assert!(
             state
@@ -1312,7 +1312,7 @@ mod tests {
             &mut state,
             vec![value_skill("review", "Review a change.", None)],
         );
-        run_command(&mut state, &commands, "/skill review check the diff");
+        run_command(&mut state, &commands, "/skill:review check the diff");
         state.apply_event(AgentEvent::Error {
             message: "skill failed to load".to_owned(),
         });
@@ -1334,120 +1334,112 @@ mod tests {
         let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
-        run_command(&mut state, &commands, "/skill missing");
+        run_command(&mut state, &commands, "/skill:missing");
 
         assert!(
-            state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("unknown skill missing"))
-            ),
-            "{:?}",
-            state.transcript.entries
+            state.status.contains("unknown skill missing"),
+            "{}",
+            state.status
         );
+        assert!(
+            state.status.contains("usage: /skill:<name>"),
+            "{}",
+            state.status
+        );
+        assert!(state.transcript.entries.is_empty());
         assert!(received.try_recv().is_err());
     }
 
     #[test]
-    fn skill_is_refused_during_a_turn() {
+    fn skill_steers_during_a_turn() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
 
         load_skills(&mut state, vec![skill("review", "Review a change.", None)]);
         state.busy = true;
-        run_command(&mut state, &commands, "/skill review");
+        run_command(&mut state, &commands, "/skill:review");
 
         assert!(
-            state.transcript.entries.iter().any(|entry| matches!(
-                entry,
-                Entry::Info(text) if text == "finish the current turn before loading a skill"
-            )),
-            "{:?}",
+            matches!(
+                received.try_recv(),
+                Ok(TuiCommand::ActivateSkill { invocation, delivery, .. })
+                    if invocation == dx_core::event::SkillInvocation::new("review", None)
+                        && delivery == dx_session::runtime::SkillDelivery::Enter
+            ),
+            "busy skill activation must reach the actor to steer"
+        );
+        assert_eq!(state.pending_steering(), ["/skill:review"]);
+        assert!(
+            state.transcript.entries.is_empty(),
+            "no refusal line: {:?}",
             state.transcript.entries
         );
-        assert!(received.try_recv().is_err());
     }
 
     #[test]
-    fn process_reports_use_the_published_snapshot() {
-        let mut state = state();
+    fn process_opens_the_drawer_and_rejects_slash_arguments() {
+        let mut open = state();
         let (commands, mut received) = crate::bridge::command_channel();
 
-        let empty = state.clone();
+        run_command(&mut open, &commands, "/process");
 
-        let none_yet = crate::bridge::ProcessSnapshot::Loaded {
-            processes: Vec::new(),
-        };
-
-        state.apply_processes(crate::bridge::Versioned::new(0, none_yet));
-        run_command(&mut state, &commands, "/process list");
-
-        assert_eq!(
-            state.transcript.entries.last(),
-            Some(&Entry::Info(
-                "no background processes have been started".to_owned()
-            ))
-        );
+        assert!(open.activity.open);
         assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
 
-        let running = crate::bridge::ProcessSnapshot::Loaded {
-            processes: vec![crate::bridge::ProcessView {
-                session_generation: 0,
-                id: "process-1".to_owned(),
-                command: "cargo test".to_owned(),
-                state: ProcessState::Running,
-                exit_code: None,
-                signal: None,
-                elapsed_ms: 1_500,
-                total_bytes: 12,
-                truncated: false,
-                output_incomplete: false,
-                cleanup_error: None,
-            }],
-        };
+        for typed in [
+            "/process list",
+            "/process view process-1",
+            "/process stop process-1",
+        ] {
+            let mut refused = state();
+            let (commands, mut received) = crate::bridge::command_channel();
 
-        let mut state = empty;
-        state.apply_processes(crate::bridge::Versioned::new(0, running));
-        run_command(&mut state, &commands, "/process list");
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::ProcessList)));
+            run_command(&mut refused, &commands, typed);
 
-        let Entry::Info(report) = state.transcript.entries.last().expect("report") else {
-            panic!("not an info entry");
-        };
-
-        assert!(report.contains("process-1"), "{report}");
-        assert!(report.contains("running"), "{report}");
-        assert!(report.contains("cargo test"), "{report}");
-
-        run_command(&mut state, &commands, "/process view process-1");
-        assert!(matches!(
-            received.try_recv(),
-            Ok(TuiCommand::ProcessView(id)) if id == "process-1"
-        ));
-
-        run_command(&mut state, &commands, "/process stop process-1");
-        assert!(matches!(
-            received.try_recv(),
-            Ok(TuiCommand::ProcessStop(id)) if id == "process-1"
-        ));
-
-        run_command(&mut state, &commands, "/process kill process-1");
-        assert!(
-            state.status.contains("unknown /process action kill"),
-            "{}",
-            state.status
-        );
-
-        run_command(&mut state, &commands, "/process view");
-        assert_eq!(state.status, "usage: /process view <id>");
-
-        run_command(&mut state, &commands, "/process dance");
-        assert!(
-            state.status.contains("unknown /process action dance"),
-            "{}",
-            state.status
-        );
+            assert_eq!(refused.status, "usage: /process", "{typed}");
+            assert!(!refused.activity.open, "{typed}");
+            assert!(refused.transcript.entries.is_empty(), "{typed}");
+            assert!(received.try_recv().is_err(), "{typed}: sent a request");
+        }
     }
 
-    /// `/process stop` is confirmed by the stop's own reply: a process that had
+    #[test]
+    fn drawer_slash_commands_open_drawers_without_reports() {
+        use crate::state::DownView;
+
+        for (command, view, sends_list) in [
+            ("/agents", DownView::Agents, false),
+            ("/process", DownView::Processes, true),
+            ("/tasks", DownView::Tasks, false),
+            ("/mcp", DownView::Mcp, false),
+        ] {
+            let mut state = state();
+            let (commands, mut received) = crate::bridge::command_channel();
+
+            run_command(&mut state, &commands, command);
+
+            assert!(state.activity.open, "{command}");
+            assert_eq!(state.activity.view, view, "{command}");
+            assert!(
+                state.transcript.entries.is_empty(),
+                "{command} appended a transcript report: {:?}",
+                state.transcript.entries
+            );
+            if sends_list {
+                assert!(
+                    matches!(received.try_recv(), Ok(TuiCommand::ProcessList)),
+                    "{command} did not request the live process list"
+                );
+            } else {
+                assert!(
+                    received.try_recv().is_err(),
+                    "{command} sent an unsolicited command"
+                );
+            }
+        }
+    }
+
+    /// A drawer stop is confirmed by the stop's own reply: a process that had
     /// already ended and been reported gets no second terminal status.
     #[test]
     fn a_process_stop_is_confirmed_by_its_reply() {
@@ -1468,9 +1460,8 @@ mod tests {
 
         for (name, stopped, error, expected) in cases {
             let mut state = state();
-            let (commands, _received) = crate::bridge::command_channel();
 
-            run_command(&mut state, &commands, "/process stop process-1");
+            state.expect_process_stop("process-1");
             state.process_stop_replied("process-1", stopped, error);
 
             assert_eq!(
@@ -1493,42 +1484,11 @@ mod tests {
     }
 
     #[test]
-    fn skill_waits_for_the_catalog_before_listing_it() {
-        let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
-
-        run_command(&mut state, &commands, "/skill");
-
-        assert_eq!(state.status, "loading skills…");
-        assert!(state.transcript.entries.is_empty());
-
-        apply_skill_snapshot(
-            &mut state,
-            &commands,
-            SkillsSnapshot {
-                loaded: true,
-                skills: vec![skill("review", "Review a change.", None)],
-            },
-        );
-
-        assert_eq!(state.status, "1 skill(s)");
-
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-
-        assert!(
-            report.contains("review — Review a change. — user"),
-            "{report}"
-        );
-    }
-
-    #[test]
     fn skill_activation_waits_for_the_catalog_then_sends_the_command() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
 
-        run_command(&mut state, &commands, "/skill review");
+        run_command(&mut state, &commands, "/skill:review");
 
         assert_eq!(state.status, "loading skills…");
         assert!(
@@ -1541,6 +1501,9 @@ mod tests {
             &commands,
             SkillsSnapshot {
                 loaded: true,
+                epoch: 1,
+                target: None,
+                generation: 1,
                 skills: vec![skill("review", "Review a change.", None)],
             },
         );
@@ -1548,54 +1511,32 @@ mod tests {
         assert_eq!(state.status, "loading skill review…");
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::ActivateSkill { name, value: None, .. }) if name == "review"
+            Ok(TuiCommand::ActivateSkill { invocation, .. })
+                if invocation == dx_core::event::SkillInvocation::new("review", None)
         ));
     }
 
     #[test]
-    fn a_delivered_empty_catalog_lists_no_skills_at_once() {
-        let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
+    fn bare_skill_prefix_without_a_match_is_blocked_without_listing() {
+        for installed in [Vec::new(), vec![skill("review", "Review a change.", None)]] {
+            let mut state = state();
+            let (commands, mut received) = crate::bridge::command_channel();
 
-        load_skills(&mut state, Vec::new());
-        run_command(&mut state, &commands, "/skill");
+            load_skills(&mut state, installed);
+            run_command(&mut state, &commands, "/skill");
 
-        assert_eq!(state.status, "0 skill(s)");
-
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-
-        assert_eq!(report, "no skills installed");
-    }
-
-    fn screen(state: &mut AppState, width: u16, height: u16) -> String {
-        let mut layout = crate::ui::TranscriptLayout::default();
-        let backend = ratatui::backend::TestBackend::new(width, height);
-        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-
-        terminal
-            .draw(|frame| crate::ui::render(frame, state, &mut layout))
-            .expect("draw succeeds");
-
-        let buffer = terminal.backend().buffer();
-        let mut screen = String::new();
-
-        for y in 0..buffer.area.height {
-            for x in 0..buffer.area.width {
-                screen.push_str(buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()));
-            }
-
-            screen.push('\n');
+            assert!(
+                state.status.starts_with("usage: /skill:<name>"),
+                "{}",
+                state.status
+            );
+            assert!(state.transcript.entries.is_empty(), "no list report");
+            assert!(received.try_recv().is_err());
         }
-
-        screen
     }
 
-    /// The sidebar row leads with the state glyph, the task id, and the tasks
-    /// it waits on; `/tasks` stays the complete listing when the column elides.
     #[test]
-    fn task_sidebar_shows_ids_and_prerequisites_before_title() {
+    fn tasks_opens_the_drawer_without_writing_a_report() {
         let mut state = state();
 
         state.agents.tasks = vec![
@@ -1613,64 +1554,16 @@ mod tests {
                 blocked: false,
                 deps: Vec::new(),
             },
-            TaskView {
-                id: "t7".to_owned(),
-                title: "Land the whole integration branch without losing commits".to_owned(),
-                state: TaskState::Pending,
-                blocked: true,
-                deps: vec!["t2".to_owned(), "t3".to_owned()],
-            },
         ];
-
-        let screen = screen(&mut state, 110, 20);
-        let row = |id: &str| {
-            screen
-                .lines()
-                .find(|line| line.contains(id))
-                .unwrap_or_else(|| panic!("no task row for {id}: {screen}"))
-        };
-
-        let linked = row("t4");
-        let link = linked
-            .find("⊘ t4 ← t2,t3")
-            .expect("the link is missing from the row");
-        let title = linked.find("Run tests").expect("the title is missing");
-
-        assert!(
-            link < title,
-            "the link does not precede the title: {linked}"
-        );
-
-        let plain = row("t1");
-
-        assert!(plain.contains("● t1 Write parser"), "{plain}");
-        assert!(
-            !plain.contains('←'),
-            "a task without prerequisites has no arrow: {plain}"
-        );
-
-        // The 30-column sidebar leaves 28 cells: the long title elides after
-        // the link, so what the task waits on survives the narrow column.
-        let long = row("t7");
-
-        assert!(
-            long.contains("⊘ t7 ← t2,t3"),
-            "the elision lost the link: {long}"
-        );
-        assert!(long.contains('…'), "the title was not elided: {long}");
-
-        let (commands, _received) = crate::bridge::command_channel();
+        let entries = state.transcript.entries.clone();
+        let (commands, mut received) = crate::bridge::command_channel();
 
         run_command(&mut state, &commands, "/tasks");
 
-        let Entry::Info(report) = state.transcript.entries.last().expect("report entry") else {
-            panic!("not an info entry");
-        };
-
-        assert!(
-            report.contains("t4 Run tests after t2, t3 [blocked]"),
-            "/tasks lost the prerequisite list: {report}"
-        );
+        assert!(state.activity.open);
+        assert_eq!(state.activity.view, crate::state::DownView::Tasks);
+        assert_eq!(state.transcript.entries, entries, "/tasks wrote a report");
+        assert!(received.try_recv().is_err(), "/tasks sent a command");
     }
 
     #[test]

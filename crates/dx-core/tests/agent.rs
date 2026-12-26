@@ -5820,3 +5820,219 @@ async fn metrics_direct_tool_bounds_once_and_blocked_proposals() {
     assert_eq!(unreached.envelope.elapsed_ms, None);
     assert_eq!(unreached.envelope.timestamp, None);
 }
+
+/// A model stream that stays blocked until the test cancels the turn.
+struct BlockedModelProvider {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl Provider for BlockedModelProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+        let started = Arc::clone(&self.started);
+
+        Box::pin(futures_util::stream::poll_fn(move |_cx| {
+            started.notify_one();
+            let pending: std::task::Poll<Option<Result<ProviderEvent, ProviderError>>> =
+                std::task::Poll::Pending;
+            pending
+        }))
+    }
+}
+
+/// Reports progress and then stays in flight until its caller cancels.
+struct ReportingHoldTool {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for ReportingHoldTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hold_progress".to_owned(),
+            description: "reports progress and waits".to_owned(),
+            parameters: json!({ "type": "object" }),
+        }
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    async fn execute(&self, _call: &ToolCall, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.report_progress(b"partial progress").await;
+        self.started.notify_one();
+        futures_util::future::pending::<()>().await;
+
+        Ok(ToolOutput::text("unreachable"))
+    }
+}
+
+#[tokio::test]
+async fn agent_cancel_wait_keeps_partial_progress_and_cancelled_reason() {
+    // 1. Cancelling a blocked model request ends as Cancelled with no
+    // synthetic error event and no cancellation text.
+    {
+        let started = Arc::new(Notify::new());
+        let agent = Agent::new(
+            Arc::new(BlockedModelProvider {
+                started: Arc::clone(&started),
+            }),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        let (emitter, mut events) = bounded_channel();
+        let cancel = CancellationToken::new();
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("go");
+        let run = agent.run(&mut conversation, &emitter, &cancel);
+        let interrupt = async {
+            started.notified().await;
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run, interrupt)
+        })
+        .await
+        .expect("the blocked model cancel settles");
+
+        assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+        let observed: Vec<AgentEvent> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|record| record.event)).collect();
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. })),
+            "waiting-model cancellation emitted a synthetic error: {observed:?}"
+        );
+        assert!(
+            !format!("{observed:?}").contains("turn cancelled while waiting for the model"),
+            "waiting-model cancellation leaked synthetic text: {observed:?}"
+        );
+        assert!(
+            matches!(
+                observed.last(),
+                Some(AgentEvent::TurnFinished {
+                    reason: TurnFinishReason::Cancelled,
+                    ..
+                })
+            ),
+            "the turn did not finish Cancelled: {observed:?}"
+        );
+        assert_eq!(conversation.messages().len(), 1);
+    }
+
+    // 2. Interrupting a running tool keeps its partial progress and typed
+    // Indeterminate result with no synthetic error event.
+    {
+        let started = Arc::new(Notify::new());
+        let mut registry = ToolRegistry::new();
+        registry.register(ReportingHoldTool {
+            started: Arc::clone(&started),
+        });
+        let provider = ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![call(
+            "call-1",
+            "hold_progress",
+        )])]);
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(registry),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        let (emitter, mut events) = bounded_channel();
+        let cancel = CancellationToken::new();
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("go");
+        let run = agent.run(&mut conversation, &emitter, &cancel);
+        let interrupt = async {
+            started.notified().await;
+            cancel.cancel();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run, interrupt)
+        })
+        .await
+        .expect("the interrupted tool settles");
+        assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+        let observed: Vec<AgentEvent> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|record| record.event)).collect();
+        assert!(
+            observed.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolProgress { call_id, chunk, .. }
+                    if call_id == "call-1" && chunk.contains("partial progress")
+            )),
+            "the partial tool progress was lost: {observed:?}"
+        );
+        let result = observed
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolResult {
+                    call_id, status, ..
+                } if call_id == "call-1" => Some(*status),
+                _ => None,
+            })
+            .expect("the interrupted call has a result");
+        assert_eq!(result, ToolStatus::Indeterminate);
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. })),
+            "tool interruption emitted a synthetic error: {observed:?}"
+        );
+        assert!(matches!(
+            observed.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnFinishReason::Cancelled,
+                ..
+            })
+        ));
+        let stored = conversation
+            .messages()
+            .iter()
+            .flat_map(dx_core::Message::results)
+            .collect::<Vec<_>>();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, ToolStatus::Indeterminate);
+    }
+
+    // 3. A genuine provider error whose message mentions cancellation still
+    // reaches the event stream and the returned error.
+    {
+        let provider = ScriptedProvider::new(vec![vec![Err(ProviderError::Other(
+            "request cancelled upstream".to_owned(),
+        ))]]);
+        let mut harness = harness(provider, Vec::new());
+        harness.conversation.push_user_text("go");
+        let error = harness
+            .run()
+            .await
+            .expect_err("a genuine error stays an error");
+        assert!(matches!(error, AgentError::Provider(_)), "{error:?}");
+        assert!(!matches!(error, AgentError::Cancelled), "{error:?}");
+        let events = harness.drain();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error { message } if message.contains("request cancelled upstream")
+            )),
+            "a real error mentioning cancellation was hidden: {events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::TurnFinished {
+                reason: TurnFinishReason::Error,
+                ..
+            })
+        ));
+    }
+}

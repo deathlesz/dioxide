@@ -12,6 +12,7 @@
 //! absent. A server that demands interactive OAuth fails with an actionable
 //! error naming the variable to set instead.
 
+pub mod admission;
 pub mod client;
 pub mod config;
 pub mod hub;
@@ -19,10 +20,13 @@ pub mod render;
 pub mod tool;
 pub mod transport;
 
+pub use admission::{Admission, Permit};
 pub use config::{
     ConfigError, DEFAULT_STARTUP_TIMEOUT, EnvName, PlanTrust, ServerConfig, Transport,
 };
-pub use hub::{McpHub, ServerState, untrusted_message};
+pub use hub::{
+    Draining, McpHub, PrepareError, PreparedServer, RejectedServer, ServerState, untrusted_message,
+};
 
 /// The model-visible naming scheme. It is owned by `dx-core` so a frontend
 /// can read it without depending on the MCP stack; `dx_mcp::name` stays as

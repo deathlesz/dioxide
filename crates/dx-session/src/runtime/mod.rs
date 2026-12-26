@@ -13,13 +13,15 @@ mod side;
 pub mod stream;
 pub mod subscriptions;
 
-pub use handle::{Prompt, SessionEvents, SessionHandle, StartupInfo, TurnTicket, open};
+pub use handle::{
+    Prompt, SessionEvents, SessionHandle, SkillDelivery, StartupInfo, TurnTicket, open,
+};
 pub use open::{
     Capabilities, IdleWake, OpenOptions, OpenTarget, ResumeRestrictions, Services, SessionError,
 };
 pub use subscriptions::{
-    AgentSnapshot, AgentsSnapshot, ContextSnapshot, ProcessesSnapshot, QueueSnapshot,
-    TasksSnapshot, Versioned,
+    AgentSnapshot, AgentsSnapshot, ContextSnapshot, McpAction, McpActions, McpLifecycle,
+    McpServerRow, McpSnapshot, ProcessesSnapshot, QueueSnapshot, TasksSnapshot, Versioned,
 };
 
 #[cfg(test)]

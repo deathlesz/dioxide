@@ -20,8 +20,8 @@ use dx_core::subagent::{
     SpawnRequest, ToolSelection, WakeOutcome, Worktree, validate_member_name,
 };
 use dx_core::tool::{
-    Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput,
-    ToolSpec,
+    Availability, SpawnContext, Tool, ToolCall, ToolContext, ToolDisplayFacts, ToolEffect,
+    ToolError, ToolOutput, ToolSpec,
 };
 use dx_core::worktree::Worktrees;
 use serde::Deserialize;
@@ -785,6 +785,16 @@ impl Tool for SpawnAgentsTool {
             .iter()
             .map(|child| child.id.as_str().to_owned())
             .collect::<Vec<_>>();
+        let agent_names = started
+            .iter()
+            .filter_map(|child| child.name.clone())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let facts = ToolDisplayFacts {
+            agents: Some(u32::try_from(expanded.len()).unwrap_or(u32::MAX)),
+            agent_names,
+            ..ToolDisplayFacts::default()
+        };
 
         Ok(ToolOutput {
             content: format!(
@@ -796,6 +806,7 @@ impl Tool for SpawnAgentsTool {
             truncated: false,
             metadata: Some(json!({ "agents": ids })),
             images: Vec::new(),
+            facts: Some(facts),
         })
     }
 }
@@ -1209,6 +1220,7 @@ impl Tool for AgentWaitTool {
                 "board_posts": posts.iter().map(|post| post.id).collect::<Vec<_>>(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -1327,6 +1339,7 @@ impl Tool for AgentStatusTool {
                 "working": registry.working(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -1439,6 +1452,7 @@ impl Tool for AgentSteerTool {
             truncated: false,
             metadata: Some(json!({ "agent": agent.as_str() })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -1545,6 +1559,7 @@ impl Tool for AgentRemoveTool {
                 "removed": snapshots.iter().map(|snapshot| snapshot.id.to_string()).collect::<Vec<_>>(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -1670,6 +1685,7 @@ impl Tool for AgentUpdateTool {
                 "reasoning_effort": profile.reasoning_effort.label(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -3129,6 +3145,35 @@ mod tests {
             output.content
         );
         assert_eq!(spawner.started().len(), 1);
+        let facts = output.facts.expect("spawn facts");
+        assert_eq!(
+            facts.agents,
+            Some(2),
+            "a partial failure keeps the attempted batch size"
+        );
+        assert!(facts.agent_names.is_empty(), "only started names are facts");
+    }
+
+    #[tokio::test]
+    async fn spawn_facts_report_the_attempted_batch_and_started_names() {
+        let spawner = FakeSpawner::new();
+        let output = SpawnAgentsTool::new(spawner.clone())
+            .execute(
+                &call(json!({
+                    "agents": [
+                        { "prompt": "one", "name": "worker", "count": 2 },
+                        { "prompt": "two", "name": "solo" }
+                    ]
+                })),
+                &context(),
+            )
+            .await
+            .expect("spawned");
+
+        let facts = output.facts.expect("spawn facts");
+        assert_eq!(facts.agents, Some(3));
+        assert_eq!(facts.agent_names.as_ref(), ["worker-1", "worker-2", "solo"]);
+        assert!(facts.shell.is_none());
     }
 
     /// A spawn spec that still carries the removed `task` field starts the

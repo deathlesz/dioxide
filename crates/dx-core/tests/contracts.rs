@@ -1,5 +1,5 @@
 use dx_core::event::{AgentEvent, InputKind, UsageKind};
-use dx_core::tool::ToolStatus;
+use dx_core::tool::{FileFacts, LineRange, ToolDisplayFacts, ToolStatus};
 use dx_core::usage::Usage;
 use serde_json::json;
 
@@ -50,6 +50,7 @@ fn event_schema_is_stable() {
                 truncated: false,
                 process_id: None,
                 images: Vec::new(),
+                facts: None,
             },
             json!({
                 "type": "tool_result",
@@ -104,6 +105,58 @@ fn event_schema_is_stable() {
 
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn tool_result_facts_are_optional_display_metadata() {
+    let facts = ToolDisplayFacts {
+        workdir: Some("wd-a".to_owned()),
+        files: vec![FileFacts {
+            path: "src/lib.rs".to_owned(),
+            identity: "wd-a:src/lib.rs".to_owned(),
+            read_range: Some(LineRange {
+                first_line: 120,
+                last_line: 184,
+            }),
+            written_lines: None,
+            additions: None,
+            deletions: None,
+        }],
+        agents: None,
+        agent_names: vec!["worker-1".to_owned()].into_boxed_slice(),
+        shell: Some(Box::new(dx_core::tool::ShellFacts {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+        })),
+    };
+    let event = AgentEvent::ToolResult {
+        nested_arguments: None,
+        parent_call_id: None,
+        call_id: "call-1".to_owned(),
+        tool: "read_file".to_owned(),
+        status: ToolStatus::Ok,
+        content: "body".to_owned(),
+        truncated: false,
+        process_id: None,
+        images: Vec::new(),
+        facts: Some(facts),
+    };
+    let encoded = serde_json::to_value(&event).expect("event serializes");
+
+    assert_eq!(encoded["facts"]["workdir"], "wd-a");
+    assert_eq!(encoded["facts"]["files"][0]["path"], "src/lib.rs");
+    assert_eq!(
+        encoded["facts"]["files"][0]["read_range"]["first_line"],
+        120
+    );
+    assert_eq!(encoded["facts"]["files"][0]["read_range"]["last_line"], 184);
+    assert_eq!(encoded["facts"]["agent_names"][0], "worker-1");
+    assert_eq!(encoded["facts"]["shell"]["exit_code"], 0);
+
+    let decoded: AgentEvent = serde_json::from_value(encoded).expect("event deserializes");
+    assert_eq!(decoded, event);
 }
 
 #[test]

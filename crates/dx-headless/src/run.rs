@@ -480,7 +480,10 @@ async fn setup_and_turn(
     }
 
     for name in &run.skills {
-        if let Err(error) = handle.activate_skill(name.clone(), None).await {
+        if let Err(error) = handle
+            .load_skill(dx_core::event::SkillInvocation::new(name.clone(), None))
+            .await
+        {
             return Err(report_setup_error(error));
         }
     }
@@ -737,6 +740,7 @@ mod pump_tests {
                             seq,
                             epoch: 0,
                             turn: None,
+                            identity: None,
                             kind,
                         })
                         .await

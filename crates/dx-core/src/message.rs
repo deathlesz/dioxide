@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::content::{Content, ImageInput};
 use crate::continuation::Continuation;
+use crate::event::SkillInvocation;
 use crate::tool::{ToolCall, ToolResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,18 @@ pub struct Message {
     /// journal record it already read without matching on text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_id: Option<String>,
+    /// The typed user skill invocation this message carries, when dx loaded a
+    /// skill for it. Kept outside the wire content so journal replay never
+    /// infers an invocation from user-provided text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skill_invocation: Option<SkillInvocation>,
+    /// Whether the formatted skill prompt was truncated to the output limit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    skill_truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Message {
@@ -54,6 +67,8 @@ impl Message {
             content,
             source: None,
             delivery_id: None,
+            skill_invocation: None,
+            skill_truncated: false,
         }
     }
 
@@ -91,6 +106,24 @@ impl Message {
         self.source = Some(source);
 
         self
+    }
+
+    /// Record the typed skill invocation this message was formatted for.
+    pub fn with_skill_invocation(mut self, invocation: SkillInvocation, truncated: bool) -> Self {
+        self.skill_invocation = Some(invocation);
+        self.skill_truncated = truncated;
+
+        self
+    }
+
+    /// The typed skill invocation this message carries, when dx loaded one.
+    pub fn skill_invocation(&self) -> Option<&SkillInvocation> {
+        self.skill_invocation.as_ref()
+    }
+
+    /// Whether the formatted skill prompt was truncated to the output limit.
+    pub fn skill_truncated(&self) -> bool {
+        self.skill_truncated
     }
 
     /// How this message entered the conversation, when it was delivered rather
@@ -190,10 +223,24 @@ impl Message {
 ///
 /// The journal records each message, and resuming a session replays those
 /// records back into this type.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Conversation {
     messages: Vec<Message>,
+    /// Turn that recorded each message, when known. Journal replay restores
+    /// it alongside the message so a display projection can identify the row
+    /// within its turn. It never travels to a provider and is not serialized
+    /// with the conversation itself.
+    #[serde(skip)]
+    turns: Vec<u64>,
 }
+
+impl PartialEq for Conversation {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages
+    }
+}
+
+impl Eq for Conversation {}
 
 impl Conversation {
     pub fn new() -> Self {
@@ -204,17 +251,41 @@ impl Conversation {
         &self.messages
     }
 
-    pub fn push(&mut self, message: Message) {
+    /// Turn numbers recorded alongside the messages, if the conversation was
+    /// rebuilt from a journal or filled by an agent.
+    pub fn message_turns(&self) -> &[u64] {
+        &self.turns
+    }
+
+    /// The turn recorded for the message at `index`, or zero when unknown.
+    pub fn turn_at(&self, index: usize) -> u64 {
+        self.turns.get(index).copied().unwrap_or(0)
+    }
+
+    /// Append a message while preserving the turn of the caller recording it.
+    pub fn push_at_turn(&mut self, message: Message, turn: u64) {
+        while self.turns.len() < self.messages.len() {
+            self.turns.push(0);
+        }
         self.messages.push(message);
+        self.turns.push(turn);
+    }
+
+    pub fn push(&mut self, message: Message) {
+        self.push_at_turn(message, 0);
     }
 
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.turns.clear();
     }
 
     /// Keep only the first `len` messages.
     pub fn truncate(&mut self, len: usize) {
         self.messages.truncate(len);
+        if self.turns.len() > len {
+            self.turns.truncate(len);
+        }
     }
 
     pub fn push_user_text(&mut self, text: impl Into<String>) {

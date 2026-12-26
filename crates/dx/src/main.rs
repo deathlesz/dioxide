@@ -1571,15 +1571,27 @@ fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
         total_u64_label(&totals.output_tokens),
         usage_cost_label(totals)
     );
+    let _ = writeln!(
+        text,
+        "Cache read {} / Cache write {} tokens",
+        total_u64_label(&totals.cache_read_tokens),
+        total_u64_label(&totals.cache_write_tokens)
+    );
     let unknown_input = totals
         .logical_requests
         .saturating_sub(totals.input_tokens.known());
+    let unknown_cache_read = totals
+        .logical_requests
+        .saturating_sub(totals.cache_read_tokens.known());
+    let unknown_cache_write = totals
+        .logical_requests
+        .saturating_sub(totals.cache_write_tokens.known());
     let unknown_cost = usage_unknown_cost_count(totals);
 
-    if unknown_input > 0 || unknown_cost > 0 {
+    if unknown_input > 0 || unknown_cache_read > 0 || unknown_cache_write > 0 || unknown_cost > 0 {
         let _ = writeln!(
             text,
-            "partial: {unknown_input} request(s) with unknown input, {unknown_cost} with unknown cost"
+            "partial: {unknown_input} request(s) with unknown input, {unknown_cost} with unknown cost, {unknown_cache_read} with unknown cache read, {unknown_cache_write} with unknown cache write"
         );
     }
 
@@ -1589,11 +1601,13 @@ fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
         for row in &snapshot.by_model {
             let _ = writeln!(
                 text,
-                "  {}\t{} requests\t{}/{}\t{}",
+                "  {}\t{} requests\t{}/{}\tCache read {} / Cache write {}\t{}",
                 terminal_safe_line(&row.model),
                 row.totals.logical_requests,
                 total_u64_label(&row.totals.input_tokens),
                 total_u64_label(&row.totals.output_tokens),
+                total_u64_label(&row.totals.cache_read_tokens),
+                total_u64_label(&row.totals.cache_write_tokens),
                 usage_cost_label(&row.totals)
             );
         }
@@ -1630,7 +1644,7 @@ fn usage_unknown_cost_count(totals: &dx_core::metrics::UsageTotalsV1) -> u64 {
 
 fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
     if totals.logical_requests == 0 {
-        return "$0".to_owned();
+        return dx_core::usage::format_usd(dx_core::usage::Decimal::zero());
     }
 
     let sources = [
@@ -1650,7 +1664,11 @@ fn usage_cost_label(totals: &dx_core::metrics::UsageTotalsV1) -> String {
         }
 
         if let Some(value) = total.value() {
-            parts.push(format!("{} ${}", source.as_str(), value.render()));
+            parts.push(format!(
+                "{} {}",
+                source.as_str(),
+                dx_core::usage::format_usd(value)
+            ));
         }
     }
 
@@ -1697,9 +1715,9 @@ mod usage_text_tests {
 
         let label = usage_cost_label(&totals);
 
-        assert!(label.contains("reported_usd $0.00042"), "{label}");
-        assert!(label.contains("go_allowance $0.0001"), "{label}");
-        assert!(label.contains("go_list_cost_fallback $0.0002"), "{label}");
+        assert!(label.contains("reported_usd <$0.01"), "{label}");
+        assert!(label.contains("go_allowance <$0.01"), "{label}");
+        assert!(label.contains("go_list_cost_fallback <$0.01"), "{label}");
         assert!(label.contains("legacy_unknown $0.75"), "{label}");
         assert!(label.ends_with("(partial)"), "{label}");
     }
@@ -1716,7 +1734,7 @@ mod usage_text_tests {
             .record(ChargeSource::ReportedUsd, Decimal::parse("0.1"));
         partial.charges.record(ChargeSource::ReportedUsd, None);
 
-        assert_eq!(usage_cost_label(&partial), "reported_usd $0.1 (partial)");
+        assert_eq!(usage_cost_label(&partial), "reported_usd $0.10 (partial)");
 
         let mut unknown = UsageTotalsV1 {
             logical_requests: 1,
@@ -1730,7 +1748,72 @@ mod usage_text_tests {
 
     #[test]
     fn metrics_export_text_zero_requests_keeps_the_currency_unit() {
-        assert_eq!(usage_cost_label(&UsageTotalsV1::default()), "$0");
+        assert_eq!(usage_cost_label(&UsageTotalsV1::default()), "$0.00");
+    }
+
+    #[test]
+    fn human_usage_report_shows_cache_read_and_write_separately() {
+        use dx_core::usage::Total;
+
+        use super::render_usage_text;
+
+        let mut totals = UsageTotalsV1 {
+            logical_requests: 2,
+            ..UsageTotalsV1::default()
+        };
+
+        for _ in 0..2 {
+            totals.input_tokens.record(Some(60));
+            totals.output_tokens.record(Some(15));
+        }
+
+        let mut snapshot = dx_core::metrics::UsageSnapshotV1 {
+            schema_version: dx_core::metrics::SCHEMA_VERSION,
+            scope: dx_core::metrics::UsageScope::AllTime,
+            coverage: dx_core::metrics::Coverage::default(),
+            totals,
+            by_model: Vec::new(),
+            by_agent: Vec::new(),
+            by_role: Default::default(),
+            by_purpose: Vec::new(),
+            tools: Vec::new(),
+            performance: Default::default(),
+            context_estimates: Default::default(),
+            trends: Default::default(),
+        };
+
+        snapshot.totals.cache_read_tokens.record(Some(64));
+        snapshot.totals.cache_read_tokens.record(None);
+        snapshot.totals.cache_write_tokens.record(Some(16));
+        snapshot.totals.cache_write_tokens.record(Some(4));
+
+        let text = render_usage_text(&snapshot);
+
+        assert!(
+            text.contains("Cache read 64+ / Cache write 20 tokens"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "partial: 0 request(s) with unknown input, 2 with unknown cost, 1 with unknown cache read, 0 with unknown cache write"
+            ),
+            "{text}"
+        );
+
+        let mut unknown = snapshot.clone();
+
+        unknown.totals.cache_read_tokens = Total::default();
+        unknown.totals.cache_read_tokens.record(None);
+        unknown.totals.cache_read_tokens.record(None);
+        unknown.totals.cache_write_tokens = Total::default();
+        unknown.totals.cache_write_tokens.record(None);
+        unknown.totals.cache_write_tokens.record(None);
+        let text = render_usage_text(&unknown);
+
+        assert!(
+            text.contains("Cache read unknown / Cache write unknown tokens"),
+            "{text}"
+        );
     }
 }
 

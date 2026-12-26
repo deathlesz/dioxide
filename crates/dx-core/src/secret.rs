@@ -5,19 +5,28 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
-/// Environment variables that hold provider credentials.
+/// Environment variables that hold provider credentials or private account ids.
 ///
 /// Shell commands, plan-mode sandboxes, browser helpers, and MCP `pass_env`
-/// all withhold these names from one list, so a new provider credential cannot
-/// leave one of those surfaces behind.
+/// all withhold matching names from one rule, so a new provider credential
+/// cannot leave one of those surfaces behind.
 pub const CREDENTIAL_VARIABLES: &[&str] = &[
     "OPENROUTER_API_KEY",
     "OPENCODE_GO_API_KEY",
     "LITELLM_API_KEY",
     "OPENAI_API_KEY",
-    "DX_CHATGPT_USAGE_TOKEN",
     "DX_CHATGPT_ACCOUNT_ID",
 ];
+
+/// Whether `name` is a credential variable that must not reach an untrusted
+/// environment.
+///
+/// Besides the exact names, every `DX_CHATGPT_*_TOKEN` variable is protected
+/// so a provider-specific token cannot be introduced without updating a list.
+pub fn is_credential_variable(name: &str) -> bool {
+    CREDENTIAL_VARIABLES.contains(&name)
+        || (name.starts_with("DX_CHATGPT_") && name.ends_with("_TOKEN"))
+}
 
 /// Redacts formatting and wipes its allocation on drop. Serialization is
 /// intentionally unredacted for the credential store; never serialize for logs.
@@ -58,7 +67,7 @@ impl fmt::Display for Secret {
 
 #[cfg(test)]
 mod tests {
-    use super::Secret;
+    use super::{Secret, is_credential_variable};
 
     /// A credential long enough that any accidental release is unmistakable.
     const VALUE: &str = "sk-or-very-secret-0123456789";
@@ -69,6 +78,30 @@ mod tests {
     struct SignIn {
         account: &'static str,
         token: Secret,
+    }
+
+    #[test]
+    fn credential_predicate_covers_exact_and_namespace_names() {
+        for name in [
+            "OPENROUTER_API_KEY",
+            "OPENCODE_GO_API_KEY",
+            "LITELLM_API_KEY",
+            "OPENAI_API_KEY",
+            "DX_CHATGPT_ACCOUNT_ID",
+            "DX_CHATGPT_SAMPLE_TOKEN",
+        ] {
+            assert!(is_credential_variable(name), "{name}");
+        }
+
+        for name in [
+            "PATH",
+            "DX_CHATGPT_SAMPLE_ACCOUNT",
+            "DX_CHATGPT_SAMPLE_KEY",
+            "MY_DX_CHATGPT_SAMPLE_TOKEN",
+            "OPENAI_API_KEY_EXTRA",
+        ] {
+            assert!(!is_credential_variable(name), "{name}");
+        }
     }
 
     #[test]

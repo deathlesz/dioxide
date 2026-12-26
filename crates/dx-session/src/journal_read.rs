@@ -209,11 +209,28 @@ fn each_reader_decides_for_itself_whether_a_message_is_a_prompt() {
 
     for case in cases {
         let case_fixture = Case::new();
+        let user_record = if case.name == "loaded skill wrapper" {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "v": 1,
+                    "at": 1_001,
+                    "kind": "message",
+                    "message": {
+                        "role": case.role,
+                        "content": [{ "kind": "text", "text": case.text }],
+                        "skill_invocation": { "name": "review", "value": null },
+                    },
+                })
+            )
+        } else {
+            record(1_001, case.role, case.text)
+        };
 
         case_fixture.write(&format!(
             "{}{}{}",
             header(case_fixture.id().as_str(), &case_fixture.project),
-            record(1_001, case.role, case.text),
+            user_record,
             record(1_002, "assistant", "the needle is fine"),
         ));
 

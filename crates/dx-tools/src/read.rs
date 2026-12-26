@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dx_core::tool::{
-    Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec, truncate_output,
+    LineRange, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec,
+    truncate_output,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -102,6 +103,7 @@ impl Tool for ReadFileTool {
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
 
         let path = paths::resolve(&ctx.launch_dir, &args.path);
+        let scope = paths::PathScope::from_context(ctx);
         let attachments = Arc::clone(&self.attachments);
         let max_image_encoded_bytes = ctx.max_image_encoded_bytes;
         let max_output_bytes = ctx.max_output_bytes;
@@ -116,6 +118,7 @@ impl Tool for ReadFileTool {
                 max_image_encoded_bytes,
                 max_output_bytes,
                 &*attachments,
+                &scope,
             )
         })
         .await
@@ -128,6 +131,7 @@ fn read(
     max_image_encoded_bytes: usize,
     max_output_bytes: usize,
     attachments: &dyn AttachmentStore,
+    scope: &paths::PathScope,
 ) -> Result<ToolOutput, ToolError> {
     if path.is_dir() {
         return Err(ToolError::Failed(format!(
@@ -139,7 +143,7 @@ fn read(
     if args.byte_offset.is_none()
         && args.start_line.is_none()
         && args.end_line.is_none()
-        && let Some(image) = read_image(path, max_image_encoded_bytes, attachments)?
+        && let Some(image) = read_image(path, max_image_encoded_bytes, attachments, scope)?
     {
         return Ok(image);
     }
@@ -151,20 +155,39 @@ fn read(
             ));
         }
 
-        return read_bytes(path, offset, max_output_bytes);
+        return read_bytes(path, offset, max_output_bytes, scope);
     }
 
-    read_lines(path, args, max_output_bytes)
+    read_lines(path, args, max_output_bytes, scope)
 }
 
 /// Room reserved for continuation and line-ending notes inside the configured
 /// output limit. With the default limit the read budget remains [`MAX_BYTES`].
 const NOTE_RESERVE: usize = 512;
 
-/// Content bytes a read may return inside the configured output limit.
+/// Bytes `truncate_output` appends when clipping to the configured limit.
+///
+/// Reserving them for line reads keeps every complete content line the read
+/// represented from being cut by that final clip, so the reported range
+/// matches what is shown. Byte-offset reads keep their existing capacity.
+const TRUNCATE_NOTE_RESERVE: usize = "\n(truncated to fit the output limit)".len();
+
+/// Content bytes a byte-offset read may return inside the output limit.
 fn content_budget(max_output_bytes: usize) -> usize {
     let limit = max_output_bytes.max(1);
     let reserve = NOTE_RESERVE.min(limit / 2);
+
+    (limit - reserve).min(MAX_BYTES)
+}
+
+/// Content bytes a line read may return inside the output limit.
+fn line_content_budget(max_output_bytes: usize) -> usize {
+    let limit = max_output_bytes.max(1);
+    let mut reserve = NOTE_RESERVE.min(limit / 2);
+
+    if limit > TRUNCATE_NOTE_RESERVE {
+        reserve = reserve.max(TRUNCATE_NOTE_RESERVE);
+    }
 
     (limit - reserve).min(MAX_BYTES)
 }
@@ -179,6 +202,7 @@ fn read_image(
     path: &Path,
     max_encoded_bytes: usize,
     attachments: &dyn AttachmentStore,
+    scope: &paths::PathScope,
 ) -> Result<Option<ToolOutput>, ToolError> {
     let mut file = open(path)?;
     let mut bytes = Vec::new();
@@ -231,11 +255,14 @@ fn read_image(
         "image": true,
     });
 
+    let facts = scope.facts(vec![scope.file(path)]);
+
     Ok(Some(ToolOutput {
         content: caption,
         truncated: false,
         metadata: Some(metadata),
         images: vec![image],
+        facts: Some(facts),
     }))
 }
 
@@ -243,9 +270,10 @@ fn read_lines(
     path: &Path,
     args: &ReadArgs,
     max_output_bytes: usize,
+    scope: &paths::PathScope,
 ) -> Result<ToolOutput, ToolError> {
     let file = open(path)?;
-    let budget = content_budget(max_output_bytes);
+    let budget = line_content_budget(max_output_bytes);
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut offset = 0_usize;
@@ -435,6 +463,17 @@ fn read_lines(
     }
 
     let next_line = (truncated && written > 0).then_some(start + written);
+    let mut file = scope.file(path);
+    if written > 0 {
+        let first_line = u32::try_from(start).unwrap_or(u32::MAX);
+        let last_line =
+            u32::try_from(start.saturating_add(written.saturating_sub(1))).unwrap_or(u32::MAX);
+        file.read_range = Some(LineRange {
+            first_line,
+            last_line,
+        });
+    }
+    let facts = scope.facts(vec![file]);
     let metadata = json!({
         "path": path.display().to_string(),
         "start_line": start,
@@ -453,6 +492,7 @@ fn read_lines(
         truncated,
         metadata: Some(metadata),
         images: Vec::new(),
+        facts: Some(facts),
     })
 }
 
@@ -486,6 +526,7 @@ fn read_bytes(
     path: &Path,
     offset: usize,
     max_output_bytes: usize,
+    scope: &paths::PathScope,
 ) -> Result<ToolOutput, ToolError> {
     let mut file = open(path)?;
     let file_bytes = file
@@ -501,6 +542,8 @@ fn read_bytes(
     }
 
     if offset == file_bytes {
+        let facts = scope.facts(vec![scope.file(path)]);
+
         return Ok(ToolOutput {
             content: String::new(),
             truncated: false,
@@ -514,6 +557,7 @@ fn read_bytes(
                 "next_byte_offset": Value::Null,
             })),
             images: Vec::new(),
+            facts: Some(facts),
         });
     }
 
@@ -572,6 +616,8 @@ fn read_bytes(
         truncated = true;
     }
 
+    let facts = scope.facts(vec![scope.file(path)]);
+
     Ok(ToolOutput {
         content,
         truncated,
@@ -585,6 +631,7 @@ fn read_bytes(
             "next_byte_offset": truncated.then_some(next),
         })),
         images: Vec::new(),
+        facts: Some(facts),
     })
 }
 

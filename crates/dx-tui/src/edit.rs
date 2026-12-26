@@ -150,6 +150,12 @@ impl Editor {
         &self.text
     }
 
+    /// Whether two editors hold the same draft content and pending images,
+    /// ignoring cursor, kill ring, and removal bookkeeping.
+    pub(crate) fn same_draft(&self, other: &Self) -> bool {
+        self.text == other.text && self.attachments == other.attachments
+    }
+
     /// The typed text with every inline image token removed.
     pub fn typed_text(&self) -> String {
         let mut typed = String::with_capacity(self.text.len());
@@ -196,10 +202,35 @@ impl Editor {
     /// Restore a refused submission without discarding intervening edits. Insert
     /// tokens by identity so their displayed numbers cannot collide.
     pub(crate) fn prepend_draft(&mut self, draft: Self) {
-        if self.is_empty() {
+        // A cleared command keeps its pending images attached while the text is
+        // gone. Restoring with no intervening typed text replaces that shell
+        // with the saved draft so token positions and labels stay exact.
+        if self.typed_text().is_empty()
+            && self
+                .attachments
+                .iter()
+                .all(|token| draft.attachments.iter().any(|saved| saved.id == token.id))
+        {
             *self = draft;
             return;
         }
+
+        // Preserved tokens from the cleared command are rebuilt by the draft;
+        // removing them first prevents duplicate tokens and new [image #N]
+        // numbers when new typed text exists beside them. These removals are
+        // internal bookkeeping: the same identities are reinserted below and
+        // must not reach the driver as AttachmentRemoved events.
+        let preserved: Vec<String> = self
+            .attachments
+            .iter()
+            .filter(|token| draft.attachments.iter().any(|saved| saved.id == token.id))
+            .map(|token| token.id.clone())
+            .collect();
+        let recorded = self.removed.len();
+        for id in preserved {
+            self.remove_attachment(&id);
+        }
+        self.removed.truncate(recorded);
 
         self.set_cursor(0);
         let mut start = 0;
@@ -1267,5 +1298,52 @@ mod tests {
             Some(Edit::Insert('b'))
         );
         assert_eq!(binding(&key(KeyCode::Char('e'), alt)), None);
+    }
+
+    #[test]
+    fn prepending_a_draft_does_not_duplicate_preserved_tokens() {
+        let mut saved = Editor::new();
+        saved.insert_str("/swarm finish");
+        saved.insert_attachment("/state/one.png");
+
+        // A cleared command keeps its pending token while the typed command is
+        // gone; restoring replaces that shell with the exact saved draft.
+        let mut cleared = Editor::new();
+        cleared.insert_attachment("/state/one.png");
+        assert_eq!(cleared.typed_text(), "");
+        cleared.prepend_draft(saved.clone());
+        assert_eq!(cleared.as_str(), "/swarm finish[image #1]");
+        assert_eq!(cleared.typed_text(), "/swarm finish");
+        assert_eq!(cleared.attachments().len(), 1);
+        assert_eq!(cleared.attachments()[0].label, 1);
+        assert!(!cleared.as_str().contains("[image #2]"));
+        assert!(
+            cleared.take_removed_attachments().is_empty(),
+            "restoring a preserved token recorded its removal"
+        );
+
+        // New typed text is preserved after the restored draft, and the
+        // preserved token is rebuilt once rather than duplicated.
+        let mut edited = Editor::new();
+        edited.insert_attachment("/state/one.png");
+        edited.set_text("typed after");
+        assert_eq!(edited.as_str(), "[image #1]typed after");
+        edited.prepend_draft(saved);
+        assert_eq!(edited.as_str(), "/swarm finish[image #1]\ntyped after");
+        assert_eq!(edited.typed_text(), "/swarm finish\ntyped after");
+        assert_eq!(edited.attachments().len(), 1);
+        assert_eq!(edited.attachments()[0].label, 1);
+        assert!(!edited.as_str().contains("[image #2]"));
+        assert!(
+            edited.take_removed_attachments().is_empty(),
+            "prepending recorded the preserved token as removed"
+        );
+
+        // A cursor-only edit and a following insertion still own the image.
+        assert!(!edited.apply(Edit::Left));
+        assert!(edited.take_removed_attachments().is_empty());
+        assert!(edited.apply(Edit::Insert('x')));
+        assert!(edited.take_removed_attachments().is_empty());
+        assert_eq!(edited.attachments().len(), 1);
     }
 }

@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use dx_core::tool::{
+    Tool, ToolCall, ToolContext, ToolDisplayFacts, ToolEffect, ToolError, ToolOutput, ToolSpec,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -49,14 +51,21 @@ impl Tool for WriteFileTool {
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         let path = paths::resolve(&ctx.launch_dir, &args.path);
         let project_root = ctx.project_root.clone();
+        let scope = paths::PathScope::from_context(ctx);
+        let facts = scope.facts(vec![scope.file(&path)]);
 
         // The write is blocking filesystem work, so it runs off the runtime and a
         // cancelled call reports as indeterminate instead of pinning a worker.
-        blocking(move || write(&path, &project_root, args)).await
+        blocking(move || write(&path, &project_root, args, facts)).await
     }
 }
 
-fn write(path: &Path, project_root: &Path, args: WriteArgs) -> Result<ToolOutput, ToolError> {
+fn write(
+    path: &Path,
+    project_root: &Path,
+    args: WriteArgs,
+    mut facts: ToolDisplayFacts,
+) -> Result<ToolOutput, ToolError> {
     if path.is_dir() {
         return Err(ToolError::Failed(format!(
             "{} is a directory",
@@ -79,6 +88,10 @@ fn write(path: &Path, project_root: &Path, args: WriteArgs) -> Result<ToolOutput
 
     let bytes = args.content.len();
     let action = if existed { "replaced" } else { "created" };
+    let written_lines = u32::try_from(args.content.lines().count()).unwrap_or(u32::MAX);
+    if let Some(file) = facts.files.first_mut() {
+        file.written_lines = Some(written_lines);
+    }
 
     Ok(ToolOutput {
         content: format!(
@@ -92,5 +105,6 @@ fn write(path: &Path, project_root: &Path, args: WriteArgs) -> Result<ToolOutput
             "created": !existed,
         })),
         images: Vec::new(),
+        facts: Some(facts),
     })
 }

@@ -39,6 +39,10 @@ pub struct LedgerEntry {
     pub input_tokens: Option<u64>,
     #[serde(default)]
     pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     #[serde(default)]
     pub cost_usd: Option<String>,
     /// Provenance of the recorded cost; absent on old ledger lines, which are
@@ -61,6 +65,23 @@ impl LedgerEntry {
     }
 }
 
+/// The same identity without cache fields, for matching an older ledger line
+/// that predates cache persistence against its journal projection.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LegacyRecordIdentity<'a> {
+    v: u64,
+    session_id: &'a str,
+    request_id: &'a str,
+    generation_id: Option<&'a str>,
+    model: &'a str,
+    agent: &'a str,
+    kind: &'a str,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<&'a str>,
+    charge_source: Option<ChargeSource>,
+}
+
 /// The fields that identify one journal record, borrowed from a ledger line.
 ///
 /// A rebuild's journal scan and an append that waited on the writer lock both
@@ -79,6 +100,8 @@ pub(crate) struct RecordIdentity<'a> {
     kind: &'a str,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     cost_usd: Option<&'a str>,
     charge_source: Option<ChargeSource>,
 }
@@ -95,8 +118,28 @@ impl<'a> From<&'a LedgerEntry> for RecordIdentity<'a> {
             kind: &entry.kind,
             input_tokens: entry.input_tokens,
             output_tokens: entry.output_tokens,
+            cache_read_tokens: entry.cache_read_tokens,
+            cache_write_tokens: entry.cache_write_tokens,
             cost_usd: entry.cost_usd.as_deref(),
             charge_source: entry.charge_source,
+        }
+    }
+}
+
+impl<'a> RecordIdentity<'a> {
+    pub(crate) fn without_cache(&self) -> LegacyRecordIdentity<'a> {
+        LegacyRecordIdentity {
+            v: self.v,
+            session_id: self.session_id,
+            request_id: self.request_id,
+            generation_id: self.generation_id,
+            model: self.model,
+            agent: self.agent,
+            kind: self.kind,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cost_usd: self.cost_usd,
+            charge_source: self.charge_source,
         }
     }
 }
@@ -118,9 +161,13 @@ pub struct UsageTotals {
     pub requests: u64,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     pub cost_usd: Decimal,
     pub unknown_input: u64,
     pub unknown_output: u64,
+    pub unknown_cache_read: u64,
+    pub unknown_cache_write: u64,
     pub unknown_cost: u64,
     pub merged_records: u64,
     pub duplicate_generations: u64,
@@ -134,9 +181,13 @@ impl Default for UsageTotals {
             requests: 0,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
             cost_usd: Decimal::zero(),
             unknown_input: 0,
             unknown_output: 0,
+            unknown_cache_read: 0,
+            unknown_cache_write: 0,
             unknown_cost: 0,
             merged_records: 0,
             duplicate_generations: 0,
@@ -159,6 +210,24 @@ impl UsageTotals {
     pub fn output_label(&self) -> String {
         match self.output_tokens {
             Some(value) if self.unknown_output == 0 => value.to_string(),
+            Some(value) => format!("{value}+"),
+            None => "unknown".to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cache_read_label(&self) -> String {
+        match self.cache_read_tokens {
+            Some(value) if self.unknown_cache_read == 0 => value.to_string(),
+            Some(value) => format!("{value}+"),
+            None => "unknown".to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cache_write_label(&self) -> String {
+        match self.cache_write_tokens {
+            Some(value) if self.unknown_cache_write == 0 => value.to_string(),
             Some(value) => format!("{value}+"),
             None => "unknown".to_owned(),
         }
@@ -461,6 +530,16 @@ pub(crate) fn merge_entry(existing: &mut LedgerEntry, incoming: &LedgerEntry) ->
         changed = true;
     }
 
+    if existing.cache_read_tokens.is_none() {
+        existing.cache_read_tokens = incoming.cache_read_tokens;
+        changed = true;
+    }
+
+    if existing.cache_write_tokens.is_none() {
+        existing.cache_write_tokens = incoming.cache_write_tokens;
+        changed = true;
+    }
+
     if existing.cost_usd.is_none() {
         existing.cost_usd.clone_from(&incoming.cost_usd);
         changed = true;
@@ -544,6 +623,8 @@ pub(crate) fn request_totals(entry: &LedgerEntry) -> UsageTotals {
         requests: 1,
         input_tokens: entry.input_tokens,
         output_tokens: entry.output_tokens,
+        cache_read_tokens: entry.cache_read_tokens,
+        cache_write_tokens: entry.cache_write_tokens,
         ..UsageTotals::default()
     };
 
@@ -553,6 +634,14 @@ pub(crate) fn request_totals(entry: &LedgerEntry) -> UsageTotals {
 
     if entry.output_tokens.is_none() {
         totals.unknown_output = 1;
+    }
+
+    if entry.cache_read_tokens.is_none() {
+        totals.unknown_cache_read = 1;
+    }
+
+    if entry.cache_write_tokens.is_none() {
+        totals.unknown_cache_write = 1;
     }
 
     if let Some(cost) = &entry.cost_usd {
@@ -576,9 +665,13 @@ fn add_totals(target: &mut UsageTotals, value: &UsageTotals) {
     target.requests += value.requests;
     target.input_tokens = add_optional(target.input_tokens, value.input_tokens);
     target.output_tokens = add_optional(target.output_tokens, value.output_tokens);
+    target.cache_read_tokens = add_optional(target.cache_read_tokens, value.cache_read_tokens);
+    target.cache_write_tokens = add_optional(target.cache_write_tokens, value.cache_write_tokens);
     target.cost_usd = target.cost_usd.plus(value.cost_usd);
     target.unknown_input += value.unknown_input;
     target.unknown_output += value.unknown_output;
+    target.unknown_cache_read += value.unknown_cache_read;
+    target.unknown_cache_write += value.unknown_cache_write;
     target.unknown_cost += value.unknown_cost;
     target.charges.merge(&value.charges);
 }
@@ -622,6 +715,8 @@ pub(crate) fn entry_from_usage(
         kind: kind.to_owned(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
         cost_usd: usage.cost_usd.clone(),
         charge_source: usage.charge_source,
         recorded_at,
@@ -747,6 +842,8 @@ mod tests {
             kind: "turn".to_owned(),
             input_tokens: input,
             output_tokens: Some(2),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
             cost_usd: cost.map(str::to_owned),
             charge_source: None,
             recorded_at: 0,
@@ -1136,5 +1233,147 @@ mod tests {
         assert!(rebuilt.contains(&stale));
         assert!(rebuilt.iter().any(|entry| entry.request_id == "r1"));
         assert_eq!(ledger.entries().expect("entries"), rebuilt);
+    }
+    #[test]
+    fn ledger_entries_persist_cache_and_merge_old_lines() {
+        let legacy: LedgerEntry = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "session_id": "session",
+            "request_id": "old",
+            "model": "model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cost_usd": "0.25",
+            "recorded_at": 1
+        }))
+        .expect("legacy ledger line");
+
+        assert_eq!(legacy.cache_read_tokens, None);
+        assert_eq!(legacy.cache_write_tokens, None);
+        let encoded = serde_json::to_value(&legacy).expect("legacy line encodes");
+
+        assert!(encoded.get("cache_read_tokens").is_none());
+        assert!(encoded.get("cache_write_tokens").is_none());
+
+        let mut cached = entry("cache", Some("gen-cache"), Some(10), Some("0.25"));
+        cached.cache_read_tokens = Some(64);
+        cached.cache_write_tokens = Some(16);
+        let encoded = serde_json::to_value(&cached).expect("cached line encodes");
+
+        assert_eq!(encoded["cache_read_tokens"], serde_json::json!(64));
+        assert_eq!(encoded["cache_write_tokens"], serde_json::json!(16));
+
+        let decoded: LedgerEntry = serde_json::from_value(encoded).expect("cached line decodes");
+
+        assert_eq!(decoded.cache_read_tokens, Some(64));
+        assert_eq!(decoded.cache_write_tokens, Some(16));
+
+        // A repeated partial record fills only the cache fields it knows.
+        let mut existing = entry("merge", Some("gen-merge"), Some(10), None);
+        let mut incoming = entry("merge", Some("gen-merge"), None, Some("0.25"));
+        incoming.cache_read_tokens = Some(64);
+        incoming.cache_write_tokens = Some(16);
+
+        assert!(super::merge_entry(&mut existing, &incoming));
+        assert_eq!(existing.cache_read_tokens, Some(64));
+        assert_eq!(existing.cache_write_tokens, Some(16));
+        assert_eq!(existing.input_tokens, Some(10));
+        assert_eq!(existing.cost_usd.as_deref(), Some("0.25"));
+
+        let mut later = entry("merge", Some("gen-merge"), None, None);
+        later.cache_read_tokens = Some(99);
+        later.cache_write_tokens = Some(99);
+
+        super::merge_entry(&mut existing, &later);
+        assert_eq!(existing.cache_read_tokens, Some(64));
+        assert_eq!(existing.cache_write_tokens, Some(16));
+        assert_eq!(existing.input_tokens, Some(10));
+        assert_eq!(existing.cost_usd.as_deref(), Some("0.25"));
+
+        let summary = summarize(&[cached, entry("partial", None, Some(5), None)]);
+
+        assert_eq!(summary.totals.cache_read_tokens, Some(64));
+        assert_eq!(summary.totals.cache_write_tokens, Some(16));
+        assert_eq!(summary.totals.unknown_cache_read, 1);
+        assert_eq!(summary.totals.unknown_cache_write, 1);
+        assert_eq!(summary.totals.cache_read_label(), "64+");
+        assert_eq!(summary.totals.cache_write_label(), "16+");
+
+        let unknown = summarize(&[entry("unknown", None, Some(1), None)]);
+
+        assert_eq!(unknown.totals.cache_read_tokens, None);
+        assert_eq!(unknown.totals.cache_write_tokens, None);
+        assert_eq!(unknown.totals.cache_read_label(), "unknown");
+        assert_eq!(unknown.totals.cache_write_label(), "unknown");
+        assert_eq!(unknown.totals.unknown_cache_read, 1);
+        assert_eq!(unknown.totals.unknown_cache_write, 1);
+    }
+
+    #[tokio::test]
+    async fn usage_ledger_rebuild_preserves_cache_tokens() {
+        let (_dir, paths) = state();
+        let session = session();
+        let mut record = usage_record("r-cache", Some(120), Some(30), Some("0.42"));
+        record.usage.cache_read_tokens = Some(64);
+        record.usage.cache_write_tokens = Some(16);
+        journal(&paths, &session, std::slice::from_ref(&record));
+
+        let ledger = UsageLedger::open(&paths);
+
+        ledger.append(&session, &record).await.expect("append");
+        let appended = ledger.entries().expect("entries");
+
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0].cache_read_tokens, Some(64));
+        assert_eq!(appended[0].cache_write_tokens, Some(16));
+        let line = &ledger_lines(&paths)[0];
+
+        assert!(line.contains("\"cache_read_tokens\":64"), "{line}");
+        assert!(line.contains("\"cache_write_tokens\":16"), "{line}");
+
+        // A line written before cache persistence has no cache fields; a
+        // rebuild must replace it with the journal projection, not duplicate it.
+        let old_line = serde_json::json!({
+            "v": 1,
+            "session_id": "session",
+            "request_id": "r-cache",
+            "generation_id": "r-cache-generation",
+            "model": "test/model",
+            "agent": "root",
+            "kind": "turn",
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "cost_usd": "0.42",
+            "recorded_at": 0
+        });
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(paths.usage_ledger())
+                .expect("ledger append");
+            writeln!(file, "{old_line}").expect("old line");
+        }
+        assert_eq!(ledger_lines(&paths).len(), 2);
+
+        let rebuilt = ledger.rebuild(&paths).expect("rebuild");
+        let entries = ledger.entries().expect("entries");
+
+        assert_eq!(entries, rebuilt);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].cache_read_tokens, Some(64));
+        assert_eq!(entries[0].cache_write_tokens, Some(16));
+
+        let summary = summarize(&entries);
+
+        assert_eq!(summary.totals.requests, 1);
+        assert_eq!(summary.totals.cache_read_tokens, Some(64));
+        assert_eq!(summary.totals.cache_write_tokens, Some(16));
+        assert_eq!(summary.totals.unknown_cache_read, 0);
+        assert_eq!(summary.totals.unknown_cache_write, 0);
+        assert_eq!(summary.totals.cache_read_label(), "64");
+        assert_eq!(summary.totals.cache_write_label(), "16");
     }
 }

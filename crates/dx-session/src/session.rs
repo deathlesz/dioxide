@@ -90,7 +90,23 @@ impl std::fmt::Display for SessionId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInput {
     pub id: String,
+    /// The authoritative prepared message this entry will run.
     pub text: String,
+    /// The typed skill invocation this entry will run, when it carries one.
+    /// Kept beside the prepared text so pending UI and dequeue show the
+    /// compact invocation without rewriting what the model receives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<dx_core::event::SkillActivation>,
+}
+
+impl QueuedInput {
+    /// The compact label pending UI and dequeue expose for this entry.
+    pub fn label(&self) -> String {
+        self.skill
+            .as_ref()
+            .map(dx_core::event::SkillActivation::label)
+            .unwrap_or_else(|| self.text.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +149,8 @@ pub struct LoadedSession {
     /// predates per-record timestamps.
     pub last_message_at: u64,
     pub records: u64,
+    /// Highest agent turn recorded in the journal, or zero.
+    pub last_turn: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +185,10 @@ pub enum JournalRecord {
     QueueAdded {
         id: String,
         text: String,
+        /// Typed skill metadata for a queued skill invocation. Older journals
+        /// carry none and replay as ordinary prompts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<dx_core::event::SkillActivation>,
     },
     /// Written by builds that marked a queue consumption separately from the
     /// user message that followed it. Nothing writes it now; reading it keeps
@@ -312,21 +334,83 @@ pub(crate) fn fork_records(
     reasoning_history: &[dx_core::event::HistoryReasoning],
     projection: Option<&Projection>,
     model: &str,
-) -> Vec<JournalRecord> {
+) -> Vec<(Option<u64>, JournalRecord)> {
     let mut records = Vec::new();
     let messages = conversation.messages();
-    let mut reasoning_index = 0;
-    let mut emit_reasoning = |up_to: usize, records: &mut Vec<JournalRecord>| {
-        while let Some(block) = reasoning_history.get(reasoning_index)
+    let turn_of = |turn: u64| (turn > 0).then_some(turn);
+    let active_parents: HashSet<_> = conversation
+        .messages()
+        .iter()
+        .flat_map(Message::tool_calls)
+        .map(|call| call.id.clone())
+        .collect();
+    let mut scoped_audit: std::collections::HashMap<(u64, u64), Vec<_>> =
+        std::collections::HashMap::new();
+    let mut legacy_audit: std::collections::HashMap<dx_core::CallId, Vec<_>> =
+        std::collections::HashMap::new();
+    for call in nested_audit
+        .iter()
+        .filter(|call| active_parents.contains(&call.parent_call_id))
+    {
+        if call.parent_occurrence > 0 {
+            scoped_audit
+                .entry((call.turn, call.parent_occurrence))
+                .or_default()
+                .push(call.clone());
+        } else {
+            legacy_audit
+                .entry(call.parent_call_id.clone())
+                .or_default()
+                .push(call.clone());
+        }
+    }
+
+    let mut next_reasoning = 0;
+    let mut emit_reasoning = |up_to: usize, records: &mut Vec<(Option<u64>, JournalRecord)>| {
+        while let Some(block) = reasoning_history.get(next_reasoning)
             && block.before_message <= up_to
         {
             if !block.text.trim().is_empty() {
-                records.push(JournalRecord::Reasoning(ReasoningRecord {
-                    text: block.text.clone(),
-                }));
+                records.push((
+                    turn_of(block.occurrence.turn),
+                    JournalRecord::Reasoning(ReasoningRecord {
+                        text: block.text.clone(),
+                        block: block.occurrence.ordinal,
+                    }),
+                ));
             }
 
-            reasoning_index += 1;
+            next_reasoning += 1;
+        }
+    };
+    let mut tool_ordinals: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut next_tool = |turn: u64| {
+        let ordinal = tool_ordinals.entry(turn).or_insert(0);
+        *ordinal += 1;
+        *ordinal
+    };
+    let mut emit_nested = |records: &mut Vec<(Option<u64>, JournalRecord)>,
+                           turn: u64,
+                           call: &ToolCall,
+                           occurrence: u64| {
+        let mut children = scoped_audit.remove(&(turn, occurrence)).unwrap_or_default();
+        children.extend(legacy_audit.remove(&call.id).unwrap_or_default());
+        for audit in children {
+            records.push((
+                turn_of(turn),
+                JournalRecord::Dispatch {
+                    call: audit.call.clone(),
+                    parent_call_id: Some(audit.parent_call_id.clone()),
+                },
+            ));
+            records.push((
+                turn_of(turn),
+                JournalRecord::ToolResult {
+                    result: audit.result.clone(),
+                    parent_call_id: Some(audit.parent_call_id.clone()),
+                    arguments: Some(audit.call.arguments.clone()),
+                },
+            ));
         }
     };
     let mut index = 0;
@@ -334,18 +418,28 @@ pub(crate) fn fork_records(
     while index < messages.len() {
         emit_reasoning(index, &mut records);
         let message = &messages[index];
+        let turn = conversation.turn_at(index);
 
         if message.role == Role::Assistant {
-            records.push(JournalRecord::Message {
-                queue_id: None,
-                message: message.clone(),
-            });
+            records.push((
+                turn_of(turn),
+                JournalRecord::Message {
+                    queue_id: None,
+                    message: message.clone(),
+                },
+            ));
 
-            for call in message.tool_calls() {
-                records.push(JournalRecord::Dispatch {
-                    call: call.clone(),
-                    parent_call_id: None,
-                });
+            let calls = message.tool_calls().cloned().collect::<Vec<_>>();
+            for call in calls {
+                let occurrence = next_tool(turn);
+                records.push((
+                    turn_of(turn),
+                    JournalRecord::Dispatch {
+                        call: call.clone(),
+                        parent_call_id: None,
+                    },
+                ));
+                emit_nested(&mut records, turn, &call, occurrence);
             }
 
             index += 1;
@@ -356,57 +450,45 @@ pub(crate) fn fork_records(
             while index < messages.len() && messages[index].role == Role::Tool {
                 emit_reasoning(index, &mut records);
                 let tool_message = &messages[index];
+                let tool_turn = conversation.turn_at(index);
 
                 for result in tool_message.results() {
-                    records.push(JournalRecord::ToolResult {
-                        result: result.clone(),
-                        parent_call_id: None,
-                        arguments: None,
-                    });
+                    records.push((
+                        turn_of(tool_turn),
+                        JournalRecord::ToolResult {
+                            result: result.clone(),
+                            parent_call_id: None,
+                            arguments: None,
+                        },
+                    ));
                 }
 
                 index += 1;
             }
         } else {
-            records.push(JournalRecord::Message {
-                queue_id: None,
-                message: message.clone(),
-            });
+            records.push((
+                turn_of(turn),
+                JournalRecord::Message {
+                    queue_id: None,
+                    message: message.clone(),
+                },
+            ));
             index += 1;
         }
     }
 
     emit_reasoning(usize::MAX, &mut records);
 
-    let active_parents: HashSet<_> = conversation
-        .messages()
-        .iter()
-        .flat_map(Message::tool_calls)
-        .map(|call| call.id.clone())
-        .collect();
-
-    for call in nested_audit
-        .iter()
-        .filter(|call| active_parents.contains(&call.parent_call_id))
-    {
-        records.push(JournalRecord::Dispatch {
-            call: call.call.clone(),
-            parent_call_id: Some(call.parent_call_id.clone()),
-        });
-        records.push(JournalRecord::ToolResult {
-            result: call.result.clone(),
-            parent_call_id: Some(call.parent_call_id.clone()),
-            arguments: Some(call.call.arguments.clone()),
-        });
-    }
-
     if let Some(projection) = projection.filter(|p| p.covered_messages <= conversation.len()) {
-        records.push(JournalRecord::Compaction(CompactionRecord {
-            summary: projection.summary.clone(),
-            covered_messages: projection.covered_messages,
-            model: model.to_owned(),
-            chunks: 0,
-        }));
+        records.push((
+            None,
+            JournalRecord::Compaction(CompactionRecord {
+                summary: projection.summary.clone(),
+                covered_messages: projection.covered_messages,
+                model: model.to_owned(),
+                chunks: 0,
+            }),
+        ));
     }
 
     records
@@ -420,6 +502,10 @@ struct JournalLine {
     /// field existed read as zero.
     #[serde(default)]
     at: u64,
+    /// Agent turn that recorded this line, when known. Journals written before
+    /// turn metadata existed read as `None`, which replays as turn zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<u64>,
     #[serde(flatten)]
     record: JournalRecord,
 }
@@ -585,6 +671,9 @@ struct JournalWriter {
     /// other journal activity.
     #[cfg(test)]
     hold_next_write_containing: Mutex<Option<(String, std::sync::Arc<WriteHold>)>>,
+    /// Park the next durable sync barrier.
+    #[cfg(test)]
+    hold_next_sync: Mutex<Option<std::sync::Arc<WriteHold>>>,
 }
 
 /// A record write a test can park, and release from either side.
@@ -683,6 +772,8 @@ impl<R> BlockingJob<R> {
 struct SyncResources {
     writer: Arc<JournalWriter>,
     params: Arc<JournalParams>,
+    #[cfg(test)]
+    hold: Option<Arc<WriteHold>>,
 }
 
 struct WriteResources {
@@ -715,6 +806,8 @@ impl JournalWriter {
             hold_next_write: Mutex::new(None),
             #[cfg(test)]
             hold_next_write_containing: Mutex::new(None),
+            #[cfg(test)]
+            hold_next_sync: Mutex::new(None),
         }
     }
 
@@ -961,6 +1054,7 @@ impl JournalCandidate {
                 // Accepting synced and repaired the tail before returning.
                 unsynced: false,
             }))),
+            current_turn: std::sync::atomic::AtomicU64::new(0),
             spend: Mutex::new(None),
             metrics: Arc::new(crate::metrics::SessionMetricsSink::at(
                 paths.metrics_path(id.as_str()),
@@ -980,6 +1074,8 @@ impl JournalCandidate {
 pub struct SessionJournal {
     params: Arc<JournalParams>,
     writer: Arc<JournalWriter>,
+    /// Agent turn subsequent records belong to, or zero between turns.
+    current_turn: std::sync::atomic::AtomicU64,
     /// The swarm's spend meter, installed once the hub exists.
     ///
     /// Every usage record the root journals is cost the coordinator spent, so the
@@ -1054,6 +1150,7 @@ impl SessionJournal {
                 ledger,
             }),
             writer: Arc::new(JournalWriter::new(WriterState::Pending)),
+            current_turn: std::sync::atomic::AtomicU64::new(0),
             spend: Mutex::new(None),
             metrics,
         })
@@ -1211,6 +1308,18 @@ impl SessionJournal {
         hold
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_next_sync_for_test(&self) -> std::sync::Arc<WriteHold> {
+        let hold = std::sync::Arc::new(WriteHold::default());
+        *self
+            .writer
+            .hold_next_sync
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(std::sync::Arc::clone(&hold));
+
+        hold
+    }
+
     /// Claim the journal file and put its header on the disk.
     ///
     /// A session created up front is resumable from the moment it exists, so
@@ -1222,9 +1331,23 @@ impl SessionJournal {
     }
 
     pub async fn append(&self, record: JournalRecord) -> Result<(), SessionError> {
-        let rendered = render_line(now_seconds(), record)?;
+        self.append_at_turn(record, None).await
+    }
+
+    async fn append_at_turn(
+        &self,
+        record: JournalRecord,
+        turn: Option<u64>,
+    ) -> Result<(), SessionError> {
+        let rendered = render_line_at(now_seconds(), record, turn)?;
 
         self.persist(Some(rendered)).await
+    }
+
+    fn active_turn(&self) -> Option<u64> {
+        let turn = self.current_turn.load(std::sync::atomic::Ordering::Relaxed);
+
+        (turn > 0).then_some(turn)
     }
 
     /// Append a record that is a user-visible state change of its own and put it
@@ -1246,7 +1369,7 @@ impl SessionJournal {
     /// rendered before the journal is claimed, and one barrier publishes them.
     pub async fn append_records_durable(
         &self,
-        records: Vec<JournalRecord>,
+        records: Vec<(Option<u64>, JournalRecord)>,
     ) -> Result<(), SessionError> {
         if records.is_empty() {
             return Ok(());
@@ -1255,8 +1378,8 @@ impl SessionJournal {
         let at = now_seconds();
         let mut rendered = Vec::new();
 
-        for record in records {
-            rendered.extend(render_line(at, record)?);
+        for (turn, record) in records {
+            rendered.extend(render_line_at(at, record, turn)?);
         }
 
         self.persist(Some(rendered)).await?;
@@ -1272,11 +1395,31 @@ impl SessionJournal {
         let writer = Arc::clone(&self.writer);
         let params = Arc::clone(&self.params);
         let pending = writer.track_write();
+        #[cfg(test)]
+        let hold = writer
+            .hold_next_sync
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
 
         let started = std::time::Instant::now();
-        let job = BlockingJob::new(SyncResources { writer, params }, pending);
+        let job = BlockingJob::new(
+            SyncResources {
+                writer,
+                params,
+                #[cfg(test)]
+                hold,
+            },
+            pending,
+        );
         let result = tokio::task::spawn_blocking(move || {
-            job.run(|resources| resources.writer.sync(&resources.params))
+            job.run(|resources| {
+                #[cfg(test)]
+                if let Some(hold) = &resources.hold {
+                    hold.wait();
+                }
+                resources.writer.sync(&resources.params)
+            })
         })
         .await
         .map_err(|error| SessionError::Io(std::io::Error::other(error)))
@@ -1484,7 +1627,16 @@ impl SessionJournal {
     }
 
     pub async fn queue_add(&self, id: String, text: String) -> Result<(), SessionError> {
-        self.append_durable(JournalRecord::QueueAdded { id, text })
+        self.queue_add_skill(id, text, None).await
+    }
+
+    pub async fn queue_add_skill(
+        &self,
+        id: String,
+        text: String,
+        skill: Option<dx_core::event::SkillActivation>,
+    ) -> Result<(), SessionError> {
+        self.append_durable(JournalRecord::QueueAdded { id, text, skill })
             .await
     }
 
@@ -1539,19 +1691,35 @@ impl SessionJournal {
 
 #[async_trait]
 impl AgentJournal for SessionJournal {
+    fn begin_turn(&self, turn: u64) {
+        self.current_turn
+            .store(turn, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn end_turn(&self, _turn: u64) {
+        self.current_turn
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     async fn record_message(&self, message: &Message) -> Result<(), JournalError> {
-        self.append(JournalRecord::Message {
-            queue_id: None,
-            message: message.clone(),
-        })
+        self.append_at_turn(
+            JournalRecord::Message {
+                queue_id: None,
+                message: message.clone(),
+            },
+            self.active_turn(),
+        )
         .await
         .map_err(JournalError::from)
     }
 
     async fn record_reasoning(&self, reasoning: &ReasoningRecord) -> Result<(), JournalError> {
-        self.append(JournalRecord::Reasoning(reasoning.clone()))
-            .await
-            .map_err(JournalError::from)
+        self.append_at_turn(
+            JournalRecord::Reasoning(reasoning.clone()),
+            self.active_turn(),
+        )
+        .await
+        .map_err(JournalError::from)
     }
 
     async fn record_model_attempt(&self, attempt: &ModelAttempt) -> Result<(), JournalError> {
@@ -1561,20 +1729,26 @@ impl AgentJournal for SessionJournal {
     }
 
     async fn record_dispatch(&self, call: &ToolCall) -> Result<(), JournalError> {
-        self.append(JournalRecord::Dispatch {
-            call: call.clone(),
-            parent_call_id: None,
-        })
+        self.append_at_turn(
+            JournalRecord::Dispatch {
+                call: call.clone(),
+                parent_call_id: None,
+            },
+            self.active_turn(),
+        )
         .await
         .map_err(JournalError::from)
     }
 
     async fn record_tool_result(&self, result: &ToolResult) -> Result<(), JournalError> {
-        self.append(JournalRecord::ToolResult {
-            result: result.clone(),
-            parent_call_id: None,
-            arguments: None,
-        })
+        self.append_at_turn(
+            JournalRecord::ToolResult {
+                result: result.clone(),
+                parent_call_id: None,
+                arguments: None,
+            },
+            self.active_turn(),
+        )
         .await
         .map_err(JournalError::from)
     }
@@ -1584,10 +1758,13 @@ impl AgentJournal for SessionJournal {
         parent: &dx_core::CallId,
         call: &ToolCall,
     ) -> Result<(), JournalError> {
-        self.append(JournalRecord::Dispatch {
-            call: call.clone(),
-            parent_call_id: Some(parent.clone()),
-        })
+        self.append_at_turn(
+            JournalRecord::Dispatch {
+                call: call.clone(),
+                parent_call_id: Some(parent.clone()),
+            },
+            self.active_turn(),
+        )
         .await
         .map_err(JournalError::from)
     }
@@ -1596,11 +1773,14 @@ impl AgentJournal for SessionJournal {
         &self,
         audit: &dx_core::codemode::AuditCall,
     ) -> Result<(), JournalError> {
-        self.append(JournalRecord::ToolResult {
-            result: audit.result.clone(),
-            parent_call_id: Some(audit.parent_call_id.clone()),
-            arguments: Some(audit.call.arguments.clone()),
-        })
+        self.append_at_turn(
+            JournalRecord::ToolResult {
+                result: audit.result.clone(),
+                parent_call_id: Some(audit.parent_call_id.clone()),
+                arguments: Some(audit.call.arguments.clone()),
+            },
+            self.active_turn(),
+        )
         .await
         .map_err(JournalError::from)
     }
@@ -1677,9 +1857,18 @@ fn create_open_journal(params: &JournalParams) -> Result<OpenJournal, SessionErr
 
 /// Render one record as a newline-terminated journal line.
 fn render_line(at: u64, record: JournalRecord) -> Result<Vec<u8>, SessionError> {
+    render_line_at(at, record, None)
+}
+
+fn render_line_at(
+    at: u64,
+    record: JournalRecord,
+    turn: Option<u64>,
+) -> Result<Vec<u8>, SessionError> {
     let line = JournalLine {
         v: JOURNAL_VERSION,
         at,
+        turn,
         record,
     };
     let mut rendered =
@@ -2262,6 +2451,7 @@ mod tests {
             let mut line = serde_json::to_vec(&JournalLine {
                 v: super::JOURNAL_VERSION,
                 at: 0,
+                turn: None,
                 record: JournalRecord::Message {
                     queue_id: None,
                     message: dx_core::Message::user_text("complete"),
@@ -3178,6 +3368,7 @@ mod tests {
             let line = JournalLine {
                 v: super::JOURNAL_VERSION,
                 at: 7,
+                turn: None,
                 record,
             };
 
@@ -3695,6 +3886,7 @@ mod extra_tests {
             JournalRecord::QueueAdded {
                 id: "sent".to_owned(),
                 text: "delivered follow-up".to_owned(),
+                skill: None,
             },
             JournalRecord::QueueDelivered {
                 id: "sent".to_owned(),
@@ -3706,6 +3898,7 @@ mod extra_tests {
             JournalRecord::QueueAdded {
                 id: "held".to_owned(),
                 text: "still waiting".to_owned(),
+                skill: None,
             },
         ];
         for record in old {
@@ -3713,6 +3906,7 @@ mod extra_tests {
                 serde_json::to_vec(&JournalLine {
                     v: super::JOURNAL_VERSION,
                     at: 0,
+                    turn: None,
                     record,
                 })
                 .unwrap(),
@@ -3735,6 +3929,7 @@ mod extra_tests {
             [super::QueuedInput {
                 id: "held".to_owned(),
                 text: "still waiting".to_owned(),
+                skill: None,
             }]
         );
     }
@@ -3831,6 +4026,17 @@ mod summary_tests {
         }
     }
 
+    fn skill_user(invocation: dx_core::event::SkillInvocation, truncated: bool) -> JournalRecord {
+        JournalRecord::Message {
+            queue_id: None,
+            message: Message::user_text(format!(
+                "<skill name=\"{}\" root=\"/skills/{}\">\nbody\n</skill>",
+                invocation.name, invocation.name
+            ))
+            .with_skill_invocation(invocation, truncated),
+        }
+    }
+
     fn assistant(text: &str) -> JournalRecord {
         JournalRecord::Message {
             queue_id: None,
@@ -3846,7 +4052,15 @@ mod summary_tests {
 
         let body = records
             .into_iter()
-            .map(|(at, record)| serde_json::to_string(&JournalLine { v: 1, at, record }).unwrap())
+            .map(|(at, record)| {
+                serde_json::to_string(&JournalLine {
+                    v: 1,
+                    at,
+                    turn: None,
+                    record,
+                })
+                .unwrap()
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -3976,7 +4190,7 @@ mod summary_tests {
             "session-skill",
             vec![
                 header("session-skill", project.to_str().unwrap(), 5),
-                user("<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>"),
+                skill_user(dx_core::event::SkillInvocation::new("review", None), false),
             ],
         );
 
@@ -4129,6 +4343,7 @@ mod summary_tests {
             let mut value = serde_json::to_value(&JournalLine {
                 v: 1,
                 at: 0,
+                turn: None,
                 record,
             })
             .unwrap();
@@ -4173,9 +4388,10 @@ mod summary_tests {
     fn a_skill_message_alone_is_not_a_prompt() {
         let mut conversation = Conversation::new();
 
-        conversation.push(Message::user_text(
-            "<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>",
-        ));
+        conversation.push(
+            Message::user_text("<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>")
+                .with_skill_invocation(dx_core::event::SkillInvocation::new("review", None), false),
+        );
 
         assert!(!has_prompt(&conversation));
 
@@ -4183,6 +4399,17 @@ mod summary_tests {
 
         assert!(has_prompt(&conversation));
         assert_eq!(title_from_prompt(&conversation), "now review it");
+    }
+
+    #[test]
+    fn fake_skill_wrapper_text_stays_an_ordinary_prompt() {
+        let mut conversation = Conversation::new();
+        conversation.push(Message::user_text(
+            "<skill name=\"review\" root=\"/skills/review\">\nbody\n</skill>",
+        ));
+
+        assert!(has_prompt(&conversation));
+        assert_eq!(conversation.messages()[0].skill_invocation(), None);
     }
 
     /// Fork synthesis copies the retained branch. Dropped audit parents and a
@@ -4224,6 +4451,8 @@ mod summary_tests {
             AuditCall {
                 pending: false,
                 parent_call_id: dx_core::CallId::from(parent),
+                turn: 0,
+                parent_occurrence: 0,
                 call,
                 result,
             }
@@ -4260,8 +4489,8 @@ mod summary_tests {
             )
             .unwrap(),
         );
-        for record in records {
-            bytes.extend(render_line(2, record).unwrap());
+        for (turn, record) in records {
+            bytes.extend(super::render_line_at(2, record, turn).unwrap());
         }
 
         let loaded = super::load::load_from_bytes(&bytes, None).unwrap();
@@ -4303,8 +4532,8 @@ mod summary_tests {
             )
             .unwrap(),
         );
-        for record in records {
-            bytes.extend(render_line(2, record).unwrap());
+        for (turn, record) in records {
+            bytes.extend(super::render_line_at(2, record, turn).unwrap());
         }
 
         let loaded = super::load::load_from_bytes(&bytes, None).unwrap();
@@ -4414,5 +4643,137 @@ mod summary_tests {
         );
 
         assert!(summaries(&paths).is_empty());
+    }
+    #[test]
+    fn fork_preserves_turn_metadata_and_occurrences() {
+        use dx_core::Content;
+        use dx_core::event::{HistoryReasoning, HistoryRole, OccurrenceId};
+        use dx_core::tool::{ToolCall, ToolResult, ToolStatus};
+
+        let mut conversation = Conversation::new();
+        let call = ToolCall::new("dup", "bash", serde_json::json!({ "command": "one" }));
+        let second_call = ToolCall::new(
+            "dup",
+            dx_core::codemode::NAME,
+            serde_json::json!({ "code": "two" }),
+        );
+        conversation.push_at_turn(Message::user_text("prompt one"), 0);
+        conversation.push_at_turn(
+            Message::assistant(vec![
+                Content::text("working"),
+                Content::ToolCall(call.clone()),
+            ]),
+            1,
+        );
+        conversation.push_at_turn(
+            Message::tool_results([ToolResult::new(&call, ToolStatus::Ok, "one-result", false)]),
+            1,
+        );
+        conversation.push_at_turn(Message::user_text("prompt two"), 2);
+        conversation.push_at_turn(
+            Message::assistant(vec![
+                Content::text("again"),
+                Content::ToolCall(second_call.clone()),
+            ]),
+            2,
+        );
+        conversation.push_at_turn(
+            Message::tool_results([ToolResult::new(
+                &second_call,
+                ToolStatus::Ok,
+                "two-result",
+                false,
+            )]),
+            2,
+        );
+        let reasoning = vec![
+            HistoryReasoning {
+                before_message: 1,
+                text: "first thought".to_owned(),
+                occurrence: OccurrenceId::new(1, HistoryRole::Reasoning, 1),
+            },
+            HistoryReasoning {
+                before_message: 4,
+                text: "second thought".to_owned(),
+                occurrence: OccurrenceId::new(2, HistoryRole::Reasoning, 1),
+            },
+        ];
+        let nested_child = ToolCall::new("nested", "read_file", serde_json::json!({ "path": "n" }));
+        let audit = vec![dx_core::codemode::AuditCall {
+            pending: false,
+            parent_call_id: second_call.id.clone(),
+            turn: 2,
+            parent_occurrence: 1,
+            call: nested_child.clone(),
+            result: ToolResult::new(&nested_child, ToolStatus::Ok, "nested-two", false),
+        }];
+        let records = super::fork_records(&conversation, &audit, &reasoning, None, "vendor/model");
+        assert!(
+            records.iter().any(|(turn, _)| *turn == Some(1)),
+            "fork records lost turn 1: {records:?}"
+        );
+        assert!(
+            records.iter().any(|(turn, _)| *turn == Some(2)),
+            "fork records lost turn 2: {records:?}"
+        );
+
+        let mut bytes = Vec::new();
+        bytes.extend(
+            super::render_line(
+                1,
+                JournalRecord::Header {
+                    session_id: "fork-turns".to_owned(),
+                    project_root: project(&tempfile::TempDir::new().unwrap())
+                        .display()
+                        .to_string(),
+                    created_at: 1,
+                    model: Some("openrouter:vendor/model".to_owned()),
+                    mode: Mode::Coding,
+                },
+            )
+            .unwrap(),
+        );
+        for (turn, record) in records {
+            bytes.extend(super::render_line_at(2, record, turn).unwrap());
+        }
+        let loaded = super::load::load_from_bytes(&bytes, None).unwrap();
+        assert_eq!(loaded.conversation.turn_at(0), 0);
+        assert_eq!(loaded.conversation.turn_at(1), 1);
+        assert_eq!(loaded.conversation.turn_at(3), 2);
+        assert_eq!(
+            loaded.reasoning_history, reasoning,
+            "fork replay lost reasoning occurrences or turns"
+        );
+        let entries = crate::runtime::requests::history_entries_with_audit(
+            &loaded.conversation,
+            loaded.nested_audit,
+            &loaded.reasoning_history,
+        );
+        let tools: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.role == HistoryRole::Tool)
+            .map(|entry| {
+                (
+                    entry.text.as_str(),
+                    entry
+                        .identity
+                        .call
+                        .clone()
+                        .map(|call| (call.turn, call.occurrence)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![("one-result", Some((1, 1))), ("two-result", Some((2, 1)))],
+            "reused call id across turns collided after fork replay"
+        );
+        let tool_entries: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.role == HistoryRole::Tool)
+            .collect();
+        assert!(tool_entries[0].nested_audit.is_empty());
+        assert_eq!(tool_entries[1].nested_audit.len(), 1);
+        assert_eq!(tool_entries[1].nested_audit[0].result.content, "nested-two");
     }
 }
