@@ -15,9 +15,11 @@ use crate::ProxyPolicy;
 /// inheriting whatever the HTTP stack defaults to underneath it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientPolicy {
-    /// Follow a 3xx response. A route whose credential is scoped to one origin
-    /// turns this off, because following a redirect re-sends the request — body
-    /// included — to a host the caller never chose.
+    /// Follow a same-origin 3xx response. A route whose credential is scoped
+    /// to one origin turns this off, because following any redirect re-sends
+    /// the request — body included — to a host the caller never chose; a
+    /// proxied route may follow a redirect only while it keeps the original
+    /// scheme, host, and port, so a cross-origin target is reported instead.
     pub follow_redirects: bool,
 
     /// Let the HTTP stack resend a request on its own. Only a request the stack
@@ -41,14 +43,39 @@ impl ClientPolicy {
     /// A routing endpoint that fronts many upstreams.
     ///
     /// OpenRouter and OpenCode Go answer for upstreams behind their own front
-    /// door, which may redirect a chat request to the host it routed to, so
-    /// these routes keep the HTTP stack's defaults: up to ten redirects in a
-    /// chain, where a 307 or 308 re-sends the POST body, and a protocol NACK the
-    /// stack knows is safe to repeat.
+    /// door, which may redirect a chat request within its own origin, so these
+    /// routes follow same-origin redirects (up to ten hops, where a 307 or 308
+    /// re-sends the POST body) and a protocol NACK the stack knows is safe to
+    /// repeat. A redirect to another scheme, host, or port is returned instead
+    /// of replaying the request there.
     pub const PROXIED: Self = Self {
         follow_redirects: true,
         implicit_retries: true,
     };
+}
+
+/// Follow redirects only while they stay on the request's original origin.
+///
+/// A 307 or 308 replays the complete POST body, including private prompts and
+/// attachments, so a redirect to another scheme, host, or port must surface as
+/// the 3xx response rather than send it there. Chains stay bounded by
+/// reqwest's default ten-hop limit.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let Some(initial) = attempt.previous().first() else {
+            return attempt.stop();
+        };
+        let next = attempt.url();
+        let same_origin = next.scheme() == initial.scheme()
+            && next.host_str() == initial.host_str()
+            && next.port_or_known_default() == initial.port_or_known_default();
+
+        if same_origin {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// Build the HTTP client for one route.
@@ -70,6 +97,8 @@ pub fn build_client_with_proxy(
 
     if !policy.follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    } else {
+        builder = builder.redirect(same_origin_redirects());
     }
 
     if !policy.implicit_retries {
@@ -239,6 +268,26 @@ mod tests {
 
             assert_eq!(response.status().as_u16(), expected, "{label}");
             assert_eq!(server.requests().len(), requests, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxied_redirects_never_replay_a_post_to_another_origin() {
+        let other = FakeServer::start(vec![Reply::json("unexpected")]).await;
+        let http = build_client(ClientPolicy::PROXIED).expect("client");
+        for status in [307, 308] {
+            let server = FakeServer::start(vec![
+                Reply::status(status, "").with_header("Location", &other.base_url()),
+            ])
+            .await;
+            let response = http
+                .post(server.base_url())
+                .body("private prompt")
+                .send()
+                .await
+                .expect("response");
+            assert!(other.requests().is_empty());
+            assert_eq!(response.status().as_u16(), status);
         }
     }
 }

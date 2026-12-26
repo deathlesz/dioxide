@@ -162,8 +162,8 @@ impl OpenRouterClient {
 /// The transport every OpenRouter client uses.
 ///
 /// OpenRouter routes a request to the upstream that serves the model, and its
-/// own front door may redirect a chat request there, so this route keeps the
-/// HTTP stack's redirect handling instead of pinning the request to one origin.
+/// own front door may redirect a chat request within its origin, so this route
+/// keeps redirect handling restricted to the same scheme, host, and port.
 fn transport(
     base_url: impl Into<String>,
     api_key: Option<Secret>,

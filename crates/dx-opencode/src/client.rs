@@ -246,9 +246,9 @@ impl OpenCodeGoClient {
 
 /// The transport every Go client uses.
 ///
-/// Go sits behind its own front door and may redirect a chat request to the
-/// host it routed the request to, so this route keeps the HTTP stack's redirect
-/// handling instead of pinning the request to one origin.
+/// Go sits behind its own front door and may redirect a chat request within
+/// its origin, so this route keeps redirect handling restricted to the same
+/// scheme, host, and port.
 fn transport(
     base_url: impl Into<String>,
     api_key: Option<Secret>,
