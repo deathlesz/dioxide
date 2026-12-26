@@ -109,10 +109,15 @@ pub enum TuiCommand {
     /// input exists.
     Fork,
     /// Summarize older context in the current session without starting a turn.
-    /// Refused while a turn is running or when no model is selected.
+    /// Cancels a running turn first; refused when no model is selected.
     Compact,
-    /// Summarize one member's own conversation without starting a turn.
+    /// Summarize one member's own conversation without starting a turn,
+    /// cancelling its active turn first.
     CompactMember {
+        agent: String,
+    },
+    /// Cancel a pending or running manual compaction for one member.
+    CancelMemberCompaction {
         agent: String,
     },
     /// Summarize this session in one turn, then continue in a new session

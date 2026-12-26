@@ -833,11 +833,7 @@ fn frame_deadline(state: &AppState, dirty: bool, last_draw: Instant) -> Option<I
 
     let clock = has_working_member(state).then(|| last_draw + LIVE_CLOCK_TICK);
 
-    if !state.busy_indicator() {
-        return clock;
-    }
-
-    match next_tick(state.busy_started()) {
+    match next_tick(state.spinner_anchor()) {
         Some(tick) => Some(clock.map_or(tick, |clock| tick.min(clock))),
         None => clock,
     }

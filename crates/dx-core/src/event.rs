@@ -816,6 +816,10 @@ pub enum AgentEvent {
         covered_messages: usize,
         summary_chars: usize,
     },
+    /// A compaction pass ended without replacing the existing projection.
+    CompactionFailed {
+        message: String,
+    },
     PlanPresented {
         plan: String,
     },

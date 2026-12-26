@@ -3309,7 +3309,8 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
     assert!(
         std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
             event.event,
-            AgentEvent::Warning { message } if message.contains("summary provider failed")
+            AgentEvent::CompactionFailed { message }
+                if message.contains("summary provider failed")
         ))
     );
 }

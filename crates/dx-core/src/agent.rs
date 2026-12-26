@@ -3223,7 +3223,7 @@ impl Agent {
         }
 
         events
-            .send(AgentEvent::Warning {
+            .send(AgentEvent::CompactionFailed {
                 message: format!("{error}; keeping the existing summary projection and continuing"),
             })
             .await;

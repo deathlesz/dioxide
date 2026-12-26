@@ -122,6 +122,9 @@ enum PendingKind {
         covered_messages: usize,
         summary_chars: usize,
     },
+    CompactionFailed {
+        message: String,
+    },
     MemberFailure(MemberFailureRecord),
     CachedFailure(MemberFailureRecord),
     Started {
@@ -170,6 +173,9 @@ impl PendingEvent {
             } => PendingKind::CompactionFinished {
                 covered_messages: *covered_messages,
                 summary_chars: *summary_chars,
+            },
+            AgentEvent::CompactionFailed { message } => PendingKind::CompactionFailed {
+                message: message.clone(),
             },
             AgentEvent::MemberFailure {
                 agent,
@@ -445,6 +451,11 @@ impl MemberView {
 
     fn apply_compaction_started(&mut self, _estimated_tokens: u64, _context_limit: u64) {
         self.compacting = Some(Instant::now());
+    }
+
+    fn apply_compaction_failed(&mut self, message: String) {
+        self.compacting = None;
+        self.push(Entry::Info(format!("warning: {message}")), None);
     }
 
     fn apply_compaction_finished(&mut self, covered_messages: usize, summary_chars: usize) {
@@ -1531,6 +1542,9 @@ impl AppState {
                     covered_messages,
                     summary_chars,
                 } => member.apply_compaction_finished(covered_messages, summary_chars),
+                PendingKind::CompactionFailed { message } => {
+                    member.apply_compaction_failed(message)
+                }
                 PendingKind::Started {
                     call_id,
                     tool,
@@ -1818,7 +1832,9 @@ impl AppState {
             member.pending.push(pending);
             if !matches!(
                 event,
-                AgentEvent::CompactionStarted { .. } | AgentEvent::CompactionFinished { .. }
+                AgentEvent::CompactionStarted { .. }
+                    | AgentEvent::CompactionFinished { .. }
+                    | AgentEvent::CompactionFailed { .. }
             ) {
                 return;
             }
@@ -1927,8 +1943,11 @@ impl AppState {
                 },
             }),
             AgentEvent::Warning { message } => {
-                member.compacting = None;
                 member.push(Entry::Info(format!("warning: {message}")), None);
+                status_update = Some("warning".to_owned());
+            }
+            AgentEvent::CompactionFailed { message } => {
+                member.apply_compaction_failed(message.clone());
                 status_update = Some("warning".to_owned());
             }
             AgentEvent::Error { message } => {
@@ -3604,11 +3623,11 @@ mod tests {
         let clears = [
             nested(
                 "a2",
-                AgentEvent::Warning {
+                AgentEvent::CompactionFailed {
                     message: "context summary failed".to_owned(),
                 },
             ),
-            AgentEvent::Warning {
+            AgentEvent::CompactionFailed {
                 message: "member compaction failed".to_owned(),
             },
             nested(
@@ -3673,6 +3692,21 @@ mod tests {
                 context_limit: 128_000,
             },
         ));
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::Warning {
+                message: "unrelated member warning".to_owned(),
+            },
+        ));
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("member view")
+                .compacting
+                .is_some(),
+            "an unrelated warning cleared the member loader"
+        );
         state.apply_event(UiControl::SessionChanged {
             session_id: "session-2".to_owned(),
         });

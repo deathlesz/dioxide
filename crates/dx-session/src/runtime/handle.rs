@@ -386,17 +386,31 @@ impl SessionHandle {
         self.request(|reply| ActorCommand::Fork { reply }).await
     }
 
-    /// Summarize older context now. Refused while a turn is running, no model is
-    /// selected, or model discovery is still settling.
+    /// Summarize older context now, cancelling any running turn first. Refused
+    /// when no model is selected or model discovery is still settling.
     pub async fn compact(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::Compact { reply }).await
     }
 
     /// Summarize one member's own context now, cancelling its active turn first.
     pub async fn compact_member(&self, agent: impl Into<String>) -> Result<(), SessionError> {
-        let agent = agent.into();
-        self.request(|reply| ActorCommand::CompactMember { agent, reply })
-            .await
+        self.request(|reply| ActorCommand::CompactMember {
+            agent: agent.into(),
+            reply,
+        })
+        .await
+    }
+
+    /// Cancel a pending or running manual compaction for one member.
+    pub async fn cancel_member_compaction(
+        &self,
+        agent: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::CancelMemberCompaction {
+            agent: agent.into(),
+            reply,
+        })
+        .await
     }
 
     pub async fn handoff(&self) -> Result<(), SessionError> {

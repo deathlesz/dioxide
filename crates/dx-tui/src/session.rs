@@ -263,10 +263,17 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::ListSessions
         | TuiCommand::ProcessList
         | TuiCommand::InspectProcess { .. }
+        | TuiCommand::CancelMemberCompaction { .. }
         | TuiCommand::OpenMember { .. }
         | TuiCommand::UsageSnapshot { .. }
         | TuiCommand::Quit => false,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OrderedCompaction {
+    Root,
+    Member(String),
 }
 
 fn start_next_ordered(
@@ -275,12 +282,20 @@ fn start_next_ordered(
     ordered_in_flight: &mut Option<BoxFuture<'static, CommandOutcome>>,
     max_image_encoded_bytes: usize,
     clipboard: &Arc<dyn ClipboardImageSource>,
-) -> Option<bool> {
+    ordered_compaction: &mut Option<OrderedCompaction>,
+) {
     if ordered_in_flight.is_some() {
-        return None;
+        return;
     }
-    let next = ordered.pop_front()?;
-    let compaction = matches!(next.command, TuiCommand::Compact);
+    let Some(next) = ordered.pop_front() else {
+        *ordered_compaction = None;
+        return;
+    };
+    *ordered_compaction = match &next.command {
+        TuiCommand::Compact => Some(OrderedCompaction::Root),
+        TuiCommand::CompactMember { agent } => Some(OrderedCompaction::Member(agent.clone())),
+        _ => None,
+    };
     *ordered_in_flight = Some(dispatch(
         Arc::clone(handle),
         next.command,
@@ -288,7 +303,6 @@ fn start_next_ordered(
         Arc::clone(clipboard),
         next.epoch,
     ));
-    Some(compaction)
 }
 
 /// Shared cancellation ordering between the outer control loop and the adapter
@@ -356,7 +370,7 @@ struct CommandAdmission<'a> {
     event_tx: &'a mpsc::Sender<UiEvent>,
     control: &'a SignalControl,
     skills_generation: &'a mut u64,
-    ordered_compaction: &'a mut bool,
+    ordered_compaction: &'a mut Option<OrderedCompaction>,
 }
 
 impl CommandAdmission<'_> {
@@ -412,15 +426,14 @@ impl CommandAdmission<'_> {
                 command,
                 epoch: epoch_number,
             });
-            if let Some(compaction) = start_next_ordered(
+            start_next_ordered(
                 self.handle,
                 self.ordered,
                 self.ordered_in_flight,
                 self.max_image_encoded_bytes,
                 self.clipboard,
-            ) {
-                *self.ordered_compaction = compaction;
-            }
+                self.ordered_compaction,
+            );
         } else {
             self.in_flight.push(dispatch(
                 Arc::clone(self.handle),
@@ -434,25 +447,31 @@ impl CommandAdmission<'_> {
     }
 
     async fn signal_cancel(&mut self, epoch_number: u64) {
-        if *self.ordered_compaction {
+        if let Some(target) = self.ordered_compaction.clone() {
             // A compaction dispatch awaits the summary and blocks the ordered
             // queue, so bypass it with the same direct cancellation Esc uses.
-            let _ = self.handle.cancel().await;
+            match target {
+                OrderedCompaction::Root => {
+                    let _ = self.handle.cancel().await;
+                }
+                OrderedCompaction::Member(agent) => {
+                    let _ = self.handle.cancel_member_compaction(agent).await;
+                }
+            }
             return;
         }
         self.ordered.push_back(QueuedCommand {
             command: TuiCommand::Cancel,
             epoch: epoch_number,
         });
-        if let Some(compaction) = start_next_ordered(
+        start_next_ordered(
             self.handle,
             self.ordered,
             self.ordered_in_flight,
             self.max_image_encoded_bytes,
             self.clipboard,
-        ) {
-            *self.ordered_compaction = compaction;
-        }
+            self.ordered_compaction,
+        );
     }
 }
 
@@ -586,7 +605,7 @@ async fn run(
         FuturesUnordered::new();
     let mut ordered = VecDeque::new();
     let mut ordered_in_flight: Option<BoxFuture<'static, CommandOutcome>> = None;
-    let mut ordered_compaction = false;
+    let mut ordered_compaction: Option<OrderedCompaction> = None;
     let mut epoch_number = 1u64;
     let mut pending_cancel_drain = false;
     let mut seen_cancel = crate::bridge::TerminalSignals::default();
@@ -742,7 +761,7 @@ async fn run(
                     .await
             }, if ordered_in_flight.is_some() => {
                 ordered_in_flight = None;
-                ordered_compaction = false;
+                ordered_compaction = None;
                 let current_mcp = watches.mcp.borrow().value.clone();
                 apply_outcome(
                     outcome,
@@ -761,15 +780,14 @@ async fn run(
                     },
                 )
                 .await;
-                if let Some(compaction) = start_next_ordered(
+                start_next_ordered(
                     &handle,
                     &mut ordered,
                     &mut ordered_in_flight,
                     max_image_encoded_bytes,
                     &clipboard,
-                ) {
-                    ordered_compaction = compaction;
-                }
+                    &mut ordered_compaction,
+                );
             }
 
             command = command_rx.recv() => {
@@ -1124,6 +1142,7 @@ fn swarm_control(view: &SwarmView) -> UiControl {
 
 enum CommandOutcome {
     None,
+    Compaction(Result<(), dx_session::runtime::SessionError>),
     Warning(String),
     Rejected {
         admission: u64,
@@ -1304,8 +1323,13 @@ fn dispatch(
             },
             TuiCommand::LoadHistory => CommandOutcome::History(handle.prompt_history().await),
             TuiCommand::Fork => outcome_unit(handle.fork().await),
-            TuiCommand::Compact => outcome_unit(handle.compact().await),
-            TuiCommand::CompactMember { agent } => outcome_unit(handle.compact_member(agent).await),
+            TuiCommand::Compact => CommandOutcome::Compaction(handle.compact().await),
+            TuiCommand::CompactMember { agent } => {
+                CommandOutcome::Compaction(handle.compact_member(agent).await)
+            }
+            TuiCommand::CancelMemberCompaction { agent } => {
+                outcome_unit(handle.cancel_member_compaction(agent).await)
+            }
             TuiCommand::Handoff => outcome_unit(handle.handoff().await),
             TuiCommand::Btw { id, question } => outcome_unit(handle.btw(id, question).await),
             TuiCommand::BtwCancel(id) => outcome_unit(handle.btw_cancel(id).await),
@@ -1507,6 +1531,17 @@ async fn apply_outcome(outcome: CommandOutcome, context: OutcomeContext<'_>) {
             )
             .await;
         }
+        CommandOutcome::Compaction(Err(error)) => {
+            send_display_event(
+                event_tx,
+                control,
+                UiEvent::Agent(AgentEvent::CompactionFailed {
+                    message: session_error_message(&error),
+                }),
+            )
+            .await;
+        }
+        CommandOutcome::Compaction(Ok(())) => {}
         CommandOutcome::Warning(message) => {
             send_display_event(
                 event_tx,

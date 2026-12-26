@@ -1626,7 +1626,10 @@ impl AgentRegistry {
                 break;
             };
 
-            let _ = self.wake_with(&id, input);
+            match self.wake_with_mode(&id, input, true) {
+                Ok((_, true)) => break,
+                Ok((_, false)) | Err(_) => {}
+            }
         }
 
         self.bump();
@@ -1662,8 +1665,8 @@ impl AgentRegistry {
     /// Start a manual compaction for one member, cancelling its active turn.
     ///
     /// The returned receiver resolves after the member loop compacts its own
-    /// conversation. Wakes addressed to this member are buffered in arrival
-    /// order until that pass ends, including when it fails or is cancelled.
+    /// conversation. Wakes are buffered in arrival order until that pass ends,
+    /// including when it fails or is cancelled.
     pub fn compact_member(
         &self,
         id: &AgentId,
@@ -1759,6 +1762,24 @@ impl AgentRegistry {
         self.bump();
 
         Ok(receiver)
+    }
+
+    /// Cancel one member's pending or running manual compaction.
+    ///
+    /// Returns whether a compaction token was live. The member loop reports
+    /// cancellation through the compaction reply and keeps the old context.
+    pub fn cancel_member_compaction(&self, id: &AgentId) -> bool {
+        let cancel = self
+            .lock_inner()
+            .children
+            .get(id)
+            .and_then(|entry| entry.compaction_cancel.clone());
+        let Some(cancel) = cancel else {
+            return false;
+        };
+        cancel.cancel();
+        self.bump();
+        true
     }
 
     /// Whether a target id, name, or group includes a member compacting now.
@@ -2237,6 +2258,16 @@ impl AgentRegistry {
     }
 
     fn wake_with(&self, id: &AgentId, input: BufferedInput) -> Result<WakeOutcome, String> {
+        self.wake_with_mode(id, input, false)
+            .map(|(outcome, _)| outcome)
+    }
+
+    fn wake_with_mode(
+        &self,
+        id: &AgentId,
+        input: BufferedInput,
+        requeue_front: bool,
+    ) -> Result<(WakeOutcome, bool), String> {
         let (outcome, launch) = {
             let mut inner = self.lock_inner();
 
@@ -2256,9 +2287,13 @@ impl AgentRegistry {
                     return Err(format!("`{id}` failed; it cannot be woken"));
                 }
                 _ if inner.wake_hold_depth > 0 => {
-                    inner.held_wakes.push_back((id.clone(), input));
+                    if requeue_front {
+                        inner.held_wakes.push_front((id.clone(), input));
+                    } else {
+                        inner.held_wakes.push_back((id.clone(), input));
+                    }
 
-                    return Ok(WakeOutcome::Queued);
+                    return Ok((WakeOutcome::Queued, true));
                 }
                 ChildStatus::Working => {
                     // A working member takes the input mid-turn: the live turn
@@ -2348,7 +2383,7 @@ impl AgentRegistry {
 
         self.bump();
 
-        Ok(outcome)
+        Ok((outcome, false))
     }
 
     /// Record the end of a member's turn, publish its report, and start whatever
@@ -3956,6 +3991,44 @@ mod tests {
         assert!(
             launcher.next("a1").is_none(),
             "a held wake must not start while the hold is active"
+        );
+
+        drop(hold);
+        assert_eq!(launcher.turn("a1").0, "second");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        assert_eq!(launcher.turn("a1").0, "third");
+    }
+
+    #[test]
+    fn a_held_wake_requeued_during_flush_keeps_its_arrival_order() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        let id = AgentId::new("a1");
+        let parent = AgentId::root();
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        assert_eq!(launcher.turn("a1").0, "first");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+
+        let hold = registry.hold_wakes();
+        assert_eq!(
+            registry.wake(&id, "second".to_owned()),
+            Ok(WakeOutcome::Queued)
+        );
+        assert_eq!(
+            registry.wake(&id, "third".to_owned()),
+            Ok(WakeOutcome::Queued)
+        );
+
+        // Simulate a flush that popped the first held wake before another hold
+        // arrived: requeueing it must put it back at the front, not the tail.
+        let popped = registry
+            .lock_inner()
+            .held_wakes
+            .pop_front()
+            .expect("held wake");
+        assert_eq!(
+            registry.wake_with_mode(&popped.0, popped.1, true),
+            Ok((WakeOutcome::Queued, true))
         );
 
         drop(hold);

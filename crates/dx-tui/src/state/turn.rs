@@ -471,13 +471,15 @@ impl AppState {
         self.turn.compacting.is_some()
     }
 
+    /// Whether the viewed member has a compaction pass in flight.
+    pub(crate) fn member_compacting(&self) -> bool {
+        self.member
+            .as_ref()
+            .is_some_and(|member| member.compacting.is_some())
+    }
+
     /// Whether the root draws the busy line and its interrupt controls.
     pub(crate) fn busy_indicator(&self) -> bool {
         self.busy || self.compacting()
-    }
-
-    /// The clock the busy line animates from, compaction taking precedence.
-    pub(crate) fn busy_started(&self) -> Option<Instant> {
-        self.turn.compacting.or(self.turn.started)
     }
 }

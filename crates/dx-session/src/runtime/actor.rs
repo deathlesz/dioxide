@@ -142,6 +142,10 @@ pub(super) enum ActorCommand {
         agent: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    CancelMemberCompaction {
+        agent: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     MemberCompactionFinished,
     Handoff {
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -983,6 +987,25 @@ fn start_member_compaction(
             .send(ActorCommand::MemberCompactionFinished)
             .await;
     });
+}
+
+fn cancel_member_compaction(session: &Session, agent: &str) -> Result<(), SessionError> {
+    let Some(agents) = session.agents.as_ref() else {
+        return Err(SessionError::InvalidInput(format!(
+            "no agent named @{agent}: this session has no child agents"
+        )));
+    };
+    let id = agents
+        .registry
+        .resolve_one(agent)
+        .map_err(SessionError::InvalidInput)?;
+    if agents.registry.cancel_member_compaction(&id) {
+        Ok(())
+    } else {
+        Err(SessionError::InvalidInput(format!(
+            "@{agent} is not compacting"
+        )))
+    }
 }
 
 fn reject_ordered_command(command: ActorCommand, error: SessionError) {
@@ -5184,6 +5207,12 @@ impl ActorState {
             } => {
                 start_member_compaction(&self.session, &self.completion_tx, agent, response);
             }
+            ActorCommand::CancelMemberCompaction {
+                agent,
+                reply: response,
+            } => {
+                reply(response, cancel_member_compaction(&self.session, &agent));
+            }
             ActorCommand::MemberCompactionFinished => {
                 Box::pin(self.flush_compaction_deferred()).await;
             }
@@ -6711,7 +6740,18 @@ impl ActorState {
             let Some(command) = self.deferred_for_compaction.pop_front() else {
                 break;
             };
-            self.handle_idle_command(command).await;
+            let ordering_barrier = self.pending_skill_preps > 0
+                || self.pending_queued_skill_validation.is_some()
+                || self.validated_queued_skill.is_some()
+                || !self.deferred_ordered.is_empty();
+            if is_ordered_command(&command) && ordering_barrier {
+                self.deferred_ordered.push_back(DeferredOrderedCommand {
+                    epoch: self.publisher.epoch(),
+                    command,
+                });
+            } else {
+                self.handle_idle_command(command).await;
+            }
         }
     }
 
@@ -8255,6 +8295,12 @@ impl ActiveTurns<'_> {
                 reply: response,
             } => {
                 start_member_compaction(self.session, self.completion_tx, agent, response);
+            }
+            ActorCommand::CancelMemberCompaction {
+                agent,
+                reply: response,
+            } => {
+                reply(response, cancel_member_compaction(self.session, &agent));
             }
             ActorCommand::MemberCompactionFinished => {
                 Box::pin(self.flush_compaction_deferred()).await;

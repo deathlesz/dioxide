@@ -277,7 +277,8 @@ impl<W: Write> Renderer<W> {
 
                 writeln!(self.out, "error: {}", terminal_safe(message))?;
             }
-            dx_core::event::AgentEvent::Warning { message } => {
+            dx_core::event::AgentEvent::Warning { message }
+            | dx_core::event::AgentEvent::CompactionFailed { message } => {
                 self.close_text()?;
 
                 writeln!(self.out, "warning: {}", terminal_safe(message))?;

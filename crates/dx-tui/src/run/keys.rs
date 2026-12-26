@@ -303,7 +303,7 @@ pub(super) fn handle_key(
             state.set_status("reasoning level".to_owned());
         }
         KeyCode::Char('c') if control => {
-            if state.busy_indicator() {
+            if state.busy_indicator() || state.member_compacting() {
                 // Ctrl-C is the one interrupt that also stops the members: Esc
                 // stops the coordinator's own turn and leaves them running.
                 let _ = commands.send(TuiCommand::CancelAll);
@@ -361,6 +361,12 @@ pub(super) fn handle_key(
             } else if state.active_transcript().focus.is_some() {
                 state.active_transcript_mut().exit_focus();
                 state.set_status("focus exited".to_owned());
+            } else if state.member_compacting() && state.input().is_empty() {
+                let agent = state.member.as_ref().map(|member| member.agent.clone());
+                if let Some(agent) = agent {
+                    let _ = commands.send(TuiCommand::CancelMemberCompaction { agent });
+                    state.set_status("cancelling…".to_owned());
+                }
             } else if state.member.is_some() && state.input().is_empty() {
                 state.back(commands);
             } else if state.busy_indicator() {
@@ -4226,6 +4232,40 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(TuiCommand::CancelAll)));
         assert!(!ctrl_c.should_quit);
         assert_eq!(ctrl_c.status, "cancelling…");
+    }
+
+    #[test]
+    fn escape_and_ctrl_c_interrupt_a_member_compaction_loader() {
+        for ctrl_c in [false, true] {
+            let mut state = state();
+            let (commands, mut received) = crate::bridge::command_channel();
+            open_member(&mut state);
+            let agent = state.member.as_ref().expect("member view").agent.clone();
+            state.member.as_mut().expect("member view").compacting =
+                Some(std::time::Instant::now());
+            let mut layout = crate::ui::TranscriptLayout::default();
+            let footer = focus_fixture_draw(&mut state, &mut layout, 70, 24);
+            assert!(footer.contains("esc cancel"), "{footer}");
+
+            if ctrl_c {
+                press_with(
+                    &mut state,
+                    &commands,
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                );
+                assert!(matches!(received.try_recv(), Ok(TuiCommand::CancelAll)));
+            } else {
+                press(&mut state, &commands, KeyCode::Esc);
+                assert!(matches!(
+                    received.try_recv(),
+                    Ok(TuiCommand::CancelMemberCompaction { agent: target }) if target == agent
+                ));
+                assert!(state.member.is_some(), "Esc closed the member");
+            }
+            assert!(!state.should_quit);
+            assert_eq!(state.status, "cancelling…");
+        }
     }
 
     #[test]

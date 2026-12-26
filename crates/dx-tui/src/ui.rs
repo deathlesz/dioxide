@@ -3509,11 +3509,14 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let rewind_hint = state.rewind_active();
     let focus_hint = !rewind_hint && state.active_transcript().focus.is_some();
     let member = state.member.is_some();
+    let member_compacting = state.member_compacting();
     let navigation = footer_navigation(state);
     let required_status_width = if rewind_hint {
         Span::raw(REWIND_FOOTER_HINT).width()
     } else if focus_hint {
         Span::raw(FOCUS_FOOTER_HINT).width()
+    } else if member_compacting {
+        "esc cancel".len()
     } else if member {
         "esc back".len()
     } else if state.busy_indicator() {
@@ -3605,6 +3608,18 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             Line::styled(elide(FOCUS_FOOTER_HINT_COMPACT, left_width as usize), dim)
         }
+    } else if member_compacting {
+        let full = navigation.map(|hint| format!("esc cancel · {hint}"));
+        let show_navigation = full.as_deref().is_some_and(nav_fits);
+        let mut spans = vec![
+            Span::styled("esc", Style::default().fg(theme.fg)),
+            Span::styled(" cancel", dim),
+        ];
+        if show_navigation && let Some(hint) = navigation {
+            spans.push(Span::styled(" · ", dim));
+            spans.push(Span::styled(hint, dim));
+        }
+        Line::from(spans)
     } else if member {
         let full = navigation.map(|hint| format!("esc back · {hint}"));
         let show_navigation = full.as_deref().is_some_and(nav_fits);

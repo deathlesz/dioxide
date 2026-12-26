@@ -1017,6 +1017,12 @@ impl AppState {
                 self.set_status("input required".to_owned());
             }
             AgentEvent::Warning { message } => {
+                self.transcript
+                    .push_row(Entry::Info(format!("warning: {message}")), None);
+                self.set_status("warning".to_owned());
+            }
+            AgentEvent::CompactionFailed { message } => {
+                self.flush_streaming();
                 self.turn.compacting = None;
                 if let Some(member) = self.member.as_mut() {
                     member.compacting = None;
@@ -6245,7 +6251,7 @@ mod tests {
     #[test]
     fn compaction_loader_clears_on_failure_cancel_and_session_reset() {
         for clear in [
-            AgentEvent::Warning {
+            AgentEvent::CompactionFailed {
                 message: "context summary failed".to_owned(),
             },
             AgentEvent::Error {
@@ -6274,6 +6280,13 @@ mod tests {
             estimated_tokens: 50_000,
             context_limit: 128_000,
         });
+        state.apply_event(AgentEvent::Warning {
+            message: "unrelated warning".to_owned(),
+        });
+        assert!(
+            state.compacting(),
+            "an unrelated warning cleared the loader"
+        );
         state.apply_event(UiControl::SessionChanged {
             session_id: "session-2".to_owned(),
         });
