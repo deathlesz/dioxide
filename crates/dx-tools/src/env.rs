@@ -92,6 +92,7 @@ mod tests {
             vec![
                 "OPENROUTER_API_KEY".to_owned(),
                 "OPENCODE_GO_API_KEY".to_owned(),
+                "LITELLM_API_KEY".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
                 "DX_CHATGPT_USAGE_TOKEN".to_owned(),
                 "DX_CHATGPT_ACCOUNT_ID".to_owned(),

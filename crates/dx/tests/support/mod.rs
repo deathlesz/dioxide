@@ -181,6 +181,11 @@ impl FakeServer {
         format!("http://{}", self.addr)
     }
 
+    /// The gateway URL a LiteLLM client expects: `<root>/v1`.
+    pub fn litellm_base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
     pub fn requests(&self) -> Vec<RequestRecord> {
         self.requests.lock().expect("request log").clone()
     }
@@ -238,7 +243,7 @@ async fn serve(
 ) -> std::io::Result<()> {
     let (method, path, headers, body) = read_request(stream).await?;
 
-    if path.ends_with("/models") {
+    if path.ends_with("/models") || path.ends_with("/model_group/info") {
         models_requests.fetch_add(1, Ordering::SeqCst);
         models_authorizations
             .lock()
@@ -250,7 +255,13 @@ async fn serve(
                     .map(|(_, value)| value.clone()),
             );
 
-        return write_response(stream, models.clone()).await;
+        let reply = if path.ends_with("/model_group/info") {
+            litellm_catalog_reply(models)
+        } else {
+            models.clone()
+        };
+
+        return write_response(stream, reply).await;
     }
 
     let parsed_body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
@@ -282,6 +293,118 @@ async fn serve(
     });
 
     write_response(stream, reply).await
+}
+
+/// Convert an OpenRouter-shaped test catalogue into the LiteLLM
+/// `/model_group/info` shape the LiteLLM provider parses.
+///
+/// Test fixtures were written against the OpenRouter catalogue (ids, names,
+/// `top_provider`, `architecture`, `supported_parameters`, `reasoning` and
+/// `pricing`). Servicing a LiteLLM catalogue request translates the shim's
+/// body field-for-field so every existing catalog test keeps exercising the
+/// same model metadata over the LiteLLM wire. A reply that already carries
+/// `model_group` entries (or is not a 200 JSON list) is served unchanged.
+fn litellm_catalog_reply(reply: &Reply) -> Reply {
+    if reply.status != 200 || !reply.content_type.eq_ignore_ascii_case("application/json") {
+        return reply.clone();
+    }
+
+    let chunks = reply.chunks.concat();
+    let Ok(text) = String::from_utf8(chunks) else {
+        return reply.clone();
+    };
+    let Some(converted) = openrouter_to_litellm_catalog(&text) else {
+        return reply.clone();
+    };
+
+    // Preserve the chunk count so timed replies keep the same delay per chunk.
+    let count = reply.chunks.len().max(1);
+    let size = converted.len().div_ceil(count).max(1);
+    let mut rebuilt = reply.clone();
+
+    rebuilt.chunks = converted
+        .into_bytes()
+        .chunks(size)
+        .map(<[u8]>::to_vec)
+        .collect();
+
+    rebuilt
+}
+
+fn openrouter_to_litellm_catalog(body: &str) -> Option<String> {
+    use serde_json::{Map, Value};
+
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let entries = parsed.get("data")?.as_array()?;
+
+    if entries
+        .iter()
+        .any(|entry| entry.get("model_group").is_some())
+    {
+        return None;
+    }
+
+    let convert_number = |value: &Value| -> Option<Value> {
+        match value {
+            Value::String(_) | Value::Number(_) => Some(value.clone()),
+            _ => None,
+        }
+    };
+
+    let mut data = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_str)?;
+        let mut group = Map::new();
+
+        group.insert("model_group".to_owned(), Value::String(id.to_owned()));
+        group.insert("mode".to_owned(), Value::String("chat".to_owned()));
+
+        if let Some(context) = entry
+            .get("context_length")
+            .or_else(|| entry.pointer("/top_provider/context_length"))
+        {
+            group.insert("max_input_tokens".to_owned(), context.clone());
+        }
+
+        if let Some(output) = entry.pointer("/top_provider/max_completion_tokens") {
+            group.insert("max_output_tokens".to_owned(), output.clone());
+        }
+
+        if let Some(modalities) = entry
+            .pointer("/architecture/input_modalities")
+            .and_then(Value::as_array)
+        {
+            let vision = modalities.iter().any(|modality| modality == "image");
+
+            group.insert("supports_vision".to_owned(), Value::Bool(vision));
+        }
+
+        if let Some(efforts) = entry
+            .pointer("/reasoning/supported_efforts")
+            .and_then(Value::as_array)
+        {
+            group.insert(
+                "supported_reasoning_efforts".to_owned(),
+                Value::Array(efforts.clone()),
+            );
+        }
+
+        if let Some(prompt) = entry.pointer("/pricing/prompt").and_then(convert_number) {
+            group.insert("input_cost_per_token".to_owned(), prompt);
+        }
+
+        if let Some(completion) = entry
+            .pointer("/pricing/completion")
+            .and_then(convert_number)
+        {
+            group.insert("output_cost_per_token".to_owned(), completion);
+        }
+
+        data.push(Value::Object(group));
+    }
+
+    serde_json::to_string(&serde_json::json!({ "data": data })).ok()
 }
 
 async fn write_response(stream: &mut TcpStream, reply: Reply) -> std::io::Result<()> {

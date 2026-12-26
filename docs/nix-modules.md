@@ -35,12 +35,12 @@ Under `programs.dx`, `enable` defaults to false, `package` to `dx.packages.<syst
 
 Use Home Manager for model selection and coding mode. dx ignores both in system config. NixOS can require plan mode and tighten limits.
 
-Home Manager only: `provider.base_url`, `network.proxy`, `skills.paths`, compaction, warming, MCP servers, `tools.lazy_mcp` and `tools.codemode_timeout_ms`. Integers are positive unless noted.
+Home Manager only: `network.proxy`, `skills.paths`, compaction, warming, MCP servers, `tools.lazy_mcp` and `tools.codemode_timeout_ms`. `provider.litellm_base_url` is accepted in both scopes. Integers are positive unless noted.
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
 | `provider.model` | string | Billing pin: `route:model-id`. |
-| `provider.base_url` | string | OpenRouter only. |
+| `provider.litellm_base_url` | string | LiteLLM gateway base URL; default `http://localhost:4000/v1`. `LITELLM_BASE_URL` and a URL saved by `dx login litellm` take precedence. |
 | `provider.catalog_timeout_ms` | int | Catalog deadline. |
 | `network.proxy` | string | `env` (default), `direct` or a [proxy URL](design.md#d02--project-root-and-configuration). |
 | `agent.max_steps` | int | 1–100,000 per turn; unlimited if unset. |

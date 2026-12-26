@@ -30,7 +30,7 @@ use crate::state::StatePaths;
 use crate::trust::ProjectTrust;
 use crate::usage::UsageLedger;
 
-const MODEL: &str = "openrouter:vendor/model-a";
+const MODEL: &str = "litellm:vendor/model-a";
 
 pub(crate) mod migrated;
 
@@ -49,7 +49,10 @@ impl TestServer {
 
     async fn start_with_models(replies: Vec<Reply>, models: &[&str]) -> Self {
         let mut scripted = Vec::with_capacity(replies.len() + 1);
-        let data: Vec<Value> = models.iter().map(|id| json!({ "id": id })).collect();
+        let data: Vec<Value> = models
+            .iter()
+            .map(|id| json!({ "model_group": id }))
+            .collect();
         scripted.push(Reply::json(json!({ "data": data }).to_string()));
         scripted.extend(replies);
 
@@ -66,7 +69,7 @@ impl TestServer {
         self.inner
             .requests()
             .into_iter()
-            .filter(|request| !request.path.ends_with("/models"))
+            .filter(|request| !request.path.ends_with("/model_group/info"))
             .collect()
     }
 
@@ -108,8 +111,8 @@ impl Fixture {
 
     pub(crate) fn settings(&self, base_url: String, mode: Mode) -> Settings {
         let env = EnvSource::Map(BTreeMap::from([
-            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
-            ("DX_BASE_URL".to_owned(), base_url),
+            ("LITELLM_API_KEY".to_owned(), "test-key".to_owned()),
+            ("LITELLM_BASE_URL".to_owned(), base_url),
         ]));
         let config_paths = ConfigPaths {
             system: vec![],
@@ -134,7 +137,7 @@ impl Fixture {
             ),
         )
         .expect("settings resolve");
-        settings.model = Some(MODEL.to_owned());
+        settings.model = Some("litellm:vendor/model-a".to_owned());
         settings.mode = mode;
         settings
     }
@@ -172,6 +175,7 @@ impl Fixture {
             target,
             explicit_model: true,
             explicit_mode: true,
+            remember_model: false,
             capabilities,
             services: Services {
                 auth_sources: crate::AuthSources::default(),
@@ -1432,14 +1436,14 @@ async fn model_journal_failure_leaves_route_watcher_and_journal_unchanged() {
     .expect("context publishes");
     let before_context = context_rx.borrow().value.clone();
     assert_eq!(before_context.model, "vendor/model-a");
-    assert_eq!(before_context.route.as_deref(), Some("openrouter"));
+    assert_eq!(before_context.route.as_deref(), Some("litellm"));
     let before_state = handle.observe_state().await.expect("state observed");
 
     handle
         .fail_next_journal_write()
         .await
         .expect("failure injected");
-    let pin = crate::model_select::ModelPin::parse("openrouter:vendor/model-b").unwrap();
+    let pin = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
     let error = handle
         .set_model(pin)
         .await
@@ -1738,7 +1742,7 @@ async fn model_is_acknowledged_with_a_capacity_one_stream() {
     let (handle, mut events) = super::actor::open_with_capacity(options, 1)
         .await
         .expect("open succeeds");
-    let pin = crate::model_select::ModelPin::parse("openrouter:vendor/model-b").unwrap();
+    let pin = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), handle.set_model(pin))
         .await
@@ -2228,7 +2232,7 @@ async fn queue_admissions_are_bounded_by_the_publication_budget() {
 #[tokio::test]
 async fn user_announcement_publishes_before_agent_events_with_an_intervening_command() {
     let models = json!({
-        "data": [{ "id": "vendor/model-a", "context_length": 123456 }]
+        "data": [{ "model_group": "vendor/model-a", "max_input_tokens": 123456 }]
     })
     .to_string();
     let server = FakeServer::start(vec![Reply::json(models), text_reply("ordered reply")]).await;
@@ -2313,7 +2317,7 @@ async fn user_announcement_publishes_before_agent_events_with_an_intervening_com
 #[tokio::test]
 async fn caller_driven_ticket_runs_when_discovery_settles_behind_stored_followup() {
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         text_reply("ticketed reply"),
@@ -2348,7 +2352,7 @@ async fn caller_driven_ticket_runs_when_discovery_settles_behind_stored_followup
     let requests = server.requests();
     let chats = requests
         .iter()
-        .filter(|request| !request.path.ends_with("/models"))
+        .filter(|request| !request.path.ends_with("/model_group/info"))
         .collect::<Vec<_>>();
     assert_eq!(chats.len(), 1, "{requests:?}");
     assert_eq!(count_content(&chats[0].body, "ticketed prompt"), 1);
@@ -2371,7 +2375,7 @@ async fn caller_driven_ticket_runs_when_discovery_settles_behind_stored_followup
 #[tokio::test]
 async fn discovery_gated_submit_and_steer_preserve_execution_order() {
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         text_reply("first reply"),
@@ -2396,7 +2400,7 @@ async fn discovery_gated_submit_and_steer_preserve_execution_order() {
     let chats_before = server
         .requests()
         .into_iter()
-        .filter(|request| !request.path.ends_with("/models"))
+        .filter(|request| !request.path.ends_with("/model_group/info"))
         .count();
     assert_eq!(
         chats_before, 0,
@@ -2408,7 +2412,7 @@ async fn discovery_gated_submit_and_steer_preserve_execution_order() {
         while server
             .requests()
             .into_iter()
-            .filter(|request| !request.path.ends_with("/models"))
+            .filter(|request| !request.path.ends_with("/model_group/info"))
             .count()
             < 2
         {
@@ -2445,7 +2449,7 @@ async fn discovery_gated_submit_and_steer_preserve_execution_order() {
     let requests = server.requests();
     let chats = requests
         .iter()
-        .filter(|request| !request.path.ends_with("/models"))
+        .filter(|request| !request.path.ends_with("/model_group/info"))
         .collect::<Vec<_>>();
     assert_eq!(chats.len(), 2, "{requests:?}");
     assert_eq!(count_content(&chats[0].body, "first prompt"), 1);
@@ -2460,7 +2464,7 @@ async fn discovery_pending_preserves_attachment_validation_and_images() {
     use dx_core::content::ImageInput;
 
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         text_reply("image reply"),
@@ -2524,7 +2528,7 @@ async fn discovery_pending_preserves_attachment_validation_and_images() {
     let requests = server.requests();
     let chats = requests
         .iter()
-        .filter(|request| !request.path.ends_with("/models"))
+        .filter(|request| !request.path.ends_with("/model_group/info"))
         .collect::<Vec<_>>();
     assert_eq!(chats.len(), 1, "{requests:?}");
     let body = body_text(&chats[0].body);
@@ -2550,7 +2554,7 @@ async fn discovery_pending_preserves_attachment_validation_and_images() {
 #[tokio::test]
 async fn aborted_catalog_task_releases_discovery_gate() {
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         text_reply("after aborted discovery"),
@@ -3638,9 +3642,9 @@ async fn catalog_discovery_gates_the_first_turn_and_applies_limits() {
     let chat_gate = Arc::new(Notify::new());
     let models = json!({
         "data": [{
-            "id": "vendor/model-a",
-            "context_length": 123456,
-            "top_provider": { "max_completion_tokens": 4321 }
+            "model_group": "vendor/model-a",
+            "max_input_tokens": 123456,
+            "max_output_tokens": 4321
         }]
     })
     .to_string();
@@ -3667,7 +3671,7 @@ async fn catalog_discovery_gates_the_first_turn_and_applies_limits() {
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert!(
-        requests[0].path.ends_with("/models"),
+        requests[0].path.ends_with("/model_group/info"),
         "the first request is catalog discovery: {:?}",
         requests[0].path
     );
@@ -3678,7 +3682,7 @@ async fn catalog_discovery_gates_the_first_turn_and_applies_limits() {
         .expect("chat request follows discovery");
     let requests = server.requests();
     assert!(
-        !requests[1].path.ends_with("/models"),
+        !requests[1].path.ends_with("/model_group/info"),
         "the turn runs only after discovery"
     );
     assert_eq!(requests[1].body["max_tokens"], json!(4321));
@@ -4622,7 +4626,7 @@ async fn discovery_pending_rejects_overlapping_attachment_claims() {
     use dx_core::content::ImageInput;
 
     let catalog_gate = Arc::new(Notify::new());
-    let models = json!({ "data": [{ "id": "vendor/model-a" }] }).to_string();
+    let models = json!({ "data": [{ "model_group": "vendor/model-a" }] }).to_string();
     let server = FakeServer::start(vec![
         Reply::json(models).with_gate(Arc::clone(&catalog_gate)),
         text_reply("image reply"),
@@ -4677,7 +4681,7 @@ async fn discovery_pending_rejects_overlapping_attachment_claims() {
     let requests = server.requests();
     let chats = requests
         .iter()
-        .filter(|request| !request.path.ends_with("/models"))
+        .filter(|request| !request.path.ends_with("/model_group/info"))
         .collect::<Vec<_>>();
     assert_eq!(chats.len(), 1, "the rejected submission sends no request");
     let body = body_text(&chats[0].body);
@@ -8525,7 +8529,7 @@ async fn watchdog_join_failure_rejects_resume_without_applying_candidate_policy(
     let owner_bytes_before = fixture.journal_bytes(&owner);
 
     let candidate =
-        create_candidate_journal_with(&fixture, "openrouter:vendor/model-b", Mode::Plan).await;
+        create_candidate_journal_with(&fixture, "litellm:vendor/model-b", Mode::Plan).await;
     let candidate_bytes_before = fixture.journal_bytes(&candidate);
     let restricted = create_candidate_journal(&fixture).await;
     {
@@ -10165,4 +10169,453 @@ async fn finish_run_quiesces_process_progress_before_final_pause_warning() {
     .expect("finish_run settles and closes the stream");
     handle.shutdown().await.expect("shutdown");
     child_gate.notify_one();
+}
+
+#[tokio::test]
+async fn tui_start_uses_the_remembered_model_only_when_its_route_is_authenticated() {
+    use crate::last_model;
+
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let pin = crate::model_select::ModelPin::parse("litellm:vendor/model-a").unwrap();
+    last_model::remember(&fixture.paths, &pin).expect("remembered pin");
+
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    options.remember_model = true;
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    assert_eq!(
+        handle.observe_state().await.expect("state").model,
+        "vendor/model-a"
+    );
+    assert_eq!(
+        handle
+            .observe_state()
+            .await
+            .expect("state")
+            .route
+            .as_deref(),
+        Some("litellm")
+    );
+    handle.shutdown().await.expect("shutdown");
+
+    // Unauthenticated remembered route: the TUI starts model-less.
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    options.remember_model = true;
+    options.services.auth_sources = crate::AuthSources::default();
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let state = handle.observe_state().await.expect("state");
+    assert_eq!(state.model, "");
+    assert_eq!(state.route, None);
+    handle.shutdown().await.expect("shutdown");
+
+    // Headless never reads the remembered file, even with credentials.
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    options.remember_model = false;
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let state = handle.observe_state().await.expect("state");
+    assert_eq!(state.model, "");
+    assert_eq!(state.route, None);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn an_explicit_model_outranks_the_remembered_model() {
+    use crate::last_model;
+
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let remembered = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
+    last_model::remember(&fixture.paths, &remembered).expect("remembered pin");
+
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = Some("litellm:vendor/model-a".to_owned());
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = true;
+    options.remember_model = true;
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    assert_eq!(
+        handle.observe_state().await.expect("state").model,
+        "vendor/model-a"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn applying_a_model_selection_remembers_it_for_the_tui() {
+    use crate::last_model;
+
+    let server =
+        TestServer::start_with_models(Vec::new(), &["vendor/model-a", "vendor/model-b"]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    options.remember_model = true;
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    assert_eq!(last_model::load(&fixture.paths), None);
+
+    let first = crate::model_select::ModelPin::parse("litellm:vendor/model-a").unwrap();
+    let second = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
+    handle.set_model(first).await.expect("first model applied");
+    handle
+        .set_model(second.clone())
+        .await
+        .expect("second model applied");
+
+    // An immediate shutdown after two consecutive selections leaves the last
+    // pin in place: writes are ordered and awaited, not detached.
+    handle.shutdown().await.expect("shutdown");
+    assert_eq!(last_model::load(&fixture.paths), Some(second));
+}
+
+#[tokio::test]
+async fn startup_resume_in_remember_mode_remembers_the_resumed_pin() {
+    use crate::last_model;
+
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some("litellm:vendor/model-b".to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("journal");
+    let id = journal.id().clone();
+    journal.sync().await.unwrap();
+    drop(journal);
+    assert_eq!(last_model::load(&fixture.paths), None);
+
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::Resume(id));
+    options.explicit_model = false;
+    options.remember_model = true;
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("resume opens");
+    let _ = initial_session_id(&mut events).await;
+
+    let expected = crate::model_select::ModelPin::parse("litellm:vendor/model-b").unwrap();
+    assert_eq!(last_model::load(&fixture.paths), Some(expected.clone()));
+    handle.shutdown().await.expect("shutdown");
+    // A headless open (remember_model = false) never rewrites the file.
+    assert_eq!(last_model::load(&fixture.paths), Some(expected));
+}
+
+#[tokio::test]
+async fn a_prompt_without_a_model_or_credentials_names_the_next_step() {
+    let server = TestServer::start(Vec::new()).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    settings.litellm_api_key = None;
+
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let error = handle
+        .submit(Prompt::new("hello"))
+        .await
+        .expect_err("a model-less session refuses prompts");
+    let message = error.to_string();
+    assert!(message.contains("no model is selected"), "{message}");
+    assert!(message.contains("/login"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+    handle.shutdown().await.expect("shutdown");
+
+    // With a credential configured the message points at /model alone.
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+
+    let error = handle
+        .submit(Prompt::new("hello"))
+        .await
+        .expect_err("a model-less session refuses prompts");
+    let message = error.to_string();
+    assert!(message.contains("no model is selected"), "{message}");
+    assert!(message.contains("/model"), "{message}");
+    assert!(!message.contains("/login"), "{message}");
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn saving_litellm_installs_the_normalized_endpoint_and_logout_removes_it() {
+    use dx_core::Secret;
+
+    let server = TestServer::start_with_models(Vec::new(), &["vendor/model-a"]).await;
+    let fixture = Fixture::new();
+    // No LITELLM_BASE_URL override: the saved URL becomes the effective endpoint.
+    let config_paths = ConfigPaths {
+        system: vec![],
+        system_dirs: vec![],
+        user: fixture.temp.path().join("user.toml"),
+        project: fixture.project.join("project.toml"),
+        explicit: None,
+    };
+    let env = EnvSource::Map(BTreeMap::new());
+    let mut settings = crate::config::resolve(
+        RootInfo {
+            path: fixture.project.clone(),
+            source: RootSource::LaunchDir,
+        },
+        fixture.project.clone(),
+        &config_paths,
+        &crate::config::CliOverrides::default(),
+        &env,
+        false,
+        (
+            &ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+            ProjectTrust::Restricted,
+        ),
+    )
+    .expect("settings resolve");
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let auth_file = crate::auth::path(&fixture.paths);
+    let mut auth = handle.watch_auth();
+    let initial = auth.borrow_and_update().value.clone();
+    assert_eq!(
+        initial.litellm,
+        crate::runtime::subscriptions::AuthKind::Missing
+    );
+    assert_eq!(
+        initial.litellm_endpoint.as_deref(),
+        Some(dx_litellm::DEFAULT_BASE_URL)
+    );
+    assert!(!initial.litellm_endpoint_from_env);
+    assert_eq!(initial.litellm_saved_url, None);
+
+    handle
+        .save_litellm(Some("127.0.0.1:9/".to_owned()), Secret::new("lite-key"))
+        .await
+        .expect("litellm saved");
+
+    assert_eq!(
+        crate::auth::stored_key(&auth_file, crate::auth::LITELLM)
+            .unwrap()
+            .as_ref()
+            .map(dx_core::Secret::expose),
+        Some("lite-key")
+    );
+    assert_eq!(
+        crate::auth::stored_litellm_base_url(&auth_file)
+            .unwrap()
+            .as_deref(),
+        Some("http://127.0.0.1:9/v1")
+    );
+    let saved = auth.borrow_and_update().value.clone();
+    assert_eq!(
+        saved.litellm,
+        crate::runtime::subscriptions::AuthKind::Stored
+    );
+    assert_eq!(
+        saved.litellm_endpoint.as_deref(),
+        Some("http://127.0.0.1:9/v1")
+    );
+    assert_eq!(
+        saved.litellm_saved_url.as_deref(),
+        Some("http://127.0.0.1:9/v1")
+    );
+    assert!(!saved.litellm_endpoint_from_env);
+    handle.shutdown().await.expect("shutdown");
+
+    // Reopening resolves the saved URL into the settings before open.
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.litellm_base_url =
+        crate::auth::resolve_litellm_base_url(&fixture.paths, &settings.litellm_base_url).unwrap();
+    settings.litellm_api_key = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    let mut auth = handle.watch_auth();
+    let reopened = auth.borrow_and_update().value.clone();
+    assert!(reopened.litellm_endpoint_from_env);
+    assert_eq!(
+        reopened.litellm_saved_url.as_deref(),
+        Some("http://127.0.0.1:9/v1")
+    );
+    assert_eq!(
+        reopened.litellm,
+        crate::runtime::subscriptions::AuthKind::Missing
+    );
+
+    handle.logout("litellm".to_owned()).await.expect("logout");
+    assert_eq!(
+        crate::auth::stored_key(&auth_file, crate::auth::LITELLM).unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::auth::stored_litellm_base_url(&auth_file).unwrap(),
+        None
+    );
+    let after = auth.borrow_and_update().value.clone();
+    assert_eq!(
+        after.litellm,
+        crate::runtime::subscriptions::AuthKind::Missing
+    );
+    assert_eq!(after.litellm_saved_url, None);
+    let expected_endpoint = format!("{}/v1", server.base_url());
+    assert_eq!(
+        after.litellm_endpoint.as_deref(),
+        Some(expected_endpoint.as_str())
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_model_less_session_applies_a_catalog_without_selecting_a_model() {
+    let server = TestServer::start_with_models(Vec::new(), &["vendor/model-a"]).await;
+    let fixture = Fixture::new();
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.model = None;
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.explicit_model = false;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+
+    let state = handle.observe_state().await.expect("state");
+    assert_eq!(state.model, "");
+    assert_eq!(state.route, None);
+    let catalog = handle.catalog_snapshot().await.expect("catalog snapshot");
+    assert!(
+        matches!(
+            catalog,
+            crate::runtime::subscriptions::CatalogSnapshot::Loaded { ref models }
+                if models.iter().any(|model| model.id == "vendor/model-a")
+        ),
+        "{catalog:?}"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn litellm_logout_and_blank_url_login_fall_back_to_the_configured_endpoint() {
+    use dx_core::Secret;
+
+    let catalog = Reply::json(r#"{"data":[{"model_group":"vendor/model-a"}]}"#);
+    let config_server = FakeServer::start(vec![catalog.clone(), catalog.clone()]).await;
+    let saved_server = FakeServer::start(vec![catalog]).await;
+    let fixture = Fixture::new();
+
+    // Config selects `config_server`; auth.json holds a saved URL pointing at
+    // `saved_server`.
+    let config_paths = ConfigPaths {
+        system: vec![],
+        system_dirs: vec![],
+        user: fixture.temp.path().join("user.toml"),
+        project: fixture.project.join("project.toml"),
+        explicit: None,
+    };
+    std::fs::write(
+        &config_paths.user,
+        format!(
+            "[provider]\nlitellm_base_url = \"{}\"\n",
+            config_server.base_url()
+        ),
+    )
+    .unwrap();
+    let env = EnvSource::Map(BTreeMap::from([(
+        "LITELLM_API_KEY".to_owned(),
+        "test-key".to_owned(),
+    )]));
+    let mut settings = crate::config::resolve(
+        RootInfo {
+            path: fixture.project.clone(),
+            source: RootSource::LaunchDir,
+        },
+        fixture.project.clone(),
+        &config_paths,
+        &crate::config::CliOverrides::default(),
+        &env,
+        false,
+        (
+            &ProjectConfigSnapshot::load(&config_paths.project).unwrap(),
+            ProjectTrust::Restricted,
+        ),
+    )
+    .expect("settings resolve");
+    settings.model = Some(MODEL.to_owned());
+    settings.mode = Mode::Coding;
+    assert_eq!(settings.litellm_base_url, config_server.base_url() + "/v1");
+    assert_eq!(
+        settings.litellm_base_url_config,
+        config_server.base_url() + "/v1"
+    );
+
+    let auth_file = crate::auth::path(&fixture.paths);
+    crate::auth::save_litellm(&auth_file, "stored-key", Some(&saved_server.base_url()))
+        .expect("saved litellm");
+    settings.litellm_base_url =
+        crate::auth::resolve_litellm_base_url(&fixture.paths, &settings.litellm_base_url).unwrap();
+    assert_eq!(settings.litellm_base_url, saved_server.base_url() + "/v1");
+
+    let mut options = fixture.options(&settings, OpenTarget::New { lazy: true });
+    options.services.auth_sources.litellm = crate::auth::AuthSource::Stored;
+    let (handle, mut events) = open(options).await.expect("open succeeds");
+    let _ = initial_session_id(&mut events).await;
+    wait_for_discovery_settled(&handle).await;
+    assert_eq!(
+        saved_server.requests().len(),
+        1,
+        "the saved URL serves the first catalog read"
+    );
+    assert!(config_server.requests().is_empty());
+
+    // Logging out removes the saved URL and reinstalls the configured endpoint.
+    handle.logout("litellm".to_owned()).await.expect("logout");
+    assert_eq!(
+        crate::auth::stored_litellm_base_url(&auth_file).unwrap(),
+        None
+    );
+
+    // A blank-URL login with no stored URL keeps the configured endpoint.
+    handle
+        .save_litellm(None, Secret::new("fresh-key"))
+        .await
+        .expect("blank-url login");
+    assert_eq!(
+        crate::auth::stored_litellm_base_url(&auth_file).unwrap(),
+        None
+    );
+    tokio::time::timeout(Duration::from_secs(5), config_server.wait_for_requests(1))
+        .await
+        .expect("catalog refresh after login reaches the configured endpoint");
+    assert_eq!(saved_server.requests().len(), 1);
+    let requests = config_server.requests();
+    assert_eq!(requests[0].path, "/model_group/info");
+    handle.shutdown().await.expect("shutdown");
 }

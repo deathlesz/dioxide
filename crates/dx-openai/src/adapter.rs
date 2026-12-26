@@ -18,7 +18,7 @@ use dx_http::client::{
 };
 use tokio::sync::mpsc;
 
-use crate::error::check_response_with;
+use crate::error::check_response_with_secret;
 use crate::pump::{MAX_MODEL_CATALOG_BYTES, STREAM_IDLE_TIMEOUT, StreamRequest, pump_stream};
 use crate::retry::RetryPolicy;
 use crate::wire::WireHooks;
@@ -162,7 +162,7 @@ impl ChatClient {
         }
 
         let response = request.send().await.map_err(transport_error)?;
-        let response = check_response_with(response, route.hooks).await?;
+        let response = check_response_with_secret(response, route.hooks, route.secret).await?;
 
         read_capped_body(response, MAX_MODEL_CATALOG_BYTES).await
     }

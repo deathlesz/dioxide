@@ -84,6 +84,14 @@ pub struct Session {
     /// The routing façade behind `provider`, when the session was built around
     /// both catalogs. `None` for a session built with a test provider.
     pub(crate) routing: Option<Arc<RoutingProvider>>,
+    /// The canonical LiteLLM endpoint in force for `routing`.
+    pub litellm_base_url: String,
+    /// The canonical config-or-default LiteLLM endpoint (`provider.litellm_base_url`
+    /// or `dx_litellm::DEFAULT_BASE_URL`), used when a logout or blank-URL login
+    /// clears the saved URL.
+    pub litellm_config_base_url: String,
+    /// The canonical `LITELLM_BASE_URL` environment override, when set.
+    pub litellm_base_url_env: Option<String>,
     pub(crate) catalog: CatalogState,
     pub(crate) catalog_timeout: Duration,
     /// The provider the selected model belongs to, so a request for a
@@ -138,6 +146,34 @@ impl Session {
             .current_session
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = id;
+    }
+
+    /// Replace the LiteLLM endpoint and credential on the live routing façade.
+    ///
+    /// `/login litellm` and `/logout litellm` change the saved gateway URL as
+    /// well as the key, so the routing provider rebuilds its client for the
+    /// new endpoint before anything is recorded. A failure leaves the previous
+    /// endpoint, client, and catalog untouched and is returned to the caller.
+    pub(crate) fn set_litellm_endpoint(
+        &mut self,
+        base_url: String,
+        key: Option<&str>,
+    ) -> Result<(), dx_core::ProviderError> {
+        let canonical = dx_litellm::url::LiteLlmUrl::parse(&base_url)
+            .map_err(|error| dx_core::ProviderError::Other(error.to_string()))?
+            .canonical();
+
+        if let Some(routing) = &self.routing {
+            routing.set_litellm_endpoint(canonical.clone(), key)?;
+        }
+
+        self.litellm_base_url = canonical;
+        self.has_credentials = self.routing.as_ref().is_some_and(|r| r.has_credentials());
+        self.model_catalog.clear();
+        self.catalog = CatalogState::Pending;
+        self.publish_catalog();
+
+        Ok(())
     }
 
     pub fn catalog_pending(&self) -> bool {
@@ -265,6 +301,13 @@ impl Session {
         self.publish_catalog();
 
         let model = self.agent.model().to_owned();
+        if model.trim().is_empty() {
+            // A model-less session keeps its empty profile: catalog metadata
+            // stays available for the picker without selecting a model on the
+            // user's behalf.
+            return Ok(None);
+        }
+
         let route = self.selected_route();
         let selection = self.preview_model_selection(&model, route)?;
 
@@ -541,10 +584,16 @@ pub(crate) async fn build(
         agents: agents_env,
     } = inputs;
 
-    let pin =
-        ModelPin::parse(&requested_model(settings, model)).map_err(BuildError::InvalidConfig)?;
-    let route = pin.route;
-    let model = pin.model;
+    // A model-less session starts with an empty model id and a placeholder
+    // route cell: every path that can start a turn refuses without a model, so
+    // the route cell is never consulted for a request until `/model` sets one.
+    let (route, model) = match requested_model(settings, model) {
+        Some(raw) => {
+            let pin = ModelPin::parse(&raw).map_err(BuildError::InvalidConfig)?;
+            (pin.route, pin.model)
+        }
+        None => (Route::OpenRouter, String::new()),
+    };
 
     let routing = Arc::new(RoutingProvider::new(settings)?);
     let has_credentials = routing.has_credentials();
@@ -658,6 +707,9 @@ pub(crate) async fn build(
         context_limit_fallback: settings.context_limit_fallback,
         provider,
         routing: Some(routing),
+        litellm_base_url: settings.litellm_base_url.clone(),
+        litellm_config_base_url: settings.litellm_base_url_config.clone(),
+        litellm_base_url_env: settings.litellm_base_url_env.clone(),
         catalog: CatalogState::Pending,
         catalog_timeout: settings.catalog_timeout,
         route_cell,
@@ -671,12 +723,10 @@ pub(crate) async fn build(
     Ok(session)
 }
 
-/// The model a build starts with: the caller's choice, then configuration, then
-/// the built-in default.
-fn requested_model(settings: &Settings, requested: Option<String>) -> String {
-    requested
-        .or_else(|| settings.model.clone())
-        .unwrap_or_else(|| crate::config::DEFAULT_MODEL.to_owned())
+/// The model a build starts with: the caller's choice, then configuration, or
+/// `None` when the session starts without a selected model.
+fn requested_model(settings: &Settings, requested: Option<String>) -> Option<String> {
+    requested.or_else(|| settings.model.clone())
 }
 
 /// The context limit and output budget a build starts with.
@@ -939,10 +989,12 @@ pub(crate) fn start_catalog(
     let routing = session.routing.clone();
     // The pinned model may be absent from every listing while still being
     // servable by its own route; that route's adapter is asked for it once the
-    // merged catalog has settled.
-    let pinned = routing
-        .as_ref()
-        .map(|_| (session.selected_route(), session.agent.model().to_owned()));
+    // merged catalog has settled. A model-less session pins nothing.
+    let pinned = routing.as_ref().and_then(|_| {
+        let model = session.agent.model().to_owned();
+
+        (!model.trim().is_empty()).then(|| (session.selected_route(), model))
+    });
 
     let refresh = routing
         .as_ref()
@@ -1073,9 +1125,7 @@ pub(crate) mod tests {
     };
 
     use super::{Session, fetch_catalog};
-    use crate::config::{
-        DEFAULT_BASE_URL, DEFAULT_CONTEXT_LIMIT_FALLBACK, Settings, SkillRoot, SkillSource,
-    };
+    use crate::config::{DEFAULT_CONTEXT_LIMIT_FALLBACK, Settings, SkillRoot, SkillSource};
     use crate::instructions::Instructions;
     use crate::providers::{Route, RoutingProvider};
     use crate::root::{RootInfo, RootSource};
@@ -1176,10 +1226,13 @@ pub(crate) mod tests {
             },
             launch_dir: PathBuf::from("/work/project/sub"),
             model: Some("openrouter:vendor/model".to_owned()),
-            base_url: DEFAULT_BASE_URL.to_owned(),
+            litellm_base_url: dx_litellm::DEFAULT_BASE_URL.to_owned(),
+            litellm_base_url_config: dx_litellm::DEFAULT_BASE_URL.to_owned(),
+            litellm_base_url_env: None,
             proxy: dx_http::ProxyPolicy::default(),
-            openrouter_api_key: Some("key".to_owned()),
+            openrouter_api_key: Some(dx_core::Secret::new("key")),
             opencode_go_api_key: None,
+            litellm_api_key: None,
             chatgpt_auth_path: None,
             chatgpt_usage_token: None,
             chatgpt_account_id: None,
@@ -1868,7 +1921,7 @@ pub(crate) mod tests {
         assert!(!session.has_credentials);
         assert!(session.catalog_pending());
 
-        settings.openrouter_api_key = Some("key".to_owned());
+        settings.openrouter_api_key = Some(dx_core::Secret::new("key"));
 
         let session = built_session(&settings).await;
 
@@ -1898,6 +1951,38 @@ pub(crate) mod tests {
 
         assert!(!session.has_credentials);
         assert!(session.catalog_pending());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_litellm_endpoint_leaves_the_session_endpoint_and_catalog_intact() {
+        let mut settings = settings();
+        settings.model = Some("litellm:vendor/model".to_owned());
+        settings.litellm_api_key = Some(dx_core::Secret::new("key"));
+        settings.openrouter_api_key = None;
+        let mut session = built_session_pin(&settings, "litellm:vendor/model").await;
+        session
+            .apply_catalog(Ok(catalog_of(vec![model_info_with_id("vendor/model")])))
+            .expect("catalog applies");
+        assert!(!session.catalog_pending());
+        let before_url = session.litellm_base_url.clone();
+        assert!(session.has_credentials);
+
+        let error = session
+            .set_litellm_endpoint("http://user:secret@gw.example.com".to_owned(), Some("key"))
+            .expect_err("invalid endpoint is refused");
+        assert!(!error.to_string().contains("secret"), "{error}");
+        assert_eq!(session.litellm_base_url, before_url);
+        assert!(session.has_credentials);
+        assert!(!session.catalog_pending());
+        assert_eq!(session.model_catalog.len(), 1);
+
+        // A valid endpoint is installed and resets the catalog.
+        session
+            .set_litellm_endpoint("http://gw.example.com:4000/".to_owned(), Some("key"))
+            .expect("valid endpoint");
+        assert_eq!(session.litellm_base_url, "http://gw.example.com:4000/v1");
+        assert!(session.catalog_pending());
+        assert!(session.model_catalog.is_empty());
     }
 
     /// A session carries one provider handle and one routing façade, and

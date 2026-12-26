@@ -54,7 +54,8 @@ let
   # file; `tools = []` is a choice ("no tools") and must survive, while a role
   # that omits `tools` inherits the parent's and must get no key at all.
   homeSettings = {
-    provider.model = "openrouter:test/model";
+    provider.model = "litellm:vendor/test-model";
+    provider.litellm_base_url = "http://gateway.example.test:4000";
     agent.reasoning_effort = "high";
     agent.compaction = {
       threshold_percent = 80;
@@ -91,6 +92,7 @@ let
 
   nixosSettings = {
     provider.model = "openrouter:test/model";
+    provider.litellm_base_url = "http://gateway.example.test:4000";
     agent.reasoning_effort = "medium";
   };
 
@@ -217,11 +219,11 @@ let
       message = "NixOS: a skill name with a path separator was accepted";
     }
 
-    # dx ignores these from system configuration, so the system module must
-    # refuse them instead of writing a setting that silently does nothing.
+    # dx allows the LiteLLM endpoint from system configuration, unlike the
+    # project-restricted settings below.
     {
-      failed = !systemRejects { provider.base_url = "https://example.invalid"; };
-      message = "NixOS: provider.base_url is accepted in the system scope";
+      failed = systemRejects { provider.litellm_base_url = "http://gateway.example.test:4000"; };
+      message = "NixOS: provider.litellm_base_url is rejected in the system scope";
     }
     {
       failed = !systemRejects { network.proxy = "direct"; };

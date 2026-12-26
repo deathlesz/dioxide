@@ -20,6 +20,7 @@ dx-openrouter = { path = "crates/dx-openrouter" }
 dx-chatgpt = { path = "crates/dx-chatgpt" }
 dx-openai = { path = "crates/dx-openai" }
 dx-opencode = { path = "crates/dx-opencode" }
+dx-litellm = { path = "crates/dx-litellm" }
 dx-tools = { path = "crates/dx-tools" }
 dx-tui = { path = "crates/dx-tui" }
 dx-headless = { path = "crates/dx-headless" }
@@ -39,6 +40,7 @@ serde_json = "1.0.154"
 # deprecated `serde_yaml`.
 serde_yaml_ng = "0.10.0"
 thiserror = "2.0.21"
+url = "2.5.9"
 base64 = "0.23.1"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 uuid = { version = "1.26.1", features = ["v4"] }

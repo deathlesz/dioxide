@@ -114,6 +114,11 @@ pub(super) fn handle_login_key(
     let Some(modal) = state.login.modal.as_mut() else {
         return;
     };
+    if let Some(stage) = modal.litellm_stage {
+        handle_litellm_login_key(state, key, commands, stage);
+
+        return;
+    }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc if modal.api_key_provider.is_some() => state.login.modal = None,
@@ -146,6 +151,90 @@ pub(super) fn handle_login_key(
             modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
         }
         _ => {}
+    }
+}
+
+/// Handle one key in the two-step LiteLLM sign-in: gateway URL, then masked key.
+///
+/// The URL prompt accepts a blank line, which keeps the current effective URL
+/// and saves nothing new, or a typed URL, which must parse and is saved in
+/// canonical `<root>/v1` form. A rejected URL keeps the prompt open with the
+/// error shown. The key prompt is the ordinary masked credential entry and
+/// submits both together.
+fn handle_litellm_login_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    commands: &crate::bridge::TuiCommandSender,
+    stage: crate::state::LitellmLoginStage,
+) {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match stage {
+        crate::state::LitellmLoginStage::Url => {
+            let Some(modal) = state.login.modal.as_mut() else {
+                return;
+            };
+            match key.code {
+                KeyCode::Esc => state.login.modal = None,
+                KeyCode::Enter => {
+                    let typed = modal.litellm_url_input.trim().to_owned();
+                    let url = if typed.is_empty() {
+                        None
+                    } else {
+                        match dx_litellm::url::LiteLlmUrl::parse(&typed) {
+                            Ok(parsed) => Some(parsed.canonical()),
+                            Err(error) => {
+                                modal.litellm_error = Some(error.to_string());
+
+                                return;
+                            }
+                        }
+                    };
+                    modal.litellm_url = url;
+                    modal.litellm_error = None;
+                    modal.litellm_stage = Some(crate::state::LitellmLoginStage::Key);
+                }
+                KeyCode::Backspace => {
+                    modal.litellm_url_input.pop();
+                    modal.litellm_error = None;
+                }
+                KeyCode::Char(ch)
+                    if !control
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && modal.litellm_url_input.len() + ch.len_utf8() <= 2048 =>
+                {
+                    modal.litellm_url_input.push(ch);
+                    modal.litellm_error = None;
+                }
+                _ => {}
+            }
+        }
+        crate::state::LitellmLoginStage::Key => {
+            let Some(modal) = state.login.modal.as_mut() else {
+                return;
+            };
+            match key.code {
+                KeyCode::Esc => state.login.modal = None,
+                KeyCode::Enter if !modal.buffer.expose().trim().is_empty() => {
+                    let key = std::mem::take(&mut modal.buffer);
+                    let url = modal.litellm_url.clone();
+                    let _ = commands.send(TuiCommand::SaveLitellm { url, key });
+                    state.login.modal = None;
+                }
+                KeyCode::Backspace => {
+                    modal.buffer.pop();
+                    modal.litellm_error = None;
+                }
+                KeyCode::Char(ch)
+                    if !control
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && modal.buffer.expose().len() + ch.len_utf8() <= 8192 =>
+                {
+                    modal.buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+                    modal.litellm_error = None;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -380,7 +469,7 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::oneshot;
 
-    use crate::bridge::TuiCommand;
+    use crate::bridge::{AuthSnapshotExt, TuiCommand};
     use crate::question::{PendingQuestion, QuestionProgress};
     use crate::run::commands::run_command;
     use crate::run::keys::handle_key;
@@ -774,6 +863,7 @@ mod tests {
     #[test]
     fn login_picker_isolates_search_and_only_starts_on_confirmation() {
         for (query, provider) in [
+            ("lit", Some("litellm")),
             ("ocg", Some("opencode-go")),
             ("opencode_go", Some("opencode-go")),
             ("or", Some("openrouter")),
@@ -791,6 +881,18 @@ mod tests {
             let modal = state.login.modal.as_ref().expect("confirmed provider");
             assert_eq!(modal.api_key_provider, provider);
             assert!(modal.buffer.expose().is_empty());
+            if provider == Some("litellm") {
+                assert_eq!(
+                    modal.litellm_stage,
+                    Some(crate::state::LitellmLoginStage::Url)
+                );
+                assert_eq!(
+                    state.login.auth.effective_litellm_endpoint(),
+                    dx_litellm::DEFAULT_BASE_URL
+                );
+            } else {
+                assert_eq!(modal.litellm_stage, None);
+            }
             if provider.is_none() {
                 assert!(matches!(received.try_recv(), Ok(TuiCommand::ChatGptLogin)));
             }
@@ -811,14 +913,24 @@ mod tests {
         for key in [KeyCode::Backspace, KeyCode::Backspace, KeyCode::Enter] {
             press(&mut state, &commands, key);
         }
+        let modal = state.login.modal.take().unwrap();
+        assert_eq!(modal.api_key_provider, Some("litellm"));
         assert_eq!(
-            state.login.modal.take().unwrap().api_key_provider,
-            Some("openrouter")
+            modal.litellm_stage,
+            Some(crate::state::LitellmLoginStage::Url)
         );
         run_command(&mut state, &commands, "/login");
         press(&mut state, &commands, KeyCode::Char('z'));
         press(&mut state, &commands, KeyCode::Esc);
         run_command(&mut state, &commands, "/login");
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state.login.modal.take().unwrap().api_key_provider,
+            Some("openrouter")
+        );
+        run_command(&mut state, &commands, "/login");
+        press(&mut state, &commands, KeyCode::Down);
         press(&mut state, &commands, KeyCode::Down);
         press(&mut state, &commands, KeyCode::Enter);
         assert_eq!(
@@ -830,6 +942,123 @@ mod tests {
         run_command(&mut state, &commands, "/login chatgpt");
         assert!(state.login.modal.is_none() && received.try_recv().is_err());
         assert!(state.input().is_empty());
+    }
+
+    #[test]
+    fn litellm_login_prompts_url_then_masked_key_and_saves_both() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        let secret = "sk-litellm-not-for-logs";
+
+        run_command(&mut state, &commands, "/login litellm");
+        let modal = state.login.modal.as_ref().expect("the URL prompt opened");
+        assert_eq!(
+            modal.litellm_stage,
+            Some(crate::state::LitellmLoginStage::Url)
+        );
+        assert_eq!(modal.api_key_provider, Some("litellm"));
+        assert!(received.try_recv().is_err());
+
+        // A typed URL is validated and normalized when Enter advances to the key.
+        for ch in "  gateway.example:4000/proxy/  ".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("the key prompt opened");
+        assert_eq!(
+            modal.litellm_stage,
+            Some(crate::state::LitellmLoginStage::Key)
+        );
+        assert_eq!(
+            modal.litellm_url.as_deref(),
+            Some("http://gateway.example:4000/proxy/v1")
+        );
+        assert!(received.try_recv().is_err());
+
+        for ch in secret.chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        assert!(!format!("{:?}", state.login.modal).contains(secret));
+        assert!(state.input().is_empty());
+        press(&mut state, &commands, KeyCode::Enter);
+        let command = received.try_recv().unwrap();
+        assert!(!format!("{command:?}").contains(secret));
+        assert!(matches!(
+            command,
+            TuiCommand::SaveLitellm { url: Some(url), key }
+                if url == "http://gateway.example:4000/proxy/v1" && key.expose() == secret
+        ));
+        assert!(state.login.modal.is_none());
+        assert!(state.input().is_empty());
+    }
+
+    #[test]
+    fn litellm_login_blank_url_keeps_current_and_rejected_url_stays_on_prompt() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        run_command(&mut state, &commands, "/login litellm");
+        // A rejected URL keeps the prompt open with the error and sends nothing.
+        for ch in "ftp://bad".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the URL prompt stayed open");
+        assert_eq!(
+            modal.litellm_stage,
+            Some(crate::state::LitellmLoginStage::Url)
+        );
+        assert!(modal.litellm_error.is_some());
+        assert!(received.try_recv().is_err());
+
+        // Typing clears the error; a blank URL keeps the current URL, saving None.
+        for _ in 0.."ftp://bad".len() {
+            press(&mut state, &commands, KeyCode::Backspace);
+        }
+        assert!(state.login.modal.as_ref().unwrap().litellm_error.is_none());
+        press(&mut state, &commands, KeyCode::Enter);
+        let modal = state.login.modal.as_ref().expect("the key prompt opened");
+        assert_eq!(
+            modal.litellm_stage,
+            Some(crate::state::LitellmLoginStage::Key)
+        );
+        assert_eq!(modal.litellm_url, None);
+        for ch in "sk-key".chars() {
+            press(&mut state, &commands, KeyCode::Char(ch));
+        }
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::SaveLitellm { url: None, key }) if key.expose() == "sk-key"
+        ));
+
+        // Esc cancels from either step without saving.
+        for stage in [
+            crate::state::LitellmLoginStage::Url,
+            crate::state::LitellmLoginStage::Key,
+        ] {
+            run_command(&mut state, &commands, "/login litellm");
+            state.login.modal.as_mut().unwrap().litellm_stage = Some(stage);
+            press(&mut state, &commands, KeyCode::Esc);
+            assert!(state.login.modal.is_none(), "{stage:?}");
+            assert!(received.try_recv().is_err(), "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn litellm_login_empty_key_does_not_submit() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        run_command(&mut state, &commands, "/login litellm");
+        press(&mut state, &commands, KeyCode::Enter);
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(state.login.modal.is_some());
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

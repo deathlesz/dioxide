@@ -2748,6 +2748,7 @@ fn status_keeps_its_row(state: &AppState) -> bool {
     state.status.starts_with("unknown command")
         || state.status.starts_with("usage:")
         || state.status.starts_with("cannot send: ")
+        || state.status.starts_with("no model selected")
 }
 
 /// The process notice is its own line above the queued follow-ups.
@@ -2864,7 +2865,9 @@ fn render_login(frame: &mut Frame, area: Rect, state: &AppState, login: &crate::
     };
     let title = Style::default().fg(theme.title).bold();
     let mut lines;
-    if let Some(provider) = login.api_key_provider {
+    if let Some(stage) = login.litellm_stage {
+        lines = litellm_login_lines(state, login, stage, inner_width);
+    } else if let Some(provider) = login.api_key_provider {
         lines = vec![
             Line::styled(format!("Sign in to {}", provider_name(provider)), title),
             Line::from("Enter: save · Esc: cancel"),
@@ -2914,6 +2917,108 @@ fn render_login(frame: &mut Frame, area: Rect, state: &AppState, login: &crate::
     let inner = panel_frame(frame, popup, theme, theme.raised);
     let inner = inner.inner(margin);
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The LiteLLM sign-in rows: gateway URL first, then the masked key.
+fn litellm_login_lines(
+    state: &AppState,
+    login: &crate::state::LoginModal,
+    stage: crate::state::LitellmLoginStage,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
+    use crate::state::LitellmLoginStage;
+
+    let theme = &state.theme;
+    let title = Style::default().fg(theme.title).bold();
+    let auth = &state.login.auth;
+    let endpoint = auth.effective_litellm_endpoint();
+    let env_override = auth.litellm_env_override();
+    match stage {
+        LitellmLoginStage::Url => {
+            let mut lines = vec![
+                Line::styled("Sign in to LiteLLM", title),
+                Line::from("Enter: next · Esc: cancel"),
+            ];
+            let input = format!("Gateway URL: {}▏", login.litellm_url_input);
+            lines.extend(
+                composer_lines(&input, inner_width)
+                    .into_iter()
+                    .map(Line::from),
+            );
+            if let Some(error) = &login.litellm_error {
+                for line in wrap_words(error, inner_width) {
+                    lines.push(Line::styled(line, Style::default().fg(theme.error)));
+                }
+            }
+            let typed_input = login.litellm_url_input.trim();
+            let mut details = vec![format!("Effective URL: {endpoint}")];
+            if let Some(saved) = auth.saved_litellm_url() {
+                details.push(format!("Saved URL in auth.json: {saved}"));
+            }
+            if env_override {
+                details.push("LITELLM_BASE_URL overrides the saved or typed URL.".to_owned());
+            }
+            if !typed_input.is_empty() {
+                details.push(if env_override {
+                    format!(
+                        "{typed_input} would be saved, but LITELLM_BASE_URL keeps the active gateway at {endpoint}."
+                    )
+                } else {
+                    format!("{typed_input} will be the gateway once saved.")
+                });
+            }
+            if env_override {
+                details.push(
+                    "When LITELLM_BASE_URL is set, that URL is used instead of a saved or configured one."
+                        .to_owned(),
+                );
+            } else {
+                details.push("Leave blank to keep the current URL.".to_owned());
+            }
+            for detail in details {
+                lines.extend(wrap_words(&detail, inner_width).into_iter().map(Line::from));
+            }
+            lines
+        }
+        LitellmLoginStage::Key => {
+            let room = inner_width.saturating_sub("API key (hidden): ".len() + 1);
+            let mask: String = login.masked().chars().take(room).collect();
+            let mut lines = vec![
+                Line::styled("Sign in to LiteLLM", title),
+                Line::from("Enter: save · Esc: cancel"),
+                Line::from(format!("API key (hidden): {mask}▏")),
+            ];
+            if let Some(error) = &login.litellm_error {
+                for line in wrap_words(error, inner_width) {
+                    lines.push(Line::styled(line, Style::default().fg(theme.error)));
+                }
+            }
+            let gateway = match &login.litellm_url {
+                Some(url) if env_override => {
+                    format!(
+                        "Gateway: {endpoint} (LITELLM_BASE_URL; {url} will be saved but not used)"
+                    )
+                }
+                Some(url) => format!("Gateway: {url} (will be saved)"),
+                None => format!("Gateway: {endpoint}"),
+            };
+            let mut details = vec![gateway];
+            if env_override {
+                details.push("LITELLM_BASE_URL overrides the saved URL.".to_owned());
+            }
+            details.extend([
+                format!(
+                    "Credential: {}",
+                    state.login.auth.for_provider("litellm").label()
+                ),
+                "An environment key, if set, takes precedence.".to_owned(),
+            ]);
+            for detail in details {
+                lines.extend(wrap_words(&detail, inner_width).into_iter().map(Line::from));
+            }
+            lines
+        }
+    }
 }
 
 /// The provider name an API-key prompt shows.

@@ -464,9 +464,11 @@ fn deliver_composer(
 
                 // A session can start without a model (so `/model` and `/login`
                 // are reachable), but a prompt must never be sent before one is
-                // selected.
+                // selected. Without any connected provider the refusal also
+                // points at `/login`, since no `/model` choice could work yet.
                 if state.header.model.trim().is_empty() {
-                    state.set_status("no model selected — use /model or /model <id>".to_owned());
+                    let message = state.no_model_message();
+                    state.set_status(message);
 
                     return;
                 }
@@ -904,7 +906,7 @@ mod tests {
         state.set_input("/login");
         press(&mut state, &commands, KeyCode::Enter);
         let all = draw_screen(&mut state, 54, 16);
-        for label in ["Sign in", "OpenRouter", "OpenCode Go", "ChatGPT"] {
+        for label in ["Sign in", "LiteLLM", "OpenRouter", "OpenCode Go", "ChatGPT"] {
             assert!(all.contains(label), "{all}");
         }
 
@@ -1184,6 +1186,7 @@ mod tests {
             buffer: dx_core::Secret::new(String::new()),
             authorization_url: None,
             api_key_provider: None,
+            ..Default::default()
         });
 
         type_text(&mut state, &commands, "sk-or-1");
@@ -1554,6 +1557,10 @@ mod tests {
         state.set_input("hello".to_owned());
         state.refresh_completions();
 
+        state.set_auth(crate::bridge::AuthSnapshot {
+            litellm: crate::bridge::AuthKind::Stored,
+            ..Default::default()
+        });
         press(&mut state, &commands, KeyCode::Enter);
 
         assert_eq!(state.input(), "hello");
@@ -1562,6 +1569,37 @@ mod tests {
             state.status,
             "no model selected — use /model or /model <id>"
         );
+
+        // With no connected provider the refusal also points at `/login`.
+        state.set_auth(crate::bridge::AuthSnapshot::default());
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert_eq!(state.input(), "hello");
+        assert!(received.try_recv().is_err());
+        assert!(
+            state.status.contains("no model selected"),
+            "{}",
+            state.status
+        );
+        assert!(state.status.contains("/login"), "{}", state.status);
+        assert!(state.status.contains("/model"), "{}", state.status);
+    }
+
+    #[test]
+    fn enter_without_a_model_and_without_credentials_keeps_a_visible_notice() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        state.header.model.clear();
+        state.set_input("hello".to_owned());
+        state.refresh_completions();
+
+        press(&mut state, &commands, KeyCode::Enter);
+
+        assert!(received.try_recv().is_err());
+        let screen = draw_screen(&mut state, 100, 30);
+        assert!(screen.contains("no model selected"), "{screen}");
+        assert!(screen.contains("/login"), "{screen}");
     }
 
     #[test]

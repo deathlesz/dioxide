@@ -17,8 +17,9 @@ pub enum ProviderFailure {
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error(
-        "missing provider credentials: set OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, \
-         or sign in with `dx login <provider>` (for example `dx login chatgpt`) or `/login`"
+        "missing provider credentials: set OPENROUTER_API_KEY, OPENCODE_GO_API_KEY, or \
+         LITELLM_API_KEY, or sign in with `dx login <provider>` (for example `dx login chatgpt`) \
+         or `/login`"
     )]
     MissingCredentials,
 
@@ -108,12 +109,24 @@ impl ProviderError {
     /// Whether the provider rejected the request for exceeding the context
     /// window, whatever route or envelope carried the rejection.
     ///
-    /// A structured provider category wins; otherwise an HTTP 400/413/422
-    /// rejection, an in-band error, or a terminal stream failure must name a
-    /// context-length limit. A bare 413 is request-too-large by definition.
+    /// An explicit permanent category is authoritative: `ContextOverflow` is a
+    /// context rejection whatever the message says, while `QuotaExhausted`,
+    /// `CreditsExhausted`, and `PolicyBlocked` are never one even when the
+    /// message mentions a context length (a budget or access refusal must not
+    /// be reclassified as a context overflow). Only an unclassified (or
+    /// non-permanent) error falls through to the status and message heuristics:
+    /// an HTTP 400/413/422 rejection, an in-band error, or a terminal stream
+    /// failure must name a context-length limit, and a bare 413 is
+    /// request-too-large by definition.
     pub fn is_context_overflow(&self) -> bool {
-        if self.category() == Some(ProviderFailure::ContextOverflow) {
-            return true;
+        match self.category() {
+            Some(ProviderFailure::ContextOverflow) => return true,
+            Some(
+                ProviderFailure::QuotaExhausted
+                | ProviderFailure::CreditsExhausted
+                | ProviderFailure::PolicyBlocked,
+            ) => return false,
+            None => {}
         }
 
         match self.unclassified() {
@@ -258,6 +271,7 @@ mod tests {
 
         assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
         assert!(message.contains("OPENCODE_GO_API_KEY"), "{message}");
+        assert!(message.contains("LITELLM_API_KEY"), "{message}");
         assert!(message.contains("`dx login <provider>`"), "{message}");
         assert!(message.contains("`/login`"), "{message}");
     }
@@ -349,6 +363,66 @@ mod tests {
             .classified(Some(ProviderFailure::ContextOverflow))
             .category(),
             Some(ProviderFailure::ContextOverflow)
+        );
+    }
+
+    #[test]
+    fn a_permanent_refusal_category_outranks_context_overflow_wording() {
+        // A budget or access refusal that happens to mention a context length
+        // stays a refusal and is never reclassified as a context overflow.
+        for category in [
+            ProviderFailure::QuotaExhausted,
+            ProviderFailure::CreditsExhausted,
+            ProviderFailure::PolicyBlocked,
+        ] {
+            let cases = [
+                (
+                    "upstream 422 mentioning context length",
+                    ProviderError::Upstream {
+                        status: 422,
+                        message: "budget_exceeded: context length exceeded".to_owned(),
+                        retry_after_ms: None,
+                    },
+                    422,
+                ),
+                (
+                    "other message mentioning maximum context length",
+                    ProviderError::Other("maximum context length reached".to_owned()),
+                    0,
+                ),
+                (
+                    "stream failure with context length wording",
+                    ProviderError::StreamFailure {
+                        kind: "context_length_exceeded",
+                        message: "context length",
+                    },
+                    0,
+                ),
+            ];
+            for (label, error, status) in cases {
+                let error = error.classified(Some(category));
+                assert!(
+                    !error.is_context_overflow(),
+                    "{category:?} was read as context overflow ({label}): {error:?}"
+                );
+                if status != 0 {
+                    assert!(matches!(
+                        error.unclassified(),
+                        ProviderError::Upstream { status: found, .. } if *found == status
+                    ));
+                }
+            }
+        }
+
+        // The explicit overflow category stays authoritative in the other direction.
+        assert!(
+            ProviderError::Upstream {
+                status: 500,
+                message: "upstream failed".to_owned(),
+                retry_after_ms: None,
+            }
+            .classified(Some(ProviderFailure::ContextOverflow))
+            .is_context_overflow()
         );
     }
 }

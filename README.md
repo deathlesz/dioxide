@@ -57,20 +57,25 @@ install -m 755 "target/$gnu/release/dx" "$HOME/.local/bin/"
 Set a key for at least one route, or sign in with a ChatGPT subscription:
 
 ```bash
+export LITELLM_API_KEY=...
 export OPENROUTER_API_KEY=...
 export OPENCODE_GO_API_KEY=...
 dx login chatgpt                 # browser sign-in (eligible ChatGPT plan)
-dx login openrouter              # or opencode-go: masked key entry, saved owner-only
-dx logout openrouter             # forget the saved credential
+dx login litellm                 # or openrouter / opencode-go: masked key entry, saved owner-only
+dx login litellm --url http://gateway.example.com:4000   # save the LiteLLM gateway URL too
+dx logout litellm                # forget the saved key and URL (any route works)
 ```
 
 Environment keys always win over saved ones. Saved credentials live in `$XDG_STATE_HOME/dx/auth.json`. Over SSH, `dx login chatgpt` shows a URL to open locally; paste the final callback URL back into dx.
+
+The LiteLLM route needs a gateway URL and a key. `LITELLM_BASE_URL` wins over the URL saved with `dx login litellm`, then `provider.litellm_base_url` in config, then `http://localhost:4000/v1`. `dx login litellm` prompts for the URL (blank keeps the current effective URL) and then the masked key; piped stdin without `--url` reads only the key.
 
 ## Use
 
 ```bash
 dx                                    # full-screen TUI
 dx models                             # catalog with copyable pins, e.g. openrouter:<id>
+dx --model openrouter:anthropic/claude-sonnet-4   # start the TUI on a chosen pin
 dx run --model openrouter:anthropic/claude-sonnet-4 "fix the failing test"
 dx run --format json "review the diff" > events.jsonl
 dx run - < prompt.md
@@ -81,7 +86,9 @@ dx trust list
 dx doctor --json                      # omit --json for plain text
 ```
 
-For `dx run`, choose a model with `--model`, `DX_MODEL` or `provider.model`, or resume a session with a saved model. The prefix (`openrouter`, `opencode-go` or `chatgpt`) selects the account to bill.
+`--model` is a global option. For `dx run`, choose a model with `--model`, `DX_MODEL` or `provider.model`, or resume a session with a saved model. The prefix (`litellm`, `openrouter`, `opencode-go` or `chatgpt`) selects the account to bill.
+
+The TUI starts with the explicit model (`--model`, `DX_MODEL` or `provider.model`), else a resumed session's saved model, else the last model you selected in the TUI (`$XDG_STATE_HOME/dx/last_model.json`) when that route is authenticated, else no model. There is no built-in default model and no cross-route auto-pick; pick one with `/model`. Headless runs never read the remembered file: a new run requires a configured model, and a resume without one uses only the session's saved pin.
 
 ## Configure
 
@@ -90,6 +97,7 @@ Settings are TOML, merged highest-first: CLI flags, environment (`DX_MODEL`, `DX
 ```toml
 [provider]
 model = "openrouter:anthropic/claude-sonnet-4"  # choose a pin from dx models
+# litellm_base_url = "http://localhost:4000/v1"  # LiteLLM gateway; default shown
 
 [agent]
 mode = "coding"            # or "plan"
@@ -107,7 +115,7 @@ bearer_token_env = "LINEAR_TOKEN"   # env var name, never the token
 # plan = "read-only"                # only for a trusted read-only server
 ```
 
-Put the model and proxy in your user config. dx ignores them in system and untrusted project config. `--trust-project` trusts the current project config for one run.
+Put the model and proxy in your user config. dx ignores them in system and untrusted project config. `provider.litellm_base_url` is accepted from system and trusted project config too. `--trust-project` trusts the current project config for one run.
 
 **Coding mode runs commands without a sandbox or approval.** Plan mode blocks local edits but can still read sensitive files. Only mark an MCP server read-only if you trust it.
 

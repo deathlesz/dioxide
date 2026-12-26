@@ -919,6 +919,7 @@ dependencies = [
  "dx-core",
  "dx-headless",
  "dx-http",
+ "dx-litellm",
  "dx-mcp",
  "dx-opencode",
  "dx-openrouter",
@@ -1027,6 +1028,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx-litellm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dx-core",
+ "dx-http",
+ "dx-openai",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "dx-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1112,6 +1129,7 @@ dependencies = [
  "dx-codemode-protocol",
  "dx-core",
  "dx-http",
+ "dx-litellm",
  "dx-mcp",
  "dx-openai",
  "dx-opencode",
@@ -1162,6 +1180,7 @@ dependencies = [
  "async-trait",
  "divan",
  "dx-core",
+ "dx-litellm",
  "dx-openai",
  "dx-session",
  "futures-util",

@@ -272,7 +272,7 @@ async fn run_interface<S: Screen>(
     state.apply_catalog(bridge.catalog_rx.borrow_and_update().clone());
     state.apply_mcp(bridge.mcp_rx.borrow_and_update().clone());
     state.apply_reasoning(bridge.reasoning_rx.borrow_and_update().clone());
-    state.set_auth(*bridge.auth_rx.borrow_and_update());
+    state.set_auth(bridge.auth_rx.borrow_and_update().clone());
     state.apply_sessions(bridge.sessions_rx.borrow_and_update().clone());
     state.apply_skills(bridge.skills_rx.borrow_and_update().clone());
     state.apply_files(bridge.files_rx.borrow_and_update().clone());
@@ -532,7 +532,7 @@ async fn run_interface<S: Screen>(
                 dirty = true;
             }
             () = watch_changed(&mut bridge.auth_rx) => {
-                state.set_auth(*bridge.auth_rx.borrow_and_update());
+                state.set_auth(bridge.auth_rx.borrow_and_update().clone());
                 dirty = true;
             }
             () = watch_changed(&mut bridge.limits_rx) => {
@@ -693,7 +693,29 @@ fn handle_input_event(
         Event::Paste(value)
             if state.login.modal.is_some() && state.overlays.plan_choice.is_none() =>
         {
+            // Dispatch by sign-in stage before checking size: an oversized URL
+            // paste must never fall through into the API key buffer.
             if let Some(modal) = state.login.modal.as_mut()
+                && modal.litellm_stage == Some(crate::state::LitellmLoginStage::Url)
+            {
+                if modal.litellm_url_input.len().saturating_add(value.len()) <= 2048 {
+                    modal.litellm_url_input.push_str(&value);
+                    modal.litellm_error = None;
+                } else {
+                    modal.litellm_error =
+                        Some("pasted URL is too long; enter a gateway URL".to_owned());
+                }
+            } else if let Some(modal) = state.login.modal.as_mut()
+                && modal.litellm_stage == Some(crate::state::LitellmLoginStage::Key)
+            {
+                if modal.buffer.expose().len().saturating_add(value.len()) <= 8192 {
+                    let value = dx_core::Secret::new(value);
+                    modal.buffer.push_str(value.expose());
+                } else {
+                    modal.litellm_error =
+                        Some("pasted API key is too long; enter the key alone".to_owned());
+                }
+            } else if let Some(modal) = state.login.modal.as_mut()
                 && modal.buffer.expose().len().saturating_add(value.len()) <= 8192
             {
                 let value = dx_core::Secret::new(value);
@@ -1162,6 +1184,143 @@ mod tests {
         );
 
         assert_eq!(state.input(), "a draft");
+    }
+
+    #[test]
+    fn a_paste_in_the_litellm_url_prompt_edits_the_url_not_the_key() {
+        let mut state = super::test_support::state();
+        let (commands, _received) = crate::bridge::command_channel();
+        let layout = TranscriptLayout::default();
+        let mut copies =
+            crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
+        let mut question = None;
+
+        state.login.modal = Some(crate::state::LoginModal {
+            api_key_provider: Some("litellm"),
+            litellm_stage: Some(crate::state::LitellmLoginStage::Url),
+            ..Default::default()
+        });
+        super::handle_input_event(
+            &mut state,
+            Event::Paste("http://gateway.example:4000".to_owned()),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+        let modal = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the URL prompt stayed open");
+        assert_eq!(modal.litellm_url_input, "http://gateway.example:4000");
+        assert!(modal.buffer.expose().is_empty());
+
+        state.login.modal.as_mut().unwrap().litellm_stage =
+            Some(crate::state::LitellmLoginStage::Key);
+        super::handle_input_event(
+            &mut state,
+            Event::Paste("sk-litellm-key".to_owned()),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+        let modal = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the key prompt stayed open");
+        assert_eq!(modal.buffer.expose(), "sk-litellm-key");
+        assert_eq!(modal.litellm_url_input, "http://gateway.example:4000");
+    }
+
+    #[test]
+    fn an_oversized_url_paste_is_rejected_and_never_reaches_the_key_buffer() {
+        let mut state = super::test_support::state();
+        let (commands, _received) = crate::bridge::command_channel();
+        let layout = TranscriptLayout::default();
+        let mut copies =
+            crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
+        let mut question = None;
+
+        state.login.modal = Some(crate::state::LoginModal {
+            api_key_provider: Some("litellm"),
+            litellm_stage: Some(crate::state::LitellmLoginStage::Url),
+            litellm_url_input: "http://keep".to_owned(),
+            ..Default::default()
+        });
+        // Larger than the URL cap but still within the key cap: a stage-blind
+        // handler would have put this into the hidden API key field.
+        let oversized = format!("http://{}", "a".repeat(4096));
+        super::handle_input_event(
+            &mut state,
+            Event::Paste(oversized),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+
+        let modal = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the URL prompt stayed open");
+        assert_eq!(modal.litellm_url_input, "http://keep");
+        assert!(
+            modal.buffer.expose().is_empty(),
+            "the key buffer took the paste"
+        );
+        assert!(
+            modal
+                .litellm_error
+                .as_deref()
+                .is_some_and(|error| error.contains("too long")),
+            "the oversized URL was not visibly rejected: {:?}",
+            modal.litellm_error
+        );
+    }
+
+    #[test]
+    fn an_oversized_key_paste_is_rejected_visibly_and_leaves_the_buffer_untouched() {
+        let mut state = super::test_support::state();
+        let (commands, _received) = crate::bridge::command_channel();
+        let layout = TranscriptLayout::default();
+        let mut copies =
+            crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
+        let mut question = None;
+
+        state.login.modal = Some(crate::state::LoginModal {
+            api_key_provider: Some("litellm"),
+            litellm_stage: Some(crate::state::LitellmLoginStage::Key),
+            buffer: dx_core::Secret::new("sk-keep"),
+            ..Default::default()
+        });
+        let oversized = "k".repeat(9000);
+        super::handle_input_event(
+            &mut state,
+            Event::Paste(oversized),
+            &commands,
+            &layout,
+            &mut question,
+            &mut copies,
+        );
+
+        let modal = state
+            .login
+            .modal
+            .as_ref()
+            .expect("the key prompt stayed open");
+        assert_eq!(modal.buffer.expose(), "sk-keep");
+        assert!(
+            modal
+                .litellm_error
+                .as_deref()
+                .is_some_and(|error| error.contains("too long")),
+            "the oversized key was not visibly rejected: {:?}",
+            modal.litellm_error
+        );
     }
 
     #[test]

@@ -46,6 +46,9 @@ static NEXT_SYNTHESIZED_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub struct Assembler {
     /// What the provider's own envelopes add to the shared parsing.
     hooks: WireHooks,
+    /// The request's bearer credential, scrubbed from any provider text that
+    /// becomes a user-facing message.
+    secret: Option<dx_core::Secret>,
     calls: BTreeMap<u32, PartialCall>,
     /// Indices whose call was opened by a fragment without an index. An
     /// indexed fragment that later names one contradicts the attribution that
@@ -79,6 +82,16 @@ impl Assembler {
     pub fn with_hooks(hooks: WireHooks) -> Self {
         Self {
             hooks,
+            ..Self::default()
+        }
+    }
+
+    /// An assembler that reads the provider's envelopes and scrubs the
+    /// request's bearer credential from any in-band provider error text.
+    pub fn with_hooks_and_secret(hooks: WireHooks, secret: &dx_core::Secret) -> Self {
+        Self {
+            hooks,
+            secret: Some(secret.clone()),
             ..Self::default()
         }
     }
@@ -118,8 +131,12 @@ impl Assembler {
                 .message
                 .unwrap_or_else(|| "provider reported an unspecified error".to_owned());
 
-            return Err(crate::error::in_band_error(
-                status, &payload, message, self.hooks,
+            return Err(crate::error::in_band_error_with_secret(
+                status,
+                &payload,
+                message,
+                self.hooks,
+                self.secret.as_ref(),
             ));
         }
 

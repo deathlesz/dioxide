@@ -12,7 +12,7 @@ Settings take precedence in this order: CLI, environment, `--config`, project, u
 
 Trust covers one canonical project root and the exact bytes of its config. Editing the file requires a new decision. `--trust-project` applies once. Headless runs warn and ignore restricted values rather than prompting.
 
-System and untrusted project config can't choose the billing model, endpoint, proxy, notification command, skill paths, MCP servers, warming or compaction. They can require plan mode, deny tools and tighten limits, but can't switch to coding mode or raise spending and delegation limits. Only user config and `--config` can set `tools.lazy_mcp`.
+System and untrusted project config can't choose the billing model, proxy, notification command, skill paths, MCP servers, warming or compaction; only the LiteLLM gateway URL (`provider.litellm_base_url`) is allowed from system config and trusted project config. They can require plan mode, deny tools and tighten limits, but can't switch to coding mode or raise spending and delegation limits. Only user config and `--config` can set `tools.lazy_mcp`.
 
 `network.proxy` applies to providers, ChatGPT auth and remote MCP, not subprocesses or browsers. An explicit proxy still honors `NO_PROXY`; `direct` ignores proxy variables. Credentialed plaintext MCP on literal loopback goes direct. TLS uses bundled Mozilla roots.
 
@@ -27,7 +27,7 @@ System and untrusted project config can't choose the billing model, endpoint, pr
 
 ## D05 — Providers
 
-A model pin includes its billing route. `provider.base_url` only changes OpenRouter.
+A model pin includes its billing route. The LiteLLM gateway URL is not part of a pin: it resolves from `LITELLM_BASE_URL`, a URL saved by `dx login litellm`, `provider.litellm_base_url`, then the `http://localhost:4000/v1` default.
 
 A request can take up to five attempts. Retryable responses include 429, 500, 502, 503, 504, 529 and OpenRouter's `openrouter_in_flight_budget` 402. dx honors `Retry-After` seconds up to 120; longer waits fail. Without a usable delay, transient 429 and 5xx responses use randomized exponential backoff capped at 30 seconds. Exhausted credit and policy refusals aren't transient.
 
@@ -49,7 +49,7 @@ Each nested call records its own intent and outcome. Cancellation, timeout and w
 
 Coding mode runs without approval prompts or a shell sandbox. Commands can write outside the project. Removing file-editing tools doesn't make a shell read-only.
 
-Environment keys override saved credentials in owner-only `$XDG_STATE_HOME/dx/auth.json`. Shells strip `OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, `OPENAI_API_KEY` and configured MCP credential variables. MCP `pass_env` can't forward provider keys. Filtering doesn't prevent a command from reading credentials on disk.
+Environment keys override saved credentials in owner-only `$XDG_STATE_HOME/dx/auth.json`. Shells strip `LITELLM_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, `OPENAI_API_KEY` and configured MCP credential variables. MCP `pass_env` can't forward provider keys. Filtering doesn't prevent a command from reading credentials on disk.
 
 ## D08 — Plan mode
 

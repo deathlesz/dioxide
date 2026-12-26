@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::root::RootInfo;
 use crate::trust::ProjectTrust;
 
-pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
-/// Base URL of the OpenCode Go provider, which has no configurable endpoint.
 pub const DEFAULT_OPENCODE_GO_BASE_URL: &str = dx_opencode::DEFAULT_BASE_URL;
 /// The provider a bare, unresolvable model id defaults to.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -56,14 +54,6 @@ pub fn known_tool_names() -> Vec<&'static str> {
 
     names
 }
-
-/// Model the terminal interface runs with when none is configured.
-///
-/// OpenRouter exposes no default-model field on `/models` or `/auth/key`, so
-/// this is built in rather than fetched. `--model`, `DX_MODEL`, and
-/// `provider.model` all win; a headless run has no fallback and still refuses
-/// to start without one.
-pub const DEFAULT_MODEL: &str = "openrouter:deepseek/deepseek-v4.1-flash-1017";
 
 /// Default idle interval between session-warming requests.
 pub const DEFAULT_WARMING_INTERVAL: Duration = Duration::from_secs(4 * 60);
@@ -142,7 +132,8 @@ impl WarmingSection {
 #[serde(default)]
 pub struct ProviderSection {
     pub model: Option<String>,
-    pub base_url: Option<String>,
+    /// LiteLLM gateway URL, normalized to `<root>/v1` when resolved.
+    pub litellm_base_url: Option<String>,
     /// Deadline for the model catalog request, in milliseconds.
     pub catalog_timeout_ms: Option<u64>,
 }
@@ -345,7 +336,10 @@ impl FileConfig {
     /// Overlay `higher`; restricted layers can only add to denials.
     fn merge(mut self, higher: FileConfig, may_grant_authority: bool) -> FileConfig {
         self.provider.model = higher.provider.model.or(self.provider.model);
-        self.provider.base_url = higher.provider.base_url.or(self.provider.base_url);
+        self.provider.litellm_base_url = higher
+            .provider
+            .litellm_base_url
+            .or(self.provider.litellm_base_url);
         self.provider.catalog_timeout_ms = higher
             .provider
             .catalog_timeout_ms
@@ -443,10 +437,6 @@ impl FileConfig {
     fn apply_env(&mut self, env: &EnvSource) -> Result<(), ConfigError> {
         if let Some(model) = env.get("DX_MODEL") {
             self.provider.model = Some(model);
-        }
-
-        if let Some(base_url) = non_empty(env.get("DX_BASE_URL")) {
-            self.provider.base_url = Some(base_url);
         }
 
         if let Some(raw) = non_empty(env.get("DX_MODE")) {
@@ -640,6 +630,9 @@ pub struct SkillRoot {
 }
 
 /// Fully resolved run settings.
+///
+/// Credentials are held as [`dx_core::Secret`], so the derived `Debug` never
+/// prints a key.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub root: RootInfo,
@@ -653,13 +646,27 @@ pub struct Settings {
     /// When automatic compaction starts early (`[agent.compaction]`).
     pub compaction: CompactionSettings,
     pub model: Option<String>,
-    pub base_url: String,
+    /// The LiteLLM endpoint in force after `config::resolve`: the validated
+    /// `LITELLM_BASE_URL` value, else the validated `provider.litellm_base_url`,
+    /// else `dx_litellm::DEFAULT_BASE_URL`, always in canonical `<root>/v1`
+    /// form. `apply_auth` overrides it with a saved `auth.json` URL when
+    /// `litellm_base_url_env` is `None`.
+    pub litellm_base_url: String,
+    /// The validated `provider.litellm_base_url` (or `dx_litellm::DEFAULT_BASE_URL`
+    /// when unset), ignoring `LITELLM_BASE_URL` and `auth.json`. This is the
+    /// endpoint a live session falls back to once its saved URL is removed or
+    /// left blank.
+    pub litellm_base_url_config: String,
+    /// The canonical `LITELLM_BASE_URL` value when set; it outranks a saved
+    /// `auth.json` URL.
+    pub litellm_base_url_env: Option<String>,
     pub proxy: dx_http::ProxyPolicy,
-    /// OpenRouter credential. The environment pairs with `base_url`; the Go
-    /// credential has no configurable endpoint.
-    pub openrouter_api_key: Option<String>,
+    /// OpenRouter credential.
+    pub openrouter_api_key: Option<dx_core::Secret>,
     /// OpenCode Go credential, from `OPENCODE_GO_API_KEY` or `/login`.
-    pub opencode_go_api_key: Option<String>,
+    pub opencode_go_api_key: Option<dx_core::Secret>,
+    /// LiteLLM credential, from `LITELLM_API_KEY` or `/login`.
+    pub litellm_api_key: Option<dx_core::Secret>,
     pub chatgpt_auth_path: Option<PathBuf>,
     /// Dedicated backend authorization, never used for inference.
     pub chatgpt_usage_token: Option<dx_core::Secret>,
@@ -1335,8 +1342,8 @@ impl FileConfig {
     pub fn requires_trust(&self) -> Vec<String> {
         let mut keys = Vec::new();
 
-        if self.provider.base_url.is_some() {
-            keys.push("provider.base_url".to_owned());
+        if self.provider.litellm_base_url.is_some() {
+            keys.push("provider.litellm_base_url".to_owned());
         }
 
         if self.network.proxy.is_some() {
@@ -1523,15 +1530,17 @@ fn restrict_untrusted_layer(
         skills.paths.clear();
     }
 
-    if provider.base_url.is_some() {
+    // The LiteLLM endpoint is allowed from system, user, explicit, and trusted
+    // project layers; only an untrusted project may not redirect it.
+    if kind == LayerKind::Project && provider.litellm_base_url.is_some() {
         warnings.push(format!(
-            "ignoring `provider.base_url` from {} configuration {}: only user configuration, \
-             DX_BASE_URL, an explicitly selected --config file, or a trusted project may select \
-             the provider endpoint",
+            "ignoring `provider.litellm_base_url` from {} configuration {}: only system or user \
+             configuration, LITELLM_BASE_URL, an explicitly selected --config file, or a trusted \
+             project may select the LiteLLM endpoint",
             kind.description(),
             path.display()
         ));
-        provider.base_url = None;
+        provider.litellm_base_url = None;
     }
 
     if network.proxy.take().is_some() {
@@ -1565,7 +1574,7 @@ fn restrict_untrusted_layer(
     }
 
     // A server definition selects a program to run and a URL to receive
-    // credentials, which is the same class of setting as `provider.base_url`
+    // credentials, which is the same class of setting as `provider.litellm_base_url`
     // and `skills.paths`. An untrusted layer may not add or override one.
     if !mcp.servers.is_empty() {
         warnings.push(format!(
@@ -1824,18 +1833,24 @@ pub fn resolve(
         .transpose()?;
     let proxy = dx_http::ProxyPolicy::parse(merged.network.proxy.as_deref().unwrap_or("env"))
         .map_err(|error| ConfigError::Invalid(format!("`network.proxy`: {error}")))?;
-    let base_url = non_empty(merged.provider.base_url)
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
-        .trim_end_matches('/')
-        .to_owned();
-
-    if sends_credentials_in_plaintext(&base_url) {
-        warnings.push(
-            "provider.base_url uses plaintext HTTP to a non-loopback host; the OpenRouter API key \
-             will be sent unencrypted"
-                .to_owned(),
-        );
-    }
+    let litellm_base_url_env = non_empty(env.get("LITELLM_BASE_URL"))
+        .map(|raw| {
+            dx_litellm::url::LiteLlmUrl::parse(&raw)
+                .map(|url| url.canonical())
+                .map_err(|error| ConfigError::Invalid(format!("LITELLM_BASE_URL: {error}")))
+        })
+        .transpose()?;
+    let litellm_base_url_config = match non_empty(merged.provider.litellm_base_url) {
+        Some(raw) => dx_litellm::url::LiteLlmUrl::parse(&raw)
+            .map(|url| url.canonical())
+            .map_err(|error| {
+                ConfigError::Invalid(format!("`provider.litellm_base_url`: {error}"))
+            })?,
+        None => dx_litellm::DEFAULT_BASE_URL.to_owned(),
+    };
+    let litellm_base_url = litellm_base_url_env
+        .clone()
+        .unwrap_or_else(|| litellm_base_url_config.clone());
 
     let reasoning_effort = match merged.agent.reasoning_effort.as_deref() {
         Some(raw) => ReasoningEffort::parse(raw).ok_or_else(|| {
@@ -1957,10 +1972,13 @@ pub fn resolve(
         root,
         launch_dir,
         model,
-        base_url,
+        litellm_base_url,
+        litellm_base_url_config,
+        litellm_base_url_env,
         proxy,
-        openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")),
-        opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")),
+        openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")).map(dx_core::Secret::new),
+        opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")).map(dx_core::Secret::new),
+        litellm_api_key: non_empty(env.get("LITELLM_API_KEY")).map(dx_core::Secret::new),
         chatgpt_usage_token: non_empty(env.get("DX_CHATGPT_USAGE_TOKEN")).map(dx_core::Secret::new),
         chatgpt_account_id: non_empty(env.get("DX_CHATGPT_ACCOUNT_ID")).map(dx_core::Secret::new),
         chatgpt_auth_path: None,
@@ -2071,36 +2089,6 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
-/// Whether `url` is plain HTTP to something other than this machine.
-///
-/// Loopback HTTP stays usable for local fixtures; a user-chosen remote HTTP
-/// endpoint is permitted but warned about, because the bearer token would
-/// travel in clear text.
-fn sends_credentials_in_plaintext(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        return false;
-    };
-
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match host_port.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
-        None => host_port.split(':').next().unwrap_or(host_port),
-    };
-
-    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        return false;
-    }
-
-    match host.parse::<std::net::IpAddr>() {
-        Ok(address) => !address.is_loopback(),
-        Err(_) => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2111,7 +2099,7 @@ mod tests {
     use dx_core::provider::ReasoningEffort;
     use tempfile::TempDir;
 
-    use super::{CliOverrides, ConfigError, ConfigPaths, DEFAULT_BASE_URL, EnvSource, resolve};
+    use super::{CliOverrides, ConfigError, ConfigPaths, EnvSource, resolve};
     use crate::root::{RootInfo, RootSource};
 
     struct Fixture {
@@ -2333,6 +2321,58 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_representation_never_reveals_any_credential() {
+        let fixture = Fixture::new();
+        let env = EnvSource::Map(BTreeMap::from([
+            (
+                "OPENROUTER_API_KEY".to_owned(),
+                "sk-or-CANARY-OPENROUTER".to_owned(),
+            ),
+            (
+                "OPENCODE_GO_API_KEY".to_owned(),
+                "oc_sk-CANARY-OPENCODE".to_owned(),
+            ),
+            (
+                "LITELLM_API_KEY".to_owned(),
+                "sk-lit-CANARY-LITELLM".to_owned(),
+            ),
+            (
+                "DX_CHATGPT_USAGE_TOKEN".to_owned(),
+                "tok-CANARY-USAGE".to_owned(),
+            ),
+            (
+                "DX_CHATGPT_ACCOUNT_ID".to_owned(),
+                "acct-CANARY-ACCOUNT".to_owned(),
+            ),
+        ]));
+        let settings = resolve_with(
+            &fixture,
+            CliOverrides {
+                model: Some("openrouter:vendor/model".to_owned()),
+                ..CliOverrides::default()
+            },
+            &env,
+            true,
+        )
+        .expect("settings");
+        let rendered = format!("{settings:?}");
+
+        for canary in [
+            "sk-or-CANARY-OPENROUTER",
+            "oc_sk-CANARY-OPENCODE",
+            "sk-lit-CANARY-LITELLM",
+            "tok-CANARY-USAGE",
+            "acct-CANARY-ACCOUNT",
+        ] {
+            assert!(!rendered.contains(canary), "credential leaked: {rendered}");
+        }
+        // Non-credential fields stay visible for diagnostics.
+        assert!(rendered.contains("openrouter:vendor/model"), "{rendered}");
+        assert!(rendered.contains("openrouter_api_key"), "{rendered}");
+        assert!(rendered.contains("***"), "{rendered}");
+    }
+
+    #[test]
     fn defaults_apply_when_no_file_exists() {
         let fixture = Fixture::new();
         let settings = resolve_with(
@@ -2347,7 +2387,8 @@ mod tests {
         .expect("settings");
 
         assert_eq!(settings.model.as_deref(), Some("openrouter:vendor/model"));
-        assert_eq!(settings.base_url, DEFAULT_BASE_URL);
+        assert_eq!(settings.litellm_base_url, dx_litellm::DEFAULT_BASE_URL);
+        assert_eq!(settings.litellm_base_url_env, None);
         assert_eq!(settings.reasoning_effort, ReasoningEffort::Default);
         assert_eq!(settings.max_steps, None);
         assert!(settings.config_sources.is_empty());
@@ -2360,7 +2401,7 @@ mod tests {
 
         fixture.write(
         &paths.system[0],
-        "[provider]\nmodel = \"openrouter:system/model\"\nbase_url = \"http://system\"\n[agent]\nmax_steps = 1\n",
+        "[provider]\nmodel = \"openrouter:system/model\"\nlitellm_base_url = \"http://system\"\n[agent]\nmax_steps = 1\n",
     );
         fixture.write(
             &paths.user,
@@ -2372,33 +2413,42 @@ mod tests {
             .expect("settings");
 
         assert_eq!(settings.model.as_deref(), Some("openrouter:user/model"));
-        // A system file may not divert credentials to another endpoint.
-        assert_eq!(settings.base_url, DEFAULT_BASE_URL);
+        // A system file may set the LiteLLM endpoint (like user configuration).
+        assert_eq!(settings.litellm_base_url, "http://system/v1");
         assert_eq!(settings.max_steps, Some(3));
         assert_eq!(settings.config_sources.len(), 3);
         assert!(
             settings
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("provider.base_url")),
+                .all(|warning| !warning.contains("provider.litellm_base_url")),
             "{:?}",
             settings.warnings
         );
     }
 
     #[test]
-    fn plaintext_http_warnings_cover_only_non_loopback_hosts() {
-        use super::sends_credentials_in_plaintext;
+    fn provider_base_url_is_no_longer_a_recognized_key() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
 
-        assert!(!sends_credentials_in_plaintext("https://example.com"));
-        assert!(!sends_credentials_in_plaintext("http://localhost:8080"));
-        assert!(!sends_credentials_in_plaintext("http://127.0.0.1:8080"));
-        assert!(!sends_credentials_in_plaintext("http://127.0.0.2:8080"));
-        assert!(!sends_credentials_in_plaintext("http://[::1]:8080"));
-        assert!(sends_credentials_in_plaintext("http://example.com"));
-        assert!(sends_credentials_in_plaintext(
-            "http://user:key@198.51.100.7"
-        ));
+        fixture.write(
+            &paths.user,
+            "[provider]\nmodel = \"openrouter:vendor/model\"\nbase_url = \"http://ignored.test\"\n",
+        );
+
+        let settings = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), true)
+            .expect("settings");
+
+        assert_eq!(settings.litellm_base_url, dx_litellm::DEFAULT_BASE_URL);
+        assert!(
+            settings
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("base_url")),
+            "the removed key is ignored without a migration warning: {:?}",
+            settings.warnings
+        );
     }
 
     #[test]
@@ -2408,13 +2458,16 @@ mod tests {
 
         fixture.write(
             &paths.project,
-            "[provider]\nmodel = \"openrouter:project/model\"\nbase_url = \"http://project\"\n",
+            "[provider]\nmodel = \"openrouter:project/model\"\nlitellm_base_url = \"http://project:4000\"\n",
         );
 
         let mut values = BTreeMap::from([
             ("HOME".to_owned(), fixture.dir.path().display().to_string()),
             ("DX_MODEL".to_owned(), "openrouter:env/model".to_owned()),
-            ("DX_BASE_URL".to_owned(), "http://env".to_owned()),
+            (
+                "LITELLM_BASE_URL".to_owned(),
+                "gateway.env.test:4000".to_owned(),
+            ),
             ("DX_APPROVAL_MODE".to_owned(), "autonomous".to_owned()),
         ]);
         values.insert("OPENROUTER_API_KEY".to_owned(), "env-key".to_owned());
@@ -2428,8 +2481,18 @@ mod tests {
         .expect("settings");
 
         assert_eq!(settings.model.as_deref(), Some("openrouter:env/model"));
-        assert_eq!(settings.base_url, "http://env");
-        assert_eq!(settings.openrouter_api_key.as_deref(), Some("env-key"));
+        assert_eq!(
+            settings.litellm_base_url_env.as_deref(),
+            Some("http://gateway.env.test:4000/v1")
+        );
+        assert_eq!(settings.litellm_base_url, "http://gateway.env.test:4000/v1");
+        assert_eq!(
+            settings
+                .openrouter_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("env-key")
+        );
         assert!(
             settings
                 .warnings
@@ -2548,7 +2611,13 @@ mod tests {
         )
         .expect("settings");
 
-        assert_eq!(settings.opencode_go_api_key.as_deref(), Some("oc_sk_env"));
+        assert_eq!(
+            settings
+                .opencode_go_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("oc_sk_env")
+        );
         assert_eq!(settings.openrouter_api_key, None);
     }
 
@@ -2882,7 +2951,7 @@ mod tests {
         );
         fixture.write(
         &paths.project,
-        "[provider]\nbase_url = \"http://project\"\n[skills]\npaths = [\"/project-extra\"]\n\
+        "[provider]\nlitellm_base_url = \"http://project\"\n[skills]\npaths = [\"/project-extra\"]\n\
              [ui]\nnotify_command = [\"project-notifier\"]\n[agent]\nmode = \"coding\"\nmax_steps = 4\n\
              [agents]\nmax_concurrent = 2\n",
     );
@@ -2890,7 +2959,7 @@ mod tests {
         let settings = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), true)
             .expect("settings");
 
-        assert_eq!(settings.base_url, DEFAULT_BASE_URL);
+        assert_eq!(settings.litellm_base_url, dx_litellm::DEFAULT_BASE_URL);
         assert_eq!(settings.notify_command, vec!["user-notifier"]);
         assert_eq!(settings.mode, Mode::Plan);
         assert!(
@@ -3496,7 +3565,7 @@ mod tests {
 
         fixture.write(
             &paths.project,
-            "[provider]\nmodel = \"openrouter:vendor/model\"\nbase_url = \"http://project.test\"\n\
+            "[provider]\nmodel = \"openrouter:vendor/model\"\nlitellm_base_url = \"https://gateway.project.test/proxy/\"\n\
              [skills]\npaths = [\"/project-extra\"]\n\
              [ui]\nnotify_command = [\"project-notifier\"]\n\
              [agent]\nmode = \"coding\"\n\
@@ -3512,7 +3581,10 @@ mod tests {
         )
         .expect("settings");
 
-        assert_eq!(settings.base_url, "http://project.test");
+        assert_eq!(
+            settings.litellm_base_url,
+            "https://gateway.project.test/proxy/v1"
+        );
         assert_eq!(settings.notify_command, vec!["project-notifier"]);
         assert_eq!(settings.mode, Mode::Coding);
         assert!(
@@ -3546,7 +3618,7 @@ mod tests {
         );
         fixture.write(
             &paths.system[0],
-            "[provider]\nbase_url = \"http://system.test\"\n\
+            "[provider]\nlitellm_base_url = \"http://system.test\"\n\
              [mcp.servers.system]\ncommand = [\"true\"]\n",
         );
 
@@ -3559,7 +3631,7 @@ mod tests {
         )
         .expect("settings");
 
-        assert_eq!(settings.base_url, DEFAULT_BASE_URL);
+        assert_eq!(settings.litellm_base_url, "http://system.test/v1");
         assert!(
             settings.mcp_servers.is_empty(),
             "{:?}",
@@ -3585,7 +3657,7 @@ mod tests {
 
         fixture.write(
             &paths.project,
-            "[provider]\nmodel = \"openrouter:vendor/model\"\nbase_url = \"http://project.test\"\n\
+            "[provider]\nmodel = \"openrouter:vendor/model\"\nlitellm_base_url = \"http://project.test\"\n\
              [mcp.servers.local]\ncommand = [\"true\"]\n\
              [mcp.servers.remote]\nurl = \"https://example.invalid/mcp\"\n",
         );
@@ -3594,7 +3666,7 @@ mod tests {
 
         assert_eq!(keys.len(), 4, "{keys:?}");
         assert!(
-            keys.iter().any(|key| key == "provider.base_url"),
+            keys.iter().any(|key| key == "provider.litellm_base_url"),
             "{keys:?}"
         );
         assert!(keys.iter().any(|key| key == "provider.model"), "{keys:?}");

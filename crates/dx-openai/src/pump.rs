@@ -8,7 +8,7 @@ use dx_core::provider::{ProviderEvent, ProviderRequest};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
-use crate::error::{check_response_with, stalled, transport_error};
+use crate::error::{check_response_with_secret, stalled, transport_error};
 use crate::replay::ReplayGuard;
 use crate::retry::{RetryPolicy, RetryStage, retry_delay_for, retry_warning, wait_for_retry};
 use crate::sse::SseDecoder;
@@ -133,7 +133,7 @@ async fn attempt_stream(
         })?;
 
     let mut decoder = SseDecoder::new();
-    let mut assembler = Assembler::with_hooks(stream.hooks);
+    let mut assembler = Assembler::with_hooks_and_secret(stream.hooks, stream.secret);
     let mut bytes = response.bytes_stream();
     // The terminal marker ends the response. Anything after it, in the same
     // chunk or a later one, is not part of this completion: processing it would
@@ -219,7 +219,7 @@ async fn send_once(
         .map_err(|_| stalled(stream.idle))?
         .map_err(transport_error)?;
 
-    check_response_with(response, stream.hooks).await
+    check_response_with_secret(response, stream.hooks, Some(stream.secret)).await
 }
 
 async fn send_event(

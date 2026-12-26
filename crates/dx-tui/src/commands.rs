@@ -353,6 +353,10 @@ const PROVIDERS: &[ValueSpec] = &[
         value: "chatgpt",
         description: "ChatGPT (subscription)",
     },
+    ValueSpec {
+        value: "litellm",
+        description: "LiteLLM gateway URL and API key",
+    },
 ];
 
 const SWARM_ACTIONS: &[ValueSpec] = &[
@@ -913,6 +917,7 @@ mod tests {
             vec!["/login openrouter", "/login opencode-go"]
         );
         assert_eq!(labels("/login c"), vec!["/login chatgpt"]);
+        assert_eq!(labels("/login l"), vec!["/login litellm"]);
         assert_eq!(labels("/login x"), Vec::<String>::new());
     }
 

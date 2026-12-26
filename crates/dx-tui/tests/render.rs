@@ -1490,6 +1490,136 @@ fn the_api_key_modal_names_the_provider_and_its_credential_source() {
 }
 
 #[test]
+fn the_litellm_login_modal_shows_the_url_step_with_its_hint_and_error() {
+    let mut app = state();
+    app.set_auth(dx_tui::AuthSnapshot {
+        litellm: dx_tui::AuthKind::Stored,
+        litellm_endpoint: Some("http://configured.example:4000/v1".to_owned()),
+        litellm_saved_url: Some("http://saved.example:4000/v1".to_owned()),
+        ..Default::default()
+    });
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Url),
+        litellm_url_input: "not a url".to_owned(),
+        litellm_error: Some("invalid LiteLLM URL: enter a gateway URL".to_owned()),
+        ..Default::default()
+    });
+
+    let screen = draw(&mut app, 100, 30);
+
+    assert!(screen.contains("Sign in to LiteLLM"), "{screen}");
+    assert!(screen.contains("Gateway URL: not a url"), "{screen}");
+    assert!(
+        screen.contains("Effective URL: http://configured.example:4000/v1"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Saved URL in auth.json: http://saved.example:4000/v1"),
+        "{screen}"
+    );
+    assert!(screen.contains("invalid LiteLLM URL"), "{screen}");
+    assert!(
+        screen.contains("Leave blank to keep the current URL."),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_litellm_login_url_step_warns_that_an_env_override_wins() {
+    let mut app = state();
+    app.set_auth(dx_tui::AuthSnapshot {
+        litellm: dx_tui::AuthKind::Environment,
+        litellm_endpoint: Some("http://env.example:4000/v1".to_owned()),
+        litellm_endpoint_from_env: true,
+        litellm_saved_url: Some("http://saved.example:4000/v1".to_owned()),
+        ..Default::default()
+    });
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Url),
+        litellm_url_input: "http://typed.example:4000/v1".to_owned(),
+        ..Default::default()
+    });
+
+    let screen = draw(&mut app, 120, 40);
+
+    assert!(
+        screen.contains("Effective URL: http://env.example:4000/v1"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("LITELLM_BASE_URL overrides the saved or typed URL."),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("keeps the active gateway at http://env.example:4000/v1"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_litellm_login_key_step_masks_the_key_and_names_the_gateway() {
+    let mut app = state();
+    app.set_auth(dx_tui::AuthSnapshot {
+        litellm: dx_tui::AuthKind::Stored,
+        litellm_endpoint: Some("http://configured.example:4000/v1".to_owned()),
+        litellm_saved_url: Some("http://configured.example:4000/v1".to_owned()),
+        ..Default::default()
+    });
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new("sk-litellm-secret"),
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Key),
+        litellm_url: Some("http://gateway.example:4000/v1".to_owned()),
+        ..Default::default()
+    });
+
+    let screen = draw(&mut app, 100, 30);
+
+    assert!(screen.contains("Sign in to LiteLLM"), "{screen}");
+    assert!(
+        screen.contains("Gateway: http://gateway.example:4000/v1 (will be saved)"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Credential: stored in auth.json"),
+        "{screen}"
+    );
+    assert!(screen.contains("API key (hidden): •"), "{screen}");
+    assert!(!screen.contains("sk-litellm-secret"), "{screen}");
+}
+
+#[test]
+fn the_litellm_login_key_step_names_the_env_gateway_when_overridden() {
+    let mut app = state();
+    app.set_auth(dx_tui::AuthSnapshot {
+        litellm: dx_tui::AuthKind::Environment,
+        litellm_endpoint: Some("http://env.example:4000/v1".to_owned()),
+        litellm_endpoint_from_env: true,
+        ..Default::default()
+    });
+    app.login.modal = Some(dx_tui::state::LoginModal {
+        buffer: dx_core::Secret::new("sk-litellm-secret"),
+        api_key_provider: Some("litellm"),
+        litellm_stage: Some(dx_tui::state::LitellmLoginStage::Key),
+        litellm_url: Some("http://typed.example:4000/v1".to_owned()),
+        ..Default::default()
+    });
+
+    let screen = draw(&mut app, 140, 40);
+
+    assert!(
+        screen.contains("Gateway: http://env.example:4000/v1 (LITELLM_BASE_URL;"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("LITELLM_BASE_URL overrides the saved URL."),
+        "{screen}"
+    );
+}
+
+#[test]
 fn the_composer_appends_the_non_default_reasoning_level() {
     let mut app = state();
 
@@ -4407,6 +4537,8 @@ fn usage_tabs_render_each_scope() {
                     unit: dx_tui::bridge::LimitUnit::Percent,
                     used_percent: Some(30),
                     remaining_percent: Some(70),
+                    amount_used: None,
+                    amount_limit: None,
                     status: dx_tui::bridge::LimitStatus::Ok,
                     reset_at: Some(1_795_273_200),
                     fetched_at: 1_795_270_000,
@@ -4416,6 +4548,8 @@ fn usage_tabs_render_each_scope() {
                     unit: dx_tui::bridge::LimitUnit::Percent,
                     used_percent: Some(100),
                     remaining_percent: Some(0),
+                    amount_used: None,
+                    amount_limit: None,
                     status: dx_tui::bridge::LimitStatus::RateLimited,
                     reset_at: None,
                     fetched_at: 1_795_270_000,
@@ -4451,6 +4585,8 @@ fn usage_tabs_render_each_scope() {
                 unit: dx_tui::bridge::LimitUnit::Percent,
                 used_percent: None,
                 remaining_percent: Some(75),
+                amount_used: None,
+                amount_limit: None,
                 status: dx_tui::bridge::LimitStatus::Ok,
                 reset_at: Some(1),
                 fetched_at: 0,
@@ -4473,6 +4609,62 @@ fn usage_tabs_render_each_scope() {
         "{narrow}"
     );
     assert!(compact.contains("Esc close"), "{compact}");
+
+    // A LiteLLM key budget renders one "Budget" window with a bar and exact
+    // amounts; an uncapped key shows spend alone and no bar.
+    app.apply_usage_limits(LimitsSnapshot {
+        request_id: panel_generation,
+        route: Some("litellm".into()),
+        view: LimitsView::Available {
+            windows: vec![dx_tui::bridge::LimitWindow {
+                name: "Budget".into(),
+                unit: dx_tui::bridge::LimitUnit::Usd,
+                used_percent: Some(12),
+                remaining_percent: Some(88),
+                amount_used: Some("1.23".into()),
+                amount_limit: Some("10.00".into()),
+                status: dx_tui::bridge::LimitStatus::Ok,
+                reset_at: Some(1_795_273_200),
+                fetched_at: 1_795_270_000,
+            }],
+        },
+    });
+    let budget = draw(&mut app, 140, 40);
+    assert!(
+        budget.contains("LiteLLM")
+            && budget.lines().any(|l| l.contains("Budget")
+                && l.contains("$1.23 / $10.00")
+                && l.contains("█")
+                && l.contains("░"))
+            && !budget.contains("Monthly"),
+        "{budget}"
+    );
+    app.apply_usage_limits(LimitsSnapshot {
+        request_id: panel_generation,
+        route: Some("litellm".into()),
+        view: LimitsView::Available {
+            windows: vec![dx_tui::bridge::LimitWindow {
+                name: "Budget".into(),
+                unit: dx_tui::bridge::LimitUnit::Usd,
+                used_percent: None,
+                remaining_percent: None,
+                amount_used: Some("4.50".into()),
+                amount_limit: None,
+                status: dx_tui::bridge::LimitStatus::Ok,
+                reset_at: None,
+                fetched_at: 1_795_270_000,
+            }],
+        },
+    });
+    let uncapped = draw(&mut app, 140, 40);
+    assert!(
+        uncapped.contains("LiteLLM")
+            && uncapped.lines().any(|l| l.contains("Budget")
+                && l.contains("$4.50 spent (uncapped)")
+                && !l.contains("█")
+                && !l.contains("░")),
+        "{uncapped}"
+    );
 
     app.step_usage_section(false);
     app.step_usage_section(false);

@@ -171,17 +171,30 @@ pub enum AuthKind {
 }
 
 /// Credential state, one entry per provider.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// The LiteLLM fields carry the effective gateway so a frontend never has to
+/// read the process environment or `auth.json` to learn where a key will be
+/// sent: `litellm_endpoint` is the canonical `<root>/v1` URL in force,
+/// `litellm_endpoint_from_env` is true when `LITELLM_BASE_URL` overrides it,
+/// and `litellm_saved_url` is the canonical URL saved in `auth.json`, if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuthSnapshot {
     pub openrouter: AuthKind,
     pub opencode_go: AuthKind,
     pub chatgpt: AuthKind,
+    pub litellm: AuthKind,
+    pub litellm_endpoint: Option<String>,
+    pub litellm_endpoint_from_env: bool,
+    pub litellm_saved_url: Option<String>,
 }
 
 /// The unit a provider reports a usage limit window in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitUnit {
+    /// A percentage of a quota.
     Percent,
+    /// US dollars against a budget.
+    Usd,
 }
 
 /// Whether the provider reports a window as still usable or used up.
@@ -193,12 +206,19 @@ pub enum LimitStatus {
 }
 
 /// One usage window reported by a provider's quota endpoint.
+///
+/// `used_percent`/`remaining_percent` drive the bar: a `None` pair means the
+/// window has no fill to draw (an uncapped LiteLLM budget). `amount_used` and
+/// `amount_limit` carry exact decimal strings when the provider reports its
+/// spend in currency; they are `None` for percentage-only routes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitWindow {
     pub name: String,
     pub unit: LimitUnit,
     pub used_percent: Option<u8>,
     pub remaining_percent: Option<u8>,
+    pub amount_used: Option<String>,
+    pub amount_limit: Option<String>,
     pub status: LimitStatus,
     pub reset_at: Option<u64>,
     pub fetched_at: u64,
@@ -549,6 +569,21 @@ impl WatchHub {
             value,
             true,
         );
+    }
+
+    /// Replace the stored auth snapshot before any receiver subscribes.
+    ///
+    /// The channel keeps its value when nobody is listening, so a frontend
+    /// that subscribes immediately after open reads the composed session's
+    /// actual credential state instead of the default placeholder.
+    pub(crate) fn seed_auth(&self, value: AuthSnapshot) {
+        let guard = self
+            .auth
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(sender) = guard.as_ref() {
+            sender.send_replace(initial(self.current_epoch(), value));
+        }
     }
 
     pub(crate) fn publish_chatgpt_login(&self, value: Option<dx_core::Secret>) {

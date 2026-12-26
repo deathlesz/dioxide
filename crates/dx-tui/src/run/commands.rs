@@ -135,7 +135,8 @@ fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
     if state.busy {
         state.push_info("finish the current turn before handing off");
     } else if state.header.model.trim().is_empty() {
-        state.set_status("no model selected — use /model or /model <id>".to_owned());
+        let message = state.no_model_message();
+        state.set_status(message);
     } else {
         let _ = commands.send(TuiCommand::Handoff);
         state.set_status("writing the handoff…".to_owned());
@@ -162,6 +163,12 @@ pub(super) fn log_in(
             } else {
                 "API-key sign-in requires an idle session"
             });
+        } else if provider == route::LITELLM {
+            state.login.modal = Some(crate::state::LoginModal {
+                api_key_provider: Some(provider),
+                litellm_stage: Some(crate::state::LitellmLoginStage::Url),
+                ..Default::default()
+            });
         } else {
             state.login.modal = Some(crate::state::LoginModal {
                 api_key_provider: (provider != route::CHATGPT).then_some(provider),
@@ -172,7 +179,7 @@ pub(super) fn log_in(
             }
         }
     } else {
-        state.set_status("usage: /login <openrouter|opencode-go|chatgpt>".to_owned());
+        state.set_status("usage: /login <litellm|openrouter|opencode-go|chatgpt>".to_owned());
     }
 }
 
@@ -188,7 +195,8 @@ fn log_out(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, arg
         }
     } else {
         state.set_status(
-            "usage: /logout chatgpt (or openrouter / opencode-go to remove a saved key)".to_owned(),
+            "usage: /logout <litellm|openrouter|opencode-go|chatgpt> (litellm removes its saved URL too)"
+                .to_owned(),
         );
     }
 }
@@ -1003,6 +1011,26 @@ mod tests {
 
             assert!(
                 matches!(received.try_recv(), Ok(TuiCommand::Logout { provider }) if provider == "opencode-go"),
+                "{typed:?}"
+            );
+        }
+
+        for typed in ["litellm", "LiteLLM", "  litellm  "] {
+            run_command(&mut state, &commands, &format!("/login {typed}"));
+
+            let login = state.login.modal.as_ref().expect("the URL prompt opened");
+            assert_eq!(login.api_key_provider, Some("litellm"), "{typed:?}");
+            assert_eq!(
+                login.litellm_stage,
+                Some(crate::state::LitellmLoginStage::Url),
+                "{typed:?}"
+            );
+            state.login.modal = None;
+
+            run_command(&mut state, &commands, &format!("/logout {typed}"));
+
+            assert!(
+                matches!(received.try_recv(), Ok(TuiCommand::Logout { provider }) if provider == "litellm"),
                 "{typed:?}"
             );
         }

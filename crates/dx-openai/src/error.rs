@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use dx_core::Secret;
 use dx_core::error::{ProviderError, ProviderFailure};
 use futures_util::StreamExt;
 
@@ -48,6 +49,16 @@ pub async fn check_response_with(
     response: reqwest::Response,
     hooks: WireHooks,
 ) -> Result<reqwest::Response, ProviderError> {
+    check_response_with_secret(response, hooks, None).await
+}
+
+/// As [`check_response_with`], scrubbing the request's bearer `secret` from any
+/// provider text before it becomes a user-facing message.
+pub async fn check_response_with_secret(
+    response: reqwest::Response,
+    hooks: WireHooks,
+    secret: Option<&Secret>,
+) -> Result<reqwest::Response, ProviderError> {
     let status = response.status();
 
     if status.is_success() {
@@ -58,7 +69,13 @@ pub async fn check_response_with(
 
     let body = bounded_error_body(response).await;
 
-    Err(classify(status.as_u16(), &body, retry_after_ms, hooks))
+    Err(classify_with_secret(
+        status.as_u16(),
+        &body,
+        retry_after_ms,
+        hooks,
+        secret.map(Secret::expose),
+    ))
 }
 
 /// Turn a request's status into an error for a provider whose envelope adds
@@ -87,11 +104,27 @@ pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// The status mapping and the generic codes are shared. A provider that ships
 /// its own envelope supplies the hooks that read it, so a refusal it names keeps
 /// its category, its wording, and its retry decision.
+#[cfg(test)]
 fn classify(
     status: u16,
     body: &str,
     retry_after_ms: Option<u64>,
     hooks: WireHooks,
+) -> ProviderError {
+    classify_with_secret(status, body, retry_after_ms, hooks, None)
+}
+
+/// As [`classify`], scrubbing the request's own bearer credential from any
+/// provider text before it becomes a user-facing message.
+///
+/// Classification reads the raw body so a context-length or a provider code is
+/// still recognized; only the message the user sees is redacted.
+fn classify_with_secret(
+    status: u16,
+    body: &str,
+    retry_after_ms: Option<u64>,
+    hooks: WireHooks,
+    secret: Option<&str>,
 ) -> ProviderError {
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let payload = &parsed["error"];
@@ -100,7 +133,7 @@ fn classify(
     if let Some(refusal) = hooks.refusal
         && let Some(error) = refusal(status, payload, &summary, retry_after_ms)
     {
-        return error;
+        return scrub(error, secret);
     }
 
     let mut category = payload_category(payload, hooks).or_else(|| structured_failure(&parsed));
@@ -116,7 +149,17 @@ fn classify(
         category = Some(ProviderFailure::ContextOverflow);
     }
 
-    status_error(status, summary, retry_after_ms).classified(category)
+    scrub(
+        status_error(status, summary, retry_after_ms).classified(category),
+        secret,
+    )
+}
+
+fn scrub(error: ProviderError, secret: Option<&str>) -> ProviderError {
+    match secret {
+        Some(secret) => redact_error(error, secret),
+        None => error,
+    }
 }
 
 /// The category this payload names: the provider's own first, then the shared
@@ -140,6 +183,18 @@ pub fn in_band_error(
     message: String,
     hooks: WireHooks,
 ) -> ProviderError {
+    in_band_error_with_secret(status, payload, message, hooks, None)
+}
+
+/// As [`in_band_error`], scrubbing the request's bearer `secret` from any
+/// provider text before it becomes a user-facing message.
+pub fn in_band_error_with_secret(
+    status: Option<u16>,
+    payload: &serde_json::Value,
+    message: String,
+    hooks: WireHooks,
+    secret: Option<&Secret>,
+) -> ProviderError {
     let mut category = payload_category(payload, hooks);
     let overflow = status.is_none_or(|status| matches!(status, 400 | 413 | 422))
         && (status == Some(413) || dx_core::error::context_overflow_text(&message));
@@ -152,12 +207,13 @@ pub fn in_band_error(
     // error-body limit an HTTP rejection goes through. Summarize it too, so a
     // huge provider message cannot grow an event or an error display.
     let message = summarize(&message);
-
-    match status {
+    let error = match status {
         Some(status) => status_error(status, message, None).classified(category),
         None => ProviderError::Other(format!("provider reported an error: {message}"))
             .classified(category),
-    }
+    };
+
+    scrub(error, secret.map(Secret::expose))
 }
 
 /// Recognize only structured, known codes.
@@ -242,11 +298,102 @@ pub fn summarize(body: &str) -> String {
     format!("{truncated}…")
 }
 
+/// Shortest needle [`redact`] replaces.
+///
+/// A bearer credential is a long token; a one- to three-character needle would
+/// match ordinary words in a provider message and turn every mention of, say,
+/// "key" into a placeholder. Values below this length are left alone because
+/// they cannot be a realistic credential and scrubbing them would only corrupt
+/// the message.
+const MIN_REDACT_LEN: usize = 8;
+
+/// Replace every occurrence of `needle` in `text` with a fixed placeholder.
+///
+/// A provider that echoes the request's bearer credential in an error body
+/// would otherwise carry it into a user-facing message, a transcript, or a
+/// diagnostic. The replacement is fixed text, so a scrub never reveals even the
+/// length of what it removed. A needle shorter than [`MIN_REDACT_LEN`] is not
+/// scrubbed: it is not a credential-shaped value and would match ordinary
+/// words.
+pub fn redact(text: &str, needle: &str) -> String {
+    let needle = needle.trim();
+
+    if needle.len() < MIN_REDACT_LEN || !text.contains(needle) {
+        return text.to_owned();
+    }
+
+    text.replace(needle, "[redacted]")
+}
+
+/// Scrub `needle` from every textual payload of a classified error, leaving the
+/// variant, its status, and its category intact.
+///
+/// Only the error's own user-facing text is rewritten; the classification a
+/// caller reads is untouched, so redacting a message never changes a retry
+/// decision or a failure category.
+pub fn redact_error(error: ProviderError, needle: &str) -> ProviderError {
+    let needle = needle.trim();
+
+    if needle.len() < MIN_REDACT_LEN {
+        return error;
+    }
+
+    match error {
+        ProviderError::Classified(inner, category) => {
+            redact_error(*inner, needle).classified(Some(category))
+        }
+        ProviderError::Auth(message) => ProviderError::Auth(redact(&message, needle)),
+        ProviderError::UnsupportedModel(message) => {
+            ProviderError::UnsupportedModel(redact(&message, needle))
+        }
+        ProviderError::RateLimited {
+            message,
+            retry_after_ms,
+        } => ProviderError::RateLimited {
+            message: redact(&message, needle),
+            retry_after_ms,
+        },
+        ProviderError::PaymentRequired {
+            message,
+            retry_after_ms,
+            limit_source,
+        } => ProviderError::PaymentRequired {
+            message: redact(&message, needle),
+            retry_after_ms,
+            limit_source,
+        },
+        ProviderError::Upstream {
+            status,
+            message,
+            retry_after_ms,
+        } => ProviderError::Upstream {
+            status,
+            message: redact(&message, needle),
+            retry_after_ms,
+        },
+        ProviderError::MalformedStream(message) => {
+            ProviderError::MalformedStream(redact(&message, needle))
+        }
+        ProviderError::MalformedToolCall { index, message } => ProviderError::MalformedToolCall {
+            index,
+            message: redact(&message, needle),
+        },
+        ProviderError::IncompleteStream(message) => {
+            ProviderError::IncompleteStream(redact(&message, needle))
+        }
+        ProviderError::Other(message) => ProviderError::Other(redact(&message, needle)),
+        ProviderError::Transport(message) => ProviderError::Transport(redact(&message, needle)),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dx_core::error::ProviderError;
 
-    use super::{classify, parse_retry_after, status_error, summarize};
+    use super::{
+        classify, classify_with_secret, parse_retry_after, redact, status_error, summarize,
+    };
     use crate::wire::WireHooks;
 
     #[test]
@@ -353,5 +500,60 @@ mod tests {
             bare.to_string(),
             "provider payment required: no body detail"
         );
+    }
+
+    #[test]
+    fn redact_removes_every_occurrence_and_never_reveals_the_secret() {
+        let text = "bad key sk-CANARY-SECRET-1234 was rejected for sk-CANARY-SECRET-1234";
+
+        let redacted = redact(text, "sk-CANARY-SECRET-1234");
+
+        assert_eq!(redacted, "bad key [redacted] was rejected for [redacted]");
+        assert!(!redacted.contains("CANARY-SECRET"));
+        // A blank or too-short needle, or one the text never held, leaves the
+        // text alone: a short value would match ordinary words.
+        assert_eq!(redact(text, ""), text);
+        assert_eq!(redact(text, "   "), text);
+        assert_eq!(redact(text, "absent"), text);
+        assert_eq!(redact("bad key rejected", "key"), "bad key rejected");
+    }
+
+    #[test]
+    fn a_provider_body_echoing_the_request_secret_is_scrubbed_from_the_error() {
+        let secret = "sk-CANARY-SECRET-TOKEN";
+        let body = format!(
+            r#"{{"error":{{"message":"the key {secret} is not allowed","type":"invalid_request_error"}}}}"#
+        );
+
+        let error = classify_with_secret(401, &body, None, WireHooks::default(), Some(secret));
+
+        let message = error.to_string();
+        assert!(
+            message.contains("provider authentication failed"),
+            "{message}"
+        );
+        assert!(!message.contains(secret), "the secret leaked: {message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(matches!(error, ProviderError::Auth(_)), "{error:?}");
+    }
+
+    #[test]
+    fn redaction_keeps_the_status_and_category_a_retry_decision_reads() {
+        let secret = "sk-CANARY-SECRET-TOKEN";
+        let body = format!(r#"{{"error":{{"message":"{secret}: context length exceeded"}}}}"#);
+
+        let error = classify_with_secret(400, &body, None, WireHooks::default(), Some(secret));
+
+        assert_eq!(
+            error.category(),
+            Some(super::ProviderFailure::ContextOverflow),
+            "{error:?}"
+        );
+        assert!(error.is_context_overflow(), "{error:?}");
+        assert!(!error.to_string().contains(secret), "{error}");
+        assert!(matches!(
+            error.unclassified(),
+            ProviderError::Upstream { status: 400, .. }
+        ));
     }
 }

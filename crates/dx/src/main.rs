@@ -83,12 +83,24 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli, paths: &StatePaths) -> i32 {
+    if let Some(Command::Login {
+        provider,
+        url: Some(_),
+    }) = &cli.command
+        && !matches!(provider, cli::LoginProvider::Litellm)
+    {
+        eprintln!("dx: --url only applies to `dx login litellm`");
+
+        return exit::USAGE;
+    }
+
     match &cli.command {
         None => run_tui(&cli, paths).await,
         Some(Command::Run(args)) => run_headless(&cli, args, paths).await,
         Some(Command::Models(args)) => run_models(&cli, args, paths).await,
         Some(Command::Login {
             provider: cli::LoginProvider::Chatgpt,
+            ..
         }) => {
             let settings = match settings_for(&cli, CliOverrides::default(), false, paths) {
                 Ok(settings) => settings,
@@ -98,19 +110,32 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         }
         Some(Command::Logout {
             provider: cli::LoginProvider::Chatgpt,
+            ..
         }) => chatgpt_cli(None, paths).await,
         Some(Command::Login {
             provider: cli::LoginProvider::Openrouter,
+            ..
         }) => api_key_cli(true, providers::OPENROUTER, paths),
         Some(Command::Logout {
             provider: cli::LoginProvider::Openrouter,
+            ..
         }) => api_key_cli(false, providers::OPENROUTER, paths),
         Some(Command::Login {
             provider: cli::LoginProvider::OpencodeGo,
+            ..
         }) => api_key_cli(true, providers::OPENCODE_GO, paths),
         Some(Command::Logout {
             provider: cli::LoginProvider::OpencodeGo,
+            ..
         }) => api_key_cli(false, providers::OPENCODE_GO, paths),
+        Some(Command::Login {
+            provider: cli::LoginProvider::Litellm,
+            url,
+        }) => litellm_cli(url.as_deref(), &cli, paths),
+        Some(Command::Logout {
+            provider: cli::LoginProvider::Litellm,
+            ..
+        }) => litellm_logout_cli(paths),
         Some(Command::Sessions(args)) => run_sessions(args, paths),
         Some(Command::Usage(args)) => run_usage(args, paths),
         Some(Command::Skills(args)) => run_skills(&cli, args, paths),
@@ -174,6 +199,113 @@ fn api_key_cli(login: bool, provider: &'static str, paths: &StatePaths) -> i32 {
                 println!(
                     "{variable} is set, so {provider} stays connected through the environment."
                 );
+            }
+
+            exit::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            exit::FAILURE
+        }
+    }
+}
+
+/// Save or forget the LiteLLM gateway URL and API key from the command line.
+///
+/// The prompt shows the effective URL as a hint and a blank answer keeps it
+/// without storing a new one. `--url` skips the prompt and saves the normalized
+/// URL beside the key. Logout removes both the saved key and URL.
+fn litellm_cli(url: Option<&str>, cli: &Cli, paths: &StatePaths) -> i32 {
+    let settings = match settings_for(cli, CliOverrides::default(), false, paths) {
+        Ok(settings) => settings,
+        Err(code) => return code,
+    };
+    let path = auth::path(paths);
+    let env_url = settings.litellm_base_url_env.as_deref();
+    let env_key = settings
+        .litellm_api_key
+        .as_ref()
+        .map(dx_core::Secret::expose);
+
+    // The URL prompt's hint is the effective URL under the current auth.json.
+    // A replacement `--url` skips it: the saved URL may be the very value that
+    // is being repaired, so resolving it would abort before the new one is
+    // considered.
+    let current = match url {
+        Some(_) => String::new(),
+        None => match auth::resolve_litellm_credentials(
+            paths,
+            None,
+            env_url,
+            &settings.litellm_base_url_config,
+        ) {
+            Ok(credentials) => credentials.url,
+            Err(error) => {
+                eprintln!("dx: {error}");
+
+                return exit::FAILURE;
+            }
+        },
+    };
+
+    let committed = match login::litellm_login(&path, url, &current) {
+        Ok(committed) => committed,
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            return exit::FAILURE;
+        }
+    };
+    // The committed pair comes back from the save lock, so no reader can
+    // observe a key and URL from different revisions.
+    let credentials = match auth::effective_litellm_credentials(
+        committed,
+        env_key,
+        env_url,
+        &settings.litellm_base_url_config,
+    ) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            return exit::FAILURE;
+        }
+    };
+
+    println!(
+        "Saved the LiteLLM API key as litellm (endpoint {}).",
+        credentials.url
+    );
+
+    if let Some((variable, _)) = auth::environment_credential(providers::LITELLM) {
+        println!("{variable} is set, so litellm stays connected through the environment.");
+    }
+
+    if credentials.url_from_env
+        && credentials
+            .stored_url
+            .as_deref()
+            .is_some_and(|saved| saved != credentials.url)
+    {
+        println!(
+            "LITELLM_BASE_URL is set, so litellm uses {} instead of the saved URL.",
+            credentials.url
+        );
+    }
+
+    exit::SUCCESS
+}
+
+fn litellm_logout_cli(paths: &StatePaths) -> i32 {
+    let path = auth::path(paths);
+
+    match auth::remove(&path, providers::LITELLM) {
+        Ok(()) => {
+            println!("Forgot the saved litellm API key and gateway URL.");
+
+            if let Some((variable, _)) = auth::environment_credential(providers::LITELLM) {
+                println!("{variable} is set, so litellm stays connected through the environment.");
             }
 
             exit::SUCCESS
@@ -421,8 +553,35 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
             exit::FAILURE
         })
     };
-    let openrouter = resolve(auth::OPENROUTER, settings.openrouter_api_key.as_deref())?;
-    let opencode = resolve(auth::OPENCODE_GO, settings.opencode_go_api_key.as_deref())?;
+    let openrouter = resolve(
+        auth::OPENROUTER,
+        settings
+            .openrouter_api_key
+            .as_ref()
+            .map(dx_core::Secret::expose),
+    )?;
+    let opencode = resolve(
+        auth::OPENCODE_GO,
+        settings
+            .opencode_go_api_key
+            .as_ref()
+            .map(dx_core::Secret::expose),
+    )?;
+    // Key and gateway come from one auth.json read so a concurrent login can
+    // never pair one revision's key with another revision's endpoint.
+    let litellm = auth::resolve_litellm_credentials(
+        paths,
+        settings
+            .litellm_api_key
+            .as_ref()
+            .map(dx_core::Secret::expose),
+        settings.litellm_base_url_env.as_deref(),
+        &settings.litellm_base_url_config,
+    )
+    .map_err(|error| {
+        eprintln!("dx: {error}");
+        exit::FAILURE
+    })?;
     let auth_path = auth::path(paths);
     let connected = auth::chatgpt_connected(&auth_path).map_err(|error| {
         eprintln!("dx: {error}");
@@ -432,6 +591,8 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
 
     settings.openrouter_api_key = openrouter.key;
     settings.opencode_go_api_key = opencode.key;
+    settings.litellm_api_key = litellm.key;
+    settings.litellm_base_url = litellm.url;
 
     Ok(AuthSources {
         openrouter: openrouter.source,
@@ -441,6 +602,7 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
         } else {
             auth::AuthSource::Missing
         },
+        litellm: litellm.key_source,
     })
 }
 
@@ -465,12 +627,6 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
 
-    // Start the interface with a model instead of an empty id, which the catalog
-    // cannot resolve. Headless runs keep requiring a configured one.
-    if settings.model.is_none() {
-        settings.model = Some(config::DEFAULT_MODEL.to_owned());
-    }
-
     let instructions = match startup_instructions(&settings) {
         Ok(instructions) => instructions,
         Err(code) => return code,
@@ -492,12 +648,17 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         },
         None => runtime::OpenTarget::New { lazy: true },
     };
+    // A configured model (--model, DX_MODEL or provider.model) outranks a
+    // resumed session's saved pin and the remembered last model. The global
+    // `--model` flag is merged into `settings.model` by `trust_gate`.
+    let explicit_model = cli.model.is_some() || settings.model.is_some();
     let options = runtime::OpenOptions {
         settings: settings.clone(),
         paths: paths.clone(),
         target,
-        explicit_model: false,
+        explicit_model,
         explicit_mode: cli.mode.is_some(),
+        remember_model: true,
         capabilities: runtime::Capabilities {
             questions: Some(bridge_start.0.question_router.clone()),
             idle_wake: runtime::IdleWake::Automatic,
@@ -622,7 +783,7 @@ fn headless_inputs(
     }
 
     let overrides = CliOverrides {
-        model: args.model.clone(),
+        model: cli.model.clone(),
         max_steps: args.max_steps,
         mode: cli.mode.map(Into::into),
     };
@@ -648,6 +809,9 @@ fn headless_inputs(
         })?;
     }
 
+    // A new headless run needs an explicit or configured model. A resume may
+    // fall back to the session's saved pin inside `prepare_journal`, but never
+    // to the TUI's remembered-model file.
     if cli.resume.is_none()
         && let Err(error) = settings.require_model()
     {
@@ -665,13 +829,19 @@ fn headless_inputs(
         None => runtime::OpenTarget::New { lazy: false },
     };
 
+    // Any configured model (--model, DX_MODEL or provider.model) outranks a
+    // resumed session's saved pin. Headless runs never read the remembered
+    // model file.
+    let explicit_model = cli.model.is_some() || settings.model.is_some();
+
     Ok((
         runtime::OpenOptions {
             settings,
             paths: paths.clone(),
             target,
-            explicit_model: args.model.is_some(),
+            explicit_model,
             explicit_mode: cli.mode.is_some(),
+            remember_model: false,
             capabilities: runtime::Capabilities::default(),
             services: runtime::Services {
                 auth_sources,
@@ -866,6 +1036,7 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
 /// missing.
 fn report_provider_warning(routing: &providers::RoutingProvider) {
     for (route, variable) in [
+        (providers::Route::Litellm, "LITELLM_API_KEY"),
         (providers::Route::OpenRouter, "OPENROUTER_API_KEY"),
         (providers::Route::OpencodeGo, "OPENCODE_GO_API_KEY"),
     ] {
@@ -959,6 +1130,7 @@ async fn trust_gate(
     endpoints: &dx_tui::TuiEndpoints,
 ) -> Result<Settings, i32> {
     let overrides = CliOverrides {
+        model: cli.model.clone(),
         mode: cli.mode.map(Into::into),
         ..CliOverrides::default()
     };

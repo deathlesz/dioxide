@@ -1,10 +1,10 @@
 //! Interactive and piped CLI credential entry.
 use dx_core::Secret;
 use dx_http::ProxyPolicy;
-use dx_session::auth::{AuthError, MAX_API_KEY_LEN};
+use dx_session::auth::{self, AuthError, MAX_API_KEY_LEN};
 use dx_session::chatgpt_auth::{Error, MAX_CALLBACK, begin};
 use dx_tui::open_browser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 /// Read one API key without echoing it.
@@ -116,6 +116,73 @@ fn masked_terminal_key(provider: &'static str) -> Result<Secret, AuthError> {
     println!();
 
     result
+}
+
+/// Normalize one LiteLLM gateway URL for storage.
+fn normalized_litellm_url(raw: &str) -> Result<String, String> {
+    dx_litellm::url::LiteLlmUrl::parse(raw)
+        .map(|url| url.canonical())
+        .map_err(|error| error.to_string())
+}
+
+/// Longest URL the interactive prompt accepts, matching the API key bound.
+const MAX_URL_LEN: usize = 4096;
+
+/// Save a LiteLLM API key, and optionally its gateway URL, from the command
+/// line.
+///
+/// A terminal is prompted for the URL first (blank keeps the current effective
+/// URL and stores nothing new) and then for the masked key. `--url` skips the
+/// URL prompt and stores the normalized URL beside the key. Piped stdin reads
+/// only the key; the URL then stays whatever `LITELLM_BASE_URL`, a saved URL,
+/// configuration or the default resolves to.
+pub fn litellm_login(
+    path: &Path,
+    url: Option<&str>,
+    current_url: &str,
+) -> Result<auth::LiteLlmStored, String> {
+    use std::io::{BufRead, IsTerminal, Read, Write};
+
+    let typed_url = match url {
+        Some(raw) => Some(normalized_litellm_url(raw)?),
+        None if std::io::stdin().is_terminal() => {
+            print!("LiteLLM URL [{current_url}]: ");
+
+            std::io::stdout()
+                .flush()
+                .map_err(|error| error.to_string())?;
+
+            // Bound the read so a pasted stream cannot grow unbounded before
+            // the URL is validated.
+            let mut line = String::new();
+
+            std::io::stdin()
+                .lock()
+                .take(MAX_URL_LEN as u64 + 1)
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+
+            if line.len() > MAX_URL_LEN {
+                return Err(format!(
+                    "the LiteLLM URL is longer than {MAX_URL_LEN} bytes"
+                ));
+            }
+
+            let trimmed = line.trim();
+
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(normalized_litellm_url(trimmed)?)
+            }
+        }
+        None => None,
+    };
+
+    let key = masked_api_key(dx_session::providers::LITELLM).map_err(|error| error.to_string())?;
+    let key = auth::validate_api_key(key.expose()).map_err(|error| error.to_string())?;
+
+    auth::save_litellm(path, key, typed_url.as_deref()).map_err(|error| error.to_string())
 }
 
 pub async fn terminal_login(path: PathBuf, proxy: &ProxyPolicy) -> Result<(), Error> {

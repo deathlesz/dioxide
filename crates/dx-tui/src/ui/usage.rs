@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use dx_core::metrics::{ContextBucket, Purpose, ToolBreakdown, UsageSnapshotV1, UsageTotalsV1};
 use dx_core::usage::{Decimal, Total};
 
-use crate::bridge::{LimitStatus, LimitsView};
+use crate::bridge::{LimitStatus, LimitUnit, LimitsView};
 use crate::state::{AppState, UsagePanelData, UsagePanelScope, UsageSection};
 use crate::theme::Theme;
 
@@ -205,12 +205,15 @@ fn push_limits(
             lines.push(Line::default());
             let now = crate::state::now_seconds();
             // Keep percentages in one column, even if only one window has a warning.
-            let show_bars = width >= 36
-                && windows.iter().all(|w| match w.status {
-                    LimitStatus::RateLimited => width >= 50,
-                    LimitStatus::Unknown => width >= 45,
-                    LimitStatus::Ok => true,
-                });
+            let show_bars = windows.iter().all(|w| {
+                let floor = if w.unit == LimitUnit::Usd { 44 } else { 36 };
+                width >= floor
+                    && match w.status {
+                        LimitStatus::RateLimited => width >= 50,
+                        LimitStatus::Unknown => width >= 45,
+                        LimitStatus::Ok => true,
+                    }
+            });
             for window in windows {
                 let name = match window.name.as_str() {
                     "rolling" => "5h",
@@ -221,9 +224,12 @@ fn push_limits(
                 let used = window
                     .used_percent
                     .or_else(|| 100u8.checked_sub(window.remaining_percent?));
-                let amount = used
-                    .map(|p| format!("{p:>3}% used"))
-                    .unwrap_or_else(|| "  —".into());
+                let amount = if window.unit == LimitUnit::Usd {
+                    usd_amount_text(window)
+                } else {
+                    used.map(|p| format!("{p:>3}% used"))
+                        .unwrap_or_else(|| "  —".into())
+                };
                 let warning = match window.status {
                     LimitStatus::RateLimited => "  rate limited",
                     LimitStatus::Unknown => "  unknown",
@@ -257,6 +263,32 @@ fn push_limits(
         elide(&text, width),
         Style::default().fg(color),
     ));
+}
+
+/// Format one USD budget window's amounts: spend against the cap when capped,
+/// or the spend alone when uncapped.
+fn usd_amount_text(window: &crate::bridge::LimitWindow) -> String {
+    let spend = window.amount_used.as_deref().and_then(Decimal::parse);
+    let limit = window.amount_limit.as_deref().and_then(Decimal::parse);
+    match (spend, limit) {
+        (spend, Some(limit)) => format!(
+            "{} / {}",
+            spend.map(render_usd).unwrap_or_else(|| "—".to_owned()),
+            render_usd(limit)
+        ),
+        (Some(spend), None) => format!("{} spent (uncapped)", render_usd(spend)),
+        (None, _) => "—".to_owned(),
+    }
+}
+
+/// Render a USD amount: three digits below a cent so tiny spends stay visible.
+fn render_usd(value: Decimal) -> String {
+    let digits = if value > Decimal::zero() && value < Decimal::CENT {
+        3
+    } else {
+        2
+    };
+    format!("${}", value.render_fixed(digits))
 }
 
 fn push_snapshot(

@@ -770,8 +770,8 @@ mod pump_tests {
             usage: temp.path().join("state/usage"),
         };
         let env = EnvSource::Map(BTreeMap::from([
-            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
-            ("DX_BASE_URL".to_owned(), server.base_url()),
+            ("LITELLM_API_KEY".to_owned(), "test-key".to_owned()),
+            ("LITELLM_BASE_URL".to_owned(), server.base_url()),
         ]));
         let config_paths = ConfigPaths {
             system: vec![],
@@ -796,7 +796,7 @@ mod pump_tests {
             ),
         )
         .expect("settings resolve");
-        settings.model = Some("openrouter:vendor/model-a".to_owned());
+        settings.model = Some("litellm:vendor/model-a".to_owned());
         settings.mode = Mode::Coding;
         let options = |lazy| OpenOptions {
             settings: settings.clone(),
@@ -804,6 +804,7 @@ mod pump_tests {
             target: OpenTarget::New { lazy },
             explicit_model: true,
             explicit_mode: true,
+            remember_model: false,
             capabilities: Capabilities::default(),
             services: Services {
                 auth_sources: Default::default(),
