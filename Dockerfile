@@ -70,7 +70,7 @@ COPY --from=builder /src/target/release/dx /src/target/release/dx-codemode-worke
 USER dx
 WORKDIR /work
 
-# Mounted projects are owned by another UID on most hosts.
-RUN git config --global --add safe.directory '*'
+# The documented /work mount is owned by another UID on most hosts.
+RUN git config --global --add safe.directory /work
 
 ENTRYPOINT ["dx"]
