@@ -2442,6 +2442,7 @@ async fn compaction_commits_a_projection_only_after_success() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "summary of the first turn".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::clone(&called),
         prefix_len: Arc::clone(&prefix_len),
@@ -2572,7 +2573,7 @@ impl dx_core::ContextCompactor for AccountingThenFailingCompactor {
                 message_count: 1,
             })
             .await
-            .map_err(|error| dx_core::CompactionError::Failed(error.0))?;
+            .map_err(dx_core::CompactionError::Journal)?;
 
         accounting
             .record_usage(&dx_core::UsageRecord {
@@ -2587,11 +2588,63 @@ impl dx_core::ContextCompactor for AccountingThenFailingCompactor {
                 },
             })
             .await
-            .map_err(|error| dx_core::CompactionError::Failed(error.0))?;
+            .map_err(dx_core::CompactionError::Journal)?;
 
         Err(dx_core::CompactionError::Failed(
             "summary provider failed".to_owned(),
         ))
+    }
+}
+
+/// Reports one billable attempt and its usage, then returns a summary.
+struct AccountingCompactor;
+
+#[async_trait]
+impl dx_core::ContextCompactor for AccountingCompactor {
+    async fn summarize(
+        &self,
+        _prefix: &[dx_core::Message],
+        model: &str,
+        agent: &str,
+        request_prefix: &str,
+        _limits: dx_core::compaction::CompactionLimits,
+        accounting: &dyn dx_core::compaction::CompactionAccounting,
+        _cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        let request_id = format!("{request_prefix}-chunk-0");
+
+        accounting
+            .record_attempt(&dx_core::ModelAttempt {
+                request_id: request_id.clone(),
+                model: model.to_owned(),
+                agent: agent.to_owned(),
+                step: 0,
+                max_output_tokens: Some(64),
+                message_count: 1,
+            })
+            .await
+            .map_err(dx_core::CompactionError::Journal)?;
+
+        accounting
+            .record_usage(&dx_core::UsageRecord {
+                request_id,
+                model: model.to_owned(),
+                agent: agent.to_owned(),
+                kind: "compaction".to_owned(),
+                usage: dx_core::usage::Usage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(2),
+                    ..dx_core::usage::Usage::default()
+                },
+            })
+            .await
+            .map_err(dx_core::CompactionError::Journal)?;
+
+        Ok(dx_core::CompactionOutput {
+            summary: "fresh summary".to_owned(),
+            chunks: 1,
+            truncated: false,
+        })
     }
 }
 
@@ -2675,6 +2728,7 @@ async fn provider_usage_is_the_compaction_baseline() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "usage summary".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::clone(&called),
         prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -2698,6 +2752,95 @@ async fn provider_usage_is_the_compaction_baseline() {
 
     assert_eq!(called.load(Ordering::SeqCst), 1);
     assert!(agent.projection().is_some());
+}
+
+#[tokio::test]
+async fn a_rewind_retires_the_provider_usage_baseline() {
+    for (initial_tokens, replacement_user, replacement_assistant, expect_compaction) in [
+        (100_u64, "x".repeat(100_000), "y".repeat(100_000), true),
+        (30_000_u64, "x".repeat(16_000), "y".repeat(68_000), false),
+    ] {
+        let called = Arc::new(AtomicUsize::new(0));
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                Ok(ProviderEvent::Usage(dx_core::Usage {
+                    input_tokens: Some(initial_tokens),
+                    ..dx_core::Usage::default()
+                })),
+                Ok(ProviderEvent::TextDelta("first".to_owned())),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ],
+            ScriptedProvider::text_step("second"),
+        ]);
+        let mut config = AgentConfig::new("test/model", "you are a test agent");
+
+        config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+
+        let mut agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_compactor(Arc::new(FixedCompactor {
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "rewound summary".to_owned(),
+                chunks: 1,
+                truncated: false,
+            }),
+            called: Arc::clone(&called),
+            prefix_len: Arc::default(),
+        }));
+
+        let mut conversation = Conversation::new();
+
+        conversation.push_user_text("start");
+
+        let (emitter, _events) = bounded_channel();
+        let cancel = CancellationToken::new();
+
+        agent
+            .run(&mut conversation, &emitter, &cancel)
+            .await
+            .expect("first turn");
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+
+        // Rewind to before the first prompt, then replace it with a history of
+        // two messages: the old baseline index now accepts the stale count.
+        conversation.truncate(0);
+        agent.set_projection(None);
+        conversation.push_user_text(replacement_user);
+        conversation.push(dx_core::Message::assistant(vec![Content::text(
+            replacement_assistant,
+        )]));
+
+        let (emitter, mut events) = bounded_channel();
+
+        agent
+            .run(&mut conversation, &emitter, &cancel)
+            .await
+            .expect("rewound turn");
+
+        assert_eq!(
+            called.load(Ordering::SeqCst),
+            usize::from(expect_compaction),
+            "initial usage {initial_tokens}"
+        );
+
+        let observed: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+        assert!(
+            !observed.iter().any(|event| matches!(
+                event,
+                AgentEvent::Warning { message }
+                    if message.contains("no safe compactable prefix")
+            )),
+            "initial usage {initial_tokens}: {observed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2792,6 +2935,7 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
             outcome: Ok(dx_core::CompactionOutput {
                 summary: "existing summary".to_owned(),
                 chunks: 1,
+                truncated: false,
             }),
             called: Arc::clone(&called),
             prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -2840,6 +2984,85 @@ async fn compaction_failure_keeps_an_existing_projection_and_continues() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CompactionJournalFault {
+    Attempt,
+    Usage,
+    Projection,
+}
+
+#[tokio::test]
+async fn compaction_journal_failures_are_fatal_and_keep_the_projection() {
+    for fault in [
+        CompactionJournalFault::Attempt,
+        CompactionJournalFault::Usage,
+        CompactionJournalFault::Projection,
+    ] {
+        for previous in [
+            None,
+            Some(dx_core::Projection {
+                summary: "existing summary".to_owned(),
+                covered_messages: 2,
+            }),
+        ] {
+            let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step(
+                "provider must not be called",
+            )]);
+            let requests = provider.requests();
+            let journal = Arc::new(FailingJournal {
+                fail_attempt: matches!(fault, CompactionJournalFault::Attempt),
+                fail_usage: matches!(fault, CompactionJournalFault::Usage),
+                fail_compaction: matches!(fault, CompactionJournalFault::Projection),
+                ..Default::default()
+            });
+            let mut agent = compaction_agent(
+                provider,
+                Vec::new(),
+                Some(20),
+                Arc::new(FixedCompactor {
+                    outcome: Ok(dx_core::CompactionOutput {
+                        summary: "unused".to_owned(),
+                        chunks: 1,
+                        truncated: false,
+                    }),
+                    called: Arc::default(),
+                    prefix_len: Arc::default(),
+                }),
+            );
+
+            agent.set_compactor(Arc::new(AccountingCompactor));
+            agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+            agent.set_projection(previous.clone());
+
+            let mut conversation = compactable_conversation(12);
+            let before = conversation.clone();
+            let (emitter, _events) = bounded_channel();
+            let error = agent
+                .run(&mut conversation, &emitter, &CancellationToken::new())
+                .await
+                .expect_err("journal failure must end the turn");
+
+            let expected = match fault {
+                CompactionJournalFault::Attempt => "model attempt write failed",
+                CompactionJournalFault::Usage => "usage write failed",
+                CompactionJournalFault::Projection => "compaction write failed",
+            };
+
+            assert!(
+                matches!(error, AgentError::Journal(_)),
+                "{fault:?}: {error}"
+            );
+            assert!(error.to_string().contains(expected), "{fault:?}: {error}");
+            assert_eq!(agent.projection(), previous, "{fault:?}");
+            assert_eq!(conversation, before, "{fault:?}");
+            assert!(
+                requests.lock().expect("request log").is_empty(),
+                "{fault:?}: no provider request may follow a journal failure"
+            );
+        }
+    }
+}
+
 struct RecordingCompactor {
     prefixes: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -2864,6 +3087,7 @@ impl dx_core::ContextCompactor for RecordingCompactor {
         Ok(dx_core::CompactionOutput {
             summary: "summary".to_owned(),
             chunks: 1,
+            truncated: false,
         })
     }
 }
@@ -2871,7 +3095,12 @@ impl dx_core::ContextCompactor for RecordingCompactor {
 #[derive(Default)]
 struct FailingJournal {
     fail_attempt: bool,
-    fail_message: bool,
+    fail_attempt_at: Option<usize>,
+    fail_message_at: Option<usize>,
+    fail_final_sync: bool,
+    syncs: AtomicUsize,
+    fail_usage: bool,
+    fail_compaction: bool,
     messages: Mutex<Vec<dx_core::Message>>,
     reasoning: Mutex<Vec<String>>,
     attempts: Mutex<Vec<dx_core::ModelAttempt>>,
@@ -2889,7 +3118,7 @@ impl dx_core::AgentJournal for FailingJournal {
         &self,
         message: &dx_core::Message,
     ) -> Result<(), dx_core::JournalError> {
-        if self.fail_message {
+        if self.fail_message_at == Some(self.messages.lock().unwrap().len()) {
             return Err(dx_core::JournalError::new("assistant write failed"));
         }
 
@@ -2909,7 +3138,10 @@ impl dx_core::AgentJournal for FailingJournal {
         &self,
         attempt: &dx_core::ModelAttempt,
     ) -> Result<(), dx_core::JournalError> {
-        if self.fail_attempt {
+        let failed =
+            self.fail_attempt || self.fail_attempt_at == Some(self.attempts.lock().unwrap().len());
+
+        if failed {
             return Err(dx_core::JournalError::new("model attempt write failed"));
         }
 
@@ -2944,6 +3176,10 @@ impl dx_core::AgentJournal for FailingJournal {
         &self,
         usage: &dx_core::UsageRecord,
     ) -> Result<Vec<dx_core::event::AgentEvent>, dx_core::JournalError> {
+        if self.fail_usage {
+            return Err(dx_core::JournalError::new("usage write failed"));
+        }
+
         self.usage.lock().unwrap().push(usage.clone());
         Ok(Vec::new())
     }
@@ -2952,11 +3188,18 @@ impl dx_core::AgentJournal for FailingJournal {
         &self,
         projection: &dx_core::CompactionRecord,
     ) -> Result<(), dx_core::JournalError> {
+        if self.fail_compaction {
+            return Err(dx_core::JournalError::new("compaction write failed"));
+        }
+
         self.compactions.lock().unwrap().push(projection.clone());
         Ok(())
     }
 
     async fn sync(&self) -> Result<(), dx_core::JournalError> {
+        if self.fail_final_sync && self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(dx_core::JournalError::new("final sync failed"));
+        }
         Ok(())
     }
 }
@@ -3004,13 +3247,123 @@ fn journalled_agent(journal: Arc<FailingJournal>, calls: Arc<AtomicUsize>) -> Ag
 }
 
 #[tokio::test]
+async fn journal_failure_preserves_undelivered_steering_in_order() {
+    let activation = dx_core::event::SkillActivation::new(
+        dx_core::event::SkillInvocation::new("review", Some("src/lib.rs".to_owned())),
+        false,
+        None,
+        None,
+        None,
+    );
+
+    for written in [0, 1] {
+        let journal = Arc::new(FailingJournal {
+            fail_message_at: Some(written),
+            ..Default::default()
+        });
+        let agent = journalled_agent(journal.clone(), Arc::default());
+
+        agent.steer_skill("first", activation.clone());
+        agent.steer("second");
+
+        let mut conversation = Conversation::new();
+        let (emitter, _events) = bounded_channel();
+        let error = agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect_err("message write fails");
+
+        assert!(matches!(error, AgentError::Journal(_)), "{error}");
+        assert_eq!(
+            conversation.messages(),
+            journal.messages.lock().unwrap().as_slice()
+        );
+        assert_eq!(conversation.len(), written);
+
+        let recorded: Vec<_> = conversation
+            .messages()
+            .iter()
+            .map(|message| message.text())
+            .collect();
+        let pending = agent.take_pending_steering_entries();
+        let all: Vec<_> = recorded
+            .iter()
+            .cloned()
+            .chain(pending.iter().map(|entry| entry.text.clone()))
+            .collect();
+
+        assert_eq!(all, ["first", "second"]);
+        assert_eq!(pending.len(), 2 - written);
+
+        match written {
+            0 => {
+                assert_eq!(pending[0].skill.as_ref(), Some(&activation));
+                assert_eq!(pending[1].skill, None);
+            }
+            _ => {
+                assert_eq!(
+                    conversation.messages()[0].skill_invocation(),
+                    Some(&activation.invocation)
+                );
+                assert_eq!(pending[0].skill, None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn journal_failure_at_final_sync_overrides_cancellation_and_provider_errors() {
+    let cancel = CancellationToken::new();
+    let providers: [(&str, Arc<dyn Provider>); 2] = [
+        (
+            "provider",
+            Arc::new(ScriptedProvider::new(vec![vec![Err(
+                ProviderError::Other("upstream failed".into()),
+            )]])),
+        ),
+        (
+            "cancelled",
+            Arc::new(StallingProvider {
+                cancel: cancel.clone(),
+            }),
+        ),
+    ];
+
+    for (cause, provider) in providers {
+        let mut agent = Agent::new(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "test agent"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_journal(Arc::new(FailingJournal {
+            fail_final_sync: true,
+            ..Default::default()
+        }));
+
+        let (emitter, mut events) = bounded_channel();
+        let error = agent
+            .run(&mut Conversation::new(), &emitter, &cancel)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, AgentError::Journal(_)), "{error}");
+        assert!(error.to_string().contains("final sync failed"), "{error}");
+        assert!(error.to_string().contains(cause), "{error}");
+        assert_journal_turn_failure(&mut events, "final sync failed");
+    }
+}
+
+#[tokio::test]
 async fn journal_failure_before_attempt_or_assistant_persistence_closes_the_turn() {
     for fail_attempt in [true, false] {
         let calls = Arc::new(AtomicUsize::new(0));
         let agent = journalled_agent(
             Arc::new(FailingJournal {
                 fail_attempt,
-                fail_message: !fail_attempt,
+                fail_message_at: (!fail_attempt).then_some(0),
                 ..FailingJournal::default()
             }),
             Arc::clone(&calls),
@@ -3270,6 +3623,7 @@ async fn a_window_with_nothing_to_compact_still_runs_the_turn() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "unused".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::new(AtomicUsize::new(0)),
         prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3334,6 +3688,7 @@ async fn a_configured_compaction_threshold_starts_compaction_earlier() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "early summary".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::clone(&called),
         prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3397,6 +3752,7 @@ async fn an_early_compaction_threshold_with_nothing_to_compact_stays_silent() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "unused".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::clone(&called),
         prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3553,6 +3909,7 @@ async fn the_compaction_trigger_accounts_for_the_output_budget_it_sends() {
         outcome: Ok(dx_core::CompactionOutput {
             summary: "summary of the earlier turns".to_owned(),
             chunks: 1,
+            truncated: false,
         }),
         called: Arc::clone(&compactions),
         prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3674,6 +4031,7 @@ async fn a_provider_context_overflow_forces_compaction_and_retries_to_success() 
             outcome: Ok(dx_core::CompactionOutput {
                 summary: "a compact summary".to_owned(),
                 chunks: 1,
+                truncated: false,
             }),
             called: Arc::clone(&called),
             prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3743,6 +4101,7 @@ async fn a_context_overflow_after_a_tool_step_retries_without_replaying_the_tool
             outcome: Ok(dx_core::CompactionOutput {
                 summary: "tool turn summary".to_owned(),
                 chunks: 1,
+                truncated: false,
             }),
             called: Arc::new(AtomicUsize::new(0)),
             prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3804,6 +4163,7 @@ async fn repeated_context_overflow_is_bounded_and_fails_clearly() {
             outcome: Ok(dx_core::CompactionOutput {
                 summary: "summary".to_owned(),
                 chunks: 1,
+                truncated: false,
             }),
             called: Arc::new(AtomicUsize::new(0)),
             prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -3890,6 +4250,72 @@ async fn overflow_with_a_failing_compaction_retries_with_a_reduced_output_budget
 }
 
 #[tokio::test]
+async fn overflow_with_a_journal_failing_compaction_never_retries() {
+    for fault in [
+        CompactionJournalFault::Attempt,
+        CompactionJournalFault::Usage,
+        CompactionJournalFault::Projection,
+    ] {
+        let provider = ScriptedProvider::new(vec![vec![Err(context_overflow_error())]]);
+        let requests = provider.requests();
+        let journal = Arc::new(FailingJournal {
+            fail_attempt_at: matches!(fault, CompactionJournalFault::Attempt).then_some(1),
+            fail_usage: matches!(fault, CompactionJournalFault::Usage),
+            fail_compaction: matches!(fault, CompactionJournalFault::Projection),
+            ..Default::default()
+        });
+        let mut agent = compaction_agent(
+            provider,
+            Vec::new(),
+            Some(64),
+            Arc::new(FixedCompactor {
+                outcome: Ok(dx_core::CompactionOutput {
+                    summary: "unused".to_owned(),
+                    chunks: 1,
+                    truncated: false,
+                }),
+                called: Arc::default(),
+                prefix_len: Arc::default(),
+            }),
+        );
+
+        agent.set_compactor(Arc::new(AccountingCompactor));
+        agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
+
+        let mut conversation = compactable_conversation(9);
+        let before = conversation.clone();
+        let (emitter, mut events) = bounded_channel();
+        let error = agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect_err("journal failure must stop overflow recovery");
+
+        assert!(
+            matches!(error, AgentError::Journal(_)),
+            "{fault:?}: {error}"
+        );
+        assert_eq!(
+            requests.lock().expect("request log").len(),
+            1,
+            "{fault:?}: a journal failure must not become a retry"
+        );
+        assert!(agent.projection().is_none(), "{fault:?}");
+        assert_eq!(conversation, before, "{fault:?}");
+
+        let observed: Vec<_> =
+            std::iter::from_fn(|| events.try_recv().ok().map(|event| event.event)).collect();
+
+        assert!(
+            !observed.iter().any(|event| matches!(
+                event,
+                AgentEvent::Warning { message } if message.contains("reduced output budget")
+            )),
+            "{fault:?}: {observed:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn overflow_with_a_failing_compaction_and_no_output_room_fails_clearly() {
     let provider = ScriptedProvider::new(vec![vec![Err(context_overflow_error())]]);
     let requests = provider.requests();
@@ -3940,6 +4366,7 @@ async fn an_oversized_summary_is_capped_before_projection_and_journal() {
             outcome: Ok(dx_core::CompactionOutput {
                 summary: "é".repeat(500_000),
                 chunks: 1,
+                truncated: false,
             }),
             called: Arc::clone(&called),
             prefix_len: Arc::new(AtomicUsize::new(0)),
@@ -4818,6 +5245,7 @@ impl dx_core::ContextCompactor for StateWatchingCompactor {
         Ok(dx_core::CompactionOutput {
             summary: "summary".to_owned(),
             chunks: 1,
+            truncated: false,
         })
     }
 }

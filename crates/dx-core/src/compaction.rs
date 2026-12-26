@@ -17,6 +17,8 @@ use crate::message::Message;
 pub struct CompactionOutput {
     pub summary: String,
     pub chunks: u32,
+    /// True when a chunk or the final summary was shortened to fit the window.
+    pub truncated: bool,
 }
 
 /// The accounting hooks a compaction reports through as it runs.
@@ -113,6 +115,9 @@ pub enum CompactionError {
 
     #[error("context summary was truncated by the model output limit")]
     Truncated,
+
+    #[error(transparent)]
+    Journal(#[from] JournalError),
 }
 
 #[async_trait]

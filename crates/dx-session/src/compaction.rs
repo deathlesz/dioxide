@@ -79,6 +79,7 @@ impl ContextCompactor for ModelCompactor {
         let chunk_budget = summarize_chunk_budget(limits.context_limit);
         let chunks = chunk_messages(prefix, chunk_budget);
         let mut running = String::new();
+        let mut truncated = false;
 
         for (index, chunk) in chunks.iter().enumerate() {
             let request_id = format!("{request_prefix}-chunk-{index}");
@@ -116,7 +117,7 @@ impl ContextCompactor for ModelCompactor {
             accounting
                 .record_attempt(&attempt)
                 .await
-                .map_err(|error| CompactionError::Failed(error.0))?;
+                .map_err(CompactionError::Journal)?;
             let tracker = accounting.request_metrics(&attempt);
             let request = ProviderRequest {
                 model: model.to_owned(),
@@ -146,8 +147,9 @@ impl ContextCompactor for ModelCompactor {
             // One chunk's summary becomes the next chunk's prefix, so an
             // oversized answer must not carry into the next request or the final
             // projection.
-            let (text, _) = dx_core::compaction::cap_summary(text, limits);
+            let (text, capped) = dx_core::compaction::cap_summary(text, limits);
 
+            truncated |= capped;
             running = text;
         }
 
@@ -160,6 +162,7 @@ impl ContextCompactor for ModelCompactor {
         Ok(CompactionOutput {
             summary: running,
             chunks: chunks.len() as u32,
+            truncated,
         })
     }
 }
@@ -231,7 +234,7 @@ impl ModelCompactor {
                     };
 
                     if let Err(error) = accounting.record_usage(&record).await {
-                        failure = Some(CompactionError::Failed(error.0));
+                        failure = Some(CompactionError::Journal(error));
                         break;
                     }
                 }
@@ -274,7 +277,7 @@ impl ModelCompactor {
             };
 
             if let Err(error) = accounting.record_usage(&unknown).await {
-                failure = Some(CompactionError::Failed(error.0));
+                failure = Some(CompactionError::Journal(error));
             }
         }
 
@@ -282,7 +285,11 @@ impl ModelCompactor {
             let outcome = match &failure {
                 None => Outcome::Ok,
                 Some(CompactionError::Cancelled) => Outcome::Cancelled,
-                Some(CompactionError::Failed(_) | CompactionError::Truncated) => Outcome::Error,
+                Some(
+                    CompactionError::Failed(_)
+                    | CompactionError::Truncated
+                    | CompactionError::Journal(_),
+                ) => Outcome::Error,
             };
 
             tracker.finish(outcome, last_usage.as_ref());
@@ -448,6 +455,30 @@ mod tests {
         }
 
         async fn record_usage(&self, _usage: &UsageRecord) -> Result<(), JournalError> {
+            Ok(())
+        }
+    }
+
+    struct FailingAccounting {
+        fail_attempt: bool,
+        fail_usage: bool,
+    }
+
+    #[async_trait]
+    impl CompactionAccounting for FailingAccounting {
+        async fn record_attempt(&self, _attempt: &ModelAttempt) -> Result<(), JournalError> {
+            if self.fail_attempt {
+                return Err(JournalError::new("compaction attempt journal failed"));
+            }
+
+            Ok(())
+        }
+
+        async fn record_usage(&self, _usage: &UsageRecord) -> Result<(), JournalError> {
+            if self.fail_usage {
+                return Err(JournalError::new("compaction usage journal failed"));
+            }
+
             Ok(())
         }
     }
@@ -895,6 +926,62 @@ mod tests {
         assert!(usages[0].usage.cost_usd.is_none());
     }
 
+    #[tokio::test]
+    async fn accounting_journal_failures_stay_distinct_journal_errors() {
+        for (fail_attempt, fail_usage, report_usage) in [
+            (true, false, false),
+            (false, true, true),
+            (false, true, false),
+        ] {
+            let mut step = Vec::new();
+
+            if report_usage {
+                step.push(Ok(ProviderEvent::Usage(Usage {
+                    input_tokens: Some(30),
+                    ..Usage::default()
+                })));
+            }
+
+            step.push(Ok(ProviderEvent::TextDelta("a compact summary".to_owned())));
+            step.push(Ok(ProviderEvent::Finished(FinishReason::Stop)));
+
+            let provider = Arc::new(ScriptedProvider::new(vec![step]));
+            let compactor = ModelCompactor::new(provider.clone());
+            let error = compactor
+                .summarize(
+                    &prefix(),
+                    "vendor/model",
+                    "root",
+                    "session-1",
+                    CompactionLimits {
+                        context_limit: 16_384,
+                        max_output_tokens: Some(128),
+                    },
+                    &FailingAccounting {
+                        fail_attempt,
+                        fail_usage,
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect_err("accounting journal failure");
+
+            assert!(
+                matches!(error, dx_core::CompactionError::Journal(ref journal)
+                    if journal.0.contains("compaction attempt journal failed")
+                        || journal.0.contains("compaction usage journal failed")),
+                "{fail_attempt}/{fail_usage}/{report_usage}: {error}"
+            );
+
+            if fail_attempt {
+                assert!(
+                    provider.requests.lock().unwrap().is_empty(),
+                    "an attempt journal failure must stop before dispatch"
+                );
+            }
+        }
+    }
+
     /// A small window makes each 2,000-byte message a chunk of its own, so one
     /// summarize run dispatches two requests.
     fn multichunk_limits() -> CompactionLimits {
@@ -1074,5 +1161,68 @@ mod tests {
         );
         assert!(output.summary.is_char_boundary(output.summary.len()));
         assert!(output.summary.contains("summary truncated"));
+        assert!(output.truncated, "the capped chunk must mark the result");
+    }
+
+    #[tokio::test]
+    async fn the_agent_warns_once_when_a_production_compaction_truncates() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                Ok(ProviderEvent::TextDelta("é".repeat(200_000))),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ],
+            vec![
+                Ok(ProviderEvent::TextDelta("done".to_owned())),
+                Ok(ProviderEvent::Finished(FinishReason::Stop)),
+            ],
+        ]));
+        let compactor = Arc::new(ModelCompactor::new(Arc::clone(&provider)));
+        let mut config = dx_core::AgentConfig::new("test/model", "system");
+
+        config.model.context_limit = Some(1_024);
+        config.model.max_output_tokens = None;
+
+        let mut agent = dx_core::Agent::new(
+            provider,
+            Arc::new(dx_core::ToolRegistry::new()),
+            dx_core::Policy::new(dx_core::Mode::Coding),
+            config,
+            dx_core::ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+
+        agent.set_compactor(compactor);
+
+        let mut conversation = dx_core::Conversation::new();
+
+        conversation.push_user_text(format!("SECRET_HISTORY_SENTINEL {}", "x".repeat(4_000)));
+        conversation.push(dx_core::Message::assistant(vec![
+            dx_core::content::Content::text("y".repeat(4_000)),
+        ]));
+
+        let (sink, mut receiver) = dx_core::BoundedEventSink::new(256);
+        let emitter = sink.emitter(CancellationToken::new());
+        let outcome = agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("the turn succeeds with a capped summary");
+
+        assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
+
+        let warnings: Vec<String> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|event| match event.event {
+                dx_core::AgentEvent::Warning { message }
+                    if message.contains("summary was truncated") =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            !warnings[0].contains("SECRET_HISTORY_SENTINEL"),
+            "{warnings:?}"
+        );
     }
 }

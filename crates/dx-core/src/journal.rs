@@ -17,7 +17,7 @@ use crate::message::Message;
 use crate::tool::{ToolCall, ToolResult};
 use crate::usage::Usage;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("session journal append failed: {0}")]
 pub struct JournalError(pub String);
 

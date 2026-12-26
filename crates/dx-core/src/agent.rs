@@ -663,6 +663,14 @@ impl Steering {
         self.queue().drain(..).collect()
     }
 
+    fn pop_front(&self) -> Option<SteerInput> {
+        self.queue().pop_front()
+    }
+
+    fn push_front(&self, input: SteerInput) {
+        self.queue().push_front(input);
+    }
+
     /// Drop the queued notices that carry no post newer than `upto`.
     ///
     /// A member that reads the board itself mid-turn has already been shown
@@ -1073,6 +1081,7 @@ impl Agent {
             .projection
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = projection;
+        self.clear_usage_baseline();
     }
 
     pub fn projection(&self) -> Option<Projection> {
@@ -1485,10 +1494,15 @@ impl Agent {
         let result = match self.journal.sync().await {
             Ok(()) => outcome,
             // A turn whose records cannot be flushed never happened: report the
-            // failure instead of work a crash could erase.
+            // failure instead of work a crash could erase. A journal failure
+            // outranks a cancellation or provider error from the same turn.
             Err(sync) => match outcome {
                 Ok(_) => Err(AgentError::Journal(sync.0)),
-                Err(error) => Err(error),
+                Err(error) => Err(AgentError::Journal(format!(
+                    "{}; the turn had already ended with {}",
+                    sync.0,
+                    error.diagnostic()
+                ))),
             },
         };
 
@@ -2514,61 +2528,69 @@ impl Agent {
         conversation: &mut Conversation,
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
-        for input in self.take_steering() {
-            let delivered = input.delivered;
-            let mut messages = Vec::with_capacity(2);
+        while let Some(mut input) = self.steering.pop_front() {
+            if let Some((upto, notice)) = input.notice.clone() {
+                let message = Message::user_text(notice.clone());
 
-            if let Some((_, notice)) = &input.notice {
-                messages.push((notice.clone(), false));
+                if let Err(error) = self.journal.record_message(&message).await {
+                    self.steering.push_front(input);
+
+                    return Err(AgentError::Journal(error.0));
+                }
+
+                conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
+                events
+                    .send(AgentEvent::UserMessage {
+                        text: notice,
+                        source: crate::event::UserMessageSource::Steered,
+                        delivery_id: None,
+                        images: Vec::new(),
+                        skill: None,
+                        skill_truncated: false,
+                    })
+                    .await;
+
+                // The notice is journaled, so it must not be delivered again.
+                self.steering.mark_delivered_board(upto);
+                input.notice = None;
             }
 
             if !input.text.trim().is_empty() {
-                messages.push((input.text.clone(), true));
-            }
-
-            // The notice and the text are separate messages, so the notice stays
-            // the parseable envelope the display decodes into a board card. Only
-            // the delivered text carries a delivery identity; a notice is still
-            // a notice.
-            for (text, is_input) in messages {
-                let delivered_here = delivered && is_input;
-                let delivery_id = delivered_here.then(crate::message::new_delivery_id);
-                let skill = is_input.then_some(input.skill.as_ref()).flatten();
-                let mut message = match delivered_here {
-                    true => Message::delivered_user_text_with_id(text.clone(), delivery_id.clone()),
-                    false => Message::user_text(text.clone()),
+                let delivered = input.delivered;
+                let delivery_id = delivered.then(crate::message::new_delivery_id);
+                let skill = input.skill.clone();
+                let mut message = match delivered {
+                    true => Message::delivered_user_text_with_id(
+                        input.text.clone(),
+                        delivery_id.clone(),
+                    ),
+                    false => Message::user_text(input.text.clone()),
                 };
-                if let Some(skill) = skill {
+                if let Some(skill) = &skill {
                     message =
                         message.with_skill_invocation(skill.invocation.clone(), skill.truncated);
                 }
 
-                self.journal
-                    .record_message(&message)
-                    .await
-                    .map_err(|error| AgentError::Journal(error.0))?;
-                conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
+                if let Err(error) = self.journal.record_message(&message).await {
+                    self.steering.push_front(input);
 
+                    return Err(AgentError::Journal(error.0));
+                }
+
+                conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
                 events
                     .send(AgentEvent::UserMessage {
-                        text,
-                        source: match delivered_here {
+                        text: input.text,
+                        source: match delivered {
                             true => crate::event::UserMessageSource::Delivered,
                             false => crate::event::UserMessageSource::Steered,
                         },
                         delivery_id,
                         images: Vec::new(),
-                        skill: skill.map(|skill| skill.invocation.clone()),
-                        skill_truncated: skill.is_some_and(|skill| skill.truncated),
+                        skill: skill.as_ref().map(|skill| skill.invocation.clone()),
+                        skill_truncated: skill.as_ref().is_some_and(|skill| skill.truncated),
                     })
                     .await;
-            }
-
-            // Journaled and in the conversation, so the board post it carries is
-            // read from now on: a notice rendered before this turn ends must not
-            // hand it over a second time.
-            if let Some(upto) = input.notice_upto() {
-                self.steering.mark_delivered_board(upto);
             }
         }
 
@@ -2938,8 +2960,9 @@ impl Agent {
             max_output_tokens: self.config.model.max_output_tokens,
         };
         let (summary, capped) = crate::compaction::cap_summary(output.summary, limits);
+        let truncated = output.truncated || capped;
 
-        if capped {
+        if truncated {
             events
                 .send(AgentEvent::Warning {
                     message: "the context summary was truncated to fit the context window"
@@ -2951,6 +2974,7 @@ impl Agent {
         let output = CompactionOutput {
             summary,
             chunks: output.chunks,
+            truncated,
         };
 
         let projection = Projection {
@@ -2969,7 +2993,6 @@ impl Agent {
             .map_err(|error| AgentError::Journal(error.0))?;
 
         self.set_projection(Some(projection));
-        self.clear_usage_baseline();
 
         events
             .send(AgentEvent::CompactionFinished {
@@ -3012,6 +3035,7 @@ impl Agent {
             Ok(()) => {}
             Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
             Err(AgentError::Stopped) => return Err(AgentError::Stopped),
+            Err(error @ AgentError::Journal(_)) => return Err(error),
             Err(failure) => compaction_failure = Some(failure),
         }
 
@@ -3072,9 +3096,9 @@ impl Agent {
         error: AgentError,
         events: &EventEmitter,
     ) -> Result<(), AgentError> {
-        // A cancel is never a compaction failure to recover from: the turn
-        // stops even when an earlier projection could carry it forward.
-        if previous.is_none() || matches!(error, AgentError::Cancelled) {
+        // A cancel or journal failure is never a compaction failure to recover
+        // from: the turn stops even when an earlier projection exists.
+        if previous.is_none() || matches!(error, AgentError::Cancelled | AgentError::Journal(_)) {
             return Err(error);
         }
 
@@ -3106,6 +3130,7 @@ impl Agent {
         let cut_index = covered + cut.cut;
         let mut summary = String::new();
         let mut chunks = 0_u32;
+        let mut truncated = false;
 
         if cut.split_turn && history_end > covered {
             let mut segment = Vec::new();
@@ -3129,6 +3154,7 @@ impl Agent {
 
             summary = output.summary;
             chunks = output.chunks;
+            truncated |= output.truncated;
         }
 
         if cut.split_turn {
@@ -3161,6 +3187,7 @@ impl Agent {
             }
 
             chunks += output.chunks;
+            truncated |= output.truncated;
         } else {
             let mut segment = Vec::new();
 
@@ -3183,9 +3210,14 @@ impl Agent {
 
             summary = output.summary;
             chunks = output.chunks;
+            truncated |= output.truncated;
         }
 
-        Ok(CompactionOutput { summary, chunks })
+        Ok(CompactionOutput {
+            summary,
+            chunks,
+            truncated,
+        })
     }
 
     async fn summarize_segment(
@@ -3232,6 +3264,7 @@ impl Agent {
             Err(CompactionError::Failed(message)) => Err(AgentError::Compaction(format!(
                 "{message}; the original context was retained"
             ))),
+            Err(CompactionError::Journal(error)) => Err(AgentError::Journal(error.0)),
         }
     }
 
@@ -3701,6 +3734,58 @@ mod tests {
         }
     }
 
+    /// A journal that fails one message write and keeps the rest.
+    #[derive(Default)]
+    struct FailingMessageJournal {
+        fail_at: Mutex<Option<usize>>,
+        messages: Mutex<Vec<Message>>,
+    }
+
+    #[async_trait]
+    impl AgentJournal for FailingMessageJournal {
+        async fn record_message(&self, message: &Message) -> Result<(), JournalError> {
+            let mut messages = self.messages.lock().unwrap();
+
+            if *self.fail_at.lock().unwrap() == Some(messages.len()) {
+                return Err(JournalError::new("message write failed"));
+            }
+
+            messages.push(message.clone());
+
+            Ok(())
+        }
+
+        async fn record_model_attempt(&self, _attempt: &ModelAttempt) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn record_dispatch(&self, _call: &ToolCall) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn record_tool_result(&self, _result: &ToolResult) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn record_usage(
+            &self,
+            _usage: &UsageRecord,
+        ) -> Result<Vec<AgentEvent>, JournalError> {
+            Ok(Vec::new())
+        }
+
+        async fn record_compaction(
+            &self,
+            _projection: &CompactionRecord,
+        ) -> Result<(), JournalError> {
+            Ok(())
+        }
+
+        async fn sync(&self) -> Result<(), JournalError> {
+            Ok(())
+        }
+    }
+
     /// A provider that notes the moment its request is dispatched.
     struct WatchingProvider {
         steps: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
@@ -4085,6 +4170,118 @@ mod tests {
             "the notice keeps the envelope the display decodes"
         );
         assert_eq!(agent.delivered_board(), 7);
+    }
+
+    /// A failed board notice or steer text write restores only what was not
+    /// recorded: the notice is never delivered twice, and the text keeps its
+    /// skill activation.
+    #[tokio::test]
+    async fn a_failed_board_steer_restores_only_undelivered_parts() {
+        const NOTICE: &str = "<board_notice swarm=\"calc\">\n<post id=\"7\" \
+            from=\"coordinator\" to=\"lexer\" at=\"1\">run tests</post>\nReply with \
+            board_post. Posts are shared with the whole swarm.\n</board_notice>";
+        const STEER: &str = "also check the tests";
+        let activation = SkillActivation::new(
+            crate::event::SkillInvocation::new("review", Some("src/lib.rs".to_owned())),
+            false,
+            None,
+            None,
+            None,
+        );
+
+        for fail_at in [0, 1] {
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let provider = WatchingProvider::new(
+                vec![vec![
+                    Ok(ProviderEvent::TextDelta("on it".to_owned())),
+                    Ok(ProviderEvent::Finished(FinishReason::Stop)),
+                ]],
+                Arc::clone(&ops),
+            );
+            let journal = Arc::new(FailingMessageJournal {
+                fail_at: Mutex::new(Some(fail_at)),
+                ..Default::default()
+            });
+            let mut agent = Agent::new(
+                Arc::new(provider),
+                Arc::new(ToolRegistry::new()),
+                Policy::new(Mode::Coding),
+                AgentConfig::new("test/model", "system"),
+                ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+            );
+
+            agent.set_journal(Arc::clone(&journal) as Arc<dyn AgentJournal>);
+            agent.steering.push_skill_with(
+                Some((7, NOTICE.to_owned())),
+                STEER,
+                false,
+                activation.clone(),
+            );
+
+            let (emitter, _events) = bounded_channel();
+            let mut conversation = Conversation::new();
+            let error = agent
+                .run(&mut conversation, &emitter, &CancellationToken::new())
+                .await
+                .expect_err("the message write fails");
+
+            assert!(matches!(error, AgentError::Journal(_)), "{error}");
+            assert_eq!(journal.messages.lock().unwrap().len(), fail_at);
+            assert_eq!(conversation.len(), fail_at);
+
+            let pending: Vec<PendingSteer> = agent
+                .steering
+                .queue()
+                .iter()
+                .cloned()
+                .flat_map(SteerInput::pending_steers)
+                .collect();
+
+            if fail_at == 0 {
+                assert_eq!(pending.len(), 2);
+                assert_eq!(pending[0].text, NOTICE);
+                assert_eq!(pending[0].skill, None);
+                assert_eq!(pending[1].text, STEER);
+                assert_eq!(pending[1].skill.as_ref(), Some(&activation));
+            } else {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].text, STEER);
+                assert_eq!(pending[0].skill.as_ref(), Some(&activation));
+                assert_eq!(agent.delivered_board(), 7);
+            }
+
+            // Retrying after the write failure delivers each message once.
+            *journal.fail_at.lock().unwrap() = None;
+
+            let (emitter, _events) = bounded_channel();
+
+            agent
+                .run(&mut conversation, &emitter, &CancellationToken::new())
+                .await
+                .expect("retry succeeds");
+
+            let texts: Vec<String> = journal
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message.role == crate::Role::User)
+                .map(Message::text)
+                .collect();
+
+            assert_eq!(texts, [NOTICE.to_owned(), STEER.to_owned()]);
+            assert_eq!(
+                journal
+                    .messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message.text() == STEER)
+                    .and_then(Message::skill_invocation),
+                Some(&activation.invocation)
+            );
+            assert_eq!(agent.delivered_board(), 7);
+        }
     }
 
     /// A message delivered to a member keeps its provenance: the event says so,
