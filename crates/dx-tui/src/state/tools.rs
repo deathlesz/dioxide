@@ -4,6 +4,7 @@ use dx_core::codemode::AuditCall;
 use dx_core::event::{AgentEvent, EventIdentity, ScopedCallId};
 use dx_core::tool::{ToolStatus, truncate_output};
 
+use super::streams::suffix_from;
 use super::{
     AppState, CardPlacement, Entry, TOOL_PROGRESS_CAP, ToolPreview, ToolRun, ToolRunResult,
     friendly_tool_name, preview_from_result, question_entry, status_label,
@@ -457,7 +458,7 @@ impl ToolRuns {
 }
 
 fn append_progress(run: &mut ToolRun, chunk: &str, truncated: bool, span: Option<(u64, u64)>) {
-    let piece = progress_suffix(run.progress_bytes, chunk, span);
+    let piece = suffix_from(run.progress_bytes, chunk, span);
     if !piece.is_empty() && run.progress.len() < TOOL_PROGRESS_CAP {
         let room = TOOL_PROGRESS_CAP - run.progress.len();
         let mut take = piece.len().min(room);
@@ -483,7 +484,7 @@ fn append_nested_progress(
 ) {
     let _ = truncated;
     let seen = row.progress.len() as u64;
-    let piece = progress_suffix(seen, chunk, span);
+    let piece = suffix_from(seen, chunk, span);
     if !piece.is_empty() && row.progress.len() < TOOL_PROGRESS_CAP {
         let room = TOOL_PROGRESS_CAP - row.progress.len();
         let mut take = piece.len().min(room);
@@ -492,21 +493,6 @@ fn append_nested_progress(
         }
         row.progress.push_str(&piece[..take]);
     }
-}
-
-fn progress_suffix(seen: u64, chunk: &str, span: Option<(u64, u64)>) -> &str {
-    let Some((start, end)) = span else {
-        return chunk;
-    };
-    if end <= seen {
-        return "";
-    }
-    let mut skip = seen.saturating_sub(start) as usize;
-    skip = skip.min(chunk.len());
-    while skip < chunk.len() && !chunk.is_char_boundary(skip) {
-        skip += 1;
-    }
-    &chunk[skip..]
 }
 
 #[derive(Debug, Clone)]

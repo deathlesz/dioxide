@@ -142,7 +142,7 @@ impl Streams {
     }
 }
 
-fn suffix_from(seen: u64, chunk: &str, span: Option<(u64, u64)>) -> &str {
+pub(super) fn suffix_from(seen: u64, chunk: &str, span: Option<(u64, u64)>) -> &str {
     let Some((start, end)) = span else {
         return chunk;
     };
