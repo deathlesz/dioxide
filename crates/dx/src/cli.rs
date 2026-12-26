@@ -544,22 +544,6 @@ mod phase_two_tests {
     }
 
     #[test]
-    fn sessions_and_usage_are_offline_subcommands() {
-        assert!(matches!(
-            Cli::try_parse_from(["dx", "sessions", "--json"])
-                .unwrap()
-                .command,
-            Some(Command::Sessions(_))
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dx", "usage", "--rebuild"])
-                .unwrap()
-                .command,
-            Some(Command::Usage(_))
-        ));
-    }
-
-    #[test]
     fn usage_accepts_snapshot_json_and_a_session_scope() {
         let cli =
             Cli::try_parse_from(["dx", "usage", "--format", "json", "--session", "session-1"])

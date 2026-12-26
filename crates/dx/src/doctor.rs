@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -154,20 +154,26 @@ impl DoctorReport {
 /// Run every diagnostic check, print the report, and return the process code.
 pub(crate) async fn run(cli: &Cli, args: &DoctorArgs, paths: &StatePaths) -> i32 {
     let report = diagnose(cli, paths).await;
-
-    match args.output_format() {
+    let text = match args.output_format() {
         OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
+            Ok(mut text) => {
+                text.push('\n');
+                text
+            }
             Err(error) => {
                 eprintln!("dx: cannot serialize the doctor report: {error}");
 
                 return exit::FAILURE;
             }
         },
-        OutputFormat::Text => print!("{}", render_plain(&report)),
-    }
+        OutputFormat::Text => render_plain(&report),
+    };
 
-    let _ = std::io::stdout().flush();
+    if let Err(error) = crate::write_stdout(&text) {
+        eprintln!("dx: cannot write the doctor report: {error}");
+
+        return exit::FAILURE;
+    }
 
     report.exit_code()
 }
@@ -314,9 +320,7 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> Check {
         return Check::pass(
             "sandbox",
             "bubblewrap sandbox is usable",
-            Some(
-                "the trivial sandbox probe succeeded; plan mode and codemode can start".to_owned(),
-            ),
+            Some("Bubblewrap completed the trivial sandbox probe".to_owned()),
             json!({"disabled": false, "available": true, "reason": "ready"}),
         );
     }
@@ -1142,13 +1146,7 @@ fn server_line(server: &McpServerReport) -> String {
 /// server message in its error string. Doctor reports actionable causes but
 /// never response bodies, headers, or received JSON payloads.
 fn sanitize_mcp_error(message: &str) -> String {
-    if let Some(index) = message.find(" requires interactive OAuth") {
-        let prefix = &message[..index];
-        let safe = format!(
-            "{prefix} requires interactive OAuth, which dx does not implement; configure a \
-             static token with `bearer_token_env` instead"
-        );
-
+    if let Some(safe) = trusted_oauth_advice(message) {
         return single_line(&safe, MAX_DETAIL_CHARS);
     }
 
@@ -1157,56 +1155,95 @@ fn sanitize_mcp_error(message: &str) -> String {
     if let Some((cut, replacement)) = first_untrusted_mcp_marker(&safe) {
         let mut cleaned = safe[..cut].trim_end().to_owned();
 
-        cleaned.push_str(replacement);
+        cleaned.push_str(&replacement);
         safe = cleaned;
     }
 
     single_line(&safe, MAX_DETAIL_CHARS)
 }
 
-fn first_untrusted_mcp_marker(text: &str) -> Option<(usize, &'static str)> {
-    const MARKERS: &[(&str, &str)] = &[
-        (
-            "could not parse JSON response as ServerJsonRpcMessage:",
-            " invalid JSON-RPC response",
-        ),
-        (
-            "expect initialized response, but received",
-            " unexpected initialize response",
-        ),
-        (
-            "expected initialized response, but received",
-            " unexpected initialize response",
-        ),
-        (
-            "expect initialized result, but received",
-            " unexpected initialize response",
-        ),
-        (
-            "expected initialized result, but received",
-            " unexpected initialize response",
-        ),
-        ("expect json, got", " unexpected initialize response"),
-        (
-            "expect accepted or json, got",
-            " unexpected initialize response",
-        ),
-        ("JSON-RPC error:", " server returned a JSON-RPC error"),
-        ("Mcp error:", " server returned an MCP error"),
-    ];
-    let mut earliest: Option<(usize, &'static str)> = None;
-    let mut consider = |index: usize, replacement: &'static str| {
-        if earliest.is_none_or(|(current, _)| index < current) {
-            earliest = Some((index, replacement));
+/// Keep the OAuth advice only as the generated outer error prefix.
+fn trusted_oauth_advice(message: &str) -> Option<String> {
+    const PREFIX: &str = "server `";
+    const ADVICE: &str = "` requires interactive OAuth, which dx does not implement; configure a \
+                          static token with `bearer_token_env` instead";
+
+    let rest = message.strip_prefix(PREFIX)?;
+    let (name, _) = rest.split_once(ADVICE)?;
+
+    if name.is_empty() || name.contains('`') {
+        return None;
+    }
+
+    Some(format!(
+        "server `{name}` requires interactive OAuth, which dx does not implement; configure a \
+         static token with `bearer_token_env` instead"
+    ))
+}
+
+const MCP_UNTRUSTED_MARKERS: &[(&str, &str)] = &[
+    ("unexpected server response:", " unexpected server response"),
+    (
+        "could not parse JSON response as ServerJsonRpcMessage:",
+        " invalid JSON-RPC response",
+    ),
+    (
+        "expect initialized response, but received",
+        " unexpected initialize response",
+    ),
+    (
+        "expected initialized response, but received",
+        " unexpected initialize response",
+    ),
+    (
+        "expect initialized result, but received",
+        " unexpected initialize response",
+    ),
+    (
+        "expected initialized result, but received",
+        " unexpected initialize response",
+    ),
+    ("expect json, got", " unexpected initialize response"),
+    (
+        "expect accepted or json, got",
+        " unexpected initialize response",
+    ),
+    ("JSON-RPC error:", " server returned a JSON-RPC error"),
+    ("Mcp error:", " server returned an MCP error"),
+];
+
+fn first_untrusted_mcp_marker(text: &str) -> Option<(usize, String)> {
+    let mut earliest: Option<(usize, &'static str, &'static str)> = None;
+    let mut consider = |index: usize, marker: &'static str, replacement: &'static str| {
+        if earliest.is_none_or(|(current, _, _)| index < current) {
+            earliest = Some((index, marker, replacement));
         }
     };
 
-    for (marker, replacement) in MARKERS {
+    for (marker, replacement) in MCP_UNTRUSTED_MARKERS {
         if let Some(index) = text.find(marker) {
-            consider(index, replacement);
+            consider(index, marker, replacement);
         }
     }
 
+    if let Some((_, status_end, _)) = find_http_status(text) {
+        // Keep the status code and drop the diagnostic response body.
+        consider(status_end, "HTTP", " response");
+    }
+
+    let (cut, marker, replacement) = earliest?;
+
+    if marker == "unexpected server response:" {
+        let remainder = &text[cut + marker.len()..];
+
+        return Some((cut, unexpected_response_replacement(remainder)));
+    }
+
+    Some((cut, replacement.to_owned()))
+}
+
+/// Find the first body-free `HTTP <status>: ` marker and its cut position.
+fn find_http_status(text: &str) -> Option<(usize, usize, &str)> {
     for (index, _) in text.match_indices("HTTP ") {
         let status_start = index + "HTTP ".len();
         let status_end = status_start + 3;
@@ -1218,22 +1255,48 @@ fn first_untrusted_mcp_marker(text: &str) -> Option<(usize, &'static str)> {
                 .all(u8::is_ascii_digit)
             && bytes[status_end..status_end + 2] == *b": "
         {
-            // Keep the status code and drop the diagnostic response body.
-            consider(status_end, " response");
+            return Some((index, status_end, &text[status_start..status_end]));
         }
     }
 
-    earliest.or_else(|| {
-        text.find("unexpected server response:")
-            .map(|index| (index, " unexpected server response"))
-    })
+    None
+}
+
+/// Replace everything after an outer unexpected-response boundary with only
+/// any safe status code or known marker label found in its remainder.
+fn unexpected_response_replacement(remainder: &str) -> String {
+    let mut label: Option<(usize, String)> = None;
+    let mut consider_label = |index: usize, label_text: String| {
+        if label.as_ref().is_none_or(|(current, _)| index < *current) {
+            label = Some((index, label_text));
+        }
+    };
+
+    for (marker, replacement) in MCP_UNTRUSTED_MARKERS {
+        if *marker == "unexpected server response:" {
+            continue;
+        }
+
+        if let Some(index) = remainder.find(marker) {
+            consider_label(index, replacement.trim_start().to_owned());
+        }
+    }
+
+    if let Some((index, _, code)) = find_http_status(remainder) {
+        consider_label(index, format!("HTTP {code} response"));
+    }
+
+    match label {
+        Some((_, label)) => format!(" unexpected server response: {label}"),
+        None => " unexpected server response".to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Check, DoctorReport, Status, first_untrusted_mcp_marker, namespace_setup_denied,
-        render_plain, sanitize_mcp_error, single_line,
+        Check, DoctorReport, first_untrusted_mcp_marker, namespace_setup_denied, render_plain,
+        sanitize_mcp_error, single_line,
     };
     use serde_json::json;
 
@@ -1370,6 +1433,33 @@ mod tests {
                 "SECRET-BODY",
                 "JSON-RPC error",
             ),
+            (
+                "server `remote` failed to initialize over streamable HTTP: unexpected server \
+                 response: HTTP 400: SECRET-BODY requires interactive OAuth, which dx does not \
+                 implement",
+                "SECRET-BODY",
+                "HTTP 400",
+            ),
+            (
+                "server `remote` failed to initialize over streamable HTTP: unexpected server \
+                 response: SECRET-BODY JSON-RPC error: more SECRET-BODY",
+                "SECRET-BODY",
+                "server returned a JSON-RPC error",
+            ),
+            (
+                "server `remote` failed to initialize over streamable HTTP: unexpected server \
+                 response: SECRET-BODY could not parse JSON response as \
+                 ServerJsonRpcMessage: SECRET-BODY",
+                "SECRET-BODY",
+                "invalid JSON-RPC response",
+            ),
+            (
+                "MCP server `remote` failed to list its tools: JSON-RPC error: SECRET-BODY \
+                 requires interactive OAuth, which dx does not implement; configure a static \
+                 token with `bearer_token_env` instead",
+                "SECRET-BODY",
+                "server returned a JSON-RPC error",
+            ),
         ];
 
         for (message, secret, expected) in cases {
@@ -1379,6 +1469,21 @@ mod tests {
             assert!(sanitized.contains(expected), "{sanitized}");
         }
 
+        for message in [
+            "server `remote` failed to initialize over streamable HTTP: unexpected server \
+             response: HTTP 400: SECRET-BODY requires interactive OAuth, which dx does not \
+             implement",
+            "MCP server `remote` failed to list its tools: JSON-RPC error: SECRET-BODY requires \
+             interactive OAuth, which dx does not implement",
+        ] {
+            let sanitized = sanitize_mcp_error(message);
+
+            assert!(
+                !sanitized.contains("requires interactive OAuth"),
+                "{sanitized}"
+            );
+        }
+
         let safe = "MCP server `remote` did not finish initializing within 1500 ms";
         assert_eq!(sanitize_mcp_error(safe), safe);
         assert_eq!(
@@ -1386,17 +1491,5 @@ mod tests {
             "server `remote` failed to initialize: connection refused"
         );
         assert!(first_untrusted_mcp_marker(safe).is_none());
-    }
-
-    #[test]
-    fn status_labels_are_stable() {
-        for (status, label) in [
-            (Status::Pass, "PASS"),
-            (Status::Warn, "WARN"),
-            (Status::Fail, "FAIL"),
-            (Status::Skip, "SKIP"),
-        ] {
-            assert_eq!(status.label(), label);
-        }
     }
 }

@@ -368,6 +368,39 @@ async fn an_invalid_state_root_fails_before_using_project_local_state() {
     assert!(!project.home.path().join("state").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_commands_fail_cleanly_when_stdout_rejects_writes() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+
+    for args in [
+        &["usage", "--format", "json"][..],
+        &["usage"][..],
+        &["sessions", "--json"][..],
+        &["skills", "list", "--json"][..],
+        &["skills", "list"][..],
+    ] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let output = project
+            .raw_command()
+            .args(args)
+            .stdout(std::process::Stdio::from(full))
+            .output()
+            .expect("run dx");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("cannot write output"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_the_saved_key() {
     use std::os::unix::fs::PermissionsExt;
@@ -382,6 +415,10 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
         (String::new(), "Enter a non-empty API key"),
         ("\n".to_owned(), "Enter a non-empty API key"),
         ("k".repeat(8192), "API key is longer than"),
+        (
+            format!("padded-key{}", " ".repeat(5000)),
+            "API key is longer than",
+        ),
     ] {
         project
             .command()
@@ -393,6 +430,38 @@ async fn every_api_key_route_reads_one_line_from_stdin_and_logout_clears_only_th
     }
 
     assert!(!auth.exists(), "a refused key saves nothing");
+
+    // A valid maximum-length key with CRLF is consumed in full, while an
+    // oversized line stops at the read bound without accepting its trimmed
+    // prefix or replacing the saved credential.
+    let max_key = "m".repeat(4096);
+    let saved_max = project
+        .command()
+        .args(["login", "openrouter"])
+        .write_stdin(format!("{max_key}\r\n"))
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&saved_max.get_output().stdout);
+
+    assert!(!stdout.contains(&max_key), "{stdout}");
+    let document: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+
+    assert_eq!(document["openrouter"]["api_key"], json!(max_key));
+
+    let prior = std::fs::read(&auth).unwrap();
+
+    project
+        .command()
+        .args(["login", "openrouter"])
+        .write_stdin(format!("replacement-key{}", " ".repeat(5000)))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("API key is longer than"));
+    assert_eq!(
+        std::fs::read(&auth).unwrap(),
+        prior,
+        "rejected oversized input leaves the prior credential alone"
+    );
 
     // Each route saves its own key through the same store the dashboard uses,
     // never prints it, and leaves the keys already saved alone.
@@ -3995,6 +4064,109 @@ fn trust_project(project: &Project) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trust_listing_escapes_terminal_controls_in_paths() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+    let path = "/tmp/trusted\u{1b}[31mproject";
+    let mut projects = serde_json::Map::new();
+
+    projects.insert(path.to_owned(), json!({"trusted_at": 1_700_000_000u64}));
+
+    let trust = trust_file(&project);
+
+    std::fs::create_dir_all(trust.parent().expect("state dir")).expect("state dir");
+    std::fs::write(
+        &trust,
+        serde_json::to_string(&json!({"version": 1, "projects": projects})).expect("serialize"),
+    )
+    .expect("write trust");
+
+    let output = project
+        .command()
+        .args(["trust", "list"])
+        .output()
+        .expect("list trust");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("\\x1B[31mproject"), "{stdout:?}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "trust listing printed a raw terminal control: {stdout:?}"
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trust_revoke_accepts_a_deleted_project_path() {
+    let server = FakeServer::start(vec![]).await;
+    let project = Project::new(&server);
+
+    trust_project(&project);
+    let root = std::fs::canonicalize(project.dir.path()).expect("canonical root");
+
+    std::fs::remove_dir_all(project.dir.path()).expect("delete project");
+
+    let mut list = project.raw_command();
+
+    list.current_dir(project.home.path())
+        .args(["trust", "list"]);
+    let listed = list.output().expect("list trust");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let path = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split('\t').next())
+        .expect("listed path")
+        .to_owned();
+
+    assert_eq!(path, root.display().to_string());
+
+    let mut revoke = project.raw_command();
+
+    revoke
+        .current_dir(project.home.path())
+        .args(["trust", "revoke", &path]);
+    let revoked = revoke.output().expect("revoke trust");
+
+    assert!(
+        revoked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&revoked.stdout).contains("revoked trust for"),
+        "{}",
+        String::from_utf8_lossy(&revoked.stdout)
+    );
+
+    let mut list_after = project.raw_command();
+
+    list_after
+        .current_dir(project.home.path())
+        .args(["trust", "list"]);
+    let empty = list_after.output().expect("list trust");
+
+    assert!(empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty.stdout).contains("no trusted projects"),
+        "{}",
+        String::from_utf8_lossy(&empty.stdout)
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trust_can_be_revoked_even_if_the_project_config_is_invalid() {
     let server = FakeServer::start(vec![]).await;
     let project = Project::new(&server);
@@ -5536,9 +5708,15 @@ async fn discovery_warnings_go_to_stderr_and_stdout_stays_json() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
     let project = Project::new(&server);
     let broken = project.home.path().join("config/dx/skills/broken");
+    let controlled = project
+        .home
+        .path()
+        .join("config/dx/skills/bad\u{1b}[31mskill");
 
     std::fs::create_dir_all(&broken).expect("broken skill");
     std::fs::write(broken.join("SKILL.md"), "no frontmatter").expect("broken skill");
+    std::fs::create_dir_all(&controlled).expect("controlled skill");
+    std::fs::write(controlled.join("SKILL.md"), "no frontmatter").expect("controlled skill");
     project.write_user_skill("review", "Review a change.", "Check the change.");
 
     let output = project
@@ -5555,6 +5733,11 @@ async fn discovery_warnings_go_to_stderr_and_stdout_stays_json() {
         stderr.matches("skipping skill broken").count(),
         1,
         "the discovery warning is printed once: {stderr}"
+    );
+    assert!(stderr.contains("\\x1B[31mskill"), "{stderr:?}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "a discovery warning printed a raw terminal control: {stderr:?}"
     );
 
     let events = json_lines(&output.stdout);

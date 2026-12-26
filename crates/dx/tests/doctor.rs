@@ -273,6 +273,34 @@ fn sandbox_probe_passes_with_a_working_bwrap() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
     assert_eq!(sandbox["data"]["reason"], json!("ready"));
+    let detail = sandbox["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("Bubblewrap completed"), "{sandbox}");
+    assert!(!detail.contains("codemode"), "{sandbox}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_report_write_failure_returns_failure_without_panicking() {
+    let fixture = DoctorFixture::new();
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = fixture
+        .command()
+        .args(["doctor", "--json"])
+        .stdout(std::process::Stdio::from(full))
+        .output()
+        .expect("run dx doctor");
+    let stderr = stderr(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("cannot write the doctor report"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 #[test]
@@ -1424,6 +1452,39 @@ async fn http_mcp_failure_reports_error_without_leaking_response_body() {
         );
         assert_no_secret(&output, &[MCP_BODY_SECRET, BASELINE_KEY]);
         assert_check_names(&report);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_mcp_mixed_markers_hide_response_bodies_in_text_and_json_reports() {
+    let fixture = DoctorFixture::new();
+    let server = McpHttp::start(HttpBehavior::StatusWithBody {
+        status: 400,
+        content_type: "text/plain",
+        body: format!(
+            "{MCP_BODY_SECRET} requires interactive OAuth, which dx does not implement;              JSON-RPC error: {MCP_BODY_SECRET}"
+        ),
+    })
+    .await;
+
+    fixture.write_user_config(&format!(
+        "[mcp]\nstartup_timeout_ms = 3000\n\n\
+         [mcp.servers.mock]\nurl = \"{}\"\n",
+        server.url()
+    ));
+
+    for args in [&["doctor", "--json"][..], &["doctor"][..]] {
+        let output = run_doctor(&fixture, args, |_| {});
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_no_secret(&output, &[MCP_BODY_SECRET, BASELINE_KEY]);
+        let stdout = stdout(&output);
+
+        assert!(!stdout.contains("requires interactive OAuth"), "{stdout}");
+        assert!(
+            stdout.contains("unexpected server response") || stdout.contains("failed"),
+            "{stdout}"
+        );
     }
 }
 

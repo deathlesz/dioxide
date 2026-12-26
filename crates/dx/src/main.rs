@@ -798,7 +798,7 @@ fn headless_inputs(
     let catalog = Arc::new(skills::SkillCatalog::discover(&settings.skill_roots));
 
     for warning in catalog.warnings() {
-        eprintln!("dx: warning: {warning}");
+        eprintln!("dx: warning: {}", terminal_safe_line(warning));
     }
 
     for name in &args.skill {
@@ -861,6 +861,24 @@ fn headless_inputs(
     ))
 }
 
+/// Write the complete command output to stdout and flush it fallibly.
+pub(crate) fn write_stdout(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+fn finish_stdout(text: &str) -> i32 {
+    if let Err(error) = write_stdout(text) {
+        eprintln!("dx: cannot write output: {error}");
+
+        return exit::FAILURE;
+    }
+
+    exit::SUCCESS
+}
+
 async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
     let mut settings = match settings_for(cli, CliOverrides::default(), false, paths) {
         Ok(settings) => settings,
@@ -916,7 +934,7 @@ async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
 
     let models = catalog.models;
 
-    if args.json {
+    let text = if args.json {
         let payload = models
             .iter()
             .map(|model| {
@@ -946,7 +964,10 @@ async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
             .collect::<Vec<_>>();
 
         match serde_json::to_string_pretty(&payload) {
-            Ok(text) => println!("{text}"),
+            Ok(mut text) => {
+                text.push('\n');
+                text
+            }
             Err(error) => {
                 eprintln!("dx: cannot serialize the model list: {error}");
 
@@ -954,12 +975,10 @@ async fn run_models(cli: &Cli, args: &ModelsArgs, paths: &StatePaths) -> i32 {
             }
         }
     } else {
-        print_model_table(&models);
-    }
+        render_model_table(&models)
+    };
 
-    let _ = std::io::stdout().flush();
-
-    exit::SUCCESS
+    finish_stdout(&text)
 }
 
 fn catalog_model_pin(model: &dx_core::ModelInfo) -> String {
@@ -970,8 +989,10 @@ fn catalog_model_pin(model: &dx_core::ModelInfo) -> String {
     )
 }
 
-/// Print the merged catalog with copyable billing pins and provider labels.
-fn print_model_table(models: &[dx_core::ModelInfo]) {
+/// Render the merged catalog with copyable billing pins and provider labels.
+fn render_model_table(models: &[dx_core::ModelInfo]) -> String {
+    use std::fmt::Write as _;
+
     let header = ["PIN", "PROVIDER", "NAME"];
     let mut widths = [header[0].len(), header[1].len(), header[2].len()];
     let rows = models
@@ -999,7 +1020,10 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
         }
     }
 
-    println!(
+    let mut out = String::new();
+
+    let _ = writeln!(
+        out,
         "{:<id$}  {:<provider$}  NAME",
         header[0],
         header[1],
@@ -1009,7 +1033,8 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
 
     for row in &rows {
         if row[2].is_empty() {
-            println!(
+            let _ = writeln!(
+                out,
                 "{:<id$}  {:<provider$}",
                 row[0],
                 row[1],
@@ -1017,7 +1042,8 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
                 provider = widths[1]
             );
         } else {
-            println!(
+            let _ = writeln!(
+                out,
                 "{:<id$}  {:<provider$}  {}",
                 row[0],
                 row[1],
@@ -1027,6 +1053,8 @@ fn print_model_table(models: &[dx_core::ModelInfo]) {
             );
         }
     }
+
+    out
 }
 
 /// Say which provider a run without one of the keys will not reach.
@@ -1050,11 +1078,13 @@ fn report_provider_warning(routing: &providers::RoutingProvider) {
 }
 
 fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
+    use std::fmt::Write as _;
+
     let (rows, warnings) = match session_rows(paths) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if args.json {
-                println!("[]");
+                return finish_stdout("[]\n");
             }
 
             return exit::SUCCESS;
@@ -1070,7 +1100,7 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
         eprintln!("dx: warning: {warning}");
     }
 
-    if args.json {
+    let text = if args.json {
         let payload = rows
             .iter()
             .map(|row| {
@@ -1089,7 +1119,10 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
             .collect::<Vec<_>>();
 
         match serde_json::to_string_pretty(&payload) {
-            Ok(text) => println!("{text}"),
+            Ok(mut text) => {
+                text.push('\n');
+                text
+            }
             Err(error) => {
                 eprintln!("dx: cannot serialize sessions: {error}");
 
@@ -1097,10 +1130,11 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
             }
         }
     } else {
-        println!("ID\tLAST\tMESSAGES\tMODE\tMODEL\tROOT\tTITLE");
+        let mut text = String::from("ID\tLAST\tMESSAGES\tMODE\tMODEL\tROOT\tTITLE\n");
 
         for row in &rows {
-            println!(
+            let _ = writeln!(
+                text,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 terminal_safe_line(&row.id.to_string()),
                 row.last_message_at,
@@ -1111,9 +1145,11 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
                 terminal_safe_line(&row.title)
             );
         }
-    }
 
-    exit::SUCCESS
+        text
+    };
+
+    finish_stdout(&text)
 }
 
 /// Ask about the project's configuration when it needs a decision, then resolve
@@ -1291,35 +1327,29 @@ fn run_trust(args: &TrustArgs, paths: &StatePaths) -> i32 {
             for (path, entry) in projects {
                 let age = dx_tui::format_age(entry.trusted_at, dx_tui::now_seconds());
 
-                println!("{path}\ttrusted {age}");
+                println!("{}\ttrusted {age}", terminal_safe_line(&path));
             }
 
             exit::SUCCESS
         }
         TrustCommand::Revoke(options) => {
             let root = match &options.path {
-                Some(path) => match std::fs::canonicalize(path) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        eprintln!("dx: cannot resolve {}: {error}", path.display());
-
-                        return exit::USAGE;
-                    }
-                },
+                Some(path) => path.clone(),
                 None => match discover_root() {
                     Ok((_, root)) => root.path,
                     Err(code) => return code,
                 },
             };
+            let root_label = terminal_safe_line(&root.display().to_string());
 
             match trust::revoke(paths, &root) {
                 Ok(true) => {
-                    println!("revoked trust for {}", root.display());
+                    println!("revoked trust for {root_label}");
 
                     exit::SUCCESS
                 }
                 Ok(false) => {
-                    println!("{} was not trusted", root.display());
+                    println!("{root_label} was not trusted");
 
                     exit::SUCCESS
                 }
@@ -1351,11 +1381,13 @@ fn run_skills(cli: &Cli, args: &SkillsArgs, paths: &StatePaths) -> i32 {
 }
 
 fn skills_list(catalog: &skills::SkillCatalog, json: bool) -> i32 {
+    use std::fmt::Write as _;
+
     for warning in catalog.warnings() {
-        eprintln!("dx: warning: {warning}");
+        eprintln!("dx: warning: {}", terminal_safe_line(warning));
     }
 
-    if json {
+    let text = if json {
         let payload = catalog
             .skills()
             .iter()
@@ -1376,7 +1408,10 @@ fn skills_list(catalog: &skills::SkillCatalog, json: bool) -> i32 {
             .collect::<Vec<_>>();
 
         match serde_json::to_string_pretty(&payload) {
-            Ok(text) => println!("{text}"),
+            Ok(mut text) => {
+                text.push('\n');
+                text
+            }
             Err(error) => {
                 eprintln!("dx: cannot serialize the skill list: {error}");
 
@@ -1384,9 +1419,9 @@ fn skills_list(catalog: &skills::SkillCatalog, json: bool) -> i32 {
             }
         }
     } else if catalog.skills().is_empty() {
-        println!("no skills found");
+        "no skills found\n".to_owned()
     } else {
-        println!("NAME\tSOURCE\tCOMMIT\tDESCRIPTION");
+        let mut text = String::from("NAME\tSOURCE\tCOMMIT\tDESCRIPTION\n");
 
         for skill in catalog.skills() {
             let commit = skill
@@ -1395,7 +1430,8 @@ fn skills_list(catalog: &skills::SkillCatalog, json: bool) -> i32 {
                 .map(|managed| short_commit(&managed.commit))
                 .unwrap_or("-");
 
-            println!(
+            let _ = writeln!(
+                text,
                 "{}\t{}\t{}\t{}",
                 terminal_safe_line(&skill.name),
                 skill.source.label(),
@@ -1403,9 +1439,11 @@ fn skills_list(catalog: &skills::SkillCatalog, json: bool) -> i32 {
                 terminal_safe_line(&short_description(&skill.description))
             );
         }
-    }
 
-    exit::SUCCESS
+        text
+    };
+
+    finish_stdout(&text)
 }
 
 fn skills_install(settings: &Settings, options: &SkillsInstallArgs) -> i32 {
@@ -1538,19 +1576,22 @@ fn run_usage(args: &UsageArgs, paths: &StatePaths) -> i32 {
         }
     };
 
-    match args.output_format() {
+    let text = match args.output_format() {
         OutputFormat::Json => match serde_json::to_string_pretty(&snapshot) {
-            Ok(text) => println!("{text}"),
+            Ok(mut text) => {
+                text.push('\n');
+                text
+            }
             Err(error) => {
                 eprintln!("dx: cannot serialize usage: {error}");
 
                 return exit::FAILURE;
             }
         },
-        OutputFormat::Text => print!("{}", render_usage_text(&snapshot)),
-    }
+        OutputFormat::Text => render_usage_text(&snapshot),
+    };
 
-    exit::SUCCESS
+    finish_stdout(&text)
 }
 
 fn render_usage_text(snapshot: &dx_core::metrics::UsageSnapshotV1) -> String {
