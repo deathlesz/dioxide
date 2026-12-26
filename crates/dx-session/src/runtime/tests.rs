@@ -6911,6 +6911,66 @@ async fn active_swarm_session_with_sleeping_member(fixture: &Fixture) -> Session
 }
 
 #[tokio::test]
+async fn a_message_from_a_worker_view_wakes_the_sleeping_swarm_worker_once() {
+    let server = TestServer::start(vec![text_reply("worker reply")]).await;
+    let fixture = Fixture::new();
+    let session_id = active_swarm_session_with_sleeping_member(&fixture).await;
+    let settings = fixture.settings(server.base_url(), Mode::Coding);
+    let options = fixture.options(&settings, OpenTarget::Resume(session_id.clone()));
+    let (handle, mut events) = super::actor::open_with_capacity(options, 128)
+        .await
+        .expect("active swarm session opens");
+    let _ = initial_session_id(&mut events).await;
+    let watch_agents = handle.watch_agents();
+
+    handle
+        .message_member("worker-1".to_owned(), "please check this once".to_owned())
+        .await
+        .expect("message accepted");
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_requests(1))
+        .await
+        .expect("the sleeping worker wakes once");
+    let mut waiter = watch_agents.clone();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        waiter
+            .wait_for(|snapshot| {
+                snapshot.value.agents.iter().any(|agent| {
+                    agent.id == "a1" && agent.status == dx_core::subagent::ChildStatus::Sleeping
+                })
+            })
+            .await
+            .expect("agent watcher stays open")
+    })
+    .await;
+    assert!(
+        finished.is_ok(),
+        "the worker finishes its turn: {:?}",
+        watch_agents
+            .borrow()
+            .value
+            .agents
+            .iter()
+            .map(|agent| (agent.id.clone(), agent.status, agent.role.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the worker was woken once and the root was not woken: {requests:?}"
+    );
+    let body = body_text(&requests[0].body);
+    assert_eq!(
+        body.matches("please check this once").count(),
+        1,
+        "the board notice carries the directed message once: {body}"
+    );
+
+    handle.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
 async fn cancel_all_holds_swarm_watchdog_and_explicit_member_wake_rearms_it() {
     let gate = Arc::new(Notify::new());
     let server = TestServer::start(vec![

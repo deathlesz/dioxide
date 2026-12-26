@@ -2817,7 +2817,7 @@ fn composer_destination(state: &AppState, width: u16) -> Option<Line<'static>> {
 
     Some(Line::styled(
         elide(&member.destination(), width - 1),
-        Style::default().fg(state.theme.accent),
+        Style::default().fg(state.theme.dim),
     ))
 }
 

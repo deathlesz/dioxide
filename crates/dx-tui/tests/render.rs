@@ -6872,6 +6872,23 @@ fn member_destination_prefix_and_suggestion_alignment() {
         "@\u{6d4b}\u{8bd5} "
     );
     let composer_y = row_containing(&buffer, "hello");
+    let muted = (4..10)
+        .filter(|&x| {
+            buffer
+                .cell((x, composer_y))
+                .is_some_and(|cell| cell.symbol() != " ")
+        })
+        .all(|x| {
+            buffer
+                .cell((x, composer_y))
+                .is_some_and(|cell| cell.fg == app.theme.dim)
+        });
+    assert!(muted, "the implied destination glyphs are muted");
+    assert_eq!(
+        buffer.cell((9, composer_y)).map(|cell| cell.fg),
+        Some(app.theme.dim),
+        "the destination's trailing space is muted"
+    );
     assert_eq!(first_cell_column(&buffer, composer_y, "@"), Some(4));
     assert_eq!(first_cell_column(&buffer, composer_y, "\u{6d4b}"), Some(5));
     assert_eq!(first_cell_column(&buffer, composer_y, "h"), Some(10));

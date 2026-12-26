@@ -255,7 +255,14 @@ fn scan_mentions(line: &str, code: &mut Option<usize>, found: &mut Vec<String>) 
 
         // A word that runs on past the token is not an address: `@allé` names
         // nobody, because the whole word is longer than the token.
-        if end < characters.len() && is_word(characters[end]) {
+        if end < characters.len()
+            && (is_word(characters[end])
+                || characters[end] == '/'
+                || (characters[end] == '.'
+                    && characters
+                        .get(end + 1)
+                        .is_some_and(|character| is_word(*character))))
+        {
             continue;
         }
 
@@ -718,6 +725,11 @@ mod tests {
                 &[],
             ),
             ("a lone @ names nobody", "@ and @", &[]),
+            (
+                "file paths are not mentions",
+                "see @src/main.rs and @readme.md, then @parser.",
+                &["parser"],
+            ),
             (
                 "an inline code span is not a notification",
                 "`@parser` is code",

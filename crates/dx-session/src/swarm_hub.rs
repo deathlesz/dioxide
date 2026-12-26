@@ -2447,6 +2447,56 @@ mod tests {
         assert_eq!(fixture.woken("a3").len(), 1);
     }
 
+    #[tokio::test]
+    async fn directed_mentions_wake_a_sleeping_worker_once() {
+        let fixture = Fixture::running();
+        let swarm = fixture.start().await;
+
+        fixture.register("a1", Some("peer"), Some(&swarm));
+        fixture.register("a2", Some("worker"), Some(&swarm));
+        fixture.register("a3", Some("src"), Some(&swarm));
+        fixture.quiet().await;
+
+        fixture
+            .hub
+            .post(USER, "please @worker check @worker again".to_owned(), false)
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a2").len(), 1);
+        assert!(
+            fixture.woken("a2")[0].contains("please @worker check @worker again"),
+            "the directed message is delivered: {:?}",
+            fixture.woken("a2")
+        );
+        assert!(fixture.woken("a1").is_empty());
+        assert!(fixture.woken("a3").is_empty());
+
+        fixture
+            .hub
+            .post(
+                "peer",
+                "peer asks @worker to check @src/main.rs and `@src`".to_owned(),
+                false,
+            )
+            .await
+            .expect("posted");
+        fixture.quiet().await;
+
+        assert_eq!(fixture.woken("a2").len(), 2);
+        assert!(
+            fixture.woken("a2")[1].contains("peer asks @worker"),
+            "{:?}",
+            fixture.woken("a2")
+        );
+        assert!(fixture.woken("a1").is_empty());
+        assert!(
+            fixture.woken("a3").is_empty(),
+            "a file path and a code span do not wake the src member"
+        );
+    }
+
     /// A post that mentions nobody is still a post: it is on the board for every
     /// member, and no member pays for a turn over it. A mention inside code is
     /// prose about the board, not a notification.

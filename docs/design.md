@@ -91,6 +91,8 @@ Every member can read every board post. Addressing controls notification, not pr
 
 A live swarm keeps its mode. Plan swarms can't create or land worktrees. The budget counts coordinator and member requests since swarm start. Missing prices count as zero with a warning. Work pauses between steps, so concurrent steps can overshoot. Raising the budget doesn't wake members.
 
+Members can carry descriptive names while keeping stable ids. Removed members leave live rosters and selection, but stay in history. A user or member prose mention wakes addressed sleeping members once; code spans, fenced blocks and file paths do not address anyone. Plain text in a member view addresses that member, shown as a muted non-editable `@name` prefix; a leading address overrides it, and mentions inside the body also notify their recipients.
+
 ## D14 — Worktrees
 
 Isolated spawns require a Git commit and never fall back to shared access. New worktrees, standalone or the swarm's integration branch, start at committed `HEAD`; staged, unstaged, untracked and ignored parent changes stay in the parent. Outside a swarm, dx leaves the branch and worktree for manual integration.

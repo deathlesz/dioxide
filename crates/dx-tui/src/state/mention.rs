@@ -204,8 +204,14 @@ pub fn route_composer(
             Some(member) => ComposerRoute::Stale {
                 target: member.name.clone(),
             },
-            None => ComposerRoute::Root {
-                text: input.to_owned(),
+            None => match inline_member_target(text, members, active_swarm) {
+                Some(target) => ComposerRoute::Member {
+                    target,
+                    text: text.to_owned(),
+                },
+                None => ComposerRoute::Root {
+                    text: input.to_owned(),
+                },
             },
         },
         PromptRoute::Coordinator { text } => ComposerRoute::Root { text },
@@ -233,6 +239,18 @@ fn default_delivery_allowed(view: &AgentView, active_swarm: Option<&str>) -> boo
     }
 
     view.status != ChildStatus::Failed || in_active_swarm(view, active_swarm)
+}
+
+/// The first inline mention that addresses a live member of the active swarm.
+fn inline_member_target(
+    text: &str,
+    members: &[AgentView],
+    active_swarm: Option<&str>,
+) -> Option<String> {
+    active_swarm?;
+    dx_core::board::mentions(text)
+        .into_iter()
+        .find(|token| member_delivery_allowed(token, members, active_swarm))
 }
 
 /// Whether the target is an address of the active swarm, which makes the send a
@@ -520,6 +538,60 @@ mod tests {
         member.agent = agent.to_owned();
         member.name = name.to_owned();
         member
+    }
+
+    #[test]
+    fn inline_member_mentions_route_without_capturing_prose_or_files() {
+        let members = roster();
+
+        assert_eq!(
+            route_composer("please @worker-2 rebase", &members, Some("audit"), None),
+            ComposerRoute::Member {
+                target: "worker-2".to_owned(),
+                text: "please @worker-2 rebase".to_owned()
+            }
+        );
+        for preserved in [
+            "see `@worker-2` and @src/main.rs",
+            "ask @nobody about it",
+            "@worker-2.md is in a file",
+        ] {
+            assert_eq!(
+                route_composer(preserved, &members, Some("audit"), None),
+                ComposerRoute::Root {
+                    text: preserved.to_owned()
+                },
+                "{preserved}"
+            );
+        }
+        assert_eq!(
+            route_composer("please @worker-2 rebase", &members, None, None),
+            ComposerRoute::Root {
+                text: "please @worker-2 rebase".to_owned()
+            },
+            "without a swarm an inline mention stays an ordinary prompt"
+        );
+
+        let viewed = viewed("a1", "parser");
+        assert_eq!(
+            route_composer(
+                "please @worker-2 check",
+                &members,
+                Some("audit"),
+                Some(&viewed)
+            ),
+            ComposerRoute::Member {
+                target: "parser".to_owned(),
+                text: "please @worker-2 check".to_owned()
+            }
+        );
+        assert_eq!(
+            route_composer("@worker-2 rebase", &members, Some("audit"), Some(&viewed)),
+            ComposerRoute::Member {
+                target: "worker-2".to_owned(),
+                text: "rebase".to_owned()
+            }
+        );
     }
 
     /// The member on screen is the default destination for plain text, an
