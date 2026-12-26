@@ -1,6 +1,6 @@
 //! Small filesystem helpers shared by the file tools.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -66,9 +66,29 @@ pub(crate) fn write_atomically(
     reject_leaf_symlink(path).map_err(io::Error::other)?;
 
     let parent = prepare_parent(path, create_parents)?;
-    let existing_mode = std::fs::metadata(path)
-        .ok()
-        .map(|metadata| mode_of(&metadata));
+    let existing_mode = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(mode_of(&metadata)),
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("{} is a directory", path.display()),
+            ));
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot inspect {}: {error}", path.display()),
+            ));
+        }
+    };
+
     publish_replacement(path, &temp_path(path), parent, contents, existing_mode)
 }
 
@@ -177,6 +197,39 @@ pub(crate) fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
         let _ = path;
 
         Ok(None)
+    }
+}
+
+/// Canonical location a not-yet-created file would occupy.
+///
+/// Resolves the deepest existing ancestor so aliases through symlinked parents
+/// compare equal before either destination exists.
+pub(crate) fn creation_target(path: &Path) -> io::Result<PathBuf> {
+    let mut ancestor = path;
+    let mut missing = Vec::new();
+
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut canonical) => {
+                for component in missing.iter().rev() {
+                    canonical.push(component);
+                }
+
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(error);
+                };
+
+                missing.push(name.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -299,8 +352,8 @@ fn set_file_mode(_file: &std::fs::File, _mode: u32) -> io::Result<()> {
 /// Opening a FIFO for reading blocks until a writer appears and a character
 /// device such as `/dev/zero` never ends, so a byte budget cannot bound either
 /// read. The lookup follows symlinks, so a link to a regular file still works.
-/// `None` means the path could not be inspected; the open that follows reports
-/// why, in the wording that suits the caller.
+/// `None` means the path does not exist; the open that follows reports it in
+/// the wording that suits the caller. Other inspection errors propagate.
 pub(crate) fn regular_file_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Err(format!("{} is a directory", path.display())),
@@ -308,17 +361,48 @@ pub(crate) fn regular_file_metadata(path: &Path) -> Result<Option<std::fs::Metad
             Err(format!("{} is not a regular file", path.display()))
         }
         Ok(metadata) => Ok(Some(metadata)),
-        Err(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
     }
+}
+
+/// Why a bounded read refused to return bytes.
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    Io(io::Error),
+    TooLarge,
+}
+
+/// Read a stream while refusing to buffer more than `limit` bytes.
+///
+/// Reads at most `limit + 1` bytes so an endless or growing stream cannot push
+/// the buffer past the limit before the overflow is reported.
+pub(crate) fn read_bounded<R: io::Read>(
+    mut reader: R,
+    limit: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let mut bytes = Vec::new();
+
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(BoundedReadError::TooLarge);
+    }
+
+    Ok(bytes)
 }
 
 /// Read a whole UTF-8 file to rewrite it, under `read_file`'s guards.
 ///
 /// `edit_file` and `apply_patch` replace a file's entire contents, so the whole
-/// file is loaded, bounded by [`MAX_TEXT_BYTES`] from the length the metadata
-/// reports before a byte is buffered. A leaf symlink is refused separately by
-/// [`reject_leaf_symlink`], and non-UTF-8 content is reported as an actionable
-/// error.
+/// file is loaded, bounded by [`MAX_TEXT_BYTES`] on the metadata length and
+/// again on the descriptor read so a growing file cannot exceed it. A leaf
+/// symlink is refused separately by [`reject_leaf_symlink`], and non-UTF-8
+/// content is reported as an actionable error.
 pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     if let Some(metadata) = regular_file_metadata(path)? {
         let length = metadata.len();
@@ -331,10 +415,14 @@ pub(crate) fn read_text(path: &Path) -> Result<String, String> {
         }
     }
 
-    let bytes = std::fs::read(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => format!("{} does not exist", path.display()),
-        io::ErrorKind::IsADirectory => format!("{} is a directory", path.display()),
-        _ => format!("cannot read {}: {error}", path.display()),
+    let file = std::fs::File::open(path).map_err(|error| read_error(path, error))?;
+    let bytes = read_bounded(file, MAX_TEXT_BYTES).map_err(|error| match error {
+        BoundedReadError::TooLarge => format!(
+            "{} exceeds the {MAX_TEXT_BYTES}-byte limit for editing a whole file while it was \
+             being read",
+            path.display()
+        ),
+        BoundedReadError::Io(error) => read_error(path, error),
     })?;
 
     String::from_utf8(bytes).map_err(|_| {
@@ -345,11 +433,19 @@ pub(crate) fn read_text(path: &Path) -> Result<String, String> {
     })
 }
 
+fn read_error(path: &Path, error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => format!("{} does not exist", path.display()),
+        io::ErrorKind::IsADirectory => format!("{} is a directory", path.display()),
+        _ => format!("cannot read {}: {error}", path.display()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        blocking, create_temp_file, publish_replacement, reject_leaf_symlink, temp_path,
-        write_atomically, write_new_atomically,
+        BoundedReadError, blocking, create_temp_file, publish_replacement, read_bounded,
+        reject_leaf_symlink, temp_path, write_atomically, write_new_atomically,
     };
 
     #[cfg(target_os = "linux")]
@@ -655,6 +751,21 @@ mod tests {
             std::fs::read_to_string(&target).expect("written file"),
             "done"
         );
+    }
+
+    #[test]
+    fn read_bounded_refuses_a_stream_past_the_limit() {
+        use std::io::Read;
+
+        let exact = std::io::repeat(b'x').take(8);
+        let bytes = read_bounded(exact, 8).expect("exact limit fits");
+        assert_eq!(bytes, vec![b'x'; 8]);
+
+        let over = std::io::repeat(b'x').take(9);
+        assert!(matches!(
+            read_bounded(over, 8),
+            Err(BoundedReadError::TooLarge)
+        ));
     }
 
     #[test]

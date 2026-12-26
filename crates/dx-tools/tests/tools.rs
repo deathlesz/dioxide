@@ -493,6 +493,32 @@ async fn read_file_reports_a_lower_bound_for_a_count_budget_it_did_not_finish() 
         "{}",
         content(&output)
     );
+
+    let first_omitted = output["metadata"]["next_byte_offset"]
+        .as_u64()
+        .expect("first omitted offset");
+    let returned = output["metadata"]["bytes_returned"]
+        .as_u64()
+        .expect("bytes returned");
+
+    assert_eq!(
+        first_omitted, returned,
+        "the first omitted line is the continuation"
+    );
+    assert_eq!(first_omitted, 1_896 * 27, "the earliest unread offset");
+
+    let tail = fixture
+        .ok(
+            "read_file",
+            json!({ "path": "enormous.log", "byte_offset": first_omitted }),
+        )
+        .await;
+
+    assert!(
+        content(&tail).starts_with("a line of ordinary padding\n"),
+        "{}",
+        &content(&tail)[..64.min(content(&tail).len())]
+    );
 }
 
 /// A `start_line` the scan budget never reached is reported as a budget stop,
@@ -773,6 +799,25 @@ async fn an_image_path_is_still_read_as_text_through_a_byte_offset() {
 // write_file
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_preserves_ipc_endpoints() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::new();
+    make_fifo(&fixture.path("pipe"));
+    let _listener = std::os::unix::net::UnixListener::bind(fixture.path("socket")).unwrap();
+
+    for path in ["pipe", "socket"] {
+        let inode = std::fs::metadata(fixture.path(path)).unwrap().ino();
+        let error = fixture
+            .fail("write_file", json!({"path":path,"content":"new"}))
+            .await;
+        assert!(error.contains("not a regular file"), "{error}");
+        assert_eq!(std::fs::metadata(fixture.path(path)).unwrap().ino(), inode);
+    }
+}
+
 #[tokio::test]
 async fn write_file_creates_and_replaces() {
     let fixture = Fixture::new();
@@ -906,6 +951,34 @@ async fn edit_file_refuses_ambiguous_matches_without_writing() {
 }
 
 #[tokio::test]
+async fn edit_file_bounds_ambiguous_match_report_for_repeated_text() {
+    let fixture = Fixture::new();
+    let original = "needle\n".repeat(50_000);
+
+    fixture.write("big.txt", &original);
+
+    let error = fixture
+        .fail(
+            "edit_file",
+            json!({
+                "path": "big.txt",
+                "edits": [{ "old_text": "needle", "new_text": "x" }]
+            }),
+        )
+        .await;
+
+    assert!(error.contains("matches 50000 times"), "{error}");
+    assert!(error.contains("lines 1, 2, 3"), "{error}");
+    assert!(error.contains("... and 49990 more"), "{error}");
+    assert!(
+        error.len() < 1_000,
+        "unbounded error: {} bytes",
+        error.len()
+    );
+    assert_eq!(fixture.read("big.txt"), original);
+}
+
+#[tokio::test]
 async fn edit_file_refuses_a_missing_match_without_writing() {
     let fixture = Fixture::new();
 
@@ -952,6 +1025,32 @@ async fn edit_file_can_replace_every_occurrence() {
         content(&output)
     );
     assert_eq!(fixture.read("lib.rs"), "b();\nb();\n");
+}
+
+#[tokio::test]
+async fn edit_file_refuses_a_replace_all_that_expands_past_the_whole_file_limit() {
+    let fixture = Fixture::new();
+    let original = "a".repeat(300_000);
+
+    fixture.write("big.txt", &original);
+
+    let error = fixture
+        .fail(
+            "edit_file",
+            json!({
+                "path": "big.txt",
+                "edits": [{
+                    "old_text": "a",
+                    "new_text": "x".repeat(64),
+                    "replace_all": true
+                }]
+            }),
+        )
+        .await;
+
+    assert!(error.contains("limited to"), "{error}");
+    assert!(error.contains("19200000"), "{error}");
+    assert_eq!(fixture.read("big.txt"), original);
 }
 
 #[tokio::test]
@@ -1439,6 +1538,27 @@ async fn apply_patch_rejects_a_symlinked_parent_alias() {
 
     assert!(error.contains("more than once"), "{error}");
     assert_eq!(fixture.read("dir/f.txt"), "old\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn apply_patch_rejects_aliased_creates_before_any_write() {
+    let fixture = Fixture::new();
+    fixture.write("dir/f.txt", "old\n");
+    std::os::unix::fs::symlink("dir", fixture.path("link")).unwrap();
+
+    for name in ["new", "nested/new"] {
+        let patch = format!(
+            "--- a/dir/f.txt\n+++ b/dir/f.txt\n@@ -1 +1 @@\n-old\n+changed\n\
+                 --- /dev/null\n+++ b/dir/{name}\n@@ -0,0 +1 @@\n+first\n\
+                 --- /dev/null\n+++ b/link/{name}\n@@ -0,0 +1 @@\n+second\n"
+        );
+        let error = fixture.fail("apply_patch", json!({ "patch": patch })).await;
+
+        assert!(error.contains("more than once"), "{error}");
+        assert_eq!(fixture.read("dir/f.txt"), "old\n");
+        assert!(!fixture.path(&format!("dir/{name}")).exists());
+    }
 }
 
 #[cfg(unix)]
@@ -3593,6 +3713,75 @@ async fn small_byte_offset_limit_keeps_capacity() {
         assert_eq!(facts.files[0].path, "bytes.txt");
         assert_eq!(facts.files[0].read_range, None);
     }
+
+    // Truncated reads must count only the bytes they actually show, even when
+    // the continuation note nearly fills a tiny output limit.
+    for (capacity, contents) in [(37, "0".repeat(80)), (64, "b".repeat(120))] {
+        let fixture = Fixture::with_capacity(capacity);
+        fixture.write("bytes.txt", &contents);
+
+        let mut offset = 0;
+        let mut rebuilt = String::new();
+
+        loop {
+            let output = fixture
+                .ok(
+                    "read_file",
+                    json!({ "path": "bytes.txt", "byte_offset": offset }),
+                )
+                .await;
+            let text = content(&output);
+            let returned = output["metadata"]["bytes_returned"]
+                .as_u64()
+                .expect("bytes_returned") as usize;
+
+            assert!(
+                text.len() <= capacity,
+                "{} bytes at limit {capacity}",
+                text.len()
+            );
+            assert!(returned > 0);
+            assert!(
+                text.starts_with(&contents[offset..offset + returned]),
+                "reported bytes were not shown at limit {capacity}, offset {offset}"
+            );
+            rebuilt.push_str(&contents[offset..offset + returned]);
+            offset += returned;
+
+            let next = output["metadata"]["next_byte_offset"].as_u64();
+            if output["truncated"] == json!(false) {
+                assert_eq!(next, None);
+                assert_eq!(offset, contents.len());
+                break;
+            }
+            assert_eq!(next, Some(offset as u64), "next offset skipped shown bytes");
+        }
+
+        assert_eq!(rebuilt, contents);
+    }
+}
+
+#[tokio::test]
+async fn read_file_byte_offset_rejects_incomplete_utf8_at_eof() {
+    let fixture = Fixture::new();
+    let mut bytes = b"ok".to_vec();
+    bytes.extend_from_slice(&"\u{20ac}".as_bytes()[..2]);
+    std::fs::write(fixture.path("cut.txt"), &bytes).expect("write cut file");
+
+    let error = fixture
+        .fail("read_file", json!({ "path": "cut.txt", "byte_offset": 0 }))
+        .await;
+
+    assert!(error.contains("not valid UTF-8"), "{error}");
+
+    let tiny = Fixture::with_capacity(2);
+    tiny.write("euro.txt", "\u{20ac}");
+
+    let error = tiny
+        .fail("read_file", json!({ "path": "euro.txt", "byte_offset": 0 }))
+        .await;
+
+    assert!(error.contains("cannot fit one UTF-8 character"), "{error}");
 }
 
 fn write_path(path: &Path, contents: &str) {

@@ -7,8 +7,11 @@ use dx_core::tool::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::fsutil::{blocking, read_text, reject_leaf_symlink, write_atomically};
+use crate::fsutil::{MAX_TEXT_BYTES, blocking, read_text, reject_leaf_symlink, write_atomically};
 use crate::paths;
+
+/// Line numbers shown for an ambiguous match before the list is truncated.
+const MATCH_SAMPLE: usize = 10;
 
 #[derive(Debug, Deserialize)]
 struct EditArgs {
@@ -26,11 +29,10 @@ struct EditEntry {
 
 #[derive(Debug)]
 struct Replacement {
-    /// Index of the edit that produced this replacement, for error messages.
+    /// Index of the edit that produced this replacement.
     edit: usize,
     start: usize,
     end: usize,
-    new_text: String,
 }
 
 #[derive(Debug, Default)]
@@ -108,6 +110,7 @@ fn edit(
 
     let original = read_text(path).map_err(ToolError::Failed)?;
     let mut replacements = Vec::new();
+    let mut size_delta: i128 = 0;
 
     for (index, edit) in args.edits.iter().enumerate() {
         if edit.old_text.is_empty() {
@@ -116,55 +119,110 @@ fn edit(
             )));
         }
 
-        let matches = match_positions(&original, &edit.old_text);
+        let old_len = i128::try_from(edit.old_text.len()).unwrap_or(i128::MAX);
+        let new_len = i128::try_from(edit.new_text.len()).unwrap_or(i128::MAX);
 
-        if matches.is_empty() {
-            return Err(ToolError::Failed(format!(
-                "edits[{index}]: no exact match for old_text in {}",
-                paths::display(path, project_root)
-            )));
+        if edit.replace_all {
+            let mut count = 0_usize;
+            let mut previous: Option<usize> = None;
+            let mut overlapping = false;
+
+            for start in match_positions(&original, &edit.old_text) {
+                if let Some(previous) = previous
+                    && start < previous.saturating_add(edit.old_text.len())
+                {
+                    overlapping = true;
+                }
+                previous = Some(start);
+                count += 1;
+            }
+
+            if count == 0 {
+                return Err(no_match(index, path, project_root));
+            }
+
+            if overlapping {
+                return Err(overlap_replace_all(index, path, project_root));
+            }
+
+            size_delta = size_delta.saturating_add(
+                i128::try_from(count)
+                    .unwrap_or(i128::MAX)
+                    .saturating_mul(new_len.saturating_sub(old_len)),
+            );
+
+            continue;
         }
 
-        if matches.len() > 1 && !edit.replace_all {
-            let lines = matches
+        let mut count = 0_usize;
+        let mut sample = Vec::with_capacity(MATCH_SAMPLE);
+
+        for start in match_positions(&original, &edit.old_text) {
+            if sample.len() < MATCH_SAMPLE {
+                sample.push(start);
+            }
+            count += 1;
+        }
+
+        if count == 0 {
+            return Err(no_match(index, path, project_root));
+        }
+
+        if count > 1 {
+            let lines = line_numbers(&original, &sample);
+            let shown = lines
                 .iter()
-                .map(|index| line_number(&original, *index))
-                .collect::<Vec<_>>();
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = count.saturating_sub(sample.len());
+            let suffix = if more > 0 {
+                format!(", ... and {more} more")
+            } else {
+                String::new()
+            };
 
             return Err(ToolError::Failed(format!(
-                "edits[{index}]: old_text matches {} times in {} (lines {}); add more \
-                     context or set replace_all",
-                matches.len(),
-                paths::display(path, project_root),
-                lines
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-
-        if edit.replace_all && overlaps(&matches, edit.old_text.len()) {
-            return Err(ToolError::Failed(format!(
-                "edits[{index}]: old_text has overlapping matches in {}; replace_all would \
-                     have ambiguous semantics, so nothing was written. Use a longer, \
-                     non-overlapping match",
+                "edits[{index}]: old_text matches {count} times in {} (lines {shown}{suffix}); \
+                 add more context or set replace_all",
                 paths::display(path, project_root)
             )));
         }
 
-        let starts = if edit.replace_all {
-            matches.as_slice()
-        } else {
-            &matches[..1]
-        };
+        let start = sample[0];
+        replacements.push(Replacement {
+            edit: index,
+            start,
+            end: start.saturating_add(edit.old_text.len()),
+        });
+        size_delta = size_delta.saturating_add(new_len.saturating_sub(old_len));
+    }
 
-        for start in starts {
+    let updated_len = i128::try_from(original.len())
+        .unwrap_or(i128::MAX)
+        .saturating_add(size_delta);
+    let limit = i128::try_from(MAX_TEXT_BYTES).unwrap_or(i128::MAX);
+
+    if updated_len > limit {
+        let shown = u128::try_from(updated_len).unwrap_or(u128::MAX);
+
+        return Err(ToolError::Failed(format!(
+            "edits would expand {} to {shown} bytes; editing a whole file is limited to \
+             {MAX_TEXT_BYTES} bytes",
+            paths::display(path, project_root)
+        )));
+    }
+
+    for (index, edit) in args.edits.iter().enumerate() {
+        if !edit.replace_all {
+            continue;
+        }
+
+        for start in match_positions(&original, &edit.old_text) {
             replacements.push(Replacement {
                 edit: index,
-                start: *start,
+                start,
                 end: start.saturating_add(edit.old_text.len()),
-                new_text: edit.new_text.clone(),
             });
         }
     }
@@ -181,12 +239,12 @@ fn edit(
     }
 
     let replacement_count = replacements.len();
-    let mut updated = String::with_capacity(original.len());
+    let mut updated = String::with_capacity(usize::try_from(updated_len).unwrap_or(original.len()));
     let mut cursor = 0;
 
     for replacement in &replacements {
         updated.push_str(&original[cursor..replacement.start]);
-        updated.push_str(&replacement.new_text);
+        updated.push_str(&args.edits[replacement.edit].new_text);
         cursor = replacement.end;
     }
 
@@ -227,22 +285,46 @@ fn edit(
 ///
 /// `str::match_indices` only reports non-overlapping matches, which would hide
 /// an ambiguous `old_text` such as `aa` in `aaa`.
-fn match_positions(haystack: &str, needle: &str) -> Vec<usize> {
+fn match_positions<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     haystack
         .char_indices()
         .map(|(index, _)| index)
-        .filter(|index| haystack[*index..].starts_with(needle))
+        .filter(move |index| haystack[*index..].starts_with(needle))
+}
+
+fn overlap_replace_all(index: usize, path: &Path, project_root: &Path) -> ToolError {
+    ToolError::Failed(format!(
+        "edits[{index}]: old_text has overlapping matches in {}; replace_all would \
+         have ambiguous semantics, so nothing was written. Use a longer, \
+         non-overlapping match",
+        paths::display(path, project_root)
+    ))
+}
+
+fn no_match(index: usize, path: &Path, project_root: &Path) -> ToolError {
+    ToolError::Failed(format!(
+        "edits[{index}]: no exact match for old_text in {}",
+        paths::display(path, project_root)
+    ))
+}
+
+/// Line numbers for ascending match offsets in one scan of the original text.
+fn line_numbers(text: &str, indices: &[usize]) -> Vec<usize> {
+    let mut line = 1_usize;
+    let mut scanned = 0_usize;
+
+    indices
+        .iter()
+        .map(|&index| {
+            line += text[scanned..index]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            scanned = index;
+
+            line
+        })
         .collect()
-}
-
-fn overlaps(matches: &[usize], length: usize) -> bool {
-    matches
-        .windows(2)
-        .any(|pair| pair[1] < pair[0].saturating_add(length))
-}
-
-fn line_number(text: &str, index: usize) -> usize {
-    text[..index].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
 /// Actual added and deleted line counts between two versions of one file.

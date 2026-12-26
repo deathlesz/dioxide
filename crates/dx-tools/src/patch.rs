@@ -9,7 +9,8 @@ use serde_json::json;
 
 use crate::edit::line_deltas;
 use crate::fsutil::{
-    blocking, file_identity, read_text, reject_leaf_symlink, write_atomically, write_new_atomically,
+    blocking, creation_target, file_identity, read_text, reject_leaf_symlink, write_atomically,
+    write_new_atomically,
 };
 use crate::paths;
 
@@ -102,10 +103,19 @@ fn apply(
         match outcome {
             Ok(file) => {
                 // Two spellings can reach one inode through a symlinked
-                // parent or a hard link. Planning happens before any write,
-                // so rejecting the second spelling leaves every file
+                // parent or a hard link, and two new files can share a parent
+                // alias before either exists. Planning happens before any
+                // write, so rejecting the second spelling leaves every file
                 // unchanged.
-                let duplicate = if !targets.insert(file.resolved.clone()) {
+                let target = match creation_target(&file.resolved) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        problems.push(format!("cannot inspect {}: {error}", file.path));
+
+                        continue;
+                    }
+                };
+                let duplicate = if !targets.insert(target) {
                     true
                 } else {
                     match file_identity(&file.resolved) {

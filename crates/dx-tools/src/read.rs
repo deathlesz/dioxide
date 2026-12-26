@@ -19,8 +19,11 @@ use dx_core::tool::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::attachments::{AttachmentStore, caption, check_raw_size_fits, image_magic, sniff_image};
-use crate::fsutil::{blocking, regular_file_metadata};
+use crate::attachments::{
+    AttachmentStore, caption, check_raw_size_fits, encoded_limit_message, encoded_size,
+    image_magic, sniff_image,
+};
+use crate::fsutil::{BoundedReadError, blocking, read_bounded, regular_file_metadata};
 use crate::paths;
 
 pub const MAX_LINES: usize = 2000;
@@ -165,17 +168,24 @@ fn read(
 /// output limit. With the default limit the read budget remains [`MAX_BYTES`].
 const NOTE_RESERVE: usize = 512;
 
-/// Bytes `truncate_output` appends when clipping to the configured limit.
+/// Note `truncate_output` appends when clipping to the configured limit.
+const TRUNCATE_NOTE: &str = "\n(truncated to fit the output limit)";
+
+/// Bytes `truncate_output` reserves when clipping to the configured limit.
 ///
 /// Reserving them for line reads keeps every complete content line the read
 /// represented from being cut by that final clip, so the reported range
-/// matches what is shown. Byte-offset reads keep their existing capacity.
-const TRUNCATE_NOTE_RESERVE: usize = "\n(truncated to fit the output limit)".len();
+/// matches what is shown.
+const TRUNCATE_NOTE_RESERVE: usize = TRUNCATE_NOTE.len();
 
 /// Content bytes a byte-offset read may return inside the output limit.
 fn content_budget(max_output_bytes: usize) -> usize {
     let limit = max_output_bytes.max(1);
-    let reserve = NOTE_RESERVE.min(limit / 2);
+    let reserve = if limit > TRUNCATE_NOTE_RESERVE {
+        NOTE_RESERVE.min(limit / 2)
+    } else {
+        0
+    };
 
     (limit - reserve).min(MAX_BYTES)
 }
@@ -230,19 +240,34 @@ fn read_image(
     let file_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let total = if bytes.len() == SNIFF_BYTES {
         file.metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or(file_bytes)
+            .map_err(|error| {
+                ToolError::Failed(format!("cannot inspect {}: {error}", path.display()))
+            })?
+            .len()
+            .max(file_bytes)
     } else {
         file_bytes
     };
 
     check_raw_size_fits(total, max_encoded_bytes).map_err(ToolError::Failed)?;
 
+    let max_raw = (u64::try_from(max_encoded_bytes).unwrap_or(u64::MAX) / 4).saturating_mul(3);
+    let remaining_limit = max_raw.saturating_sub(file_bytes);
+
     // The whole file is needed for the stored bytes, so the sniff only decides
     // whether a second read happens. The store receives that same sniff result
     // instead of parsing the header again.
-    file.read_to_end(&mut bytes)
-        .map_err(|error| ToolError::Failed(format!("cannot read {}: {error}", path.display())))?;
+    let rest = read_bounded(&mut file, remaining_limit).map_err(|error| match error {
+        BoundedReadError::TooLarge => ToolError::Failed(encoded_limit_message(
+            encoded_size(max_raw.saturating_add(1)),
+            max_encoded_bytes,
+        )),
+        BoundedReadError::Io(error) => {
+            ToolError::Failed(format!("cannot read {}: {error}", path.display()))
+        }
+    })?;
+
+    bytes.extend_from_slice(&rest);
 
     let image = attachments.store(&sniffed, &bytes, max_encoded_bytes)?;
     let caption = caption(path, &image);
@@ -291,6 +316,7 @@ fn read_lines(
     let mut crlf_lines = 0_usize;
     let mut lf_lines = 0_usize;
     let mut scan_stopped = false;
+    let mut reached_start = false;
 
     if end < start {
         return Err(ToolError::InvalidArguments(format!(
@@ -322,6 +348,9 @@ fn read_lines(
 
         line_number += 1;
         total_lines = line_number;
+        if line_number == start {
+            reached_start = true;
+        }
 
         let line_start = offset;
 
@@ -331,9 +360,11 @@ fn read_lines(
             // The rest of this line is not read: a single line that large is
             // only readable through byte_offset, and skipping it could walk an
             // endless non-regular file.
-            truncated = true;
-            next_byte_offset = Some(line_start);
-            overlong = true;
+            if !truncated {
+                overlong = true;
+                truncated = true;
+            }
+            next_byte_offset.get_or_insert(line_start);
 
             break;
         }
@@ -371,7 +402,7 @@ fn read_lines(
 
         if written >= MAX_LINES || used + cost > budget {
             truncated = true;
-            next_byte_offset = Some(line_start);
+            next_byte_offset.get_or_insert(line_start);
 
             continue;
         }
@@ -387,7 +418,7 @@ fn read_lines(
     // never showed, and the only useful continuation is a byte offset.
     if scan_stopped && line_number < end {
         truncated = true;
-        next_byte_offset = Some(offset);
+        next_byte_offset.get_or_insert(offset);
     }
 
     // A scan stopped at a byte budget never saw the whole file, so its counts say
@@ -416,7 +447,7 @@ fn read_lines(
             selected_lines.to_string()
         };
 
-        if scan_stopped && written == 0 {
+        if scan_stopped && !reached_start {
             rendered.push_str(&format!(
                 "\n[truncated: the scan stopped after {MAX_SCAN_BYTES} bytes at line \
                  {line_number} before reaching start_line={start}; continue with \
@@ -564,8 +595,8 @@ fn read_bytes(
     file.seek(SeekFrom::Start(offset as u64))
         .map_err(|error| ToolError::Failed(format!("cannot seek {}: {error}", path.display())))?;
 
-    let limit = content_budget(max_output_bytes).min(file_bytes - offset);
-    let mut bytes = vec![0_u8; limit];
+    let window = content_budget(max_output_bytes).min(file_bytes - offset);
+    let mut bytes = vec![0_u8; window];
     let read = file
         .read(&mut bytes)
         .map_err(|error| ToolError::Failed(format!("cannot read {}: {error}", path.display())))?;
@@ -586,6 +617,9 @@ fn read_bytes(
             let valid = &bytes[..error.valid_up_to()];
 
             match error.error_len() {
+                // Incomplete UTF-8 at the actual end of the file is malformed
+                // input, not a window boundary to continue from.
+                None if offset + bytes.len() >= file_bytes => return Err(not_utf8(path)),
                 // The window ended in the middle of a character: keep the
                 // complete prefix and let the next call start at a boundary.
                 None => std::str::from_utf8(valid).expect("valid prefix"),
@@ -597,24 +631,10 @@ fn read_bytes(
         }
     };
 
-    let consumed = text.len();
+    let (content, consumed) = fit_byte_excerpt(text, offset, file_bytes, max_output_bytes.max(1))
+        .map_err(ToolError::Failed)?;
     let next = offset + consumed;
-    let mut truncated = next < file_bytes;
-    let mut content = text.to_owned();
-
-    if truncated {
-        content.push_str(&format!(
-            "\n[truncated: showed bytes {offset}..{next} of {file_bytes}; continue with \
-             byte_offset={next}]\n"
-        ));
-    }
-
-    if content.len() > max_output_bytes.max(1) {
-        let (fitted, _) = truncate_output(content, max_output_bytes.max(1));
-
-        content = fitted;
-        truncated = true;
-    }
+    let truncated = next < file_bytes;
 
     let facts = scope.facts(vec![scope.file(path)]);
 
@@ -633,6 +653,90 @@ fn read_bytes(
         images: Vec::new(),
         facts: Some(facts),
     })
+}
+
+/// Fit a byte excerpt and its continuation note inside `limit` so the reported
+/// next offset never advances past bytes that were not shown.
+fn fit_byte_excerpt(
+    text: &str,
+    offset: usize,
+    file_size: usize,
+    limit: usize,
+) -> Result<(String, usize), String> {
+    if offset + text.len() >= file_size {
+        return Ok((text.to_owned(), text.len()));
+    }
+
+    if let Some(fitted) = fit_with_note(text, offset, limit, |next| {
+        format!(
+            "\n[truncated: showed bytes {offset}..{next} of {file_size}; continue with \
+             byte_offset={next}]\n"
+        )
+    }) {
+        return Ok(fitted);
+    }
+
+    if let Some(fitted) = fit_with_note(text, offset, limit, |next| {
+        format!("\n[truncated; byte_offset={next}]\n")
+    }) {
+        return Ok(fitted);
+    }
+
+    if limit > TRUNCATE_NOTE_RESERVE
+        && let Some(fitted) = fit_with_note(text, offset, limit, |_| TRUNCATE_NOTE.to_owned())
+    {
+        return Ok(fitted);
+    }
+
+    let bare = floor_char_boundary(text, limit.min(text.len()));
+    if bare == 0 {
+        return Err(format!(
+            "the output limit of {limit} bytes cannot fit one UTF-8 character at byte_offset \
+             {offset} of a file of {file_size} bytes; raise the output limit"
+        ));
+    }
+
+    Ok((text[..bare].to_owned(), bare))
+}
+
+/// Fit the longest prefix of `text` whose note still fits inside `limit`.
+fn fit_with_note(
+    text: &str,
+    offset: usize,
+    limit: usize,
+    note: impl Fn(usize) -> String,
+) -> Option<(String, usize)> {
+    let mut shown = text.len();
+
+    while shown > 0 {
+        let suffix = note(offset + shown);
+
+        if shown + suffix.len() <= limit {
+            let mut content = text[..shown].to_owned();
+            content.push_str(&suffix);
+
+            return Some((content, shown));
+        }
+
+        let next = floor_char_boundary(text, limit.saturating_sub(suffix.len()));
+        if next >= shown {
+            break;
+        }
+        shown = next;
+    }
+
+    None
+}
+
+/// Largest prefix length no longer than `max_bytes` on a character boundary.
+fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut index = max_bytes.min(text.len());
+
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+
+    index
 }
 
 fn open(path: &Path) -> Result<File, ToolError> {
