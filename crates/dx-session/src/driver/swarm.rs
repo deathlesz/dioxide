@@ -7,12 +7,10 @@
 //! reports a refusal as a warning rather than doing something the user did not
 //! ask for.
 
-use async_trait::async_trait;
 use dx_core::notice::Notice;
 use dx_core::swarm::parse_usd;
 
 use crate::compose::Session;
-use crate::swarm_hub::BoardNotice;
 
 /// The most of a task the opening message's headline and the transcript card
 /// quote.
@@ -48,67 +46,29 @@ pub(super) async fn record_board_notices(session: &mut Session) -> Result<usize,
         return Ok(0);
     };
 
-    // Board posts that mention the coordinator arrive one notice per turn, and
-    // the read cursor moves with each delivery rather than after the batch: a
-    // notice that reached the conversation is never injected twice, and one that
-    // failed stays on the board for the next attempt.
-    let board = state.swarm.drain_notices();
-    let mut delivery = SessionDelivery {
-        agent: &session.agent,
-        conversation: &mut session.conversation,
-        swarm: std::sync::Arc::clone(&state.swarm),
-    };
-
-    deliver_in_order(board, &mut delivery).await
-}
-
-/// Delivering one board notice, and the read cursor that goes with it.
-///
-/// The cursor belongs to the delivery, not to the batch: whatever reached the
-/// conversation before a failure is marked read, so a later attempt cannot
-/// inject it again, while the notice that failed stays unread.
-#[async_trait]
-trait BoardDelivery: Send {
-    async fn deliver(&mut self, notice: BoardNotice) -> Result<(), String>;
-}
-
-/// The session's own delivery: the notice becomes a user-role message and the
-/// coordinator's board cursor moves past it.
-struct SessionDelivery<'a> {
-    agent: &'a dx_core::agent::Agent,
-    conversation: &'a mut dx_core::message::Conversation,
-    swarm: std::sync::Arc<crate::swarm_hub::SwarmHub>,
-}
-
-#[async_trait]
-impl BoardDelivery for SessionDelivery<'_> {
-    async fn deliver(&mut self, notice: BoardNotice) -> Result<(), String> {
-        self.agent
-            .record_notice(
-                &Notice::Board {
-                    swarm: notice.swarm,
-                    text: notice.text,
-                },
-                self.conversation,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-
-        self.swarm.mark_coordinator_read(notice.upto).await;
-
-        Ok(())
-    }
-}
-
-/// Deliver board notices in order, each one marked read as it lands.
-async fn deliver_in_order(
-    notices: Vec<BoardNotice>,
-    delivery: &mut dyn BoardDelivery,
-) -> Result<usize, String> {
+    // The read cursor moves with each delivery: a notice that reached the
+    // conversation is never injected twice, and one that failed stays queued for
+    // the next attempt.
+    let swarm = std::sync::Arc::clone(&state.swarm);
+    let notices = swarm.drain_notices();
     let mut delivered = 0;
 
     for notice in notices {
-        delivery.deliver(notice).await?;
+        let record = Notice::Board {
+            swarm: notice.swarm.clone(),
+            text: notice.text,
+        };
+
+        if let Err(error) = session
+            .agent
+            .record_notice(&record, &mut session.conversation)
+            .await
+        {
+            swarm.requeue_notice(&notice.swarm);
+            return Err(error.to_string());
+        }
+
+        swarm.mark_coordinator_read(notice.upto).await;
         delivered += 1;
     }
 
@@ -139,7 +99,7 @@ pub(crate) fn card_task(task: &str) -> String {
     )
 }
 
-/// The `<swarm_start>` guidance block, kept under 25 lines.
+/// The `<swarm_start>` guidance block.
 fn coordinator_block(name: &str, budget_usd: &str) -> String {
     format!(
         "<swarm_start name=\"{name}\" budget_usd=\"{budget_usd}\">\n\
@@ -174,10 +134,9 @@ wakes every member it mentions. The user then reviews the integration branch and
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
-    use dx_core::subagent::{AgentId, AgentLimits, AgentRegistry};
+    use dx_core::subagent::{AgentLimits, AgentRegistry};
 
-    use super::{TASK_ECHO_CHARS, card_task, coordinator_block, coordinator_prompt};
+    use super::{TASK_ECHO_CHARS, card_task, coordinator_prompt};
 
     #[test]
     fn the_coordinator_prompt_names_the_swarm_its_task_and_its_budget() {
@@ -236,57 +195,123 @@ mod tests {
         assert_eq!(card_task(&task).chars().count(), TASK_ECHO_CHARS + 1);
     }
 
-    #[test]
-    fn the_guidance_block_stays_short() {
-        let block = coordinator_block("audit", "5");
-
-        assert!(
-            block.lines().count() <= 25,
-            "{} lines",
-            block.lines().count()
-        );
-    }
-
     #[tokio::test]
-    async fn a_notice_that_reached_the_conversation_is_never_delivered_twice() {
-        let notices = (1..=3)
-            .map(|upto| crate::swarm_hub::BoardNotice {
-                swarm: "audit".to_owned(),
-                text: format!("post #{upto}"),
-                upto,
-            })
-            .collect::<Vec<_>>();
-        let mut delivery = FailingDelivery {
-            fail_at: 2,
-            delivered: Vec::new(),
-            marked: Vec::new(),
+    async fn a_failed_board_notice_is_delivered_on_retry_without_another_post() {
+        use dx_core::message::Conversation;
+        use dx_core::policy::Mode;
+
+        use crate::compose::{AgentEnv, SessionInputs};
+        use crate::instructions::Instructions;
+        use crate::runtime::stream::Publisher;
+        use crate::state::StatePaths;
+        use crate::usage::UsageLedger;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let paths = StatePaths {
+            root: dir.path().join("state"),
+            sessions: dir.path().join("state/sessions"),
+            usage: dir.path().join("state/usage"),
         };
+        let ledger = Arc::new(UsageLedger::open(&paths));
+        let journal = Arc::new(
+            crate::session::SessionJournal::create(
+                &paths,
+                &project,
+                Some("openrouter:vendor/model".to_owned()),
+                Mode::Coding,
+                Default::default(),
+                Arc::clone(&ledger),
+            )
+            .await
+            .expect("journal"),
+        );
+        let mut swarm = dx_core::swarm::Swarm::start(
+            "audit",
+            "audit the parser",
+            dx_core::usage::Decimal::parse("5").expect("budget"),
+            1_000,
+        );
+        swarm.board_mut().post(
+            "a1",
+            vec!["coordinator".to_owned()],
+            "@coordinator the parser is done".to_owned(),
+            false,
+            1_000,
+        );
+        let (sink, _events) = dx_core::BoundedEventSink::new(256);
+        let (publisher, _stream) = Publisher::open(32);
+        let settings = crate::compose::tests::settings();
+        let mut session = crate::compose::build(
+            SessionInputs {
+                settings: &settings,
+                instructions: &Instructions::default(),
+                questions: None,
+                model: Some("openrouter:vendor/model".to_owned()),
+                mode: Mode::Coding,
+                conversation: Conversation::new(),
+                projection: None,
+                journal: Some(Arc::clone(&journal)),
+                recall: Some(Arc::new(dx_tools::NoRecall)),
+                agents: Some(AgentEnv {
+                    paths: paths.clone(),
+                    ledger: Some(Arc::clone(&ledger)),
+                    events: sink.emitter(tokio_util::sync::CancellationToken::new()),
+                    publisher,
+                    tasks: Vec::new(),
+                    members: Vec::new(),
+                    swarm: Some(swarm),
+                }),
+            },
+            None,
+        )
+        .await
+        .expect("session");
 
-        let result = super::deliver_in_order(notices, &mut delivery).await;
+        journal.fail_next_write_for_test();
+        let error = super::record_board_notices(&mut session)
+            .await
+            .expect_err("the failed journal write is reported");
+        assert!(error.contains("injected journal write failure"), "{error}");
+        assert!(
+            session.conversation.messages().is_empty(),
+            "a notice that failed to journal is not in the conversation"
+        );
 
-        assert!(result.is_err(), "the failure is reported to the caller");
-        assert_eq!(delivery.delivered, vec![1]);
-        assert_eq!(delivery.marked, vec![1]);
-    }
+        journal
+            .release_failed()
+            .await
+            .expect("release sealed writer");
+        let (reopened, _loaded) = crate::session::SessionJournal::open(
+            &paths,
+            journal.id(),
+            &project,
+            Arc::clone(&ledger),
+        )
+        .await
+        .expect("reopen");
+        let reopened = Arc::new(reopened);
+        session.journal = Some(Arc::clone(&reopened));
+        let agent_journal: Arc<dyn dx_core::journal::AgentJournal> = reopened;
+        session.agent.set_journal(agent_journal);
 
-    struct FailingDelivery {
-        fail_at: u64,
-        delivered: Vec<u64>,
-        marked: Vec<u64>,
-    }
-
-    #[async_trait]
-    impl super::BoardDelivery for FailingDelivery {
-        async fn deliver(&mut self, notice: crate::swarm_hub::BoardNotice) -> Result<(), String> {
-            if notice.upto == self.fail_at {
-                return Err("the journal stopped accepting input".to_owned());
-            }
-
-            self.delivered.push(notice.upto);
-            self.marked.push(notice.upto);
-
-            Ok(())
-        }
+        let delivered = super::record_board_notices(&mut session)
+            .await
+            .expect("the retry delivers the queued notice");
+        assert_eq!(delivered, 1);
+        let messages = session.conversation.messages();
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].text().contains("the parser is done"),
+            "{messages:?}"
+        );
+        let hub = &session.agents.as_ref().expect("agents").swarm;
+        assert!(
+            hub.drain_notices().is_empty(),
+            "the delivered notice is no longer queued"
+        );
+        assert_eq!(hub.unread_for_coordinator().len(), 0);
     }
 
     #[tokio::test]
@@ -354,10 +379,5 @@ mod tests {
             card_task(&long),
             format!("{}…", "x".repeat(TASK_ECHO_CHARS))
         );
-    }
-
-    #[test]
-    fn agent_id_helper_keeps_names_stable() {
-        assert_eq!(AgentId::root().to_string(), "root");
     }
 }

@@ -675,6 +675,7 @@ impl SwarmHub {
             let before = swarm.spent();
             let outcome = swarm.record_spend(cost);
             let spent = swarm.spent();
+            let exhausted = swarm.is_exhausted();
 
             (
                 swarm.name().to_owned(),
@@ -682,9 +683,10 @@ impl SwarmHub {
                 swarm.budget(),
                 spent,
                 spent != before,
+                exhausted,
             )
         };
-        let (name, outcome, budget, spent, changed) = recorded;
+        let (name, outcome, budget, spent, changed, exhausted) = recorded;
 
         // One record per request is one record too many: a request whose cost is
         // zero, or that the provider reports no cost for, leaves the total where
@@ -708,7 +710,7 @@ impl SwarmHub {
                         name,
                         budget_usd: budget.render(),
                         spent_usd: spent.render(),
-                        exhausted: false,
+                        exhausted,
                     });
                 }
             }
@@ -722,7 +724,7 @@ impl SwarmHub {
                     name: name.clone(),
                     budget_usd: budget.render(),
                     spent_usd: spent.render(),
-                    exhausted: true,
+                    exhausted,
                 });
 
                 // Enforcement is part of accounting, not of display: the soft
@@ -760,7 +762,7 @@ impl SwarmHub {
     /// already gone. Paused members are never woken by a raise: they continue
     /// when someone messages them.
     pub async fn raise_budget(&self, budget: Decimal) -> Result<(), String> {
-        let (name, spent) = {
+        let (name, spent, exhausted) = {
             let mut guard = self.lock_swarm();
             let Some(swarm) = guard.as_mut().filter(|swarm| swarm.is_active()) else {
                 return Err(NO_SWARM.to_owned());
@@ -775,7 +777,7 @@ impl SwarmHub {
 
             swarm.raise_budget(budget)?;
 
-            (swarm.name().to_owned(), swarm.spent())
+            (swarm.name().to_owned(), swarm.spent(), swarm.is_exhausted())
         };
         let budget_usd = budget.render();
 
@@ -816,7 +818,7 @@ impl SwarmHub {
             name,
             budget_usd,
             spent_usd: spent.render(),
-            exhausted: false,
+            exhausted,
         }];
         notifications.extend(posted);
         self.publish_notifications(notifications).await;
@@ -962,6 +964,21 @@ impl SwarmHub {
         self.coordinator_notice(&swarm)
             .map(|(text, upto)| vec![BoardNotice { swarm, text, upto }])
             .unwrap_or_default()
+    }
+
+    /// Queue a notice again after its delivery failed.
+    ///
+    /// A post that arrived while delivery was failing already queued itself, so
+    /// only an empty queue is restored.
+    pub(crate) fn requeue_notice(&self, swarm: &str) {
+        let mut notices = self
+            .notices
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        if notices.is_none() && self.active_name().as_deref() == Some(swarm) {
+            *notices = Some(swarm.to_owned());
+        }
     }
 
     /// Move the coordinator's read cursor past a delivered notice.
@@ -3265,6 +3282,14 @@ mod tests {
         assert_eq!(agents, vec!["a1".to_owned(), "a2".to_owned()]);
         assert_eq!(first_input, "work on the parser");
 
+        let events = fixture
+            .hub
+            .record_spend(&AgentId::root(), Some(dollars("0.10")))
+            .await;
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::SwarmBudget { exhausted: true, spent_usd, .. }] if spent_usd == "1.3")
+        );
+
         // Raising the budget posts the paused list and does not wake anybody.
         fixture
             .hub
@@ -3468,7 +3493,7 @@ mod tests {
     /// later request would look like an overspend for money that is gone.
     #[tokio::test]
     async fn lowering_the_budget_below_the_spend_is_refused() {
-        let fixture = Fixture::running();
+        let mut fixture = Fixture::running();
 
         let swarm = fixture.start().await;
 
@@ -3506,6 +3531,9 @@ mod tests {
 
         let view = fixture.hub.view().expect("the swarm");
 
+        assert!(fixture.events().iter().any(|event| matches!(event,
+            AgentEvent::SwarmBudget { budget_usd, exhausted: true, .. } if budget_usd == "3"
+        )));
         assert_eq!(view.budget_usd, "3");
         assert_eq!(view.name, swarm);
     }
@@ -3967,6 +3995,45 @@ mod tests {
         // covers both.
         fixture.hub.mark_coordinator_read(notices[0].upto).await;
         assert!(fixture.hub.drain_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requeueing_a_failed_notice_does_not_replace_a_newer_queue() {
+        let fixture = Fixture::running();
+        let swarm = fixture.start().await;
+
+        fixture
+            .hub
+            .post("a1", "@coordinator first".to_owned(), false)
+            .await
+            .expect("posted");
+        assert_eq!(fixture.hub.drain_notices().len(), 1);
+
+        // A session switch queues the other swarm's own unread post.
+        let other = Fixture::running();
+        let other_swarm = other
+            .hub
+            .start("other work", dollars("5"))
+            .await
+            .expect("started");
+        other
+            .hub
+            .post("a1", "@coordinator from the other swarm".to_owned(), false)
+            .await
+            .expect("posted");
+        fixture.hub.restore(other.hub.lock_swarm().clone());
+
+        fixture.hub.requeue_notice(&swarm);
+
+        let notices = fixture.hub.drain_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].swarm, other_swarm);
+        assert!(
+            notices[0].text.contains("from the other swarm"),
+            "{}",
+            notices[0].text
+        );
+        assert!(!notices[0].text.contains("first"));
     }
 
     #[tokio::test(start_paused = true)]
