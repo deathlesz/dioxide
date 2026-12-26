@@ -7,6 +7,9 @@ use dx_openai::messages::request_body;
 use dx_openai::wire::WireHooks;
 use serde_json::{Value, json};
 
+/// OpenRouter's limit source that is exhausted until the user adds credits.
+const CREDITS_EXHAUSTED: &str = "openrouter_credits";
+
 /// The limit source that clears on its own.
 ///
 /// An in-flight budget is a concurrency allowance, so waiting out the header's
@@ -149,29 +152,51 @@ pub fn hooks() -> WireHooks {
     }
 }
 
-/// Classify a payment refusal OpenRouter names a limit source for.
+/// Classify a payment or moderation refusal OpenRouter names.
 ///
 /// A limit that waiting cannot clear reads as the fix the user has to make; an
 /// in-flight budget keeps the provider's own wording because a retry follows.
+/// A moderation refusal carries a fixed diagnostic so the flagged prompt never
+/// reaches a user-facing message.
 fn refusal(
     status: u16,
     payload: &Value,
     summary: &str,
     retry_after_ms: Option<u64>,
 ) -> Option<ProviderError> {
+    if is_moderation(payload) {
+        return Some(
+            ProviderError::Auth(
+                "the provider refused the request because the input was flagged by moderation \
+                 policy"
+                    .to_owned(),
+            )
+            .classified(Some(ProviderFailure::PolicyBlocked)),
+        );
+    }
+
     if status != 402 {
         return None;
     }
 
     // Only a named limit is OpenRouter's to explain; a payment refusal without
     // one is what the shared mapping already reports.
-    let limit_source = limit_source(payload)?;
-    let message = if limit_source == IN_FLIGHT_BUDGET {
-        summary.to_owned()
+    let source = limit_source(payload)?;
+    let (limit_source, message) = if source == CREDITS_EXHAUSTED {
+        (
+            Some(source),
+            format!(
+                "{summary} (the `{CREDITS_EXHAUSTED}` limit is exhausted; waiting cannot clear \
+                 it, so add credits or raise the limit and retry)"
+            ),
+        )
+    } else if source == IN_FLIGHT_BUDGET {
+        (Some(source), summary.to_owned())
     } else {
-        format!(
-            "{summary} (the `{limit_source}` limit is exhausted; waiting cannot clear it, so add \
-             credits or raise the limit and retry)"
+        (
+            None,
+            "the provider reported a spending limit; add credits or raise the limit and retry"
+                .to_owned(),
         )
     };
     let category = envelope_failure(payload).or_else(|| structured_failure(payload));
@@ -180,7 +205,7 @@ fn refusal(
         ProviderError::PaymentRequired {
             message,
             retry_after_ms,
-            limit_source: Some(limit_source),
+            limit_source,
         }
         .classified(category),
     )
@@ -201,24 +226,31 @@ fn retry_wait(error: &ProviderError) -> Option<u64> {
 /// The failure categories OpenRouter names in its error metadata.
 fn envelope_failure(payload: &Value) -> Option<ProviderFailure> {
     match limit_source(payload).as_deref() {
-        Some("openrouter_credits") => return Some(ProviderFailure::CreditsExhausted),
+        Some(CREDITS_EXHAUSTED) => return Some(ProviderFailure::CreditsExhausted),
         Some(IN_FLIGHT_BUDGET) => return Some(ProviderFailure::QuotaExhausted),
         _ => {}
     }
 
     // OpenRouter's ModerationError envelope includes both fields. Only test
     // their shape; the flagged input itself must never reach the TUI bridge.
-    let moderation = &payload["metadata"];
-
-    if moderation["flagged_input"].is_string()
-        && moderation["reasons"]
-            .as_array()
-            .is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(Value::is_string))
-    {
+    if is_moderation(payload) {
         return Some(ProviderFailure::PolicyBlocked);
     }
 
     None
+}
+
+/// Whether the payload is OpenRouter's moderation refusal envelope.
+///
+/// Only the presence and shape of the metadata are tested; the flagged input
+/// value itself is never copied into a diagnostic.
+fn is_moderation(payload: &Value) -> bool {
+    let moderation = &payload["metadata"];
+
+    moderation["flagged_input"].is_string()
+        && moderation["reasons"]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(Value::is_string))
 }
 
 /// OpenRouter's own name for the limit behind a payment refusal, if it names one.
@@ -470,6 +502,31 @@ mod tests {
             }
             other => panic!("expected a payment refusal: {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unknown_limit_source_is_not_stored_or_echoed() {
+        let sentinel = "PRIVATE-PAYMENT-SENTINEL";
+        let error = refusal(
+            402,
+            &json!({ "message": "payment required", "metadata": { "limit_source": sentinel } }),
+            "payment required",
+            None,
+        )
+        .expect("a payment refusal");
+
+        match error.unclassified() {
+            ProviderError::PaymentRequired {
+                limit_source,
+                message,
+                ..
+            } => {
+                assert_eq!(*limit_source, None);
+                assert!(!message.contains(sentinel), "{message}");
+            }
+            other => panic!("expected a payment refusal: {other:?}"),
+        }
+        assert!(!format!("{error:?}").contains(sentinel));
     }
 
     #[test]

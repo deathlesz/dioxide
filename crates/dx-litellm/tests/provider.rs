@@ -816,33 +816,49 @@ async fn gateway_refusals_never_echo_a_secret_from_the_error_body() {
 #[tokio::test]
 async fn ordinary_and_in_band_errors_never_echo_the_bearer_token() {
     let secret = "sk-litellm-CANARY-SECRET-TOKEN";
-    let server = FakeServer::start(vec![
-        Reply::status(
-            500,
-            json!({ "error": format!("boom with {secret}") }).to_string(),
-        ),
+    let message = format!("{}{secret}", "x".repeat(500));
+    for reply in [
+        Reply::status(500, message.clone()),
         Reply::sse(vec![
             format!(
                 "data: {}\n\n",
-                json!({
-                    "error": {
-                        "code": 502,
-                        "message": format!("gateway echoed {secret}")
-                    }
-                })
+                json!({"error":{"code":502,"message":message}})
             )
             .into_bytes(),
         ]),
+    ] {
+        let server = FakeServer::start(vec![reply]).await;
+        let client = LiteLlmClient::with_base_url(server.base_url(), secret).expect("client");
+        let mut prompt = request("hi");
+        prompt.automatic_retries = false;
+        let events = collect(&client, prompt).await;
+        let error = failure(&events);
+        assert!(!format!("{error:?}").contains("sk-litellm"));
+        assert!(error.to_string().contains("[redacted]"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_successes_never_echo_response_values() {
+    let sentinel = "PRIVATE-RESPONSE-VALUE";
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[],"usage":{"prompt_tokens":sentinel}})
+            )
+            .into_bytes(),
+        ]),
+        Reply::json(json!({"data":sentinel}).to_string()),
     ])
     .await;
-    let client = LiteLlmClient::with_base_url(server.base_url(), secret).expect("client");
-    let mut prompt = request("hi");
-    prompt.automatic_retries = false;
-    let events = collect(&client, prompt).await;
-    let error = failure(&events);
-
-    assert!(!error.to_string().contains(secret), "{error}");
-    assert!(error.to_string().contains("[redacted]"), "{error}");
+    let client = LiteLlmClient::with_base_url(server.base_url(), "test-key").unwrap();
+    let events = collect(&client, request("hi")).await;
+    let catalog_error = client.list_models().await.expect_err("invalid data array");
+    for error in [failure(&events), &catalog_error] {
+        assert!(matches!(error, ProviderError::MalformedStream(_)));
+        assert!(!format!("{error:?}").contains(sentinel));
+    }
 }
 
 #[tokio::test]

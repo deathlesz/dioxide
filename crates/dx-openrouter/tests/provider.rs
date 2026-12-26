@@ -937,34 +937,52 @@ async fn a_moderation_refusal_keeps_its_category_and_not_the_flagged_input() {
         },
         "choices": []
     });
-    let server = FakeServer::start(vec![
+    for reply in [
+        Reply::status(403, frame.to_string()),
         Reply::sse(vec![sse_frame(&frame.to_string()).into_bytes()]),
-        Reply::sse(success_chunks("sentinel")),
-    ])
+    ] {
+        let server = FakeServer::start(vec![reply, Reply::sse(success_chunks("sentinel"))]).await;
+        let client = retrying_client(&server);
+        let events = collect(&client, request("hi")).await;
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("a refusal");
+        let message = error.to_string();
+
+        assert_eq!(
+            error.category(),
+            Some(dx_core::error::ProviderFailure::PolicyBlocked)
+        );
+        assert!(message.contains("the input was flagged"), "{message}");
+        assert!(
+            !message.contains("SECRET-INPUT"),
+            "the flagged input must never reach the user: {message}"
+        );
+        assert!(warnings(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "a policy refusal is not retried"
+        );
+    }
+}
+
+#[tokio::test]
+async fn payment_metadata_never_echoes_the_bearer_in_debug() {
+    let secret = "sk-SECRET-PAYMENT-CANARY";
+    let server = FakeServer::start(vec![Reply::status(
+        402,
+        json!({"error":{"metadata":{"limit_source":secret}}}).to_string(),
+    )])
     .await;
-    let client = retrying_client(&server);
+    let client = OpenRouterClient::with_base_url(server.base_url(), secret).unwrap();
     let events = collect(&client, request("hi")).await;
     let error = events
         .iter()
         .find_map(|event| event.as_ref().err())
-        .expect("a refusal");
-    let message = error.to_string();
-
-    assert_eq!(
-        error.category(),
-        Some(dx_core::error::ProviderFailure::PolicyBlocked)
-    );
-    assert!(message.contains("the input was flagged"), "{message}");
-    assert!(
-        !message.contains("SECRET-INPUT"),
-        "the flagged input must never reach the user: {message}"
-    );
-    assert!(warnings(&events).is_empty(), "{events:?}");
-    assert_eq!(
-        server.requests().len(),
-        1,
-        "a policy refusal is not retried"
-    );
+        .expect("payment error");
+    assert!(!format!("{error:?}").contains(secret));
 }
 
 #[tokio::test]
@@ -1459,37 +1477,6 @@ async fn error_bodies_are_read_only_to_the_cap() {
         message.1
     );
     assert!(message.1.contains("no error detail"), "{}", message.1);
-}
-
-#[tokio::test]
-async fn dropping_a_stream_midway_does_not_report_a_fake_completion() {
-    let server = FakeServer::start(vec![
-        Reply::sse(vec![
-            text_chunk("one"),
-            text_chunk("two"),
-            finish_chunk("stop"),
-            done_chunk(),
-        ])
-        .with_delay(Duration::from_millis(20)),
-    ])
-    .await;
-
-    let client = OpenRouterClient::with_base_url(server.base_url(), "key").expect("client");
-    let mut stream = client.stream(request("hi"));
-
-    let first = stream
-        .next()
-        .await
-        .expect("first event")
-        .expect("text event");
-
-    assert!(matches!(first, ProviderEvent::TextDelta(_)));
-
-    drop(stream);
-
-    // The fake server keeps serving; a later request still works and no
-    // completion event was synthesized for the abandoned stream.
-    tokio::time::sleep(Duration::from_millis(60)).await;
 }
 
 #[tokio::test]

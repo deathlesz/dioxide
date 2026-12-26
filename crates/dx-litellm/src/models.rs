@@ -33,7 +33,11 @@ pub struct KeyInfo {
 /// differently is dropped rather than failing the whole catalog.
 pub(crate) fn parse_model_groups(body: &[u8]) -> Result<Vec<ModelInfo>, ProviderError> {
     let entries: EntryList<serde_json::Value> = serde_json::from_slice(body).map_err(|error| {
-        ProviderError::MalformedStream(format!("invalid LiteLLM model catalog: {error}"))
+        ProviderError::MalformedStream(format!(
+            "invalid LiteLLM model catalog at line {} column {}",
+            error.line(),
+            error.column()
+        ))
     })?;
 
     Ok(entries
@@ -47,7 +51,11 @@ pub(crate) fn parse_model_groups(body: &[u8]) -> Result<Vec<ModelInfo>, Provider
 /// Parse a `/v1/models` response into bare ids.
 pub(crate) fn parse_fallback_models(body: &[u8]) -> Result<Vec<ModelInfo>, ProviderError> {
     let entries: CatalogEntries<FallbackEntry> = serde_json::from_slice(body).map_err(|error| {
-        ProviderError::MalformedStream(format!("invalid LiteLLM model list: {error}"))
+        ProviderError::MalformedStream(format!(
+            "invalid LiteLLM model list at line {} column {}",
+            error.line(),
+            error.column()
+        ))
     })?;
 
     Ok(entries

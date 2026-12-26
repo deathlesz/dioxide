@@ -11,8 +11,13 @@ use serde::Deserialize;
 
 /// Parse one catalogue body into the rows the model list shows.
 pub(crate) fn parse(body: &[u8]) -> Result<Vec<ModelInfo>, ProviderError> {
-    let entries: CatalogEntries<ModelEntry> = serde_json::from_slice(body)
-        .map_err(|error| ProviderError::MalformedStream(format!("invalid model list: {error}")))?;
+    let entries: CatalogEntries<ModelEntry> = serde_json::from_slice(body).map_err(|error| {
+        ProviderError::MalformedStream(format!(
+            "invalid model list at line {} column {}",
+            error.line(),
+            error.column()
+        ))
+    })?;
 
     Ok(entries
         .into_entries()
