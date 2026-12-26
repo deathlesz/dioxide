@@ -69,6 +69,12 @@ impl AppState {
                 self.set_discovery_status();
             }
         }
+
+        // `/model ` completion rows follow the catalog without waiting for a
+        // keystroke, but a dismissed popup must not reopen on its own.
+        if !self.completions.dismissed {
+            self.refresh_completions_after_catalog();
+        }
     }
 
     /// Replace the model list used by the picker, preserving the selection.

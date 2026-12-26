@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 
 use dx_core::swarm::SwarmPhase;
-use dx_core::usage::Decimal;
 
 use super::{AppState, CardPlacement, Entry};
 
@@ -33,9 +32,8 @@ impl PostView {
     /// removed: one feed row, or one status row.
     ///
     /// The feed row is plain text in a fixed-width terminal, so a post written
-    /// as markdown would otherwise print its own markers there (`**swarm
-    /// `audit` finished**` reads as stars and backticks), while the detail pane
-    /// renders it properly.
+    /// as markdown would otherwise print its own markers there (`**Swarm
+    /// finished**` reads as stars, while the detail pane renders it properly).
     pub fn summary(&self) -> Cow<'_, str> {
         let line = self.text.lines().next().unwrap_or_default();
 
@@ -130,13 +128,13 @@ pub struct SwarmView {
 }
 
 impl SwarmView {
-    /// A live or done swarm owns the drawer and the status rows; a finished one
-    /// is read-only history.
+    /// A live or done swarm owns the drawer and the header phase label; a
+    /// finished one is read-only history.
     pub fn is_active(&self) -> bool {
         matches!(self.phase, SwarmPhase::Live | SwarmPhase::Done)
     }
 
-    /// The phase word the header and the status row print.
+    /// The phase word the header and board drawer print.
     pub fn phase_label(&self) -> &'static str {
         match self.phase {
             SwarmPhase::Live => "live",
@@ -186,27 +184,24 @@ impl SwarmView {
         lines.join("\n")
     }
 
-    /// The header line: `swarm <name> · live · 3 posts · $0.42 / $5.00`.
+    /// The header line: `swarm · live · 3 posts · $0.42 of $5.00`.
     ///
-    /// The two money columns are display-only: they round the exact journaled
-    /// strings to cents, and the view keeps those strings untouched.
+    /// The generated swarm name is an internal identifier: the header shows
+    /// the phase and money a person reads, not the name. The two money columns
+    /// are display-only: they use `format_usd` (including `<$0.01` for positive
+    /// sub-cent values), and the view keeps the exact journaled strings
+    /// untouched. Malformed values keep a `$`-prefixed fallback instead of
+    /// losing the currency unit.
     pub fn header(&self) -> String {
         format!(
-            "swarm {} · {} · {} post{} · ${} / ${}",
-            self.name,
+            "swarm · {} · {} post{} · {} of {}",
             self.phase_label(),
             self.post_count(),
             if self.post_count() == 1 { "" } else { "s" },
-            display_usd(&self.spent_usd),
-            display_usd(&self.budget_usd)
+            dx_core::usage::format_usd_str(&self.spent_usd),
+            dx_core::usage::format_usd_str(&self.budget_usd)
         )
     }
-}
-
-/// A money field rounded to cents for display, or as journaled when it is not
-/// a decimal the display can read.
-fn display_usd(value: &str) -> String {
-    Decimal::parse(value).map_or_else(|| value.to_owned(), |amount| amount.render_fixed(2))
 }
 
 impl AppState {
@@ -262,11 +257,15 @@ impl AppState {
         };
 
         if post.to_user() {
-            self.transcript.entries.push(Entry::MemberCard {
-                heading: format!("#{} · {}", post.id, post.sender()),
-                body: post.text.clone(),
-                placement: CardPlacement::default(),
-            });
+            self.transcript.push_row(
+                Entry::MemberCard {
+                    heading: format!("#{} · {}", post.id, post.sender()),
+                    body: post.text.clone(),
+                    placement: CardPlacement::default(),
+                    call_id: None,
+                },
+                None,
+            );
         }
 
         // A post can mark the swarm done before its own event arrives.
@@ -368,10 +367,7 @@ mod tests {
 
         let swarm = state.swarm.as_ref().expect("the swarm view");
         assert_eq!(swarm.phase, SwarmPhase::Live);
-        assert_eq!(
-            swarm.header(),
-            "swarm audit · live · 1 post · $0.25 / $5.00"
-        );
+        assert_eq!(swarm.header(), "swarm · live · 1 post · $0.25 of $5.00");
         assert_eq!(swarm.posts[0].sender(), "@coordinator");
 
         state.apply_event(dx_core::event::AgentEvent::SwarmDone {
@@ -402,7 +398,7 @@ mod tests {
         started(&mut state);
         assert_eq!(
             state.swarm.as_ref().expect("the swarm").header(),
-            "swarm audit · live · 0 posts · $0.00 / $5.00"
+            "swarm · live · 0 posts · $0.00 of $5.00"
         );
 
         state.apply_event(dx_core::event::AgentEvent::SwarmBudget {
@@ -414,13 +410,49 @@ mod tests {
 
         let swarm = state.swarm.as_ref().expect("the swarm");
 
-        assert_eq!(
-            swarm.header(),
-            "swarm audit · live · 0 posts · $1.20 / $5.00"
-        );
+        assert_eq!(swarm.header(), "swarm · live · 0 posts · $1.20 of $5.00");
         // The display rounds; the accounting it came from is untouched.
         assert_eq!(swarm.spent_usd, "1.20");
         assert_eq!(swarm.budget_usd, "5");
+    }
+
+    #[test]
+    fn swarm_header_uses_shared_usd_format() {
+        let mut state = state();
+        started(&mut state);
+
+        for (spent, expected) in [
+            ("0.006", "<$0.01 of $5.00"),
+            ("2.17543351", "$2.18 of $5.00"),
+            ("n/a", "$n/a of $5.00"),
+            ("$n/a", "$n/a of $5.00"),
+        ] {
+            state.apply_event(dx_core::event::AgentEvent::SwarmBudget {
+                name: "audit".to_owned(),
+                budget_usd: "5".to_owned(),
+                spent_usd: spent.to_owned(),
+                exhausted: false,
+            });
+
+            let swarm = state.swarm.as_ref().expect("the swarm");
+
+            assert_eq!(
+                swarm.header(),
+                format!("swarm · live · 0 posts · {expected}")
+            );
+            assert_eq!(swarm.spent_usd, spent, "the raw total stays exact");
+        }
+
+        state.apply_event(dx_core::event::AgentEvent::SwarmBudget {
+            name: "audit".to_owned(),
+            budget_usd: "n/a".to_owned(),
+            spent_usd: "n/a".to_owned(),
+            exhausted: false,
+        });
+
+        let swarm = state.swarm.as_ref().expect("the swarm");
+
+        assert_eq!(swarm.header(), "swarm · live · 0 posts · $n/a of $n/a");
     }
 
     /// The instructions `/swarm` submits are dx's, not the user's: the card
@@ -435,6 +467,8 @@ mod tests {
             source: dx_core::event::UserMessageSource::Swarm,
             images: Vec::new(),
             delivery_id: None,
+            skill: None,
+            skill_truncated: false,
         });
 
         assert!(
@@ -451,9 +485,10 @@ mod tests {
         assert_eq!(
             state.transcript.entries,
             vec![Entry::MemberCard {
-                heading: "▸ swarm audit".to_owned(),
+                heading: "▸ swarm".to_owned(),
                 body: "audit the parser".to_owned(),
                 placement: CardPlacement::default(),
+                call_id: None,
             }]
         );
     }
@@ -480,10 +515,7 @@ mod tests {
         let swarm = state.swarm.as_ref().expect("the snapshot");
         assert_eq!(swarm.posts, posts);
         assert_eq!(swarm.phase, SwarmPhase::Done);
-        assert_eq!(
-            swarm.header(),
-            "swarm audit · done · 2 posts · $1.50 / $2.00"
-        );
+        assert_eq!(swarm.header(), "swarm · done · 2 posts · $1.50 of $2.00");
 
         state.apply_event(UiControl::SessionChanged {
             session_id: "session-2".to_owned(),
@@ -554,14 +586,11 @@ mod tests {
     }
 
     /// The feed row is plain text, so the markdown a post is written in must not
-    /// reach it: the summary headline is `**swarm `audit` finished**`.
+    /// reach it: the summary headline is `**Swarm finished**`.
     #[test]
     fn a_post_summary_drops_inline_markdown_markers() {
         for (text, expected) in [
-            (
-                "**swarm `audit` finished** · 3 posts",
-                "swarm audit finished · 3 posts",
-            ),
+            ("**Swarm finished** · 3 posts", "Swarm finished · 3 posts"),
             ("`code` only", "code only"),
             // A lone asterisk and an underscore are text, not markers.
             ("2 * 3 and swarm_hub.rs", "2 * 3 and swarm_hub.rs"),

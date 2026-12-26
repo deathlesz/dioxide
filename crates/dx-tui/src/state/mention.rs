@@ -20,7 +20,7 @@ use dx_core::subagent::ChildStatus;
 
 use crate::bridge::AgentView;
 
-use super::MemberView;
+use super::{AppState, MemberView};
 
 /// What a submitted prompt is, once its leading token is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,47 @@ pub enum ComposerRoute {
     Empty { target: String },
     /// The viewed member is no longer on the roster; the draft stays.
     Stale { target: String },
+}
+
+/// Where a `/skill:<name>` command currently targets.
+///
+/// A viewed member is the destination while it is a live member of the
+/// session; a removed or failed viewed member is stale and must refuse instead
+/// of falling back to the root catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillTarget {
+    Root,
+    Member { id: String, name: String },
+    Stale { target: String },
+}
+
+/// Read the skill destination for the current composer view.
+pub fn skill_target(members: &[AgentView], viewed: Option<&MemberView>) -> SkillTarget {
+    let Some(member) = viewed else {
+        return SkillTarget::Root;
+    };
+
+    match members.iter().find(|view| view.id == member.agent) {
+        Some(view)
+            if view.status != dx_core::subagent::ChildStatus::Removed
+                && view.status != dx_core::subagent::ChildStatus::Failed =>
+        {
+            SkillTarget::Member {
+                id: view.id.clone(),
+                name: member.name.clone(),
+            }
+        }
+        _ => SkillTarget::Stale {
+            target: member.name.clone(),
+        },
+    }
+}
+
+impl AppState {
+    /// Where the slash skill command currently targets.
+    pub(crate) fn skill_target(&self) -> SkillTarget {
+        skill_target(&self.agents.views, self.member.as_ref())
+    }
 }
 
 /// Read one submitted prompt.
@@ -278,6 +319,7 @@ mod tests {
             group: group.map(str::to_owned),
             role: "general".to_owned(),
             model: "vendor/model".to_owned(),
+            context_limit: None,
             turns: 0,
             queued: false,
             status: ChildStatus::Sleeping,

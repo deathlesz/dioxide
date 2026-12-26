@@ -19,10 +19,21 @@ pub(super) struct SessionGates {
     pub(super) tasks: EpochGate<TasksSnapshot>,
 }
 
+impl SessionGates {
+    fn applied(&self) -> u64 {
+        self.reasoning.applied()
+    }
+}
+
 impl AppState {
+    /// The epoch count of the `SessionChanged` events already applied.
+    pub(super) fn applied_session_epochs(&self) -> u64 {
+        self.session_gates.applied()
+    }
+
     /// Adopt the epoch of the `SessionChanged` just applied, then apply the
     /// session-scoped snapshots that were held for it.
-    pub(super) fn advance_session_epoch(&mut self) {
+    pub(super) fn advance_session_epoch(&mut self) -> u64 {
         if let Some(snapshot) = self.session_gates.reasoning.advance() {
             self.set_reasoning(&snapshot);
         }
@@ -42,5 +53,7 @@ impl AppState {
         if let Some(snapshot) = self.session_gates.tasks.advance() {
             self.set_tasks(snapshot);
         }
+
+        self.session_gates.applied()
     }
 }
