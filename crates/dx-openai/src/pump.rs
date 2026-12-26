@@ -82,7 +82,11 @@ pub async fn pump_stream(
         .request
         .set_context_with(|| dx_core::metrics::context::openai(&body));
 
-    let mut output = ReplayGuard::new();
+    let mut output = if stream.request.automatic_retries {
+        ReplayGuard::new()
+    } else {
+        ReplayGuard::without_replay()
+    };
     let mut attempt = 0;
 
     loop {

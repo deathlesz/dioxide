@@ -106,16 +106,20 @@ impl ChatGptClient {
         request.set_route(PROVIDER_ID);
         let body = request::body(&request)?;
         let url = format!("{}/v1/responses", self.origin);
-        let token = self.credentials.access_token().await?;
-        if sender.is_closed() {
-            return Err(ProviderError::Cancelled);
-        }
-        request.set_context_with(|| dx_core::metrics::context::chatgpt(&body));
 
-        let mut output = ReplayGuard::new();
+        let mut output = if request.automatic_retries {
+            ReplayGuard::new()
+        } else {
+            ReplayGuard::without_replay()
+        };
         let mut attempt = 0;
 
         loop {
+            let token = self.credentials.access_token().await?;
+            if sender.is_closed() {
+                return Err(ProviderError::Cancelled);
+            }
+            request.set_context_with(|| dx_core::metrics::context::chatgpt(&body));
             attempt += 1;
             request.begin_transport_attempt();
             output.begin_attempt();
@@ -414,6 +418,7 @@ impl Provider for ChatGptClient {
 #[cfg(test)]
 mod tests {
     use dx_core::tool::{ToolCall, ToolResult, ToolSpec, ToolStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use dx_core::{
@@ -434,6 +439,41 @@ mod tests {
     impl SubscriptionCredentials for FakeCredentials {
         async fn access_token(&self) -> Result<dx_openai::Secret, dx_core::ProviderError> {
             Ok(dx_openai::Secret::new("test-key"))
+        }
+    }
+
+    struct RotatingCredentials {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SubscriptionCredentials for RotatingCredentials {
+        async fn access_token(&self) -> Result<dx_openai::Secret, dx_core::ProviderError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let token = if call == 0 {
+                "first-token"
+            } else {
+                "second-token"
+            };
+
+            Ok(dx_openai::Secret::new(token))
+        }
+    }
+
+    struct ReconnectOnRetry {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SubscriptionCredentials for ReconnectOnRetry {
+        async fn access_token(&self) -> Result<dx_openai::Secret, dx_core::ProviderError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(dx_openai::Secret::new("first-token"));
+            }
+
+            Err(dx_core::ProviderError::Auth(
+                "reconnect with `dx login chatgpt`".into(),
+            ))
         }
     }
 
@@ -1068,6 +1108,76 @@ mod tests {
         assert!(events.iter().all(Result::is_ok), "{events:?}");
         assert_eq!(streamed_text(&events), "done");
         assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_retry_resolves_credentials_before_each_send() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("done"),
+        ])
+        .await;
+        let credentials = std::sync::Arc::new(RotatingCredentials {
+            calls: AtomicUsize::new(0),
+        });
+        let client = ChatGptClient::with_credentials(
+            &server.base_url(),
+            credentials.clone(),
+            &ProxyPolicy::direct(),
+        )
+        .unwrap();
+        let events: Vec<_> = client.stream(request()).collect().await;
+
+        assert_eq!(streamed_text(&events), "done", "{events:?}");
+        let records = server.requests();
+
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].authorization.as_deref(),
+            Some("Bearer first-token")
+        );
+        assert_eq!(
+            records[1].authorization.as_deref(),
+            Some("Bearer second-token")
+        );
+        assert_eq!(credentials.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_retry_credential_failure_stops_before_the_next_send() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("sentinel"),
+        ])
+        .await;
+        let credentials = std::sync::Arc::new(ReconnectOnRetry {
+            calls: AtomicUsize::new(0),
+        });
+        let client = ChatGptClient::with_credentials(
+            &server.base_url(),
+            credentials.clone(),
+            &ProxyPolicy::direct(),
+        )
+        .unwrap();
+        let events: Vec<_> = client.stream(request()).collect().await;
+        let [Ok(ProviderEvent::Warning(_)), Err(error)] = events.as_slice() else {
+            panic!("expected a warning and credential failure: {events:?}")
+        };
+
+        assert!(
+            matches!(error.unclassified(), ProviderError::Auth(_)),
+            "{error:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(credentials.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

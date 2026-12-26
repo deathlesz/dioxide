@@ -8,6 +8,9 @@
 use dx_core::ProviderError;
 use dx_core::provider::ProviderEvent;
 
+/// Most bytes kept for comparing a retried stream with already delivered output.
+const MAX_REPLAY_BYTES: usize = crate::sse::MAX_SSE_FRAME_BYTES;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeltaKind {
     Text,
@@ -30,13 +33,25 @@ struct ReplayCursor {
 #[derive(Debug, Default)]
 pub struct ReplayGuard {
     delivered: Vec<DeliveredDelta>,
+    retained_bytes: usize,
     replay: Option<ReplayCursor>,
     committed: bool,
+    overflowed: bool,
+    skip_history: bool,
 }
 
 impl ReplayGuard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A guard for a request that can never be retried, so no delta history is
+    /// copied or retained.
+    pub fn without_replay() -> Self {
+        Self {
+            skip_history: true,
+            ..Self::default()
+        }
     }
 
     /// Prepare for a new response body.
@@ -56,7 +71,7 @@ impl ReplayGuard {
 
     /// Whether a failure may be retried without replaying terminal output.
     pub fn can_retry(&self) -> bool {
-        !self.committed
+        !self.committed && !self.overflowed
     }
 
     /// Transform one streamed event before forwarding it.
@@ -148,6 +163,21 @@ impl ReplayGuard {
     }
 
     fn record(&mut self, kind: DeltaKind, text: &str) {
+        if self.skip_history || self.overflowed {
+            return;
+        }
+
+        let retained = self.retained_bytes.saturating_add(text.len());
+        if retained > MAX_REPLAY_BYTES {
+            self.delivered.clear();
+            self.retained_bytes = 0;
+            self.overflowed = true;
+            self.replay = None;
+
+            return;
+        }
+        self.retained_bytes = retained;
+
         if let Some(last) = self.delivered.last_mut()
             && last.kind == kind
         {
@@ -192,6 +222,26 @@ mod tests {
 
     fn forward(guard: &mut ReplayGuard, event: ProviderEvent) -> Option<ProviderEvent> {
         guard.forward(event).expect("no divergence")
+    }
+
+    #[test]
+    fn replay_budget_stops_retries_without_truncating_output() {
+        let mut guard = ReplayGuard::new();
+        let delta = ProviderEvent::TextDelta("x".repeat(4096));
+        for _ in 0..1025 {
+            assert_eq!(forward(&mut guard, delta.clone()), Some(delta.clone()));
+        }
+        assert!(!guard.can_retry());
+    }
+
+    #[test]
+    fn a_single_send_guard_keeps_no_replay_history() {
+        let mut guard = ReplayGuard::without_replay();
+        let delta = ProviderEvent::TextDelta("answer".to_owned());
+        assert_eq!(forward(&mut guard, delta.clone()), Some(delta.clone()));
+        guard.begin_attempt();
+        let other = ProviderEvent::TextDelta("different".to_owned());
+        assert_eq!(forward(&mut guard, other.clone()), Some(other));
     }
 
     #[test]

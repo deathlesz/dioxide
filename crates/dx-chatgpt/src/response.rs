@@ -7,17 +7,24 @@ use serde_json::{Map, Value, json};
 
 use crate::request::{parse_arguments, sanitize_summary};
 
+const MAX_CAPTURE_BYTES: usize = dx_http::sse::MAX_SSE_FRAME_BYTES;
+const MAX_CAPTURED_ITEMS: usize = 256;
+const MAX_SUMMARY_ENTRIES: usize = MAX_CAPTURED_ITEMS * 2;
+
 pub struct Assembler {
     model: String,
     calls: HashMap<String, Pending>,
     call_ids: HashSet<String>,
     completed: BTreeMap<u64, (String, ToolCall)>,
     summaries: HashMap<(String, u64), String>,
-    captured: Vec<CapturedItem>,
+    summary_bytes: usize,
+    captured: HashMap<(ItemKind, String), CapturedItem>,
+    captured_bytes: usize,
+    delivered_text: String,
     next_seq: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ItemKind {
     Reasoning,
     Message,
@@ -74,7 +81,10 @@ impl Assembler {
             call_ids: HashSet::new(),
             completed: BTreeMap::new(),
             summaries: HashMap::new(),
-            captured: Vec::new(),
+            summary_bytes: 0,
+            captured: HashMap::new(),
+            captured_bytes: 0,
+            delivered_text: String::new(),
             next_seq: 0,
         }
     }
@@ -85,7 +95,9 @@ impl Assembler {
         let mut events = Vec::new();
         match field(&value, "type")? {
             "response.output_text.delta" | "response.refusal.delta" => {
-                events.push(ProviderEvent::TextDelta(field(&value, "delta")?.to_owned()));
+                let delta = field(&value, "delta")?;
+                self.delivered_text.push_str(delta);
+                events.push(ProviderEvent::TextDelta(delta.to_owned()));
             }
             "response.reasoning_summary_text.delta" => {
                 let delta = field(&value, "delta")?;
@@ -96,7 +108,7 @@ impl Assembler {
                         value["output_index"].as_u64(),
                         summary_index,
                         delta,
-                    );
+                    )?;
                     events.push(ProviderEvent::ReasoningDelta(delta.to_owned()));
                 }
             }
@@ -109,7 +121,7 @@ impl Assembler {
                     summary_index,
                     text,
                     &mut events,
-                );
+                )?;
             }
             "response.reasoning_summary_part.done" => {
                 let part = &value["part"];
@@ -124,7 +136,7 @@ impl Assembler {
                         summary_index,
                         text,
                         &mut events,
-                    );
+                    )?;
                 }
             }
             "response.output_item.added" if value["item"]["type"] == "function_call" => {
@@ -194,7 +206,7 @@ impl Assembler {
                 {
                     return Err(malformed("duplicate function output index"));
                 }
-                self.capture_item(item, Some(call.index));
+                self.capture_item(item, Some(call.index))?;
             }
             "response.output_item.done" if value["item"]["type"] == "reasoning" => {
                 let item = &value["item"];
@@ -203,11 +215,11 @@ impl Assembler {
                     value["output_index"].as_u64(),
                     item,
                     &mut events,
-                );
-                self.capture_item(item, value["output_index"].as_u64());
+                )?;
+                self.capture_item(item, value["output_index"].as_u64())?;
             }
             "response.output_item.done" if value["item"]["type"] == "message" => {
-                self.capture_item(&value["item"], value["output_index"].as_u64());
+                self.capture_item(&value["item"], value["output_index"].as_u64())?;
             }
             "response.completed" if value["response"]["status"] == "completed" => {
                 return self.complete(&value["response"]);
@@ -261,13 +273,41 @@ impl Assembler {
         output_index: Option<u64>,
         summary_index: u64,
         delta: &str,
-    ) {
+    ) -> Result<(), ProviderError> {
         for key in summary_keys(item_id, output_index) {
-            self.summaries
-                .entry((key, summary_index))
-                .or_default()
-                .push_str(delta);
+            self.update_summary((key, summary_index), |text| text.push_str(delta))?;
         }
+        Ok(())
+    }
+
+    fn update_summary(
+        &mut self,
+        key: (String, u64),
+        update: impl FnOnce(&mut String),
+    ) -> Result<(), ProviderError> {
+        let before = match self.summaries.get(&key) {
+            Some(text) => text.len(),
+            None => {
+                if self.summaries.len() >= MAX_SUMMARY_ENTRIES {
+                    return Err(malformed("reasoning summary exceeded the entry limit"));
+                }
+                0
+            }
+        };
+        let after = {
+            let entry = self.summaries.entry(key).or_default();
+            update(entry);
+            entry.len()
+        };
+
+        self.summary_bytes = self
+            .summary_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        if self.summary_bytes > MAX_CAPTURE_BYTES {
+            return Err(malformed("reasoning summary exceeded the size limit"));
+        }
+        Ok(())
     }
 
     fn completed_summary(
@@ -277,9 +317,9 @@ impl Assembler {
         summary_index: u64,
         text: &str,
         events: &mut Vec<ProviderEvent>,
-    ) {
+    ) -> Result<(), ProviderError> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
 
         let keys = summary_keys(item_id, output_index);
@@ -296,7 +336,7 @@ impl Assembler {
                 .max_by_key(|emitted| emitted.len())
                 .cloned()
             else {
-                return;
+                return Ok(());
             };
 
             emitted
@@ -309,8 +349,9 @@ impl Assembler {
         }
 
         for key in keys {
-            self.summaries.insert((key, summary_index), emitted.clone());
+            self.update_summary((key, summary_index), |stored| *stored = emitted.clone())?;
         }
+        Ok(())
     }
 
     fn completed_summary_item(
@@ -319,9 +360,9 @@ impl Assembler {
         output_index: Option<u64>,
         item: &Value,
         events: &mut Vec<ProviderEvent>,
-    ) {
+    ) -> Result<(), ProviderError> {
         let Some(parts) = item["summary"].as_array() else {
-            return;
+            return Ok(());
         };
 
         for (summary_index, part) in parts.iter().enumerate() {
@@ -329,9 +370,10 @@ impl Assembler {
                 continue;
             }
             if let Some(text) = part["text"].as_str() {
-                self.completed_summary(item_id, output_index, summary_index as u64, text, events);
+                self.completed_summary(item_id, output_index, summary_index as u64, text, events)?;
             }
         }
+        Ok(())
     }
 
     fn complete(&mut self, response: &Value) -> Result<(Vec<ProviderEvent>, bool), ProviderError> {
@@ -361,7 +403,7 @@ impl Assembler {
                             "terminal output does not match the assembled function call",
                         ));
                     }
-                    self.capture_item(item, Some(index as u64));
+                    self.capture_item(item, Some(index as u64))?;
                     events.push(ProviderEvent::ToolCallComplete(call));
                     had_call = true;
                 }
@@ -371,11 +413,11 @@ impl Assembler {
                         Some(index as u64),
                         item,
                         &mut events,
-                    );
-                    self.capture_item(item, Some(index as u64));
+                    )?;
+                    self.capture_item(item, Some(index as u64))?;
                 }
                 Some("message") => {
-                    self.capture_item(item, Some(index as u64));
+                    self.capture_item(item, Some(index as u64))?;
                 }
                 _ => {}
             }
@@ -383,6 +425,8 @@ impl Assembler {
         if !self.completed.is_empty() {
             return Err(malformed("terminal output omitted a function call"));
         }
+
+        self.reconcile_messages(&mut events)?;
 
         if let Some(continuation) = self.continuation() {
             events.push(ProviderEvent::Continuation(continuation));
@@ -396,34 +440,67 @@ impl Assembler {
         Ok((events, true))
     }
 
-    fn capture_item(&mut self, item: &Value, output_index: Option<u64>) {
+    fn reconcile_messages(&mut self, events: &mut Vec<ProviderEvent>) -> Result<(), ProviderError> {
+        let mut messages: Vec<&CapturedItem> = self
+            .captured
+            .values()
+            .filter(|item| item.kind == ItemKind::Message)
+            .collect();
+        if messages.is_empty() || !messages.iter().any(|item| item.text.is_some()) {
+            return Ok(());
+        }
+        messages.sort_by_key(|item| (item.output_index.unwrap_or(u64::MAX), item.seq));
+        let completed: String = messages
+            .iter()
+            .filter_map(|item| item.text.as_deref())
+            .collect();
+        if completed == self.delivered_text {
+            return Ok(());
+        }
+        if !completed.starts_with(&self.delivered_text) {
+            return Err(malformed(
+                "completed message text does not match the streamed text",
+            ));
+        }
+        let missing = &completed[self.delivered_text.len()..];
+        events.push(ProviderEvent::TextDelta(missing.to_owned()));
+        self.delivered_text = completed;
+        Ok(())
+    }
+
+    fn capture_item(
+        &mut self,
+        item: &Value,
+        output_index: Option<u64>,
+    ) -> Result<(), ProviderError> {
         if !completed_item(item) {
-            return;
+            return Ok(());
         }
         let Some(id) = item["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
         else {
-            return;
+            return Ok(());
         };
         match item["type"].as_str() {
             Some("reasoning") => {
                 let Some(summary) = sanitize_summary(item.get("summary"), true) else {
-                    return;
+                    return Ok(());
                 };
                 let encrypted_content = item["encrypted_content"]
                     .as_str()
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned);
-                let entry = self.capture(ItemKind::Reasoning, &id, output_index);
-                entry.status = Some("completed".to_owned());
-                if let Some(encrypted_content) = encrypted_content {
-                    entry.encrypted_content = Some(encrypted_content);
-                }
-                if !summary.is_empty() || entry.summary.is_none() {
-                    entry.summary = Some(summary);
-                }
+                self.update_capture(ItemKind::Reasoning, &id, output_index, move |entry| {
+                    entry.status = Some("completed".to_owned());
+                    if let Some(encrypted_content) = encrypted_content {
+                        entry.encrypted_content = Some(encrypted_content);
+                    }
+                    if !summary.is_empty() || entry.summary.is_none() {
+                        entry.summary = Some(summary);
+                    }
+                })?;
             }
             Some("message") => {
                 let phase = item["phase"]
@@ -431,14 +508,15 @@ impl Assembler {
                     .filter(|phase| !phase.is_empty())
                     .map(str::to_owned);
                 let text = message_content_text(item);
-                let entry = self.capture(ItemKind::Message, &id, output_index);
-                entry.status = Some("completed".to_owned());
-                if let Some(phase) = phase {
-                    entry.phase = Some(phase);
-                }
-                if let Some(text) = text {
-                    entry.text = Some(text);
-                }
+                self.update_capture(ItemKind::Message, &id, output_index, move |entry| {
+                    entry.status = Some("completed".to_owned());
+                    if let Some(phase) = phase {
+                        entry.phase = Some(phase);
+                    }
+                    if let Some(text) = text {
+                        entry.text = Some(text);
+                    }
+                })?;
             }
             Some("function_call") => {
                 let Some(call_id) = item["call_id"]
@@ -446,77 +524,92 @@ impl Assembler {
                     .filter(|call_id| !call_id.is_empty())
                     .map(str::to_owned)
                 else {
-                    return;
+                    return Ok(());
                 };
                 let Some(name) = item["name"]
                     .as_str()
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned)
                 else {
-                    return;
+                    return Ok(());
                 };
                 let Some(arguments) = item["arguments"].as_str().map(str::to_owned) else {
-                    return;
+                    return Ok(());
                 };
                 if parse_arguments(&arguments, malformed_arguments).is_err() {
-                    return;
+                    return Ok(());
                 }
                 let namespace = item["namespace"]
                     .as_str()
                     .filter(|namespace| !namespace.is_empty())
                     .map(str::to_owned);
-                let entry = self.capture(ItemKind::FunctionCall, &id, output_index);
-                entry.status = Some("completed".to_owned());
-                entry.call_id = Some(call_id);
-                entry.name = Some(name);
-                entry.arguments = Some(arguments);
-                if let Some(namespace) = namespace {
-                    entry.namespace = Some(namespace);
-                }
+                self.update_capture(ItemKind::FunctionCall, &id, output_index, move |entry| {
+                    entry.status = Some("completed".to_owned());
+                    entry.call_id = Some(call_id);
+                    entry.name = Some(name);
+                    entry.arguments = Some(arguments);
+                    if let Some(namespace) = namespace {
+                        entry.namespace = Some(namespace);
+                    }
+                })?;
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn capture(
+    fn update_capture(
         &mut self,
         kind: ItemKind,
         id: &str,
         output_index: Option<u64>,
-    ) -> &mut CapturedItem {
-        let existing = self
-            .captured
-            .iter()
-            .position(|item| item.kind == kind && item.id == id);
-        if let Some(index) = existing {
-            let item = &mut self.captured[index];
-            if output_index.is_some() {
-                item.output_index = output_index;
-            }
-            return item;
+        update: impl FnOnce(&mut CapturedItem),
+    ) -> Result<(), ProviderError> {
+        let key = (kind, id.to_owned());
+        let before = self.captured.get(&key).map_or(0, captured_item_bytes);
+        let is_new = !self.captured.contains_key(&key);
+        if is_new && self.captured.len() >= MAX_CAPTURED_ITEMS {
+            return Err(malformed("captured response items exceeded the limit"));
         }
         let seq = self.next_seq;
-        self.next_seq += 1;
-        self.captured.push(CapturedItem {
-            kind,
-            id: id.to_owned(),
-            output_index,
-            seq,
-            status: None,
-            encrypted_content: None,
-            summary: None,
-            phase: None,
-            text: None,
-            call_id: None,
-            name: None,
-            arguments: None,
-            namespace: None,
-        });
-        self.captured.last_mut().expect("just pushed")
+        if is_new {
+            self.next_seq += 1;
+        }
+        let after = {
+            let entry = self.captured.entry(key).or_insert_with(|| CapturedItem {
+                kind,
+                id: id.to_owned(),
+                output_index,
+                seq,
+                status: None,
+                encrypted_content: None,
+                summary: None,
+                phase: None,
+                text: None,
+                call_id: None,
+                name: None,
+                arguments: None,
+                namespace: None,
+            });
+            if output_index.is_some() {
+                entry.output_index = output_index;
+            }
+            update(entry);
+            captured_item_bytes(entry)
+        };
+
+        self.captured_bytes = self
+            .captured_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        if self.captured_bytes > MAX_CAPTURE_BYTES {
+            return Err(malformed("captured response items exceeded the size limit"));
+        }
+        Ok(())
     }
 
     fn continuation(&self) -> Option<Continuation> {
-        let mut ordered: Vec<&CapturedItem> = self.captured.iter().collect();
+        let mut ordered: Vec<&CapturedItem> = self.captured.values().collect();
         ordered.sort_by_key(|item| (item.output_index.unwrap_or(u64::MAX), item.seq));
 
         let mut items = Vec::new();
@@ -590,6 +683,26 @@ impl Assembler {
             Value::Object(payload),
         ))
     }
+}
+
+fn captured_item_bytes(item: &CapturedItem) -> usize {
+    let summary_bytes: usize = item
+        .summary
+        .iter()
+        .flatten()
+        .map(|part| part.to_string().len())
+        .sum();
+
+    item.id.len()
+        + item.status.as_ref().map_or(0, String::len)
+        + item.encrypted_content.as_ref().map_or(0, String::len)
+        + summary_bytes
+        + item.phase.as_ref().map_or(0, String::len)
+        + item.text.as_ref().map_or(0, String::len)
+        + item.call_id.as_ref().map_or(0, String::len)
+        + item.name.as_ref().map_or(0, String::len)
+        + item.arguments.as_ref().map_or(0, String::len)
+        + item.namespace.as_ref().map_or(0, String::len)
 }
 
 fn message_content_text(item: &Value) -> Option<String> {
@@ -775,6 +888,141 @@ mod tests {
         assert_eq!(
             items[0]["summary"],
             json!([{"type":"summary_text","text":"plan"}])
+        );
+    }
+    #[test]
+    fn completed_message_text_reconciles_with_the_delivered_prefix() {
+        let done_message = |text: &str| {
+            json!({
+                "type":"message","id":"msg_answer","status":"completed",
+                "content":[{"type":"output_text","text":text}]
+            })
+        };
+        type Case<'a> = (&'a str, Vec<Value>, Result<Vec<&'a str>, &'a str>);
+        let cases: Vec<Case> = vec![
+            (
+                "completed only in output item done",
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":done_message("done answer")}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ],
+                Ok(vec!["done answer"]),
+            ),
+            (
+                "completed only in terminal output",
+                vec![
+                    json!({"type":"response.completed","response":{"status":"completed","output":[done_message("terminal answer")]}}),
+                ],
+                Ok(vec!["terminal answer"]),
+            ),
+            (
+                "partial delta followed by completed text",
+                vec![
+                    json!({"type":"response.output_text.delta","delta":"Com"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[done_message("Completed")]}}),
+                ],
+                Ok(vec!["Com", "pleted"]),
+            ),
+            (
+                "completed item repeated in output item done and terminal",
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":done_message("answer")}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[done_message("answer")]}}),
+                ],
+                Ok(vec!["answer"]),
+            ),
+            (
+                "contradictory completed text is rejected",
+                vec![
+                    json!({"type":"response.output_text.delta","delta":"Hello"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[done_message("Held")]}}),
+                ],
+                Err("completed message text does not match"),
+            ),
+        ];
+
+        for (name, events, expected) in cases {
+            let mut assembler = Assembler::new("gpt-5-mini");
+            let mut texts = Vec::new();
+            let mut error = None;
+            let mut done = false;
+
+            for event in &events {
+                match assembler.event(&event.to_string()) {
+                    Ok((batch, finished)) => {
+                        done = finished;
+                        texts.extend(batch.into_iter().filter_map(|event| match event {
+                            ProviderEvent::TextDelta(text) => Some(text),
+                            _ => None,
+                        }));
+                    }
+                    Err(failure) => {
+                        error = Some(failure);
+                        break;
+                    }
+                }
+            }
+
+            match expected {
+                Ok(expected) => {
+                    assert!(error.is_none(), "{name}: unexpected error {error:?}");
+                    assert_eq!(texts, expected, "{name}");
+                    assert!(done, "{name} did not finish");
+                }
+                Err(fragment) => {
+                    let failure = error.unwrap_or_else(|| panic!("{name}: expected an error"));
+                    assert!(failure.to_string().contains(fragment), "{name}: {failure}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_small_summary_and_item_events_are_bounded() {
+        let mut assembler = Assembler::new("gpt-5-mini");
+        let delta = json!({
+            "type":"response.reasoning_summary_text.delta",
+            "item_id":"rs_big","summary_index":0,"delta":"x".repeat(4096)
+        })
+        .to_string();
+        let mut summary_error = None;
+
+        for _ in 0..1025 {
+            if let Err(error) = assembler.event(&delta) {
+                summary_error = Some(error);
+                break;
+            }
+        }
+
+        assert!(
+            summary_error
+                .expect("summary budget")
+                .to_string()
+                .contains("reasoning summary"),
+            "many small summary frames must hit the response budget"
+        );
+
+        let mut assembler = Assembler::new("gpt-5-mini");
+        let mut item_error = None;
+
+        for index in 0..300 {
+            let event = json!({
+                "type":"response.output_item.done",
+                "output_index":index,
+                "item":{"id":format!("rs_{index}"),"type":"reasoning","summary":[]}
+            });
+            if let Err(error) = assembler.event(&event.to_string()) {
+                item_error = Some(error);
+                break;
+            }
+        }
+
+        assert!(
+            item_error
+                .expect("item budget")
+                .to_string()
+                .contains("captured response items"),
+            "many small captured items must hit the response budget"
         );
     }
 }
