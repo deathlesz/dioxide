@@ -28,6 +28,7 @@ need() {
     command -v "$1" >/dev/null 2>&1 || die "'$1' is required but was not found on PATH"
 }
 
+need awk
 need curl
 need tar
 need sha256sum
@@ -77,8 +78,12 @@ curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" ||
 
 (
     cd "$tmp"
-    grep -F "  $asset" SHA256SUMS > expected || die "SHA256SUMS has no entry for $asset"
-    sha256sum --check --status expected || die "checksum mismatch for $asset"
+    expected=$(awk -v asset="$asset" '
+        substr($0, 65) == "  " asset { print; count++ }
+        END { if (count != 1) exit 1 }
+    ' SHA256SUMS) || die "expected one SHA256SUMS entry for $asset"
+    actual=$(sha256sum "$asset") || die "could not hash $asset"
+    [ "$actual" = "$expected" ] || die "checksum mismatch for $asset"
 )
 
 prefix="dx-$version-$target"
@@ -97,10 +102,27 @@ for bin in dx dx-codemode-worker; do
     install -m 755 "$tmp/$prefix/$bin" "$stage/$bin"
 done
 
-mv -fT "$stage/dx-codemode-worker" "$install_dir/dx-codemode-worker"
-mv -fT "$stage/dx" "$install_dir/dx"
+installed=$("$stage/dx" --version) || die "downloaded dx failed to start"
+worker="$install_dir/dx-codemode-worker"
+backup="$stage/previous-worker"
+if [ -e "$worker" ] || [ -L "$worker" ]; then
+    ln -P "$worker" "$backup" || die "could not back up $worker"
+fi
 
-say "installed $("$install_dir/dx" --version) to $install_dir/dx"
+mv -fT "$stage/dx-codemode-worker" "$worker"
+if ! mv -fT "$stage/dx" "$install_dir/dx"; then
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+        mv -fT "$backup" "$worker" || {
+            stage=
+            die "could not restore $worker; previous worker saved at $backup"
+        }
+    else
+        rm -f "$worker"
+    fi
+    die "could not install dx"
+fi
+
+say "installed $installed to $install_dir/dx"
 
 case ":$PATH:" in
     *":$install_dir:"*) ;;
