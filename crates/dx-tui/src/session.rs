@@ -1714,6 +1714,10 @@ async fn apply_outcome(outcome: CommandOutcome, context: OutcomeContext<'_>) {
                 });
             }
             Err(error) => {
+                let _ = history_tx.send(crate::bridge::HistorySnapshot {
+                    loaded: false,
+                    prompts: Vec::new(),
+                });
                 send_display_event(
                     event_tx,
                     control,

@@ -21,6 +21,9 @@ impl AppState {
     /// Publish the cross-session prompt ring.
     pub fn apply_history(&mut self, snapshot: crate::bridge::HistorySnapshot) {
         if !snapshot.loaded {
+            // A failed load releases the pending request so the next Up retries.
+            self.history.requested = false;
+
             return;
         }
 
@@ -57,17 +60,17 @@ impl AppState {
 
     /// The ring a recall walks: this session's prompts, then earlier sessions'.
     ///
-    /// Owned rather than borrowed so the caller can store the recalled text in
-    /// the editor while the ring is still in scope.
-    fn history_ring(&self) -> Vec<String> {
+    /// Borrowed so recalling a prompt copies only the entry placed in the
+    /// editor, not the whole history.
+    fn history_ring(&self) -> Vec<&str> {
         let mut seen = std::collections::HashSet::new();
 
         self.history
             .live
             .iter()
             .chain(self.history.earlier.iter())
-            .filter(|prompt| seen.insert((*prompt).clone()))
-            .cloned()
+            .map(String::as_str)
+            .filter(|prompt| seen.insert(*prompt))
             .collect()
     }
 
@@ -78,30 +81,32 @@ impl AppState {
 
     /// Move one prompt older, returning `(index, total)` for the status line.
     pub fn history_previous(&mut self) -> Option<(usize, usize)> {
-        let ring = self.history_ring();
+        let (next, total, entry) = {
+            let ring = self.history_ring();
 
-        if ring.is_empty() {
-            return None;
-        }
+            if ring.is_empty() {
+                return None;
+            }
 
-        let next = self
-            .history
-            .index
-            .map_or(0, |index| index + 1)
-            .min(ring.len() - 1);
+            let next = self
+                .history
+                .index
+                .map_or(0, |index| index + 1)
+                .min(ring.len() - 1);
+
+            (next, ring.len(), String::from(ring[next]))
+        };
 
         // The draft is saved once, on the press that starts the walk, so the
         // half-typed text is restored at the end rather than the first recall.
         if self.history.index.is_none() {
-            self.history.draft = self.input().to_owned();
+            self.history.draft = self.input();
         }
-
-        let entry = ring[next].clone();
 
         self.history.index = Some(next);
         self.input.set_text(entry);
 
-        Some((next + 1, ring.len()))
+        Some((next + 1, total))
     }
 
     /// Move one prompt newer, returning `None` once the draft is back.
@@ -120,14 +125,18 @@ impl AppState {
             return Some(None);
         }
 
-        let ring = self.history_ring();
-        let next = index - 1;
-        let entry = ring.get(next)?.clone();
+        let (next, total, entry) = {
+            let ring = self.history_ring();
+            let next = index - 1;
+            let entry = String::from(*ring.get(next)?);
+
+            (next, ring.len(), entry)
+        };
 
         self.history.index = Some(next);
         self.input.set_text(entry);
 
-        Some(Some((next + 1, ring.len())))
+        Some(Some((next + 1, total)))
     }
 
     /// End a recall, leaving the composer text in place.

@@ -199,8 +199,10 @@ pub(super) fn handle_key(
         && (state.history.index.is_some() || !state.input().contains('\n'))
         && !state.completion_visible()
     {
-        if key.code == KeyCode::Up && state.history_needs_load() {
-            let _ = commands.send(TuiCommand::LoadHistory);
+        if key.code == KeyCode::Up
+            && state.history_needs_load()
+            && commands.send(TuiCommand::LoadHistory).is_ok()
+        {
             state.mark_history_requested();
         }
         let moved = if key.code == KeyCode::Up {
@@ -876,6 +878,51 @@ mod tests {
         press(&mut state, &commands, KeyCode::Down);
 
         assert_eq!(state.input(), "last prompt");
+    }
+
+    #[test]
+    fn history_load_retries_after_a_refused_request_and_a_failed_read() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        while commands.send(TuiCommand::ListSessions).is_ok() {}
+        press(&mut state, &commands, KeyCode::Up);
+
+        assert!(
+            state.history_needs_load(),
+            "a refused history request must stay retryable"
+        );
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::ListSessions)));
+
+        press(&mut state, &commands, KeyCode::Up);
+        assert!(!state.history_needs_load());
+        let mut load_requests = 0;
+        while let Ok(command) = received.try_recv() {
+            if command == TuiCommand::LoadHistory {
+                load_requests += 1;
+            }
+        }
+        assert_eq!(load_requests, 1);
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: false,
+            prompts: Vec::new(),
+        });
+        assert!(
+            state.history_needs_load(),
+            "a failed read must release the pending request"
+        );
+        press(&mut state, &commands, KeyCode::Up);
+        assert_eq!(received.try_recv(), Ok(TuiCommand::LoadHistory));
+        assert!(!state.history_needs_load());
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: Vec::new(),
+        });
+        assert!(!state.history_needs_load());
+        press(&mut state, &commands, KeyCode::Up);
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
