@@ -1444,6 +1444,9 @@ impl AppState {
         // current when they were built.
         self.close_btw();
         self.history.live.clear();
+        self.history.earlier.clear();
+        self.history.loaded = false;
+        self.history.requested = false;
         self.end_history();
         self.set_status("ready".to_owned());
     }
@@ -2660,6 +2663,27 @@ mod tests {
             state.agents.measured.is_empty(),
             "the old session's clock anchor survived into the new one"
         );
+    }
+
+    #[test]
+    fn a_session_switch_reloads_the_cross_session_prompt_ring() {
+        let mut state = state();
+
+        state.apply_history(crate::bridge::HistorySnapshot {
+            loaded: true,
+            prompts: vec!["earlier prompt".to_owned()],
+        });
+        state.record_prompt("current prompt");
+        assert!(!state.history_needs_load());
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+
+        assert!(!state.history.loaded);
+        assert!(state.history.earlier.is_empty());
+        assert!(state.history_needs_load());
+        assert_eq!(state.history_ring_len(), 0);
     }
 
     /// A steer, a post, and a landing carry text a person wrote or wants to
@@ -4120,6 +4144,33 @@ mod tests {
 
         assert_eq!(warnings, 1, "{:?}", state.transcript.entries);
         assert!(state.status.contains("fallback"));
+    }
+
+    #[test]
+    fn a_successful_catalog_load_clears_the_fallback_warning() {
+        let mut state = state();
+
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Failed {
+            message: "provider offline".to_owned(),
+        });
+        state.apply_catalog(crate::bridge::CatalogSnapshot::Loaded {
+            models: vec![row("vendor/one")],
+        });
+
+        assert!(state.catalog.warning.is_none());
+
+        state.apply_event(UiControl::HistoryRestored {
+            entries: Vec::new(),
+        });
+
+        assert!(
+            !state.transcript.entries.iter().any(
+                |entry| matches!(entry, Entry::Info(text) if text.contains("provider offline"))
+            ),
+            "stale catalog warning survived a successful load: {:?}",
+            state.transcript.entries
+        );
+        assert!(!state.status.contains("fallback"));
     }
 
     #[test]

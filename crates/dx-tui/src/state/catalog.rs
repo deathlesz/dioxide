@@ -50,11 +50,13 @@ impl AppState {
                 self.set_models(Vec::new());
                 self.catalog.pending = true;
                 self.catalog.failed = false;
+                self.catalog.warning = None;
                 self.set_discovery_status();
             }
             CatalogSnapshot::Loaded { models } => {
                 self.catalog.pending = false;
                 self.catalog.failed = false;
+                self.catalog.warning = None;
                 self.set_models(models);
                 self.set_discovery_status();
             }
