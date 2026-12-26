@@ -116,16 +116,6 @@ impl LiteLlmUrl {
         format!("{}/v1", self.root)
     }
 
-    /// The chat-completions endpoint, `<root>/v1/chat/completions`.
-    pub fn chat_completions(&self) -> String {
-        format!("{}/v1/chat/completions", self.root)
-    }
-
-    /// The OpenAI model-list fallback, `<root>/v1/models`.
-    pub fn models(&self) -> String {
-        format!("{}/v1/models", self.root)
-    }
-
     /// The LiteLLM model-group catalogue, `<root>/model_group/info`.
     pub fn model_group_info(&self) -> String {
         format!("{}/model_group/info", self.root)
@@ -269,11 +259,6 @@ mod tests {
         let local = LiteLlmUrl::parse("http://localhost:4000/v1").expect("url");
 
         assert_eq!(
-            local.chat_completions(),
-            "http://localhost:4000/v1/chat/completions"
-        );
-        assert_eq!(local.models(), "http://localhost:4000/v1/models");
-        assert_eq!(
             local.model_group_info(),
             "http://localhost:4000/model_group/info"
         );
@@ -284,10 +269,6 @@ mod tests {
 
         assert_eq!(prefixed.root(), "https://gateway.example.com/proxy");
         assert_eq!(prefixed.canonical(), "https://gateway.example.com/proxy/v1");
-        assert_eq!(
-            prefixed.chat_completions(),
-            "https://gateway.example.com/proxy/v1/chat/completions"
-        );
         assert_eq!(
             prefixed.model_group_info(),
             "https://gateway.example.com/proxy/model_group/info"

@@ -210,9 +210,10 @@ async fn the_catalog_maps_model_group_info_fields() {
 
 #[tokio::test]
 async fn a_plain_array_catalog_and_a_prefixed_gateway_url_build_the_root_paths() {
-    let server = FakeServer::start(vec![Reply::json(
-        r#"[{"model_group":"local-model","mode":"chat"}]"#.to_owned(),
-    )])
+    let server = FakeServer::start(vec![
+        Reply::json(r#"[{"model_group":"local-model","mode":"chat"}]"#.to_owned()),
+        Reply::sse(vec![text_chunk("ok"), finish_chunk("stop"), done_chunk()]),
+    ])
     .await;
     let gateway = format!("{}/proxy/v1", server.base_url());
     let client = LiteLlmClient::with_base_url(&gateway, "sk-litellm-test").expect("client");
@@ -224,6 +225,11 @@ async fn a_plain_array_catalog_and_a_prefixed_gateway_url_build_the_root_paths()
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "local-model");
     assert_eq!(server.requests()[0].path, "/proxy/model_group/info");
+
+    let events = collect(&client, request("hi")).await;
+
+    assert_eq!(text_of(&events), "ok");
+    assert_eq!(server.requests()[1].path, "/proxy/v1/chat/completions");
 }
 
 #[tokio::test]

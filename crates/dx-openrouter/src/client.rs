@@ -28,9 +28,6 @@ pub const REFERER: &str = "https://github.com/deathlesz/dioxide";
 pub const TITLE: &str = "dx";
 pub const CATEGORIES: &str = "cli-agent";
 
-/// Credential wrapper that never leaks its value through `Debug`.
-pub use dx_core::Secret as Redacted;
-
 /// OpenRouter HTTP client implementing the core provider contract.
 pub struct OpenRouterClient {
     client: ChatClient,
@@ -77,42 +74,6 @@ impl OpenRouterClient {
         Ok(Self {
             client: transport(base_url, None, &ProxyPolicy::default())?,
         })
-    }
-
-    /// Read credentials from the environment. There is no fallback and no
-    /// default model.
-    pub fn from_env() -> Result<Self, ProviderError> {
-        Self::from_api_key(std::env::var("OPENROUTER_API_KEY").ok(), DEFAULT_BASE_URL)
-    }
-
-    /// Resolve an optional credential, keeping "missing" distinct from "empty".
-    pub fn from_api_key(
-        api_key: Option<String>,
-        base_url: impl Into<String>,
-    ) -> Result<Self, ProviderError> {
-        match api_key {
-            Some(key) if !key.trim().is_empty() => Self::with_base_url(base_url, key),
-            _ => Err(ProviderError::MissingCredentials),
-        }
-    }
-
-    /// Resolve an optional credential into a usable client, keeping the client
-    /// unauthenticated rather than failing to build.
-    pub fn from_optional_api_key(
-        api_key: Option<String>,
-        base_url: impl Into<String>,
-    ) -> Result<Self, ProviderError> {
-        match api_key {
-            Some(key) if !key.trim().is_empty() => Self::with_base_url(base_url, key),
-            _ => Self::unauthenticated(base_url),
-        }
-    }
-
-    pub fn with_base_url_from_env(base_url: impl Into<String>) -> Result<Self, ProviderError> {
-        let api_key =
-            std::env::var("OPENROUTER_API_KEY").map_err(|_| ProviderError::MissingCredentials)?;
-
-        Self::with_base_url(base_url, api_key)
     }
 
     pub fn base_url(&self) -> &str {

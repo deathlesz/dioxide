@@ -11,5 +11,5 @@ mod client;
 mod models;
 mod wire;
 
-pub use client::{OpenRouterClient, Redacted};
+pub use client::OpenRouterClient;
 pub use dx_openai::{Assembler, sse, stream};
