@@ -367,6 +367,23 @@ impl Drop for Helper {
     }
 }
 
+/// Retry a transient `ETXTBSY`: a sibling fork can briefly hold an inherited
+/// write descriptor to a helper created just before this spawn.
+fn spawn_retrying<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempts = 0;
+    loop {
+        match spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn write_helper(
     path: &Path,
     args: &[&str],
@@ -385,7 +402,7 @@ async fn write_helper(
     #[cfg(target_os = "linux")]
     command.process_group(0);
 
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    let child = spawn_retrying(|| command.spawn()).map_err(|error| error.to_string())?;
     let pid = child
         .id()
         .ok_or_else(|| "helper has no process id".to_owned())?;
@@ -662,8 +679,7 @@ fn run_with(
         command.process_group(0);
     }
 
-    let mut child = command
-        .spawn()
+    let mut child = spawn_retrying(|| command.spawn())
         .map_err(|error| format!("{program} could not start: {error}"))?;
     let Some(stdout) = child.stdout.take() else {
         terminate(&mut child);
