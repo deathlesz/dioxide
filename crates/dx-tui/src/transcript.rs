@@ -3903,12 +3903,9 @@ impl TranscriptLayout {
             };
             // The cell buffer drops every control character, so the copy
             // must drop the same characters before column offsets are applied.
-            let chars = line
-                .to_string()
-                .chars()
-                .filter(|character| !character.is_control())
-                .skip(gutter)
-                .collect::<Vec<_>>();
+            let chars = visible_chars(&line.to_string());
+            let content_start = char_boundary_at_cell(&chars, gutter);
+            let content = &chars[content_start..];
             let from = if index == start.line {
                 start.column.saturating_sub(gutter)
             } else {
@@ -3917,13 +3914,13 @@ impl TranscriptLayout {
             let to = if index == end.line {
                 end.column.saturating_sub(gutter)
             } else {
-                chars.len()
+                usize::MAX
             };
-            let from = from.min(chars.len());
-            let to = to.min(chars.len()).max(from);
+            let from = char_boundary_at_cell(content, from);
+            let to = char_boundary_at_cell(content, to).max(from);
 
             lines.push(
-                chars[from..to]
+                content[from..to]
                     .iter()
                     .collect::<String>()
                     .trim_end()
@@ -3933,6 +3930,71 @@ impl TranscriptLayout {
 
         lines.join("\n")
     }
+}
+
+/// Characters the terminal renders in cells: control characters are dropped.
+pub(crate) fn visible_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+/// Number of characters that begin before the display cell boundary `cell`.
+///
+/// Zero-width characters attach to the cell of the visible character before
+/// them, so a boundary after a base glyph keeps its combining marks.
+fn char_boundary_at_cell(chars: &[char], cell: usize) -> usize {
+    let mut cells = 0;
+    let mut base_start = 0;
+    let mut boundary = 0;
+
+    for &character in chars {
+        let width = character_width(character);
+        let start = if width == 0 { base_start } else { cells };
+
+        if start >= cell {
+            break;
+        }
+
+        boundary += 1;
+
+        if width > 0 {
+            cells += width;
+            base_start = start;
+        }
+    }
+
+    boundary
+}
+
+/// Character whose rendered cells contain `cell`, or the end of the line.
+pub(crate) fn char_at_cell(chars: &[char], cell: usize) -> usize {
+    let mut cells = 0;
+
+    for (index, &character) in chars.iter().enumerate() {
+        let width = character_width(character);
+
+        if width == 0 {
+            continue;
+        }
+
+        if cell < cells + width {
+            return index;
+        }
+
+        cells += width;
+    }
+
+    chars.len()
+}
+
+/// Display cell column where the character at `index` begins.
+pub(crate) fn cell_at_char(chars: &[char], index: usize) -> usize {
+    chars
+        .iter()
+        .take(index)
+        .map(|&character| character_width(character))
+        .sum()
 }
 
 fn register_layout_keys(
@@ -7682,6 +7744,28 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             layout.selection_text(super::Point::new(1, 11), super::Point::new(1, 15)),
             "line"
         );
+    }
+
+    #[test]
+    fn selection_text_uses_display_cells_for_wide_and_combining_characters() {
+        let mut state = state(vec![Entry::User(
+            "界abc\ne\u{301}xyz".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let mut layout = TranscriptLayout::default();
+        layout.sync_root(&mut state, 40);
+
+        for (row, start, end, expected) in [
+            (1, 7, 10, "abc"),
+            (1, 5, 7, "界"),
+            (2, 5, 6, "e\u{301}"),
+            (2, 6, 9, "xyz"),
+        ] {
+            assert_eq!(
+                layout.selection_text(super::Point::new(row, start), super::Point::new(row, end)),
+                expected
+            );
+        }
     }
 
     #[test]

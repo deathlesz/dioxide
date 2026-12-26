@@ -4,7 +4,7 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::bridge::TuiCommandSender;
 use crate::state::{AppState, RowKey};
-use crate::transcript::{RowHit, RowPress};
+use crate::transcript::{RowHit, RowPress, cell_at_char, char_at_cell, visible_chars};
 use crate::ui::TranscriptLayout;
 
 const MOUSE_SCROLL_STEP: usize = 3;
@@ -238,6 +238,8 @@ fn handle_active_view(
             }
             state.active_transcript_mut().jump_mouse_down = false;
             let Some(point) = point_at(state.active_transcript(), mouse.column, mouse.row) else {
+                state.active_transcript_mut().selection = None;
+
                 return;
             };
             let now = now_millis();
@@ -395,8 +397,8 @@ fn point_at(
 
 /// Extend a double-click to the whitespace-delimited word around `column`.
 fn word_at(text: &str, line: usize, column: usize) -> (crate::state::Point, crate::state::Point) {
-    let chars = text.chars().collect::<Vec<_>>();
-    let column = column.min(chars.len());
+    let chars = visible_chars(text);
+    let column = char_at_cell(&chars, column);
     let mut start = column;
     let mut end = column;
 
@@ -409,8 +411,8 @@ fn word_at(text: &str, line: usize, column: usize) -> (crate::state::Point, crat
     }
 
     (
-        crate::state::Point::new(line, start),
-        crate::state::Point::new(line, end),
+        crate::state::Point::new(line, cell_at_char(&chars, start)),
+        crate::state::Point::new(line, cell_at_char(&chars, end)),
     )
 }
 
@@ -845,6 +847,31 @@ mod tests {
     }
 
     #[test]
+    fn a_press_outside_the_transcript_cannot_recopy_or_extend_a_selection() {
+        let (mut state, layout) = transcript_state(vec![Entry::User(
+            "first line".to_owned(),
+            dx_core::policy::Mode::Coding,
+        )]);
+        let mut copied = Vec::new();
+        let left = MouseButton::Left;
+        for (kind, column, row) in [
+            (MouseEventKind::Down(left), 5, 3),
+            (MouseEventKind::Drag(left), 10, 3),
+            (MouseEventKind::Up(left), 10, 3),
+            (MouseEventKind::Down(left), 5, 8),
+            (MouseEventKind::Up(left), 5, 8),
+            (MouseEventKind::Down(left), 5, 8),
+            (MouseEventKind::Drag(left), 15, 3),
+            (MouseEventKind::Up(left), 15, 3),
+        ] {
+            handle_mouse(&mut state, mouse(kind, column, row), &layout, &mut |text| {
+                copied.push(text)
+            });
+        }
+        assert_eq!(copied, ["first"]);
+    }
+
+    #[test]
     fn a_click_without_a_drag_copies_nothing() {
         let (mut state, layout) = transcript_state(vec![Entry::User(
             "first line".to_owned(),
@@ -866,6 +893,72 @@ mod tests {
         );
 
         assert!(clipboard.copied.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn double_click_word_bounds_use_display_cells() {
+        for (text, column, start, end, word) in [
+            ("界界 beta", 10, 10, 14, "beta"),
+            ("e\u{301} beta", 7, 7, 11, "beta"),
+            ("界界 beta", 8, 5, 9, "界界"),
+            ("e\u{301} beta", 5, 5, 6, "e\u{301}"),
+        ] {
+            let (mut state, layout) = transcript_state(vec![Entry::User(
+                text.to_owned(),
+                dx_core::policy::Mode::Coding,
+            )]);
+            let mut copied = Vec::new();
+
+            for _ in 0..2 {
+                handle_mouse(
+                    &mut state,
+                    mouse(MouseEventKind::Down(MouseButton::Left), column, 3),
+                    &layout,
+                    &mut |text| copied.push(text),
+                );
+            }
+
+            let selection = state.transcript.selection.expect("selection");
+            assert_eq!(
+                (selection.anchor.column, selection.focus.column),
+                (start, end),
+                "{text:?}"
+            );
+
+            handle_mouse(
+                &mut state,
+                mouse(MouseEventKind::Up(MouseButton::Left), column, 3),
+                &layout,
+                &mut |text| copied.push(text),
+            );
+            assert_eq!(copied, [word], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn dragging_copies_display_cells_for_wide_and_combining_text() {
+        for (text, start, end, copied_text) in [
+            ("界abc", 7, 10, "abc"),
+            ("e\u{301}xyz", 5, 9, "e\u{301}xyz"),
+        ] {
+            let (mut state, layout) = transcript_state(vec![Entry::User(
+                text.to_owned(),
+                dx_core::policy::Mode::Coding,
+            )]);
+            let mut copied = Vec::new();
+
+            for (kind, column) in [
+                (MouseEventKind::Down(MouseButton::Left), start),
+                (MouseEventKind::Drag(MouseButton::Left), end),
+                (MouseEventKind::Up(MouseButton::Left), end),
+            ] {
+                handle_mouse(&mut state, mouse(kind, column, 3), &layout, &mut |text| {
+                    copied.push(text)
+                });
+            }
+
+            assert_eq!(copied, [copied_text], "{text:?}");
+        }
     }
 
     #[test]
