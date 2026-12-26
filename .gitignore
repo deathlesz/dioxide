@@ -8,3 +8,7 @@ target/
 # into the Nix store or the Docker context.
 .env
 .dx/
+
+# Superpowers artifacts
+/docs/superpowers
+/.superpowers/
