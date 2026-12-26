@@ -62,6 +62,7 @@ impl ProgressControl {
 struct PendingProgress {
     text: String,
     truncated: bool,
+    session_generation: u64,
 }
 
 /// Forward managed-process output and exits while the session lives.
@@ -85,7 +86,17 @@ pub(super) async fn forward_progress(
             () = cancel.cancelled() => break,
             received = progress.recv() => {
                 match received {
-                    Ok(chunk) => push_pending(&mut pending, &chunk.id, &chunk.chunk, chunk.truncated),
+                    Ok(chunk) => {
+                        if processes.is_current_generation(chunk.session_generation) {
+                            push_pending(
+                                &mut pending,
+                                &chunk.id,
+                                &chunk.chunk,
+                                chunk.truncated,
+                                chunk.session_generation,
+                            );
+                        }
+                    }
                     Err(RecvError::Lagged(_)) => {
                         if !replace_with_snapshot(&processes, &publisher, &cancel, &mut pending).await {
                             break;
@@ -106,7 +117,7 @@ pub(super) async fn forward_progress(
                 None
             }
             _ = ticker.tick() => {
-                if !flush_pending(&mut pending, &publisher, &cancel).await {
+                if !flush_pending(&mut pending, &processes, &publisher, &cancel).await {
                     break;
                 }
 
@@ -162,7 +173,7 @@ pub(super) async fn forward_progress(
         }
     }
 
-    let _ = flush_pending(&mut pending, &publisher, &cancel).await;
+    let _ = flush_pending(&mut pending, &processes, &publisher, &cancel).await;
 }
 
 // Capture before checking generation: a switch invalidates old processes
@@ -192,7 +203,7 @@ async fn report_exit(
         return true;
     }
 
-    if drain_progress(progress, pending) {
+    if drain_progress(progress, processes, pending) {
         pending.remove(&process_id);
         if !reset_process(processes, publisher, cancel, &process_id).await {
             return false;
@@ -215,13 +226,24 @@ async fn report_exit(
 
 fn drain_progress(
     progress: &mut broadcast::Receiver<ProcessChunk>,
+    processes: &ManagedProcesses,
     pending: &mut BTreeMap<String, PendingProgress>,
 ) -> bool {
     let mut dropped = false;
 
     loop {
         match progress.try_recv() {
-            Ok(chunk) => push_pending(pending, &chunk.id, &chunk.chunk, chunk.truncated),
+            Ok(chunk) => {
+                if processes.is_current_generation(chunk.session_generation) {
+                    push_pending(
+                        pending,
+                        &chunk.id,
+                        &chunk.chunk,
+                        chunk.truncated,
+                        chunk.session_generation,
+                    );
+                }
+            }
             Err(broadcast::error::TryRecvError::Lagged(_)) => dropped = true,
             Err(_) => return dropped,
         }
@@ -276,8 +298,8 @@ async fn replace_with_snapshot(
     pending.clear();
 
     for snapshot in processes.list() {
-        let relevant =
-            snapshot.state == ProcessState::Running || recently_active.contains(&snapshot.id);
+        let relevant = processes.is_current(&snapshot)
+            && (snapshot.state == ProcessState::Running || recently_active.contains(&snapshot.id));
 
         if relevant && !reset_process(processes, publisher, cancel, &snapshot.id).await {
             return false;
@@ -317,8 +339,10 @@ fn push_pending(
     id: &str,
     chunk: &str,
     truncated: bool,
+    session_generation: u64,
 ) {
     let entry = pending.entry(id.to_owned()).or_default();
+    entry.session_generation = session_generation;
 
     entry.truncated |= truncated;
 
@@ -358,10 +382,15 @@ async fn flush_process(
 
 async fn flush_pending(
     pending: &mut BTreeMap<String, PendingProgress>,
+    processes: &ManagedProcesses,
     publisher: &Publisher,
     cancel: &CancellationToken,
 ) -> bool {
     for (process_id, entry) in std::mem::take(pending) {
+        if !processes.is_current_generation(entry.session_generation) {
+            continue;
+        }
+
         if !send_progress(publisher, cancel, process_id, entry).await {
             return false;
         }
@@ -421,7 +450,7 @@ mod tests {
     use dx_core::event::{AgentEvent, ProcessState};
 
     use super::{
-        PROCESS_PROGRESS_PENDING_CAP, ProgressControl, push_pending, report_exit,
+        PROCESS_PROGRESS_PENDING_CAP, ProgressControl, flush_pending, push_pending, report_exit,
         report_missed_exits,
     };
     use crate::runtime::stream::{EventKind, Publisher, SessionTransition};
@@ -431,7 +460,7 @@ mod tests {
         let mut pending = BTreeMap::new();
         let chunk = "\u{e9}".repeat(PROCESS_PROGRESS_PENDING_CAP);
 
-        push_pending(&mut pending, "process-1", &chunk, false);
+        push_pending(&mut pending, "process-1", &chunk, false, 0);
 
         let entry = pending.get("process-1").expect("pending entry");
 
@@ -519,6 +548,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_pending_progress_is_dropped_at_flush() {
+        let processes = dx_tools::ManagedProcesses::new(4096);
+        let (publisher, mut receiver) = Publisher::open(8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut pending = BTreeMap::new();
+
+        push_pending(&mut pending, "process-old", "old output", false, 0);
+        processes.advance_session();
+        assert!(
+            flush_pending(&mut pending, &processes, &publisher, &cancel).await,
+            "stale entries are skipped without stopping the forwarder"
+        );
+        assert!(receiver.try_recv().is_err());
+
+        push_pending(&mut pending, "process-new", "new output", false, 1);
+        assert!(flush_pending(&mut pending, &processes, &publisher, &cancel).await);
+        let record = receiver.try_recv().expect("current progress is published");
+        assert!(matches!(
+            record.kind,
+            EventKind::Transition(SessionTransition::ProcessProgress {
+                process_id,
+                chunk,
+                ..
+            }) if process_id == "process-new" && chunk == "new output"
+        ));
+    }
+
+    #[tokio::test]
+    async fn progress_from_a_previous_session_is_ignored_after_switch() {
+        let processes = Arc::new(dx_tools::ManagedProcesses::new(4096));
+        let (progress, progress_rx) =
+            tokio::sync::broadcast::channel::<dx_tools::process::ProcessChunk>(8);
+        let (exits, exit_rx) = tokio::sync::broadcast::channel::<dx_tools::ProcessExit>(8);
+        let _keep_exits_open = exits;
+        let (publisher, mut receiver) = Publisher::open(16);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let forwarder = tokio::spawn(super::forward_progress(
+            Arc::clone(&processes),
+            publisher.clone(),
+            cancel.clone(),
+            progress_rx,
+            exit_rx,
+            ProgressControl::default(),
+        ));
+
+        processes.advance_session();
+        publisher.advance_epoch();
+        progress
+            .send(dx_tools::process::ProcessChunk {
+                id: "process-old".to_owned(),
+                chunk: "old output".to_owned(),
+                truncated: false,
+                session_generation: 0,
+            })
+            .expect("progress receiver stays open");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "old-session progress reached the new session stream"
+        );
+
+        progress
+            .send(dx_tools::process::ProcessChunk {
+                id: "process-new".to_owned(),
+                chunk: "new output".to_owned(),
+                truncated: false,
+                session_generation: 1,
+            })
+            .expect("progress receiver stays open");
+        let record = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("current-session progress arrives")
+            .expect("stream stays open");
+        assert!(matches!(
+            record.kind,
+            EventKind::Transition(SessionTransition::ProcessProgress {
+                process_id,
+                chunk,
+                ..
+            }) if process_id == "process-new" && chunk == "new output"
+        ));
+
+        cancel.cancel();
+        let _ = forwarder.await;
+    }
+
+    #[tokio::test]
     async fn blocked_process_exit_keeps_its_original_epoch() {
         for recover in [false, true] {
             let processes = dx_tools::ManagedProcesses::new(4096);
@@ -539,7 +656,7 @@ mod tests {
             let cancel = tokio_util::sync::CancellationToken::new();
             let mut reported = HashSet::new();
             let mut pending = BTreeMap::new();
-            push_pending(&mut pending, &id, "last", false);
+            push_pending(&mut pending, &id, "last", false, 0);
             assert!(
                 publisher
                     .publish_agent(

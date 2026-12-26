@@ -89,6 +89,7 @@ pub struct ProcessChunk {
     pub id: String,
     pub chunk: String,
     pub truncated: bool,
+    pub session_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +252,12 @@ impl ProcessManager {
     /// A process outlives the session that started it, so its own scope decides:
     /// only the session that started it may report its exits.
     pub fn is_current(&self, snapshot: &ProcessSnapshot) -> bool {
-        self.session_generation.load(Ordering::Relaxed) == snapshot.session_generation
+        self.is_current_generation(snapshot.session_generation)
+    }
+
+    /// Whether a process from this session scope still belongs to the current one.
+    pub fn is_current_generation(&self, generation: u64) -> bool {
+        self.session_generation.load(Ordering::Relaxed) == generation
     }
 
     /// Check at delivery time: an already buffered exit can predate a switch.
@@ -423,8 +429,12 @@ impl ProcessManager {
             self.next_id.fetch_add(1, Ordering::Relaxed) + 1
         );
         let output = Arc::new(Mutex::new(OutputBuffer::new(self.max_output_bytes)));
-        let progress =
-            background_reporter(self.progress.clone(), id.clone(), self.max_output_bytes);
+        let progress = background_reporter(
+            self.progress.clone(),
+            id.clone(),
+            self.max_output_bytes,
+            session_generation,
+        );
         let readers = take_readers(&mut child, Arc::clone(&output), Some(progress));
         let (done, _receiver) = watch::channel(false);
         let managed = Arc::new(Managed {
@@ -652,6 +662,7 @@ fn background_reporter(
     sender: broadcast::Sender<ProcessChunk>,
     id: String,
     budget: usize,
+    session_generation: u64,
 ) -> ProgressReporter {
     struct State {
         stream: Utf8Stream,
@@ -707,6 +718,7 @@ fn background_reporter(
                             id,
                             chunk: text[..take].to_owned(),
                             truncated,
+                            session_generation,
                         })
                     }
                 }
