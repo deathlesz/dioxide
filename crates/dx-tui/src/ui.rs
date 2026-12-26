@@ -3602,7 +3602,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         }
     } else if member {
         let full = navigation.map(|hint| format!("esc back · {hint}"));
-        let show_navigation = full.as_deref().is_some_and(&nav_fits);
+        let show_navigation = full.as_deref().is_some_and(nav_fits);
         let mut spans = vec![
             Span::styled("esc", Style::default().fg(theme.fg)),
             Span::styled(" back", dim),
@@ -3614,7 +3614,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         Line::from(spans)
     } else if state.busy {
         let full = navigation.map(|hint| format!("esc interrupt · {hint}"));
-        let show_navigation = full.as_deref().is_some_and(&nav_fits);
+        let show_navigation = full.as_deref().is_some_and(nav_fits);
         let mut spans = vec![
             Span::styled("esc", Style::default().fg(theme.fg)),
             Span::styled(" interrupt", dim),
@@ -3626,7 +3626,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         Line::from(spans)
     } else {
         let full = navigation.map(|hint| format!("{location} · {hint}"));
-        let text = if full.as_deref().is_some_and(&nav_fits) {
+        let text = if full.as_deref().is_some_and(nav_fits) {
             full.unwrap_or_default()
         } else {
             elide(&location, left_width as usize)
