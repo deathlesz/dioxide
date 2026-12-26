@@ -31,11 +31,12 @@ fn stdin_api_key() -> Result<Secret, AuthError> {
     use std::io::{BufRead, Read};
 
     // Bounded before the read: a login fed a stream instead of a line stops at
-    // the longest key `validate_api_key` accepts.
+    // the longest key `validate_api_key` accepts (plus CRLF).
+    const READ_LIMIT: usize = MAX_API_KEY_LEN + 2;
     let mut line = String::new();
     let read = std::io::stdin()
         .lock()
-        .take(MAX_API_KEY_LEN as u64 + 2)
+        .take(READ_LIMIT as u64)
         .read_line(&mut line)
         .map_err(|source| AuthError::Read {
             path: PathBuf::from("stdin"),
@@ -44,6 +45,12 @@ fn stdin_api_key() -> Result<Secret, AuthError> {
 
     if read == 0 {
         return Err(AuthError::InvalidKey);
+    }
+
+    // Reaching the bound without a newline means more input may be unread;
+    // trimming a truncated line could accept a prefix of an oversized key.
+    if read == READ_LIMIT && !line.ends_with('\n') {
+        return Err(AuthError::KeyTooLong);
     }
 
     let end = line.trim_end_matches(&['\r', '\n'][..]).len();
@@ -58,7 +65,11 @@ fn stdin_api_key() -> Result<Secret, AuthError> {
 
 /// Read one API key from an interactive terminal without echoing it.
 fn masked_terminal_key(provider: &'static str) -> Result<Secret, AuthError> {
-    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+        read,
+    };
+    use crossterm::execute;
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::Write;
 
@@ -68,6 +79,7 @@ fn masked_terminal_key(provider: &'static str) -> Result<Secret, AuthError> {
     struct RawMode;
     impl Drop for RawMode {
         fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
             let _ = disable_raw_mode();
         }
     }
@@ -76,6 +88,7 @@ fn masked_terminal_key(provider: &'static str) -> Result<Secret, AuthError> {
     // between the prompt appearing and the read loop starting.
     enable_raw_mode().map_err(|_| AuthError::Terminal)?;
     let _raw = RawMode;
+    execute!(std::io::stdout(), EnableBracketedPaste).map_err(|_| AuthError::Terminal)?;
     print!("API key for {label} (hidden): ");
 
     std::io::stdout()

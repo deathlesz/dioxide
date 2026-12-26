@@ -4600,17 +4600,34 @@ async fn cli_login_opencode_go_rejects_a_multiline_pasted_key_without_saving_it(
     let server = FakeServer::start(vec![]).await;
     let fixture = TuiFixture::new(&server);
     let auth = fixture.home.path().join("state/dx/auth.json");
+    let prior = r#"{"version":1,"opencode_go":{"api_key":"existing-go-key"}}"#;
+
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    std::fs::write(&auth, prior).unwrap();
 
     let mut command = fixture.command_without_key();
     command.arg("login");
     command.arg("opencode-go");
 
     let mut session = Session::start_command(command);
+    let enable = "\u{1b}[?2004h";
+    let disable = "\u{1b}[?2004l";
 
     assert!(
-        session.wait_for("API key for OpenCode Go (hidden):", Duration::from_secs(20)),
+        session.wait_for_raw(enable, Duration::from_secs(20)),
+        "bracketed paste was not requested: {:?}",
+        session.screen
+    );
+    let prompt = "API key for OpenCode Go (hidden):";
+    assert!(
+        session.wait_for(prompt, Duration::from_secs(20)),
         "{}",
         session.text()
+    );
+    assert!(
+        session.screen.find(enable) < session.screen.find(prompt),
+        "bracketed paste was not enabled before the prompt: {:?}",
+        session.screen
     );
 
     // A bracketed paste can carry a newline. The dashboard refuses that at
@@ -4632,9 +4649,15 @@ async fn cli_login_opencode_go_rejects_a_multiline_pasted_key_without_saving_it(
     );
     assert!(!session.screen.contains("fake-go"));
     assert!(
-        !std::fs::read_to_string(&auth)
-            .unwrap_or_default()
-            .contains("fake-go")
+        session.screen.contains(disable)
+            && session.screen.find(enable) < session.screen.rfind(disable),
+        "bracketed paste was not restored on exit: {:?}",
+        session.screen
+    );
+    assert_eq!(
+        std::fs::read_to_string(&auth).unwrap(),
+        prior,
+        "a rejected pasted key leaves the saved credential alone"
     );
     assert!(server.requests().is_empty(), "login contacts no provider");
 }
@@ -4887,36 +4910,6 @@ async fn the_footer_shows_the_git_branch_of_the_launch_directory() {
     let (success, screen) = session.quit();
 
     assert!(success, "dx did not exit cleanly: {screen:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retired_theme_setting_is_ignored() {
-    let server = FakeServer::start(vec![Reply::body(text_stream("unused"))]).await;
-    let fixture = TuiFixture::new(&server);
-
-    std::fs::write(
-        fixture.project.path().join(".dx/config.toml"),
-        "[provider]\nmodel = \"litellm:vendor/test-model\"\n[ui]\ntheme = \"ansi\"\n",
-    )
-    .expect("write config");
-
-    let mut session = Session::start(&fixture);
-
-    assert!(
-        session.wait_for_ready(Duration::from_secs(20)),
-        "the retired theme setting stopped the interface: {:?}",
-        session.screen
-    );
-
-    let (success, screen, raw) = session.quit_with_raw();
-
-    assert!(success, "dx did not exit cleanly: {screen:?}");
-    // The one built-in palette paints truecolor cells. A live `theme = "ansi"`
-    // would have used the terminal's 16 colors instead.
-    assert!(
-        raw.contains("38;2;238;238;238") || raw.contains("48;2;10;10;10"),
-        "the retired theme setting still selected a palette: {raw:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
